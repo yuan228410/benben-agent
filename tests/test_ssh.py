@@ -298,6 +298,119 @@ ws.scheduled_run = True
 check("scheduled run has no ssh tools", not (agent.SSH_TOOL_NAMES & {
     item["function"]["name"] for item in agent.tool_schemas(ws)
 }))
+ws.scheduled_run = False
+
+# ---------- inline password ----------
+# A password passed to the tool must reach the same place a configured one does:
+# SSHPASS for sshpass -e, never argv, and never a tool result.
+inline_saves = []
+
+
+def fake_saver(payload):
+    inline_saves.append(payload)
+    return f"saved {payload['name']}"
+
+
+ws.ssh_host_saver = fake_saver
+prod_host = dict(mgr.hosts["prod"])
+ws.ssh = mgr
+mgr.hosts["prod"]["password_env"] = "PROD_PW"
+mgr.hosts["prod"]["password"] = ""
+
+# sshpass records what it was handed through the fake command.
+resolved_inline = ws._ssh_host_with_password(
+    mgr, "prod", "inline-secret", name="ssh_exec"
+)
+check("inline password overrides the configured one",
+      resolved_inline.get("password") == "inline-secret",
+      resolved_inline.get("password"))
+check("inline password clears password_env",
+      resolved_inline.get("password_env") == "",
+      resolved_inline.get("password_env"))
+argv_inline, env_inline, needs_pw = mgr._auth(resolved_inline)
+check("inline password goes to SSHPASS, not argv",
+      not any("inline-secret" in str(item) for item in argv_inline),
+      argv_inline)
+check("inline password relied on sshpass", needs_pw and env_inline.get("SSHPASS") == "inline-secret",
+      env_inline.get("SSHPASS"))
+check("no inline password keeps the configured password_env",
+      ws._ssh_host_with_password(mgr, "prod", None, name="ssh_exec").get("password_env") == "PROD_PW")
+check("no inline password keeps key auth when none configured",
+      not ws._ssh_host_with_password(mgr, "prod", "", name="ssh_exec").get("password"))
+
+for bad in ("a\nb", "a\rb", "a\0b"):
+    try:
+        ws._ssh_host_with_password(mgr, "prod", bad, name="ssh_exec")
+        check(f"inline password rejects {bad!r}", False)
+    except agent.ToolError as exc:
+        check(f"inline password rejects {bad!r}", "single-line" in str(exc), str(exc))
+
+# ---------- saving a host ----------
+check(
+    "ssh_hosts save writes through the saver",
+    ws.ssh_hosts(
+        "save", name="saved1", host="10.1.2.3", user="ops", port=2222, password="pw"
+    ).startswith("saved saved1"),
+    inline_saves,
+)
+saved_entry = inline_saves[-1]["entry"]
+check("saved entry keeps the host", saved_entry.get("host") == "10.1.2.3", saved_entry)
+check("saved entry keeps the user", saved_entry.get("user") == "ops", saved_entry)
+check("saved entry keeps the port", saved_entry.get("port") == 2222, saved_entry)
+check("saved entry keeps the password", saved_entry.get("password") == "pw", saved_entry)
+
+for bad_name in ("", "with space", "semi;colon", "a/b"):
+    try:
+        ws.ssh_hosts("save", name=bad_name, host="1.2.3.4")
+        check(f"save rejects name {bad_name!r}", False)
+    except agent.ToolError as exc:
+        check(f"save rejects name {bad_name!r}", "name" in str(exc), str(exc))
+
+try:
+    ws.ssh_hosts("save", name="ok", host="")
+    check("save requires a host", False)
+except agent.ToolError as exc:
+    check("save requires a host", "host is required" in str(exc), str(exc))
+
+# save is a write: it must not be treated as read-only for approval purposes.
+check(
+    "save is not read-only",
+    not ws._ssh_arguments_read_only("ssh_hosts", {"action": "save"}),
+)
+check(
+    "list is read-only",
+    ws._ssh_arguments_read_only("ssh_hosts", {"action": "list"}),
+)
+check(
+    "test is read-only",
+    ws._ssh_arguments_read_only("ssh_hosts", {"action": "test"}),
+)
+
+ws.confirm = True
+approved = []
+ws.approval_handler = lambda action, detail: (approved.append(action), False)[1]
+try:
+    ws.ssh_hosts("save", name="gated", host="1.2.3.4")
+    check("save asks for approval when confirm is on", False)
+except agent.ToolError:
+    check("save asks for approval when confirm is on", approved == ["ssh_hosts save"], approved)
+approved.clear()
+ws.ssh_hosts("list")
+check("list does not ask for approval", approved == [], approved)
+ws.confirm = False
+ws.approval_handler = None
+
+# No saver injected (a run that does not own the config) must say so plainly.
+ws.ssh_host_saver = None
+try:
+    ws.ssh_hosts("save", name="nosave", host="1.2.3.4")
+    check("save without a saver explains itself", False)
+except agent.ToolError as exc:
+    check(
+        "save without a saver explains itself",
+        "not available in this run" in str(exc),
+        str(exc),
+    )
 
 print()
 if failures:

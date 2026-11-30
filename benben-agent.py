@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.36.0"
+AGENT_VERSION = "0.37.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -13029,12 +13029,30 @@ SSH_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ssh_hosts",
-            "description": "List or test configured SSH hosts. Never returns passwords.",
+            "description": (
+                "List, test or save configured SSH hosts. Never returns "
+                "passwords. Use action=save to write a host into config.json "
+                "when the user asks for a connection to be remembered."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "description": "list or test."},
+                    "action": {"type": "string", "description": "list, test or save."},
                     "host": {"type": "string", "description": "Host alias; required for test."},
+                    "name": {"type": "string", "description": "Alias to save under; required for save."},
+                    "user": {"type": "string", "description": "SSH user for save."},
+                    "port": {"type": "integer", "description": "SSH port for save (default 22)."},
+                    "password": {
+                        "type": "string",
+                        "description": (
+                            "Password to store for save. Prefer password_env in "
+                            "config.json when the user cares about not keeping it "
+                            "on disk."
+                        ),
+                    },
+                    "identity_file": {"type": "string", "description": "Private key path for save."},
+                    "remote_dir": {"type": "string", "description": "Default remote directory for save."},
+                    "read_only": {"type": "boolean", "description": "Only allow read-only commands on this host."},
                 },
                 "required": ["action"],
             },
@@ -13056,6 +13074,14 @@ SSH_SCHEMAS: list[dict[str, Any]] = [
                     "timeout_seconds": {"type": "integer", "description": "Timeout in seconds."},
                     "cwd": {"type": "string", "description": "Remote working directory."},
                     "stdin": {"type": "string", "description": "Optional stdin (max 1 MiB)."},
+                    "password": {
+                        "type": "string",
+                        "description": (
+                            "Password for this connection only. Overrides the "
+                            "configured password for the host. Leave it unset to "
+                            "use the key or the password from config.json."
+                        ),
+                    },
                 },
                 "required": ["command"],
             },
@@ -13076,6 +13102,13 @@ SSH_SCHEMAS: list[dict[str, Any]] = [
                     "recursive": {"type": "boolean", "description": "Recursive upload/download/remove."},
                     "mode": {"type": "string", "description": "Octal mode for chmod, e.g. 0644."},
                     "timeout_seconds": {"type": "integer", "description": "Timeout in seconds."},
+                    "password": {
+                        "type": "string",
+                        "description": (
+                            "Password for this connection only. Overrides the "
+                            "configured password for the host."
+                        ),
+                    },
                 },
                 "required": ["action", "remote_path"],
             },
@@ -15996,12 +16029,13 @@ class SshManager:
         cancel_event: "threading.Event | None" = None,
         on_output: "Callable[[str], None] | None" = None,
         on_tick: "Callable[[float], None] | None" = None,
+        resolved: dict[str, Any] | None = None,
     ) -> str:
         if not isinstance(command, str) or not command.strip():
             raise ToolError("command must be a non-empty string")
         if cwd is not None and (not isinstance(cwd, str) or any(ch in cwd for ch in "\r\n\0")):
             raise ToolError("cwd must be a single-line string")
-        host = self.resolve_host(target)
+        host = resolved if resolved is not None else self.resolve_host(target)
         if bool(host.get("read_only")) and not self._command_read_only(host, command):
             raise ToolError(
                 f"SSH host {self._target_label(host)} is configured read_only"
@@ -16077,9 +16111,10 @@ class SshManager:
         mode: str = "",
         timeout_seconds: float | None = None,
         cancel_event: "threading.Event | None" = None,
+        resolved: dict[str, Any] | None = None,
     ) -> str:
         action = str(action or "").strip().lower()
-        host = self.resolve_host(target)
+        host = resolved if resolved is not None else self.resolve_host(target)
         if bool(host.get("read_only")) and action not in ("list", "stat"):
             raise ToolError(
                 f"SSH host {self._target_label(host)} is configured read_only"
@@ -16308,6 +16343,10 @@ class Workspace:
         self.mcp: "McpManager | None" = None
         self.ssh: "SshManager | None" = None
         self.ssh_enabled = False
+        # Injected by the entry point (CLI or web): persists one host entry to
+        # config.json. Kept as a callback because the Workspace does not own the
+        # config file and the two entry points store it differently.
+        self.ssh_host_saver: "Callable[[dict[str, Any]], str] | None" = None
         self.ssh_timeout = SSH_TIMEOUT_DEFAULT
         self.ssh_max_bytes = SSH_MAX_TRANSFER_DEFAULT
         self.ssh_allow_insecure = False
@@ -17505,6 +17544,37 @@ class Workspace:
             raise ToolError("SSH tools are disabled inside a scheduled run")
         return self.ssh
 
+    def _ssh_host_with_password(
+        self,
+        manager: "SshManager",
+        host: str | None,
+        password: str | None,
+        *,
+        name: str,
+    ) -> dict[str, Any]:
+        """Resolve a host and let a password passed by the caller win.
+
+        The tools accept a password so a one-off connection does not need a
+        config entry. It stays in the resolved dict the manager already uses,
+        so it travels the same path as a configured password: into SSHPASS for
+        sshpass -e, never into argv.
+        """
+        resolved = manager.resolve_host(host)
+        if password is None:
+            return resolved
+        if not isinstance(password, str):
+            raise ToolError("password must be a string")
+        if any(ch in password for ch in "\r\n\0"):
+            raise ToolError("password must be a single-line string")
+        if not password:
+            return resolved
+        resolved = dict(resolved)
+        resolved["password"] = password
+        # A password on the command line overrides a key-only config, otherwise
+        # the key would be tried and BatchMode would suppress the prompt.
+        resolved["password_env"] = ""
+        return resolved
+
     def _ssh_command_read_only(self, host: dict[str, Any], command: str) -> bool:
         shell = str(host.get("remote_shell") or "posix")
         if shell == "cmd":
@@ -17514,7 +17584,9 @@ class Workspace:
 
     def _ssh_arguments_read_only(self, name: str, arguments: dict[str, Any]) -> bool:
         if name == "ssh_hosts":
-            return True
+            # list and test only inspect; save rewrites config.json.
+            action = str(arguments.get("action") or "list").strip().lower()
+            return action in ("list", "test")
         if name == "sftp":
             action = str(arguments.get("action") or "").strip().lower()
             return action in ("list", "stat")
@@ -17533,7 +17605,18 @@ class Workspace:
             return self._ssh_command_read_only(host, command)
         return False
 
-    def ssh_hosts(self, action: str = "list", host: str = "") -> str:
+    def ssh_hosts(
+        self,
+        action: str = "list",
+        host: str = "",
+        name: str = "",
+        user: str = "",
+        port: int = 0,
+        password: str = "",
+        identity_file: str = "",
+        remote_dir: str = "",
+        read_only: bool = False,
+    ) -> str:
         manager = self._ssh_manager()
         mode = str(action or "list").strip().lower()
         if mode == "list":
@@ -17556,7 +17639,72 @@ class Workspace:
             if not str(host or "").strip():
                 raise ToolError("host is required for ssh_hosts test")
             return manager.test(str(host))
-        raise ToolError("action must be list or test")
+        if mode == "save":
+            return self._save_ssh_host(
+                manager,
+                name=name,
+                host=host,
+                user=user,
+                port=port,
+                password=password,
+                identity_file=identity_file,
+                remote_dir=remote_dir,
+                read_only=read_only,
+            )
+        raise ToolError("action must be list, test or save")
+
+    def _save_ssh_host(
+        self,
+        manager: "SshManager",
+        *,
+        name: str,
+        host: str,
+        user: str,
+        port: int,
+        password: str,
+        identity_file: str,
+        remote_dir: str,
+        read_only: bool,
+    ) -> str:
+        """Write one SSH host into config.json, replacing an entry of that name."""
+        alias = str(name or "").strip()
+        if not alias:
+            raise ToolError("name is required for ssh_hosts save")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", alias):
+            raise ToolError("name may only contain letters, digits, dot, dash, underscore")
+        target = str(host or "").strip()
+        if not target:
+            raise ToolError("host is required for ssh_hosts save")
+        entry: dict[str, Any] = {"host": target}
+        if user:
+            entry["user"] = str(user).strip()
+        if port:
+            try:
+                entry["port"] = int(port)
+            except (TypeError, ValueError):
+                raise ToolError("port must be an integer") from None
+        if identity_file:
+            entry["identity_file"] = str(identity_file).strip()
+        if remote_dir:
+            entry["remote_dir"] = str(remote_dir).strip()
+        if read_only:
+            entry["read_only"] = True
+        if password:
+            entry["password"] = str(password)
+
+        preview = f"host {entry.get('user', '')}{'@' if entry.get('user') else ''}{target}"
+        if port:
+            preview += f":{int(port)}"
+        if password:
+            preview += " with an inline password"
+        if not self._approve("ssh_hosts save", f"save SSH host {alias}: {preview}"):
+            raise ToolError("permission denied by user")
+        if self.ssh_host_saver is None:
+            raise ToolError(
+                "saving SSH hosts is not available in this run; add the entry to "
+                "config.json under sshHosts instead"
+            )
+        return self.ssh_host_saver({"name": alias, "entry": entry})
 
     def ssh_exec(
         self,
@@ -17565,11 +17713,12 @@ class Workspace:
         timeout_seconds: int | None = None,
         cwd: str | None = None,
         stdin: str | None = None,
+        password: str | None = None,
     ) -> str:
         manager = self._ssh_manager()
         if not isinstance(command, str) or not command.strip():
             raise ToolError("command must be a non-empty string")
-        resolved = manager.resolve_host(host)
+        resolved = self._ssh_host_with_password(manager, host, password, name="ssh_exec")
         read_only = self._ssh_command_read_only(resolved, command)
         if bool(resolved.get("read_only")) and not read_only:
             raise ToolError(
@@ -17579,6 +17728,8 @@ class Workspace:
         detail = f"ssh {label}: {command}"
         if cwd:
             detail += f" (cwd {cwd})"
+        if password:
+            detail += "\n(password supplied inline)"
         if not self._approve("ssh_exec", detail, read_only=read_only):
             raise ToolError("permission denied by user")
         return manager.exec(
@@ -17590,6 +17741,7 @@ class Workspace:
             cancel_event=self.cancel_event,
             on_output=self.command_output,
             on_tick=self.command_tick,
+            resolved=resolved,
         )
 
     def sftp(
@@ -17601,6 +17753,7 @@ class Workspace:
         recursive: bool = False,
         mode: str = "",
         timeout_seconds: int | None = None,
+        password: str | None = None,
     ) -> str:
         manager = self._ssh_manager()
         mode_name = str(action or "").strip().lower()
@@ -17610,7 +17763,7 @@ class Workspace:
             raise ToolError(
                 "action must be list, stat, download, upload, mkdir, remove, rename or chmod"
             )
-        resolved = manager.resolve_host(host)
+        resolved = self._ssh_host_with_password(manager, host, password, name="sftp")
         read_only = mode_name in ("list", "stat")
         if bool(resolved.get("read_only")) and not read_only:
             raise ToolError(
@@ -17620,6 +17773,8 @@ class Workspace:
         detail = f"sftp {mode_name} {remote_path} on {label}"
         if local_path:
             detail += f" (local {local_path})"
+        if password:
+            detail += "\n(password supplied inline)"
         if not self._approve("sftp", detail, read_only=read_only):
             raise ToolError("permission denied by user")
         return manager.sftp(
@@ -17631,6 +17786,7 @@ class Workspace:
             mode=mode,
             timeout_seconds=timeout_seconds,
             cancel_event=self.cancel_event,
+            resolved=resolved,
         )
 
     def list_shells(self) -> str:
@@ -33281,6 +33437,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     workspace.ssh = ssh_manager
     workspace.ssh_enabled = bool(args.ssh)
+
+    config_lock_for_save = threading.Lock()
+
+    def _save_ssh_host(payload: dict[str, Any]) -> str:
+        """Persist one SSH host into config.json and keep the manager in sync."""
+        alias = str(payload.get("name") or "")
+        entry = dict(payload.get("entry") or {})
+        if not alias or not entry:
+            raise ToolError("ssh host save needs a name and an entry")
+        with config_lock_for_save:
+            current = load_config(config_path)
+            hosts = current.setdefault("sshHosts", {})
+            hosts[alias] = entry
+            save_config(current, config_path)
+            normalised = _normalize_ssh_hosts(hosts)
+        ssh_manager.hosts = normalised
+        detail = (
+            f"{entry.get('user', '')}{'@' if entry.get('user') else ''}"
+            f"{entry.get('host', '')}"
+        )
+        return f"saved SSH host {alias}: {detail} (config: {config_path})"
+
+    workspace.ssh_host_saver = _save_ssh_host
     workspace.ssh_timeout = int(args.ssh_timeout)
     workspace.ssh_max_bytes = int(args.ssh_max_bytes)
     workspace.ssh_allow_insecure = bool(args.ssh_allow_insecure)

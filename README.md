@@ -437,6 +437,22 @@ SSH 主机放在 `config.json` 顶层的 `sshHosts`：
 - 不配置 `host` 时，`ssh_exec` / `sftp` 使用默认主机。
 - 旧的 `password` 明文仍会写入 `config.json`（权限 0600），更推荐环境变量。
 
+临时连接（不想先写配置）：
+
+```
+ssh_exec(host="deploy@10.0.0.5", command="uptime", password="一次性密码")
+```
+
+`password` 只对本次调用生效，覆盖该主机的配置值，走的是同一条 `SSHPASS` 路径，不会出现在 argv 里。注意它会作为工具参数留在会话记录中。
+
+让模型把主机记下来（你说“以后连 prod 就用这个”，它就会调这个）：
+
+```
+ssh_hosts(action="save", name="prod", host="10.0.0.5", user="deploy", password="...")
+```
+
+`save` 会写入 `config.json` 的 `sshHosts` 并立即生效。这是写操作，`--confirm` 时会询问；`list` 和 `test` 仍然不问。
+
 规则：
 
 - 配置文件不存在时，启动会写入完整默认值，只写一次
