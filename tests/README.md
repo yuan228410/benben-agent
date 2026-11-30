@@ -66,6 +66,7 @@ python3 tests/test_gui_backends.py
 python3 tests/test_ssh.py
 python3 tests/test_stream_cancel.py
 python3 tests/test_stream_timeout_settings.py
+python3 tests/test_confirm_skip_paths.py
 ```
 
 测试会：
@@ -141,3 +142,4 @@ python3 tests/test_stream_timeout_settings.py
 | `test_ssh.py` | SSH/SFTP：多主机与默认主机、密钥/sshpass 密码、密码不进 argv、host key 策略、连接复用、只读/审批、SFTP 上传下载与原子替换、路径注入、工具暴露 |
 | `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响 |
 | `test_stream_timeout_settings.py` | 流式超时：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值而不是回到默认 |
+| `test_confirm_skip_paths.py` | 免确认目录：默认包含 /tmp 与 /var/tmp、`write_file`/`edit_file`/`multi_edit` 命中时不再询问、`..` 与符号链接不能逃出白名单、同前缀目录不误匹配、空列表等于全部询问、`multi_edit` 有一个文件在外就询问、只读运行仍然拒绝写入、不影响 shell 重定向的只读判定 |

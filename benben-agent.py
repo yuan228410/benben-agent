@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.37.0"
+AGENT_VERSION = "0.38.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -3093,6 +3093,46 @@ class ConfigError(Exception):
     pass
 
 
+# Directories where a write does not need confirmation. These hold nothing the
+# user cannot regenerate, so a model dropping a scratch file there should not
+# interrupt a turn with a prompt. Compared with realpath, so `..` and symlinks
+# cannot walk out of them.
+def _default_skip_paths() -> tuple[str, ...]:
+    """Scratch directories that exist on this platform."""
+    paths: list[str] = []
+    if os.name == "nt":
+        # Windows has no /tmp; the per-user and system temp dirs are the
+        # equivalent, and TEMP is usually the first of those anyway.
+        for env_name in ("TEMP", "TMP"):
+            value = os.environ.get(env_name, "").strip()
+            if value:
+                paths.append(value)
+        system_drive = os.environ.get("SystemDrive", "C:")
+        paths.append(system_drive + os.sep + "Windows" + os.sep + "Temp")
+    else:
+        paths.extend(["/tmp", "/var/tmp"])
+    try:
+        temp = tempfile.gettempdir()
+    except (OSError, AttributeError):
+        temp = ""
+    if temp:
+        paths.append(temp)
+    # Deduplicate case-insensitively on Windows, where C:\Temp and c:\temp are
+    # the same directory.
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in paths:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return tuple(unique)
+
+
+CONFIRM_SKIP_PATH_DEFAULTS = _default_skip_paths()
+
+
 def default_settings() -> dict[str, Any]:
     return {
         "cwd": None,
@@ -3101,6 +3141,7 @@ def default_settings() -> dict[str, Any]:
         "shell_fallback": True,
         "gui": False,
         "confirm": False,
+        "confirm_skip_paths": list(CONFIRM_SKIP_PATH_DEFAULTS),
         "thinking": False,
         "reasoning": None,
         "plan_mode": False,
@@ -3169,6 +3210,7 @@ def default_settings() -> dict[str, Any]:
 
 LIVE_DEFAULT_KEYS = frozenset({
     "confirm",
+    "confirm_skip_paths",
     "thinking",
     "stream",
     "plan_mode",
@@ -3488,6 +3530,19 @@ def _normalize_defaults(
             warn(
                 "plan_guard must be one of: " + ", ".join(PLAN_GUARD_MODES)
             )
+
+    if "confirm_skip_paths" in raw:
+        value = raw["confirm_skip_paths"]
+        if isinstance(value, list):
+            paths = [
+                item.strip()
+                for item in value
+                if isinstance(item, str) and item.strip()
+            ]
+            # An empty list is meaningful: it turns the exemption off.
+            defaults["confirm_skip_paths"] = paths
+        elif value is not None:
+            warn("confirm_skip_paths must be a list of paths")
 
     if "cwd" in raw:
         value = raw["cwd"]
@@ -4677,6 +4732,18 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.shell_fallback = bool(pick("shell_fallback", True))
     args.gui = bool(pick("gui", False))
     args.confirm = bool(pick("confirm", False))
+    skip_paths = pick("confirm_skip_paths", list(CONFIRM_SKIP_PATH_DEFAULTS))
+    if isinstance(skip_paths, (list, tuple)):
+        # An explicit empty entry is a way to say "ask for every write", so it
+        # survives the filter as an empty list rather than becoming the default.
+        cleaned = [
+            str(item).strip() for item in skip_paths if str(item).strip()
+        ]
+        args.confirm_skip_paths = (
+            cleaned if cleaned or skip_paths else list(CONFIRM_SKIP_PATH_DEFAULTS)
+        )
+    else:
+        args.confirm_skip_paths = list(CONFIRM_SKIP_PATH_DEFAULTS)
     args.thinking = bool(pick("thinking", False))
     args.reasoning = pick("reasoning", None)
     args.plan_mode = bool(pick("plan_mode", False))
@@ -4794,6 +4861,7 @@ def settings_from_runtime(
         "shell_fallback": bool(workspace.shell_fallback),
         "gui": bool(workspace.allow_gui),
         "confirm": bool(workspace.confirm),
+        "confirm_skip_paths": list(workspace.confirm_skip_paths),
         "thinking": bool(show_thinking),
         "reasoning": reasoning.label if reasoning is not None else None,
         "plan_mode": bool(workspace.plan_mode),
@@ -16306,6 +16374,10 @@ class Workspace:
     ) -> None:
         self.root = os.path.realpath(root)
         self.confirm = confirm
+        # Writes under these directories skip the confirmation prompt. Empty
+        # means every write asks, which is what an explicit [] in the config
+        # expresses.
+        self.confirm_skip_paths: tuple[str, ...] = CONFIRM_SKIP_PATH_DEFAULTS
         self.allow_shell = allow_shell
         # Screen tools stay off until asked for: they read the user's desktop
         # and, once input tools are in play, can drive it.
@@ -16427,6 +16499,57 @@ class Workspace:
         if relative == ".." or relative.startswith(".." + os.sep):
             return full
         return relative
+
+    def _writes_without_asking(self, path: str) -> bool:
+        """True when a write to this path needs no confirmation.
+
+        Only the scratch directories in confirm_skip_paths qualify, and only for
+        files outside the workspace: a workspace that happens to live under
+        /tmp must keep the same behaviour as one anywhere else, otherwise the
+        confirmation prompt quietly disappears for a whole project.
+
+        The check runs on the resolved path, so `../` and symlinks cannot escape
+        the directory, and an unresolvable path falls back to asking rather than
+        guessing.
+        """
+        roots = self.confirm_skip_paths
+        if not roots:
+            return False
+        try:
+            target = os.path.realpath(path)
+        except (OSError, ValueError):
+            return False
+        # normcase folds case on Windows (where C:\Temp and c:\temp are the same
+        # directory) and leaves POSIX paths alone. commonpath is a plain string
+        # comparison, so without this a differently-cased path would slip
+        # through as "outside".
+        target = os.path.normcase(target)
+        root_workspace = os.path.normcase(self.root)
+        try:
+            inside_workspace = (
+                os.path.commonpath([target, root_workspace]) == root_workspace
+            )
+        except ValueError:
+            inside_workspace = False
+        if inside_workspace:
+            return False
+        for root in roots:
+            try:
+                base = os.path.realpath(_expand_user(str(root)))
+            except (OSError, ValueError):
+                continue
+            if not base:
+                continue
+            base = os.path.normcase(base)
+            if target == base:
+                return True
+            try:
+                if os.path.commonpath([target, base]) == base:
+                    return True
+            except ValueError:
+                # Different drives on Windows; keep looking.
+                continue
+        return False
 
     # -- tool implementations --------------------------------------------- #
 
@@ -16847,14 +16970,20 @@ class Workspace:
 
     def write_file(self, path: str, content: str) -> str:
         full = self._resolve(path)
+        skipped = self._writes_without_asking(full)
         preview = content if len(content) <= 300 else content[:300] + "..."
-        if not self._approve("write_file", f"{self._display(full)}\n{preview}"):
+        if not self._approve(
+            "write_file",
+            f"{self._display(full)}\n{preview}",
+            read_only=skipped,
+        ):
             raise ToolError("permission denied by user")
         try:
             self._write_text(full, content)
         except OSError as exc:
             raise ToolError(str(exc)) from exc
-        return f"wrote {len(content)} characters to {self._display(full)}"
+        note = " (no confirmation needed: scratch path)" if skipped else ""
+        return f"wrote {len(content)} characters to {self._display(full)}{note}"
 
     def submit_plan(self, plan: str, questions: str = "") -> str:
         """Record a plan and let the caller stop the agent loop for approval."""
@@ -16922,7 +17051,8 @@ class Workspace:
         )
         suffix = "s" if replaced > 1 else ""
         detail = f"{self._display(full)} ({replaced} replacement{suffix})\n- {applied_old[:200]}\n+ {applied_new[:200]}"
-        if not self._approve("edit_file", detail):
+        skipped = self._writes_without_asking(full)
+        if not self._approve("edit_file", detail, read_only=skipped):
             raise ToolError("permission denied by user")
         try:
             self._write_text(full, updated, newline="")
@@ -17010,7 +17140,12 @@ class Workspace:
             f"{scope}({file_count} file{'s' if file_count != 1 else ''}, "
             f"{len(edits)} edits, {total} replacements)\n" + "\n".join(summaries)
         )
-        if not self._approve("multi_edit", detail):
+        # Every file has to qualify: one write outside the scratch directories
+        # makes the whole batch worth asking about.
+        skipped = bool(pending) and all(
+            self._writes_without_asking(path) for path, _original, _updated in pending
+        )
+        if not self._approve("multi_edit", detail, read_only=skipped):
             raise ToolError("permission denied by user")
         for full, _original, working in pending:
             try:
@@ -23963,6 +24098,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
           <label class="toggle"><input id="set-confirm" type="checkbox"> 写操作和命令前确认</label>
         </div>
         <div class="form-row">
+          <label for="set-confirm-skip">免确认目录（每行一个，留空表示全部询问）</label>
+          <textarea id="set-confirm-skip" rows="3" placeholder="/tmp&#10;/var/tmp"></textarea>
+        </div>
+        <div class="form-row">
           <label class="toggle"><input id="set-thinking" type="checkbox"> 显示思考</label>
         </div>
         <div class="form-row">
@@ -26432,6 +26571,8 @@ function settingsSet(name, value) {
   if (!el) return;
   if (el.type === "checkbox") {
     el.checked = !!value;
+  } else if (Array.isArray(value)) {
+    el.value = value.join("\n");
   } else if (value === null || value === undefined) {
     el.value = "";
   } else {
@@ -26456,10 +26597,21 @@ function settingsNumber(name, optional = false) {
   return Number.isFinite(value) ? value : (optional ? null : 0);
 }
 
+// One path per line; blank lines are dropped so a stray newline is harmless.
+function settingsLines(name) {
+  const el = settingsInput(name);
+  if (!el) return [];
+  return String(el.value || "")
+    .split("\n")
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
 function populateSettings(defaults) {
   const d = defaults || {};
   const web = d.web || {};
   settingsSet("confirm", d.confirm);
+  settingsSet("confirm-skip", d.confirm_skip_paths);
   settingsSet("thinking", d.thinking);
   settingsSet("stream", d.stream);
   settingsSet("plan-mode", d.plan_mode);
@@ -26515,6 +26667,7 @@ function populateSettings(defaults) {
 function collectSettings() {
   return {
     confirm: settingsBool("confirm"),
+    confirm_skip_paths: settingsLines("confirm-skip"),
     thinking: settingsBool("thinking"),
     stream: settingsBool("stream"),
     plan_mode: settingsBool("plan-mode"),
@@ -29595,6 +29748,15 @@ def run_web(
         if "confirm" in values:
             workspace.confirm = bool(values["confirm"])
             applied.append("confirm")
+        if "confirm_skip_paths" in values:
+            raw_paths = values["confirm_skip_paths"]
+            if isinstance(raw_paths, list):
+                workspace.confirm_skip_paths = tuple(
+                    str(item).strip()
+                    for item in raw_paths
+                    if isinstance(item, str) and str(item).strip()
+                )
+                applied.append("confirm_skip_paths")
         if "thinking" in values:
             with lock:
                 state["show_thinking"] = bool(values["thinking"])
@@ -32456,6 +32618,19 @@ def main(argv: list[str] | None = None) -> int:
         help="never ask; auto-approve writes and commands (alias: --yes)",
     )
     parser.add_argument(
+        "--confirm-skip-path",
+        dest="confirm_skip_paths",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "directory where file writes need no confirmation even with "
+            "--confirm (repeatable; replaces the platform defaults, which are "
+            "/tmp and /var/tmp on POSIX and %%TEMP%% on Windows). "
+            "Pass an empty string to ask for every write"
+        ),
+    )
+    parser.add_argument(
         "--no-shell",
         dest="shell_enabled",
         action="store_false",
@@ -33272,6 +33447,7 @@ def main(argv: list[str] | None = None) -> int:
         live_tick_seconds=args.live_tick_seconds,
         allow_gui=bool(args.gui),
     )
+    workspace.confirm_skip_paths = tuple(args.confirm_skip_paths or ())
     atexit.register(workspace.close)
     workspace.skills = (
         discover_skills(workspace.root, only_own=args.only_own_skills) if args.skills else {}

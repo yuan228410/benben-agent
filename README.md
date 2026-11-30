@@ -259,6 +259,7 @@ Windows 乱码处理：
 | `--cwd` | 当前目录 | 默认工作目录、相对路径基准和新会话的默认工作空间；文件工具支持绝对路径访问其他目录 |
 | `-i, --image` | 无 | 给任务附加图片，可重复，最多 4 张、单张 10 MB |
 | `--confirm` / `--no-confirm` | 关 | 是否在写文件和会修改状态的命令前询问；只读命令从不询问，`--yes` 是 `--no-confirm` 的别名 |
+| `--confirm-skip-path` | 平台临时目录 | 写这些目录下的文件不询问，可重复；默认 POSIX 上是 `/tmp`、`/var/tmp`，Windows 上是 `%TEMP%`、`%TMP%`、`%SystemDrive%\Windows\Temp`，并总是包含 `tempfile.gettempdir()`。传空字符串表示每个写入都询问 |
 | `--no-shell` | 关 | 禁用 `run_command` |
 | `--shell` | `auto` | shell：`auto`、`pwsh`、`powershell`、`git-bash`、`cmd`、`bash`、`zsh`、`sh` 或绝对路径 |
 | `--no-shell-fallback` | 关 | 当前 shell 不认识命令时，不自动尝试其他 shell |
@@ -1768,6 +1769,17 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 `run_command` 的 `timeout_seconds` 是必填参数：快速查询建议 10-30 秒，构建/测试/安装 60-180 秒，最大 600 秒（`--max-command-timeout`）。命令超时或用户按 Ctrl+C 时会杀掉整个进程树，保留已捕获的部分输出，并提示模型提高超时或拆分任务。不要在前台运行服务器、守护进程、`tail -f`、`watch` 或交互式编辑器。
 
 默认不询问，写文件和命令直接执行。加 `--confirm` 后，写文件和会修改状态的命令会询问 `Allow? [Y/n]`（直接回车即允许）；只读命令和前述「结果可撤销」的 git 写操作任何时候都不询问。POSIX 下未知命令、包装器（sudo、timeout、env）、重定向、命令替换和危险参数按修改状态处理；`curl` 带 `-o/-d/-X` 等写文件或发数据的参数、`wget` 不带 `-O -`/`--spider` 时都要求批准。PowerShell 下按危险动词/别名/解释器过滤，详见「只读判断」。标准输入不是终端（例如管道、CI）时直接拒绝，并把原因返回给模型。交互模式里可以随时用 `/confirm on` 和 `/confirm off` 切换。模型最多执行 `--max-steps` 次模型调用，一次性任务达到上限会以退出码 1 结束，交互模式只提示后继续。交互模式下 Ctrl+C 需要连按两次才退出：第一次取消当前输入或中断正在执行的任务，2 秒内再按一次才退出。
+
+#### 临时目录免确认
+
+模型写临时文件（`/tmp`、`%TEMP%` 之类）时不值得打断一次对话，所以这些目录默认在 `--confirm` 下也不询问。规则：
+
+- 只对 `write_file`、`edit_file`、`multi_edit` 生效。`run_command` 不受影响——一条 shell 命令里的重定向能写到任何地方，放开它等于放开一切。
+- 判定在 `realpath` 解析后的路径上做，所以 `..` 和符号链接都逃不出去；macOS 上 `/tmp → /private/tmp` 两种写法等价。
+- **工作区内的文件始终询问**，即使工作区本身就在 `/tmp` 下。否则把项目放在 `/tmp` 里就会悄悄关掉整个项目的确认。
+- `multi_edit` 跨多个文件时，只要有一个不在白名单内就询问。
+- 划定范围只影响“要不要问”，不影响写入能力：只读运行（`read_only`）照样拒绝写这些目录。
+- 配置：`--confirm-skip-path PATH`（可重复，替换默认值）或 `config.json` 的 `defaults.confirm_skip_paths`；传空字符串/空列表表示每个写入都询问。
 
 ### 读取策略
 
