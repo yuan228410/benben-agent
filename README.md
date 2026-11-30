@@ -279,6 +279,13 @@ Windows 乱码处理：
 | `--debug-stream` / `--no-debug-stream` | 关 | 只向 stderr 打印 SSE 事件类型，不打印正文；除了 `content_delta` 等正文事件，还能看到 `usage_live`（每次模型调用后的实时用量，Web 端用它刷新上下文指示器） |
 | `--mcp` / `--no-mcp` | 关 | 是否启用配置文件里的 MCP 服务；默认关闭，需要显式开启 |
 | `--mcp-timeout` | `60` | MCP 请求超时（秒） |
+| `--ssh` / `--no-ssh` | 关 | 启用 SSH/SFTP 工具；需要系统 `ssh`、`sftp`，密码认证还需要 `sshpass` |
+| `--ssh-timeout` | `60` | SSH 默认连接/命令超时（秒） |
+| `--ssh-max-bytes` | `1073741824` | 单次 SFTP 传输大小上限（字节） |
+| `--ssh-default-host` | 无 | 不传 `host` 时使用的 SSH 主机别名 |
+| `--ssh-allow-insecure` | 关 | 允许主机配置 `strict_host_key_checking=no` |
+| `--ssh-multiplex` / `--no-ssh-multiplex` | 开 | 用 ControlMaster 复用 SSH 连接 |
+| `--ssh-control-persist` | `60` | 空闲 SSH 控制连接保留秒数 |
 | `--skill` / `--no-skill` | 关 | 是否扫描 Agent Skills 并向模型暴露技能工具；默认关闭，需显式加 `--skill` |
 | `--only-own-skills` | 关 | 配合 `--skill`：只加载 `~/.benben-agent/skills/`，忽略 Claude、Codex 和跨客户端目录 |
 | `--no-skill-scripts` | 关 | 启用技能时禁用 `run_skill_script`；技能说明和资源仍可用 |
@@ -380,6 +387,12 @@ Windows 乱码处理：
     "debug_stream": false,
     "mcp": false,
     "mcp_timeout": 60,
+    "ssh": false,
+    "ssh_timeout": 60,
+    "ssh_max_bytes": 1073741824,
+    "ssh_allow_insecure": false,
+    "ssh_multiplex": true,
+    "ssh_control_persist": 60,
     "gui_max_edge": 0,
     "gui_image_format": "png",
     "gui_jpeg_quality": 85,
@@ -393,6 +406,36 @@ Windows 乱码处理：
   }
 }
 ```
+
+SSH 主机放在 `config.json` 顶层的 `sshHosts`：
+
+```json
+{
+  "sshHosts": {
+    "prod": {
+      "host": "10.0.0.5",
+      "user": "deploy",
+      "port": 22,
+      "identity_file": "~/.ssh/id_ed25519",
+      "known_hosts": "~/.ssh/known_hosts",
+      "strict_host_key_checking": "yes",
+      "proxy_jump": "bastion",
+      "remote_dir": "/srv/app",
+      "remote_shell": "posix",
+      "read_only": false,
+      "timeout": 60,
+      "password_env": "PROD_SSH_PASSWORD",
+      "password": null
+    }
+  },
+  "ssh_default_host": "prod"
+}
+```
+
+- `password_env` 优先于 `password`；密码只通过 `SSHPASS` 传给 `sshpass`，不出现在 argv。
+- `ssh_default_host` 失效时启动会警告并置空。
+- 不配置 `host` 时，`ssh_exec` / `sftp` 使用默认主机。
+- 旧的 `password` 明文仍会写入 `config.json`（权限 0600），更推荐环境变量。
 
 规则：
 
@@ -646,6 +689,54 @@ python3 benben-agent.py \
 - 支持流式输出和 `reasoning.effort` 映射（`--reasoning openai:low/medium/high`）；
 - 不支持内置工具（web_search/file_search/computer_use）；
 - 内网网关也支持 `/v1/responses`，可以直接用 `--api-format openai-responses`。
+
+## SSH / SFTP
+
+用系统 OpenSSH 的 `ssh` / `sftp` 执行远程命令和文件传输，不引入第三方 Python 库。默认关闭，启动时加 `--ssh`：
+
+```bash
+python3 benben-agent.py --ssh --ssh-default-host prod "检查生产机上的 nginx 状态"
+```
+
+工具：
+
+| 工具 | 作用 | 确认 |
+| --- | --- | --- |
+| `ssh_hosts` | 列出或测试 `sshHosts` 中的主机 | 无（只读） |
+| `ssh_exec` | 在远程主机执行命令，支持 cwd 和 stdin | 只读命令不问；否则 `--confirm` 时询问 |
+| `sftp` | list/stat/upload/download/mkdir/remove/rename/chmod | list/stat 不问；其它 `--confirm` 时询问 |
+
+认证：
+
+- 密钥 / `ssh-agent`：默认 `BatchMode=yes`。
+- 密码：需要系统 `sshpass`；密码经 `SSHPASS` 环境变量传入，不出现在 argv。
+- `password_env` 优先于 `password`；推荐用环境变量，不要把密码写进配置文件。
+- 默认 `StrictHostKeyChecking=yes`；`accept-new` 可按主机配置；`no` 需要 `--ssh-allow-insecure`。
+- `host` 可省略，使用 `ssh_default_host`；也可直接写 `user@host[:port]`，交给 `~/.ssh/config`。
+
+CLI：
+
+```text
+/ssh                       查看状态
+/ssh list                  列出主机
+/ssh add [alias]           添加主机
+/ssh edit <alias>          编辑主机
+/ssh remove <alias>        删除主机
+/ssh default <alias>       设置默认主机
+/ssh test <alias>          测试连接
+/ssh on|off                启用/关闭 SSH 工具
+```
+
+限制：
+
+- `--confirm` 关闭时，SSH/SFTP 写操作直接执行；打开后询问。
+- 主机 `read_only: true` 会拒绝非只读 `ssh_exec` 和非 list/stat 的 `sftp`。
+- 只读工作区/只读子代理只允许只读 SSH 和 `sftp list/stat`。
+- 定时任务默认不提供 SSH/SFTP。
+- 本地杀掉 `ssh` 不代表远端命令停止。
+- SFTP 递归删除通过远端 shell 执行 `rm -rf`/`Remove-Item`/`rmdir`。
+- 默认用 ControlMaster 复用连接：同一主机第二次调用不再重新握手；`--no-ssh-multiplex` 可关闭。
+- 控制 socket 放在 `~/.benben-agent/ssh-control`，退出时尽量关闭；空闲连接按 `--ssh-control-persist` 保留。
 
 ## MCP
 
@@ -1626,6 +1717,9 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `clipboard` | 读取或写入系统剪贴板（需 `--gui-use`） | 读取无；写入询问 |
 | `get_ui_tree` | 返回平台可用的窗口/辅助功能树（需 `--gui-use`） | 无（只读） |
 | `read_screen_text` | 截图并调用 tesseract OCR 提取文字（需 `--gui-use` 和 tesseract） | 无（只读） |
+| `ssh_hosts` | 列出或测试 SSH 主机（需 `--ssh`） | 无（只读） |
+| `ssh_exec` | 在远程主机执行命令（需 `--ssh`） | 只读命令不问；否则 `--confirm` 时询问 |
+| `sftp` | 远程文件 list/stat/upload/download/mkdir/remove/rename/chmod（需 `--ssh`） | list/stat 不问；其它 `--confirm` 时询问 |
 | `submit_plan` | 提交实施计划并等待用户批准（仅计划模式下提供） | 无 |
 | `load_skill` | 加载技能的完整 SKILL.md（仅启用技能时提供） | 无 |
 | `read_skill_resource` | 读取技能目录内的参考文件（仅存在资源时提供） | 无 |
@@ -1646,7 +1740,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
 | `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式守卫 |
 
-全部功能开启时共 52 个工具（不含 MCP 动态注入的工具）。
+全部功能开启时共 55 个工具（不含 MCP 动态注入的工具）。
 
 审批列的含义：
 

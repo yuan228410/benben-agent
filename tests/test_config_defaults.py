@@ -27,7 +27,7 @@ root = tempfile.mkdtemp(prefix="config-defaults-")
 
 # ---------- empty config and roundtrip ----------
 config = agent.empty_config()
-check("version 2", config["version"] == 2, config)
+check("version 2", config["version"] == 3, config)
 defaults = config["defaults"]
 check("defaults cwd", defaults["cwd"] is None, defaults)
 check("defaults shell", defaults["shell"] == "auto", defaults)
@@ -298,7 +298,7 @@ result = run_agent(home1, workspace1, [], "/status\n/exit\n")
 config_path1 = os.path.join(home1, ".benben-agent", "config.json")
 check("cli default config created", os.path.isfile(config_path1), result.stderr[-500:])
 written = json.load(open(config_path1, encoding="utf-8"))
-check("cli default version", written["version"] == 2, written)
+check("cli default version", written["version"] == 3, written)
 check("cli default max steps", written["defaults"]["max_steps"] == 100, written["defaults"])
 check("cli default memory", written["defaults"]["memory"] is False, written["defaults"])
 check("cli status memory off", "memory: off" in result.stdout, result.stdout[-800:])

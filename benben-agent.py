@@ -49,6 +49,11 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     --debug-stream          只打印 SSE 事件类型，不打印正文
     --mcp / --no-mcp        是否启用配置文件里的 MCP 服务（默认关闭）
     --mcp-timeout SEC       MCP 请求超时（默认 60）
+    --ssh / --no-ssh        是否启用 sshHosts 里的 SSH/SFTP 工具（默认关闭）
+    --ssh-timeout SEC       SSH 默认超时（默认 60）
+    --ssh-max-bytes N       单次 SFTP 传输上限（默认 1 GiB）
+    --ssh-default-host NAME 不传 host 时使用的 SSH 主机别名
+    --ssh-allow-insecure    允许 StrictHostKeyChecking=no
     --plain / --no-plain    是否渲染终端 Markdown（仅非流式）
     --verbose-tools / --no-verbose-tools
                             是否显示完整工具参数和工具结果（最多 20000 字符）
@@ -469,8 +474,8 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.35.0"
-CONFIG_VERSION = 2
+AGENT_VERSION = "0.36.0"
+CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
 MODEL_INFO_VERSION = 1
@@ -3143,6 +3148,12 @@ def default_settings() -> dict[str, Any]:
         "debug_stream": False,
         "mcp": False,
         "mcp_timeout": 60,
+        "ssh": False,
+        "ssh_timeout": SSH_TIMEOUT_DEFAULT,
+        "ssh_max_bytes": SSH_MAX_TRANSFER_DEFAULT,
+        "ssh_allow_insecure": False,
+        "ssh_multiplex": True,
+        "ssh_control_persist": SSH_CONTROL_PERSIST_DEFAULT,
         "gui_max_edge": SCREENSHOT_MAX_EDGE,
         "gui_image_format": "png",
         "gui_jpeg_quality": 85,
@@ -3172,6 +3183,12 @@ LIVE_DEFAULT_KEYS = frozenset({
     "gui",
     "stream_idle_timeout",
     "stream_connect_timeout",
+    "ssh",
+    "ssh_timeout",
+    "ssh_max_bytes",
+    "ssh_allow_insecure",
+    "ssh_multiplex",
+    "ssh_control_persist",
     "gui_max_edge",
     "gui_image_format",
     "gui_jpeg_quality",
@@ -3300,12 +3317,117 @@ def public_mcp_server(name: str, config: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_SSH_NAME_RE = re.compile(r"^[\w.-]{1,48}$", re.UNICODE)
+SSH_STRICT_HOST_KEY_VALUES = ("yes", "accept-new", "ask", "no")
+SSH_REMOTE_SHELL_VALUES = ("posix", "powershell", "cmd")
+SSH_MAX_TRANSFER_DEFAULT = 1024 * 1024 * 1024
+SSH_TIMEOUT_DEFAULT = 60
+SSH_CONTROL_PERSIST_DEFAULT = 60
+SSH_CONTROL_DIR = os.path.join(SESSION_DIR, "ssh-control")
+
+
+def _ssh_string(value: Any, field: str, *, allow_empty: bool = True) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ConfigError(f"ssh {field} must be a string")
+    text = value.strip()
+    if not allow_empty and not text:
+        raise ConfigError(f"ssh {field} must not be empty")
+    if any(ch in text for ch in "\r\n\0"):
+        raise ConfigError(f"ssh {field} contains a control character")
+    return text
+
+
+def _normalize_ssh_hosts(raw: Any) -> dict[str, dict[str, Any]]:
+    hosts: dict[str, dict[str, Any]] = {}
+    if raw is None:
+        return hosts
+    if not isinstance(raw, dict):
+        print("warning: sshHosts must be an object; ignoring it", file=sys.stderr)
+        return hosts
+    for name, value in raw.items():
+        alias = str(name).strip()
+        if not _SSH_NAME_RE.fullmatch(alias):
+            print(f"warning: invalid SSH host name {alias!r}; skipping", file=sys.stderr)
+            continue
+        if not isinstance(value, dict):
+            print(f"warning: SSH host {alias!r} must be an object; skipping", file=sys.stderr)
+            continue
+        try:
+            host = _ssh_string(value.get("host"), "host", allow_empty=False)
+            if host.startswith("-") or any(ch.isspace() for ch in host):
+                raise ConfigError("ssh host is invalid")
+            user = _ssh_string(value.get("user"), "user")
+            if user and (user.startswith("-") or any(ch.isspace() for ch in user)):
+                raise ConfigError("ssh user is invalid")
+            port_raw = value.get("port", 22)
+            if isinstance(port_raw, bool) or not isinstance(port_raw, int):
+                raise ConfigError("ssh port must be an integer")
+            if port_raw < 1 or port_raw > 65535:
+                raise ConfigError("ssh port must be between 1 and 65535")
+            strict = str(value.get("strict_host_key_checking") or "yes").strip().lower()
+            if strict not in SSH_STRICT_HOST_KEY_VALUES:
+                raise ConfigError("strict_host_key_checking is invalid")
+            remote_shell = str(value.get("remote_shell") or "posix").strip().lower()
+            if remote_shell not in SSH_REMOTE_SHELL_VALUES:
+                raise ConfigError("remote_shell must be posix, powershell or cmd")
+            timeout_raw = value.get("timeout", SSH_TIMEOUT_DEFAULT)
+            if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
+                raise ConfigError("ssh timeout must be a number")
+            timeout = max(1, min(int(timeout_raw), 3600))
+            entry = {
+                "host": host,
+                "user": user,
+                "port": port_raw,
+                "identity_file": _ssh_string(value.get("identity_file"), "identity_file"),
+                "known_hosts": _ssh_string(value.get("known_hosts"), "known_hosts"),
+                "strict_host_key_checking": strict,
+                "proxy_jump": _ssh_string(value.get("proxy_jump"), "proxy_jump"),
+                "remote_dir": _ssh_string(value.get("remote_dir"), "remote_dir"),
+                "remote_shell": remote_shell,
+                "read_only": bool(value.get("read_only", False)),
+                "timeout": timeout,
+                "password_env": _ssh_string(value.get("password_env"), "password_env"),
+                "password": _ssh_string(value.get("password"), "password"),
+            }
+        except ConfigError as exc:
+            print(f"warning: SSH host {alias!r}: {exc}; skipping", file=sys.stderr)
+            continue
+        hosts[alias] = entry
+    return hosts
+
+
+def public_ssh_host(alias: str, config: dict[str, Any]) -> dict[str, Any]:
+    password_env = str(config.get("password_env") or "")
+    password = str(config.get("password") or "")
+    return {
+        "name": alias,
+        "host": config.get("host") or "",
+        "user": config.get("user") or "",
+        "port": int(config.get("port") or 22),
+        "auth": "password" if (password_env or password) else "key",
+        "has_password": bool(password or password_env),
+        "password_env": password_env,
+        "identity_file": config.get("identity_file") or "",
+        "known_hosts": config.get("known_hosts") or "",
+        "strict_host_key_checking": config.get("strict_host_key_checking") or "yes",
+        "proxy_jump": config.get("proxy_jump") or "",
+        "remote_dir": config.get("remote_dir") or "",
+        "remote_shell": config.get("remote_shell") or "posix",
+        "read_only": bool(config.get("read_only")),
+        "timeout": int(config.get("timeout") or SSH_TIMEOUT_DEFAULT),
+    }
+
+
 def empty_config() -> dict[str, Any]:
     return {
         "version": CONFIG_VERSION,
         "active": None,
         "connections": {},
         "mcpServers": {},
+        "sshHosts": {},
+        "ssh_default_host": None,
         "defaults": default_settings(),
     }
 
@@ -3344,6 +3466,9 @@ def _normalize_defaults(
         "stream",
         "debug_stream",
         "mcp",
+        "ssh",
+        "ssh_allow_insecure",
+        "ssh_multiplex",
         "gui_allow_sensitive",
         "gui_mask_sensitive",
     )
@@ -3596,6 +3721,9 @@ def _normalize_defaults(
         ("stream_connect_timeout", 5, 600, "seconds"),
         ("stream_flush_ms", 0, 1000, "milliseconds"),
         ("mcp_timeout", 1, 3600, "seconds"),
+        ("ssh_timeout", 1, 3600, "seconds"),
+        ("ssh_max_bytes", 1, 1024 * 1024 * 1024 * 100, "bytes"),
+        ("ssh_control_persist", 0, 3600, "seconds"),
         ("gui_max_edge", 0, 8192, "pixels"),
         ("gui_jpeg_quality", 1, 100, "percent"),
         ("gui_screenshot_days", 0, 3650, "days"),
@@ -4423,11 +4551,25 @@ def load_config(path: str | None = None) -> dict[str, Any]:
             print(f"warning: {path}: active connection {active!r} not found", file=sys.stderr)
         active = None
     defaults = _normalize_defaults(payload.get("defaults", {}))
+    ssh_hosts = _normalize_ssh_hosts(payload.get("sshHosts"))
+    ssh_default = payload.get("ssh_default_host")
+    if isinstance(ssh_default, str):
+        ssh_default = ssh_default.strip() or None
+    else:
+        ssh_default = None
+    if ssh_default and ssh_default not in ssh_hosts:
+        print(
+            f"warning: {path}: ssh_default_host {ssh_default!r} not found",
+            file=sys.stderr,
+        )
+        ssh_default = None
     return {
         "version": CONFIG_VERSION,
         "active": active,
         "connections": connections,
         "mcpServers": _normalize_mcp_servers(payload.get("mcpServers")),
+        "sshHosts": ssh_hosts,
+        "ssh_default_host": ssh_default,
         "defaults": defaults,
     }
 
@@ -4447,11 +4589,17 @@ def save_config(config: dict[str, Any], path: str | None = None) -> str:
     if not isinstance(active, str) or active not in connections:
         active = None
     defaults = _normalize_defaults(config.get("defaults"))
+    ssh_hosts = _normalize_ssh_hosts(config.get("sshHosts"))
+    ssh_default = config.get("ssh_default_host")
+    if not isinstance(ssh_default, str) or ssh_default not in ssh_hosts:
+        ssh_default = None
     payload = {
         "version": CONFIG_VERSION,
         "active": active,
         "connections": connections,
         "mcpServers": _normalize_mcp_servers(config.get("mcpServers")),
+        "sshHosts": ssh_hosts,
+        "ssh_default_host": ssh_default,
         "defaults": defaults,
     }
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -4615,6 +4763,16 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
         or GUI_SENSITIVE_PATTERNS
     )
     args.gui_ocr_lang = str(pick("gui_ocr_lang", "eng") or "eng")
+    args.ssh = bool(pick("ssh", False))
+    args.ssh_timeout = int(pick("ssh_timeout", SSH_TIMEOUT_DEFAULT))
+    args.ssh_max_bytes = int(pick("ssh_max_bytes", SSH_MAX_TRANSFER_DEFAULT))
+    args.ssh_allow_insecure = bool(pick("ssh_allow_insecure", False))
+    args.ssh_multiplex = bool(pick("ssh_multiplex", True))
+    args.ssh_control_persist = int(
+        pick("ssh_control_persist", SSH_CONTROL_PERSIST_DEFAULT)
+    )
+    if getattr(args, "ssh_default_host", None) is None:
+        args.ssh_default_host = config.get("ssh_default_host")
     args.host = pick("host", web.get("host", "127.0.0.1"))
     args.port = int(pick("port", web.get("port", WEB_PORT)))
 
@@ -4692,6 +4850,24 @@ def settings_from_runtime(
         "gui_mask_sensitive": bool(args.gui_mask_sensitive),
         "gui_sensitive_patterns": list(args.gui_sensitive_patterns),
         "gui_ocr_lang": str(args.gui_ocr_lang),
+        "ssh": bool(getattr(workspace, "ssh_enabled", args.ssh)),
+        "ssh_timeout": int(getattr(workspace, "ssh_timeout", args.ssh_timeout)),
+        "ssh_max_bytes": int(getattr(workspace, "ssh_max_bytes", args.ssh_max_bytes)),
+        "ssh_allow_insecure": bool(
+            getattr(workspace, "ssh_allow_insecure", args.ssh_allow_insecure)
+        ),
+        "ssh_multiplex": bool(
+            getattr(workspace, "ssh_multiplex", args.ssh_multiplex)
+        ),
+        "ssh_control_persist": int(
+            getattr(
+                workspace, "ssh_control_persist", args.ssh_control_persist
+            )
+        ),
+        "ssh_default_host": (
+            getattr(getattr(workspace, "ssh", None), "default_host", None)
+            or getattr(args, "ssh_default_host", None)
+        ),
         "web": {"host": args.host, "port": int(args.port)},
     }
 
@@ -11559,7 +11735,7 @@ LIST_SHELLS_SCHEMA: dict[str, Any] = {
 READ_ONLY_TOOL_NAMES = frozenset({
     "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
     "job_output", "job_list", "view_screen", "list_windows", "get_screen_info",
-    "wait", "find_text", "get_ui_tree", "read_screen_text",
+    "wait", "find_text", "get_ui_tree", "read_screen_text", "ssh_hosts",
 })
 GUI_TOOL_NAMES = frozenset({
     "view_screen", "list_windows", "click", "move_mouse", "scroll", "drag",
@@ -11989,6 +12165,8 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 name = schema["function"]["name"]
                 if name in READ_ONLY_TOOL_NAMES and gui_available.get(name, False):
                     tools.append(schema)
+        if workspace.ssh_enabled and workspace.ssh is not None:
+            tools.extend(SSH_SCHEMAS)
         if workspace.memory is not None:
             tools.extend(
                 tool
@@ -12037,6 +12215,8 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 name = schema["function"]["name"]
                 if gui_available.get(name, False):
                     tools.append(schema)
+        if workspace.ssh_enabled and workspace.ssh is not None and not workspace.scheduled_run:
+            tools.extend(SSH_SCHEMAS)
         if workspace.memory is not None:
             tools.extend(MEMORY_SCHEMAS)
     if workspace.skills or workspace.skills_enabled:
@@ -12843,6 +13023,68 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+
+SSH_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_hosts",
+            "description": "List or test configured SSH hosts. Never returns passwords.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "list or test."},
+                    "host": {"type": "string", "description": "Host alias; required for test."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_exec",
+            "description": (
+                "Run a command on a remote SSH host. Uses the configured host alias "
+                "or ssh_default_host when host is omitted."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "Host alias or user@host."},
+                    "command": {"type": "string", "description": "Remote command."},
+                    "timeout_seconds": {"type": "integer", "description": "Timeout in seconds."},
+                    "cwd": {"type": "string", "description": "Remote working directory."},
+                    "stdin": {"type": "string", "description": "Optional stdin (max 1 MiB)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sftp",
+            "description": "List, stat, upload, download, mkdir, remove, rename or chmod remote files over SFTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "Host alias or user@host."},
+                    "action": {"type": "string", "description": "list, stat, upload, download, mkdir, remove, rename or chmod."},
+                    "remote_path": {"type": "string", "description": "Remote path."},
+                    "local_path": {"type": "string", "description": "Local path for upload/download; destination for rename."},
+                    "recursive": {"type": "boolean", "description": "Recursive upload/download/remove."},
+                    "mode": {"type": "string", "description": "Octal mode for chmod, e.g. 0644."},
+                    "timeout_seconds": {"type": "integer", "description": "Timeout in seconds."},
+                },
+                "required": ["action", "remote_path"],
+            },
+        },
+    },
+]
+
+
+SSH_TOOL_NAMES = frozenset({"ssh_hosts", "ssh_exec", "sftp"})
 
 MCP_RESOURCE_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -14090,6 +14332,7 @@ def _capture_process(
     on_tick: "Callable[[float], None] | None" = None,
     live_flush_ms: int = LIVE_FLUSH_MS,
     live_tick_seconds: float = LIVE_TICK_SECONDS,
+    stdin_data: bytes | None = None,
 ) -> tuple[int, str, str, bool, bool, bool]:
     """Run a process and cap each output stream at MAX_TOOL_OUTPUT.
 
@@ -14156,7 +14399,7 @@ def _capture_process(
             args,
             shell=shell,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -14165,6 +14408,12 @@ def _capture_process(
     except OSError as exc:
         raise ToolError(str(exc)) from exc
 
+    if stdin_data is not None and process.stdin is not None:
+        try:
+            process.stdin.write(stdin_data)
+            process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
     out: dict[str, Any] = {"parts": [], "size": 0, "truncated": False}
     err: dict[str, Any] = {"parts": [], "size": 0, "truncated": False}
     live_encodings: list[str] = []
@@ -15461,6 +15710,547 @@ class McpManager:
                     pass
 
 
+class SshManager:
+    """Run remote commands and SFTP operations via the system OpenSSH client."""
+
+    def __init__(
+        self,
+        hosts: dict[str, dict[str, Any]] | None = None,
+        *,
+        default_host: str | None = None,
+        timeout: float = SSH_TIMEOUT_DEFAULT,
+        max_bytes: int = SSH_MAX_TRANSFER_DEFAULT,
+        allow_insecure: bool = False,
+        enabled: bool = True,
+        local_cwd: str | None = None,
+        multiplex: bool = True,
+        control_persist: int = SSH_CONTROL_PERSIST_DEFAULT,
+        control_dir: str | None = None,
+    ) -> None:
+        self.hosts = hosts or {}
+        self.default_host = default_host if default_host in self.hosts else None
+        self.timeout = max(1, min(int(timeout), 3600))
+        self.max_bytes = max(1, int(max_bytes))
+        self.allow_insecure = bool(allow_insecure)
+        self.enabled = bool(enabled)
+        self.local_cwd = os.path.realpath(local_cwd) if local_cwd else os.getcwd()
+        self.multiplex = bool(multiplex) and os.name != "nt"
+        self.control_persist = max(0, min(int(control_persist), 3600))
+        self.control_dir = os.path.realpath(control_dir or SSH_CONTROL_DIR)
+        self._control_targets: dict[str, str] = {}
+        if self.multiplex:
+            try:
+                os.makedirs(self.control_dir, mode=0o700, exist_ok=True)
+            except OSError:
+                self.multiplex = False
+
+    def public_hosts(self) -> list[dict[str, Any]]:
+        return [
+            public_ssh_host(name, config)
+            for name, config in sorted(self.hosts.items())
+        ]
+
+    def _target_label(self, host: dict[str, Any]) -> str:
+        if host.get("alias"):
+            return str(host["alias"])
+        user = host.get("user") or ""
+        return f"{user}@{host.get('host')}" if user else str(host.get("host") or "?")
+
+    def _adhoc_host(self, target: str) -> dict[str, Any]:
+        text = str(target or "").strip()
+        if not text or text.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in text):
+            raise ToolError("host must be a configured alias or a valid user@host name")
+        user = ""
+        rest = text
+        if "@" in rest:
+            user, rest = rest.split("@", 1)
+        port = 22
+        host = rest
+        if rest.startswith("["):
+            match = re.fullmatch(r"\[([^]]+)\](?::(\d+))?", rest)
+            if not match:
+                raise ToolError("invalid bracketed host")
+            host = match.group(1)
+            if match.group(2):
+                port = int(match.group(2))
+        elif rest.count(":") == 1:
+            maybe_host, maybe_port = rest.rsplit(":", 1)
+            if maybe_port.isdigit():
+                host, port = maybe_host, int(maybe_port)
+        if not host or not re.fullmatch(r"[A-Za-z0-9_.:-]+", host):
+            raise ToolError("host name contains unsupported characters")
+        if port < 1 or port > 65535:
+            raise ToolError("host port must be between 1 and 65535")
+        return {
+            "alias": "",
+            "host": host,
+            "user": user,
+            "port": port,
+            "identity_file": "",
+            "known_hosts": "",
+            "strict_host_key_checking": "yes",
+            "proxy_jump": "",
+            "remote_dir": "",
+            "remote_shell": "posix",
+            "read_only": False,
+            "timeout": self.timeout,
+            "password_env": "",
+            "password": "",
+        }
+
+    def resolve_host(self, target: str | None) -> dict[str, Any]:
+        wanted = str(target or "").strip()
+        if not wanted:
+            wanted = self.default_host or ""
+            if not wanted:
+                raise ToolError("host is required; set ssh_default_host or pass host")
+        if wanted in self.hosts:
+            entry = dict(self.hosts[wanted])
+            entry["alias"] = wanted
+            return entry
+        return self._adhoc_host(wanted)
+
+    def _password(self, host: dict[str, Any]) -> str:
+        env_name = str(host.get("password_env") or "")
+        if env_name:
+            value = os.environ.get(env_name, "")
+            if value:
+                return value
+            if not host.get("password"):
+                raise ToolError(
+                    f"SSH password environment variable {env_name!r} is not set"
+                )
+        return str(host.get("password") or "")
+
+    def _auth(self, host: dict[str, Any]) -> tuple[list[str], dict[str, str], bool]:
+        password = self._password(host)
+        if password:
+            sshpass = shutil.which("sshpass")
+            if not sshpass:
+                raise ToolError(
+                    "password authentication needs sshpass; install it or use a key"
+                )
+            return [sshpass, "-e"], {"SSHPASS": password}, True
+        return [], {}, False
+
+    def _host_timeout(self, host: dict[str, Any]) -> int:
+        try:
+            value = int(host.get("timeout") or self.timeout)
+        except (TypeError, ValueError):
+            value = self.timeout
+        return max(1, min(value, 3600))
+
+    def _control_path(self, host: dict[str, Any]) -> str:
+        key = "\0".join([
+            self._target_label(host),
+            str(host.get("host") or ""),
+            str(host.get("user") or ""),
+            str(host.get("port") or 22),
+            str(host.get("identity_file") or ""),
+            str(host.get("known_hosts") or ""),
+            str(host.get("proxy_jump") or ""),
+            "password" if (host.get("password_env") or host.get("password")) else "key",
+        ])
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+        return os.path.join(self.control_dir, digest)
+
+    def _base_options(self, host: dict[str, Any], *, sftp: bool, password: bool) -> list[str]:
+        strict = str(host.get("strict_host_key_checking") or "yes").lower()
+        if strict == "no" and not self.allow_insecure:
+            raise ToolError(
+                "strict_host_key_checking=no is disabled; use --ssh-allow-insecure"
+            )
+        timeout = self._host_timeout(host)
+        options = [
+            "-o", "ConnectTimeout=" + str(min(10, timeout)),
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=" + strict,
+        ]
+        if password:
+            options.extend([
+                "-o", "BatchMode=no",
+                "-o", "NumberOfPasswordPrompts=1",
+                "-o", "PreferredAuthentications=password,keyboard-interactive,publickey",
+            ])
+        else:
+            options.extend(["-o", "BatchMode=yes"])
+        known_hosts = str(host.get("known_hosts") or "")
+        if known_hosts:
+            options.extend(["-o", "UserKnownHostsFile=" + _expand_user(known_hosts)])
+        identity = str(host.get("identity_file") or "")
+        if identity:
+            options.extend(["-i", _expand_user(identity), "-o", "IdentitiesOnly=yes"])
+        proxy = str(host.get("proxy_jump") or "")
+        if proxy:
+            options.extend(["-J", proxy])
+        if self.multiplex and self.control_persist >= 0:
+            path = self._control_path(host)
+            self._control_targets[path] = self._target(host)
+            options.extend([
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPath=" + path,
+                "-o", "ControlPersist=" + str(self.control_persist),
+            ])
+        options.extend(["-P" if sftp else "-p", str(int(host.get("port") or 22))])
+        return options
+
+    def _target(self, host: dict[str, Any]) -> str:
+        user = str(host.get("user") or "")
+        name = str(host.get("host") or "")
+        return f"{user}@{name}" if user else name
+
+    def _argv(self, host: dict[str, Any], *, command: str | None = None, sftp_batch: str | None = None) -> tuple[list[str], dict[str, str]]:
+        prefix, auth_env, password = self._auth(host)
+        options = self._base_options(host, sftp=sftp_batch is not None, password=password)
+        if sftp_batch is not None:
+            argv = prefix + [shutil.which("sftp") or "sftp", "-b", sftp_batch]
+            argv.extend(options)
+            argv.append(self._target(host))
+        else:
+            argv = prefix + [shutil.which("ssh") or "ssh"]
+            argv.extend(options)
+            argv.append(self._target(host))
+            argv.append(command or "")
+        env = os.environ.copy()
+        env.update(auth_env)
+        return argv, env
+
+    def _run(
+        self,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        timeout: int,
+        cancel_event: "threading.Event | None" = None,
+        on_output: "Callable[[str], None] | None" = None,
+        on_tick: "Callable[[float], None] | None" = None,
+        stdin_data: bytes | None = None,
+    ) -> tuple[int, str, str, bool, bool, bool, float]:
+        started = time.monotonic()
+        rc, out, err, truncated, timed_out, cancelled = _capture_process(
+            argv,
+            self.local_cwd,
+            timeout,
+            env=env,
+            cancel_event=cancel_event,
+            on_output=on_output,
+            on_tick=on_tick,
+            stdin_data=stdin_data,
+        )
+        return rc, out, err, truncated, timed_out, cancelled, time.monotonic() - started
+
+    @staticmethod
+    def _remote_command(host: dict[str, Any], command: str, cwd: str | None) -> str:
+        if not cwd:
+            return command
+        shell = str(host.get("remote_shell") or "posix")
+        if shell == "powershell":
+            escaped = cwd.replace("'", "''")
+            return f"Set-Location -LiteralPath '{escaped}'; {command}"
+        if shell == "cmd":
+            escaped = cwd.replace('"', '""')
+            return f'cd /d "{escaped}" && {command}'
+        return f"cd {shlex.quote(cwd)} && {command}"
+
+    def _command_read_only(self, host: dict[str, Any], command: str) -> bool:
+        shell = str(host.get("remote_shell") or "posix")
+        if shell == "cmd":
+            return False
+        kind = "powershell" if shell == "powershell" else "posix"
+        return is_read_only_command(command, kind, shell_name=shell)
+
+    @staticmethod
+    def _format_result(
+        label: str,
+        rc: int,
+        out: str,
+        err: str,
+        truncated: bool,
+        timed_out: bool,
+        cancelled: bool,
+        elapsed: float,
+        protocol: str = "ssh",
+    ) -> str:
+        lines = [f"{protocol} {label}: exit={rc} elapsed={elapsed:.2f}s"]
+        if timed_out:
+            lines.append("timed out; the local ssh process was killed (the remote command may still run)")
+        if cancelled:
+            lines.append("cancelled")
+        if out:
+            lines.extend(["--- stdout ---", out])
+        if err:
+            lines.extend(["--- stderr ---", err])
+        if truncated:
+            lines.append("[truncated] output exceeded the tool limit")
+        return "\n".join(lines)
+
+    def exec(
+        self,
+        target: str | None,
+        command: str,
+        *,
+        timeout_seconds: float | None = None,
+        cwd: str | None = None,
+        stdin: str | None = None,
+        cancel_event: "threading.Event | None" = None,
+        on_output: "Callable[[str], None] | None" = None,
+        on_tick: "Callable[[float], None] | None" = None,
+    ) -> str:
+        if not isinstance(command, str) or not command.strip():
+            raise ToolError("command must be a non-empty string")
+        if cwd is not None and (not isinstance(cwd, str) or any(ch in cwd for ch in "\r\n\0")):
+            raise ToolError("cwd must be a single-line string")
+        host = self.resolve_host(target)
+        if bool(host.get("read_only")) and not self._command_read_only(host, command):
+            raise ToolError(
+                f"SSH host {self._target_label(host)} is configured read_only"
+            )
+        timeout = self._host_timeout(host)
+        if timeout_seconds is not None:
+            timeout = max(1, min(int(timeout_seconds), 3600))
+        remote = self._remote_command(host, command, cwd)
+        argv, env = self._argv(host, command=remote)
+        data = None
+        if stdin is not None:
+            if not isinstance(stdin, str):
+                raise ToolError("stdin must be a string")
+            data = stdin.encode("utf-8")
+            if len(data) > 1024 * 1024:
+                raise ToolError("stdin is larger than 1 MiB")
+        rc, out, err, truncated, timed_out, cancelled, elapsed = self._run(
+            argv,
+            env,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_output=on_output,
+            on_tick=on_tick,
+            stdin_data=data,
+        )
+        return self._format_result(
+            self._target_label(host), rc, out, err, truncated, timed_out, cancelled, elapsed
+        )
+
+    def test(self, target: str | None) -> str:
+        host = self.resolve_host(target)
+        argv, env = self._argv(host, command="true")
+        rc, out, err, truncated, timed_out, cancelled, elapsed = self._run(
+            argv, env, timeout=min(15, self._host_timeout(host))
+        )
+        status = "ok" if rc == 0 and not timed_out else "failed"
+        detail = err.strip() or out.strip() or ("timeout" if timed_out else "no output")
+        return f"{self._target_label(host)}: {status} in {elapsed:.2f}s\n{detail}".strip()
+
+    @staticmethod
+    def _sftp_quote(path: str) -> str:
+        text = str(path or "")
+        if not text or any(ch in text for ch in "\r\n\0"):
+            raise ToolError("remote path must be a single-line string")
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    def _sftp_batch_file(self, lines: list[str]) -> str:
+        directory = tempfile.mkdtemp(prefix="benben-sftp-")
+        path = os.path.join(directory, "batch.txt")
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise ToolError(str(exc)) from exc
+        return path
+
+    def _local_path(self, path: str) -> str:
+        value = _expand_user(str(path))
+        if os.path.isabs(value):
+            return value
+        return os.path.join(self.local_cwd, value)
+
+    def sftp(
+        self,
+        target: str | None,
+        action: str,
+        *,
+        remote_path: str = "",
+        local_path: str = "",
+        recursive: bool = False,
+        mode: str = "",
+        timeout_seconds: float | None = None,
+        cancel_event: "threading.Event | None" = None,
+    ) -> str:
+        action = str(action or "").strip().lower()
+        host = self.resolve_host(target)
+        if bool(host.get("read_only")) and action not in ("list", "stat"):
+            raise ToolError(
+                f"SSH host {self._target_label(host)} is configured read_only"
+            )
+        if not remote_path:
+            raise ToolError("remote_path is required")
+        remote = str(remote_path)
+        timeout = self._host_timeout(host)
+        if timeout_seconds is not None:
+            timeout = max(1, min(int(timeout_seconds), 3600))
+        lines: list[str] = []
+        post_local: str | None = None
+        final_local: str | None = None
+        if action in ("list", "stat"):
+            if action == "list":
+                lines.append("ls -la " + self._sftp_quote(remote))
+            else:
+                lines.append("ls -l " + self._sftp_quote(remote))
+        elif action == "upload":
+            if not local_path:
+                raise ToolError("local_path is required for upload")
+            source = self._local_path(local_path)
+            if not os.path.exists(source):
+                raise ToolError(f"local path not found: {local_path}")
+            if os.path.isdir(source) and not recursive:
+                raise ToolError("source is a directory; set recursive=true")
+            if os.path.isfile(source) and os.path.getsize(source) > self.max_bytes:
+                raise ToolError("local file exceeds ssh_max_bytes")
+            if recursive:
+                lines.append("put -r " + self._sftp_quote(source) + " " + self._sftp_quote(remote))
+            else:
+                temp_remote = remote + ".benben-" + secrets.token_hex(4) + ".tmp"
+                lines.append("put " + self._sftp_quote(source) + " " + self._sftp_quote(temp_remote))
+                lines.append("rename " + self._sftp_quote(temp_remote) + " " + self._sftp_quote(remote))
+        elif action == "download":
+            if not local_path:
+                raise ToolError("local_path is required for download")
+            final = self._local_path(local_path)
+            parent = os.path.dirname(final) or "."
+            os.makedirs(parent, exist_ok=True)
+            if recursive:
+                lines.append("get -r " + self._sftp_quote(remote) + " " + self._sftp_quote(final))
+            else:
+                post_local = final + ".benben-" + secrets.token_hex(4) + ".tmp"
+                final_local = final
+                lines.append("get " + self._sftp_quote(remote) + " " + self._sftp_quote(post_local))
+        elif action == "mkdir":
+            parts = [part for part in remote.strip("/").split("/") if part]
+            prefix = "/" if remote.startswith("/") else ""
+            current = prefix
+            for part in parts:
+                current = current.rstrip("/") + "/" + part if current else part
+                lines.append("-mkdir " + self._sftp_quote(current))
+            if not parts:
+                lines.append("-mkdir " + self._sftp_quote(remote))
+        elif action == "remove":
+            shell = str(host.get("remote_shell") or "posix")
+            if shell == "powershell":
+                escaped = remote.replace("'", "''")
+                command = (
+                    f"Remove-Item -LiteralPath '{escaped}' -Recurse -Force"
+                    if recursive else
+                    f"Remove-Item -LiteralPath '{escaped}' -Force"
+                )
+            elif shell == "cmd":
+                escaped = remote.replace('"', '""')
+                command = (
+                    f'rmdir /s /q "{escaped}"' if recursive else f'del /q "{escaped}"'
+                )
+            else:
+                command = (
+                    "rm -rf -- " + shlex.quote(remote)
+                    if recursive else
+                    "rm -- " + shlex.quote(remote)
+                )
+            argv, env = self._argv(host, command=command)
+            rc, out, err, truncated, timed_out, cancelled, elapsed = self._run(
+                argv, env, timeout=timeout, cancel_event=cancel_event
+            )
+            return self._format_result(
+                self._target_label(host), rc, out, err, truncated, timed_out,
+                cancelled, elapsed,
+            )
+        elif action == "rename":
+            if not local_path:
+                raise ToolError("local_path is the destination for rename")
+            lines.append("rename " + self._sftp_quote(remote) + " " + self._sftp_quote(local_path))
+        elif action == "chmod":
+            if not re.fullmatch(r"[0-7]{3,4}", str(mode)):
+                raise ToolError("mode must be 3 or 4 octal digits")
+            lines.append("chmod " + str(mode) + " " + self._sftp_quote(remote))
+        else:
+            raise ToolError(
+                "action must be list, stat, upload, download, mkdir, remove, rename or chmod"
+            )
+        batch = self._sftp_batch_file(lines)
+        try:
+            argv, env = self._argv(host, sftp_batch=batch)
+            rc, out, err, truncated, timed_out, cancelled, elapsed = self._run(
+                argv,
+                env,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+            if action == "mkdir" and rc == 0:
+                err = "\n".join(
+                    line for line in err.splitlines()
+                    if "Couldn't create directory" not in line
+                )
+            if action == "download" and rc == 0 and post_local and final_local:
+                try:
+                    size = os.path.getsize(post_local)
+                    if size > self.max_bytes:
+                        os.unlink(post_local)
+                        raise ToolError("downloaded file exceeds ssh_max_bytes")
+                    os.replace(post_local, final_local)
+                except OSError as exc:
+                    try:
+                        os.unlink(post_local)
+                    except OSError:
+                        pass
+                    raise ToolError(str(exc)) from exc
+            return self._format_result(
+                self._target_label(host), rc, out, err, truncated, timed_out,
+                cancelled, elapsed, protocol="sftp",
+            )
+        finally:
+            try:
+                os.unlink(batch)
+                os.rmdir(os.path.dirname(batch))
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if not self._control_targets:
+            return
+        ssh = shutil.which("ssh")
+        if ssh:
+            for path, target in list(self._control_targets.items()):
+                try:
+                    subprocess.run(
+                        [ssh, "-o", "ControlPath=" + path, "-O", "exit", target],
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        self._control_targets.clear()
+        try:
+            os.rmdir(self.control_dir)
+        except OSError:
+            pass
+
+    def status_text(self) -> str:
+        if not self.hosts:
+            return "SSH is enabled but no sshHosts are configured"
+        lines = [f"SSH: {'enabled' if self.enabled else 'disabled'}"]
+        for name, host in sorted(self.hosts.items()):
+            auth = "password" if (host.get("password_env") or host.get("password")) else "key"
+            marker = " *" if name == self.default_host else ""
+            lines.append(
+                f"- {name}: {host.get('user') + '@' if host.get('user') else ''}{host.get('host')}:{host.get('port')} "
+                f"auth={auth} shell={host.get('remote_shell')}{marker}"
+            )
+        return "\n".join(lines)
+
+
 class Workspace:
 
     def __init__(
@@ -15516,6 +16306,13 @@ class Workspace:
         self.scheduler: "SchedulerService | None" = None
         self.memory: "MemoryService | None" = None
         self.mcp: "McpManager | None" = None
+        self.ssh: "SshManager | None" = None
+        self.ssh_enabled = False
+        self.ssh_timeout = SSH_TIMEOUT_DEFAULT
+        self.ssh_max_bytes = SSH_MAX_TRANSFER_DEFAULT
+        self.ssh_allow_insecure = False
+        self.ssh_multiplex = True
+        self.ssh_control_persist = SSH_CONTROL_PERSIST_DEFAULT
 
     @property
     def shell(self) -> ShellInfo:
@@ -16701,6 +17498,141 @@ class Workspace:
             )
         return "\n".join(parts)
 
+    def _ssh_manager(self) -> "SshManager":
+        if not self.ssh_enabled or self.ssh is None:
+            raise ToolError("SSH tools are disabled; start with --ssh")
+        if self.scheduled_run:
+            raise ToolError("SSH tools are disabled inside a scheduled run")
+        return self.ssh
+
+    def _ssh_command_read_only(self, host: dict[str, Any], command: str) -> bool:
+        shell = str(host.get("remote_shell") or "posix")
+        if shell == "cmd":
+            return False
+        kind = "powershell" if shell == "powershell" else "posix"
+        return is_read_only_command(command, kind, shell_name=shell)
+
+    def _ssh_arguments_read_only(self, name: str, arguments: dict[str, Any]) -> bool:
+        if name == "ssh_hosts":
+            return True
+        if name == "sftp":
+            action = str(arguments.get("action") or "").strip().lower()
+            return action in ("list", "stat")
+        if name == "ssh_exec":
+            command = arguments.get("command")
+            if not isinstance(command, str) or not command.strip():
+                return False
+            try:
+                host = self._ssh_manager().resolve_host(
+                    str(arguments.get("host") or "")
+                )
+            except ToolError:
+                return False
+            if bool(host.get("read_only")):
+                return self._ssh_command_read_only(host, command)
+            return self._ssh_command_read_only(host, command)
+        return False
+
+    def ssh_hosts(self, action: str = "list", host: str = "") -> str:
+        manager = self._ssh_manager()
+        mode = str(action or "list").strip().lower()
+        if mode == "list":
+            rows = manager.public_hosts()
+            if not rows:
+                return "no sshHosts configured"
+            lines = ["SSH hosts:"]
+            default = manager.default_host or ""
+            for row in rows:
+                marker = " *" if row["name"] == default else ""
+                auth = row["auth"]
+                lines.append(
+                    f"- {row['name']}: {row['user'] + '@' if row['user'] else ''}"
+                    f"{row['host']}:{row['port']} auth={auth}"
+                    f"{' read_only' if row['read_only'] else ''}"
+                    f"{marker}"
+                )
+            return "\n".join(lines)
+        if mode == "test":
+            if not str(host or "").strip():
+                raise ToolError("host is required for ssh_hosts test")
+            return manager.test(str(host))
+        raise ToolError("action must be list or test")
+
+    def ssh_exec(
+        self,
+        command: str,
+        host: str | None = None,
+        timeout_seconds: int | None = None,
+        cwd: str | None = None,
+        stdin: str | None = None,
+    ) -> str:
+        manager = self._ssh_manager()
+        if not isinstance(command, str) or not command.strip():
+            raise ToolError("command must be a non-empty string")
+        resolved = manager.resolve_host(host)
+        read_only = self._ssh_command_read_only(resolved, command)
+        if bool(resolved.get("read_only")) and not read_only:
+            raise ToolError(
+                f"SSH host {manager._target_label(resolved)} is configured read_only"
+            )
+        label = manager._target_label(resolved)
+        detail = f"ssh {label}: {command}"
+        if cwd:
+            detail += f" (cwd {cwd})"
+        if not self._approve("ssh_exec", detail, read_only=read_only):
+            raise ToolError("permission denied by user")
+        return manager.exec(
+            host,
+            command,
+            timeout_seconds=timeout_seconds,
+            cwd=cwd,
+            stdin=stdin,
+            cancel_event=self.cancel_event,
+            on_output=self.command_output,
+            on_tick=self.command_tick,
+        )
+
+    def sftp(
+        self,
+        action: str,
+        remote_path: str,
+        host: str | None = None,
+        local_path: str = "",
+        recursive: bool = False,
+        mode: str = "",
+        timeout_seconds: int | None = None,
+    ) -> str:
+        manager = self._ssh_manager()
+        mode_name = str(action or "").strip().lower()
+        if mode_name not in (
+            "list", "stat", "download", "upload", "mkdir", "remove", "rename", "chmod"
+        ):
+            raise ToolError(
+                "action must be list, stat, download, upload, mkdir, remove, rename or chmod"
+            )
+        resolved = manager.resolve_host(host)
+        read_only = mode_name in ("list", "stat")
+        if bool(resolved.get("read_only")) and not read_only:
+            raise ToolError(
+                f"SSH host {manager._target_label(resolved)} is configured read_only"
+            )
+        label = manager._target_label(resolved)
+        detail = f"sftp {mode_name} {remote_path} on {label}"
+        if local_path:
+            detail += f" (local {local_path})"
+        if not self._approve("sftp", detail, read_only=read_only):
+            raise ToolError("permission denied by user")
+        return manager.sftp(
+            host,
+            mode_name,
+            remote_path=remote_path,
+            local_path=local_path,
+            recursive=recursive,
+            mode=mode,
+            timeout_seconds=timeout_seconds,
+            cancel_event=self.cancel_event,
+        )
+
     def list_shells(self) -> str:
         return self.shell_state.describe()
 
@@ -17397,6 +18329,11 @@ class Workspace:
             self.background_jobs.stop_all()
         except Exception:  # noqa: BLE001 - closing must never raise
             pass
+        if self.ssh is not None:
+            try:
+                self.ssh.close()
+            except Exception:  # noqa: BLE001 - closing must never raise
+                pass
         if self.mcp is not None:
             self.mcp.close()
 
@@ -17427,6 +18364,11 @@ class Workspace:
         )
         if mcp_call or resource_call:
             allowed_read.add(name)
+        ssh_call = name in SSH_TOOL_NAMES
+        if ssh_call:
+            self._ssh_manager()
+            if self._ssh_arguments_read_only(name, arguments):
+                allowed_read.add(name)
         if self.read_only and not self.memory_only and name not in allowed_read:
             raise ToolError(f"tool {name} is disabled for this read-only task")
         if self.scheduled_run and (
@@ -17492,6 +18434,9 @@ class Workspace:
             "clipboard": self.clipboard,
             "get_ui_tree": self.get_ui_tree,
             "read_screen_text": self.read_screen_text,
+            "ssh_hosts": self.ssh_hosts,
+            "ssh_exec": self.ssh_exec,
+            "sftp": self.sftp,
             "create_schedule": self.create_schedule,
             "list_schedules": self.list_schedules,
             "delete_schedule": self.delete_schedule,
@@ -17519,11 +18464,29 @@ class Workspace:
             raise ToolError(f"unknown tool: {name}")
         if name in GUI_TOOL_NAMES and isinstance(arguments, dict):
             self._validate_gui_arguments(name, arguments)
+        if name in SSH_TOOL_NAMES and isinstance(arguments, dict):
+            self._validate_ssh_arguments(name, arguments)
         return handler(**arguments)
 
     def _validate_gui_arguments(self, name: str, arguments: dict[str, Any]) -> None:
         schema = next(
             (item for item in GUI_SCHEMAS if item["function"]["name"] == name),
+            None,
+        )
+        if schema is None:
+            return
+        properties = set(
+            (schema["function"].get("parameters") or {}).get("properties") or {}
+        )
+        unknown = sorted(set(arguments) - properties)
+        if unknown:
+            raise ToolError(
+                f"{name} does not accept: {', '.join(unknown)}"
+            )
+
+    def _validate_ssh_arguments(self, name: str, arguments: dict[str, Any]) -> None:
+        schema = next(
+            (item for item in SSH_SCHEMAS if item["function"]["name"] == name),
             None,
         )
         if schema is None:
@@ -20076,6 +21039,134 @@ def run_skill_command(workspace: "Workspace", action: str, rest: str) -> None:
     )
 
 
+def run_ssh_command(
+    workspace: "Workspace",
+    rest: str,
+    config: dict[str, Any],
+    config_path: str,
+    args: Any,
+) -> None:
+    parts = rest.split()
+    action = (parts[0].lower() if parts else "status")
+    manager = workspace.ssh
+    if manager is None:
+        manager = SshManager({}, enabled=False)
+        workspace.ssh = manager
+    hosts = config.setdefault("sshHosts", {})
+
+    def save() -> None:
+        config["sshHosts"] = manager.hosts
+        config["ssh_default_host"] = manager.default_host
+        try:
+            save_config(config, config_path)
+        except ConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+
+    def prompt(label: str, default: str = "") -> str:
+        text = input(f"{label}" + (f" [{default}]" if default else "") + ": ").strip()
+        return text or default
+
+    if action in ("status", "list"):
+        print(manager.status_text())
+        return
+    if action in ("on", "off"):
+        enabled = action == "on"
+        manager.enabled = enabled
+        workspace.ssh_enabled = enabled
+        args.ssh = enabled
+        config.setdefault("defaults", {})["ssh"] = enabled
+        save()
+        print(f"SSH: {'enabled' if enabled else 'disabled'}")
+        return
+    if action == "test":
+        if len(parts) < 2:
+            print("usage: /ssh test <alias>")
+            return
+        try:
+            print(manager.test(parts[1]))
+        except ToolError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+        return
+    if action == "default":
+        if len(parts) < 2:
+            print("usage: /ssh default <alias>")
+            return
+        alias = parts[1]
+        if alias not in manager.hosts:
+            print(f"error: unknown SSH host: {alias}", file=sys.stderr)
+            return
+        manager.default_host = alias
+        config["ssh_default_host"] = alias
+        save()
+        print(f"default SSH host: {alias}")
+        return
+    if action == "remove":
+        if len(parts) < 2:
+            print("usage: /ssh remove <alias>")
+            return
+        alias = parts[1]
+        if alias not in manager.hosts:
+            print(f"error: unknown SSH host: {alias}", file=sys.stderr)
+            return
+        del manager.hosts[alias]
+        if manager.default_host == alias:
+            manager.default_host = None
+            config["ssh_default_host"] = None
+        save()
+        print(f"removed SSH host: {alias}")
+        return
+    if action in ("add", "edit"):
+        alias = parts[1] if len(parts) > 1 else ""
+        if not alias:
+            alias = prompt("alias")
+        if not _SSH_NAME_RE.fullmatch(alias):
+            print("error: alias must be 1-48 letters, digits, dot, dash or underscore", file=sys.stderr)
+            return
+        old = dict(manager.hosts.get(alias) or {})
+        data = {
+            "host": prompt("host", str(old.get("host") or "")),
+            "user": prompt("user", str(old.get("user") or "")),
+            "port": prompt("port", str(old.get("port") or 22)),
+            "identity_file": prompt("identity file", str(old.get("identity_file") or "")),
+            "known_hosts": prompt("known_hosts", str(old.get("known_hosts") or "")),
+            "strict_host_key_checking": prompt(
+                "host key policy (yes/accept-new/ask/no)",
+                str(old.get("strict_host_key_checking") or "yes"),
+            ),
+            "proxy_jump": prompt("proxy jump", str(old.get("proxy_jump") or "")),
+            "remote_dir": prompt("remote dir", str(old.get("remote_dir") or "")),
+            "remote_shell": prompt("remote shell (posix/powershell/cmd)", str(old.get("remote_shell") or "posix")),
+            "read_only": prompt("read only? (y/N)", "y" if old.get("read_only") else "n").lower().startswith("y"),
+            "timeout": prompt("timeout seconds", str(old.get("timeout") or SSH_TIMEOUT_DEFAULT)),
+            "password_env": prompt("password env var", str(old.get("password_env") or "")),
+        }
+        try:
+            data["port"] = int(data["port"])
+            data["timeout"] = int(data["timeout"])
+        except ValueError:
+            print("error: port and timeout must be integers", file=sys.stderr)
+            return
+        secret = _read_secret("SSH password (blank keeps current/none): ")
+        if secret:
+            data["password"] = secret
+        elif old.get("password"):
+            data["password"] = old.get("password")
+        else:
+            data["password"] = ""
+        normalized = _normalize_ssh_hosts({alias: data})
+        if alias not in normalized:
+            print("error: SSH host configuration is invalid", file=sys.stderr)
+            return
+        manager.hosts[alias] = normalized[alias]
+        if not manager.default_host:
+            manager.default_host = alias
+            config["ssh_default_host"] = alias
+        save()
+        print(f"saved SSH host: {alias}")
+        return
+    print("usage: /ssh [status|list|on|off|add [alias]|edit <alias>|remove <alias>|default <alias>|test <alias>]")
+
+
 def run_memory_command(
     memory: "MemoryService | None",
     argument: str,
@@ -21862,6 +22953,7 @@ def print_help() -> None:
     print("          /schedule [list|history <id>|run <id>|on <id>|off <id>|delete <id>],")
     print("          /stream [on|off|auto|status],")
     print("          /mcp [status|on|off|add|edit|remove|enable|disable|test|tools|resources|resource|prompts|prompt|logs|restart],")
+    print("          /ssh [status|list|on|off|add [alias]|edit <alias>|remove <alias>|default <alias>|test <alias>],")
     print("          /skill [list|create|install|remove|reload|pending|approve|reject],")
     print("          /memory [status|path|search <query>|read <date>|summarize [date]|dedupe|compact],")
     print("          /config [path|save|backup|backups|restore [file]],")
@@ -22262,6 +23354,17 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
         </div>
       </div>
     </details>
+    <details id="ssh-group" class="side-group">
+      <summary>
+        <span class="summary-label">SSH</span>
+        <span id="ssh-summary" class="group-note"></span>
+      </summary>
+      <div class="group-body">
+        <div class="side-actions">
+          <button id="ssh-open" class="link-button" type="button">管理 SSH</button>
+        </div>
+      </div>
+    </details>
     <details id="skill-group" class="side-group">
       <summary>
         <span class="summary-label">技能</span>
@@ -22539,6 +23642,49 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
         <button id="mcp-cancel" type="button">取消</button>
       </div>
     </div>
+  </div>
+</div>
+<div id="ssh-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 760px;">
+    <div class="modal-head">
+      <strong>SSH 主机</strong>
+      <button id="ssh-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div class="form-row">
+      <label class="toggle"><input id="ssh-global-enabled" type="checkbox"> 启用 SSH/SFTP 工具</label>
+    </div>
+    <div class="modal-note">密码不会回传到浏览器；password_env 优先于明文密码。</div>
+    <div id="ssh-list"></div>
+    <div class="modal-actions" style="justify-content: flex-start;">
+      <button id="ssh-add" class="primary" type="button">+ 添加主机</button>
+    </div>
+    <div id="ssh-form" hidden>
+      <div class="settings-grid">
+        <div class="form-row"><label for="ssh-name">别名</label><input id="ssh-name" autocomplete="off" placeholder="prod"></div>
+        <div class="form-row"><label for="ssh-host">host</label><input id="ssh-host" autocomplete="off" placeholder="10.0.0.5"></div>
+        <div class="form-row"><label for="ssh-user">user</label><input id="ssh-user" autocomplete="off" placeholder="deploy"></div>
+        <div class="form-row"><label for="ssh-port">port</label><input id="ssh-port" type="number" min="1" max="65535" value="22"></div>
+        <div class="form-row"><label for="ssh-identity">identity file</label><input id="ssh-identity" autocomplete="off" placeholder="~/.ssh/id_ed25519"></div>
+        <div class="form-row"><label for="ssh-known-hosts">known_hosts</label><input id="ssh-known-hosts" autocomplete="off" placeholder="~/.ssh/known_hosts"></div>
+        <div class="form-row"><label for="ssh-strict">host key 策略</label>
+          <select id="ssh-strict"><option value="yes">yes</option><option value="accept-new">accept-new</option><option value="ask">ask</option><option value="no">no</option></select>
+        </div>
+        <div class="form-row"><label for="ssh-proxy">proxy jump</label><input id="ssh-proxy" autocomplete="off" placeholder="bastion"></div>
+        <div class="form-row"><label for="ssh-remote-dir">remote dir</label><input id="ssh-remote-dir" autocomplete="off" placeholder="/srv/app"></div>
+        <div class="form-row"><label for="ssh-remote-shell">remote shell</label>
+          <select id="ssh-remote-shell"><option value="posix">posix</option><option value="powershell">powershell</option><option value="cmd">cmd</option></select>
+        </div>
+        <div class="form-row"><label for="ssh-timeout">timeout</label><input id="ssh-timeout" type="number" min="1" max="3600" value="60"></div>
+        <div class="form-row"><label for="ssh-password-env">password env</label><input id="ssh-password-env" autocomplete="off" placeholder="PROD_SSH_PASSWORD"></div>
+        <div class="form-row"><label for="ssh-password">password</label><input id="ssh-password" type="password" autocomplete="new-password" placeholder="留空保持"></div>
+        <div class="form-row"><label class="toggle"><input id="ssh-read-only" type="checkbox"> 只读主机</label></div>
+      </div>
+      <div class="modal-actions" style="justify-content: flex-start;">
+        <button id="ssh-cancel" type="button">取消</button>
+        <button id="ssh-save" class="primary" type="button">保存</button>
+      </div>
+    </div>
+    <div id="ssh-status" class="modal-status"></div>
   </div>
 </div>
 <div id="skill-modal" class="modal" hidden>
@@ -22834,6 +23980,34 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
         <div class="form-row">
           <label for="set-web-port">Web port</label>
           <input id="set-web-port" type="number" min="0" max="65535">
+        </div>
+      </div>
+    </details>
+
+    <details class="settings-section">
+      <summary>SSH / SFTP</summary>
+      <div class="settings-hint">默认关闭；启用后模型才能使用 ssh_hosts / ssh_exec / sftp。主机在「SSH 主机」里管理。</div>
+      <div class="settings-grid">
+        <div class="form-row">
+          <label class="toggle"><input id="set-ssh" type="checkbox"> 启用 SSH/SFTP 工具</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-ssh-allow-insecure" type="checkbox"> 允许跳过 host key 校验</label>
+        </div>
+        <div class="form-row">
+          <label for="set-ssh-timeout">SSH 默认超时（秒）</label>
+          <input id="set-ssh-timeout" type="number" min="1" max="3600">
+        </div>
+        <div class="form-row">
+          <label for="set-ssh-max-bytes">单次传输上限（字节）</label>
+          <input id="set-ssh-max-bytes" type="number" min="1">
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-ssh-multiplex" type="checkbox"> 复用 SSH 连接（ControlMaster）</label>
+        </div>
+        <div class="form-row">
+          <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
+          <input id="set-ssh-control-persist" type="number" min="0" max="3600">
         </div>
       </div>
     </details>
@@ -23387,6 +24561,33 @@ const mcpSaveEl = document.getElementById("mcp-save");
 const mcpCancelEl = document.getElementById("mcp-cancel");
 const mcpSummaryEl = document.getElementById("mcp-summary");
 const mcpOpenEl = document.getElementById("mcp-open");
+const sshOpenEl = document.getElementById("ssh-open");
+const sshSummaryEl = document.getElementById("ssh-summary");
+const sshModalEl = document.getElementById("ssh-modal");
+const sshCloseEl = document.getElementById("ssh-close");
+const sshListEl = document.getElementById("ssh-list");
+const sshAddEl = document.getElementById("ssh-add");
+const sshFormEl = document.getElementById("ssh-form");
+const sshGlobalEnabledEl = document.getElementById("ssh-global-enabled");
+const sshStatusEl = document.getElementById("ssh-status");
+const sshNameEl = document.getElementById("ssh-name");
+const sshHostEl = document.getElementById("ssh-host");
+const sshUserEl = document.getElementById("ssh-user");
+const sshPortEl = document.getElementById("ssh-port");
+const sshIdentityEl = document.getElementById("ssh-identity");
+const sshKnownHostsEl = document.getElementById("ssh-known-hosts");
+const sshStrictEl = document.getElementById("ssh-strict");
+const sshProxyEl = document.getElementById("ssh-proxy");
+const sshRemoteDirEl = document.getElementById("ssh-remote-dir");
+const sshRemoteShellEl = document.getElementById("ssh-remote-shell");
+const sshTimeoutEl = document.getElementById("ssh-timeout");
+const sshPasswordEnvEl = document.getElementById("ssh-password-env");
+const sshPasswordEl = document.getElementById("ssh-password");
+const sshReadOnlyEl = document.getElementById("ssh-read-only");
+const sshSaveEl = document.getElementById("ssh-save");
+const sshCancelEl = document.getElementById("ssh-cancel");
+let sshEditing = "";
+let sshData = null;
 const mcpBrowserModalEl = document.getElementById("mcp-browser-modal");
 const mcpBrowserTitleEl = document.getElementById("mcp-browser-title");
 const mcpBrowserListEl = document.getElementById("mcp-browser-list");
@@ -24530,6 +25731,18 @@ sessionDeleteEl.onclick = (event) => {
   if (session) removeSession(session.uuid, session.title);
 };
 mcpOpenEl.onclick = openMCPModal;
+sshOpenEl.onclick = openSSHModal;
+sshCloseEl.onclick = () => { sshModalEl.hidden = true; };
+sshAddEl.onclick = () => openSSHForm("");
+sshCancelEl.onclick = () => { sshFormEl.hidden = true; sshEditing = ""; };
+sshSaveEl.onclick = saveSSHForm;
+sshGlobalEnabledEl.onchange = async () => {
+  try {
+    await api(sshGlobalEnabledEl.checked ? "/api/ssh/on" : "/api/ssh/off", {});
+    await loadSSH();
+    refreshRuntimeSettings();
+  } catch (err) { sshStatusEl.textContent = String(err); }
+};
 mcpCloseEl.onclick = closeMCPModal;
 mcpAddEl.onclick = () => openMCPForm(null);
 mcpCancelEl.onclick = () => { mcpFormEl.hidden = true; editingMcp = null; };
@@ -25126,6 +26339,12 @@ function populateSettings(defaults) {
   settingsSet("memory-daily-time", d.memory_daily_time);
   settingsSet("mcp", d.mcp);
   settingsSet("mcp-timeout", d.mcp_timeout);
+  settingsSet("ssh", d.ssh);
+  settingsSet("ssh-timeout", d.ssh_timeout);
+  settingsSet("ssh-max-bytes", d.ssh_max_bytes);
+  settingsSet("ssh-allow-insecure", d.ssh_allow_insecure);
+  settingsSet("ssh-multiplex", d.ssh_multiplex);
+  settingsSet("ssh-control-persist", d.ssh_control_persist);
   settingsSet("web-host", web.host);
   settingsSet("web-port", web.port);
   settingsSet("cwd", d.cwd);
@@ -25175,6 +26394,12 @@ function collectSettings() {
     memory_daily_time: settingsText("memory-daily-time") || null,
     mcp: settingsBool("mcp"),
     mcp_timeout: settingsNumber("mcp-timeout"),
+    ssh: settingsBool("ssh"),
+    ssh_timeout: settingsNumber("ssh-timeout"),
+    ssh_max_bytes: settingsNumber("ssh-max-bytes"),
+    ssh_allow_insecure: settingsBool("ssh-allow-insecure"),
+    ssh_multiplex: settingsBool("ssh-multiplex"),
+    ssh_control_persist: settingsNumber("ssh-control-persist"),
     web: {
       host: settingsText("web-host"),
       port: settingsNumber("web-port"),
@@ -26716,6 +27941,174 @@ function renderMCPList(data) {
   }
 }
 
+async function loadSSH() {
+  try {
+    const data = await api("/api/ssh");
+    sshData = data;
+    sshGlobalEnabledEl.checked = !!data.enabled;
+    sshSummaryEl.textContent = data.hosts && data.hosts.length
+      ? data.hosts.length + " 台" + (data.default ? " · 默认 " + data.default : "")
+      : "未配置";
+    renderSSH();
+  } catch (err) {
+    sshSummaryEl.textContent = "读取失败";
+    sshStatusEl.textContent = String(err);
+  }
+}
+
+function renderSSH() {
+  sshListEl.textContent = "";
+  const rows = (sshData && sshData.hosts) || [];
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "modal-note";
+    empty.textContent = "还没有 SSH 主机。";
+    sshListEl.appendChild(empty);
+    return;
+  }
+  for (const row of rows) {
+    const item = document.createElement("div");
+    item.className = "skill-item";
+    const head = document.createElement("div");
+    head.className = "head";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = row.name + (sshData.default === row.name ? " (默认)" : "");
+    head.appendChild(name);
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = row.auth === "password" ? "password" : "key";
+    head.appendChild(badge);
+    if (row.read_only) {
+      const ro = document.createElement("span");
+      ro.className = "badge readonly";
+      ro.textContent = "read-only";
+      head.appendChild(ro);
+    }
+    item.appendChild(head);
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = (row.user ? row.user + "@" : "") + row.host + ":" + row.port +
+      " · " + row.remote_shell + (row.password_env ? " · env " + row.password_env : "");
+    item.appendChild(meta);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const mk = (label, fn, danger) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      if (danger) b.className = "danger";
+      b.onclick = fn;
+      actions.appendChild(b);
+    };
+    mk("默认", () => setSSHDefault(row.name));
+    mk("测试", () => testSSH(row.name));
+    mk("编辑", () => openSSHForm(row.name));
+    mk("删除", () => removeSSH(row.name), true);
+    item.appendChild(actions);
+    sshListEl.appendChild(item);
+  }
+}
+
+function openSSHModal() {
+  sshModalEl.hidden = false;
+  sshFormEl.hidden = true;
+  sshEditing = "";
+  sshStatusEl.textContent = "加载中…";
+  loadSSH().then(() => { sshStatusEl.textContent = ""; });
+}
+
+function openSSHForm(name) {
+  sshEditing = name || "";
+  const row = ((sshData && sshData.hosts) || []).find(item => item.name === name) || {};
+  sshFormEl.hidden = false;
+  sshNameEl.value = name || "";
+  sshNameEl.disabled = !!name;
+  sshHostEl.value = row.host || "";
+  sshUserEl.value = row.user || "";
+  sshPortEl.value = row.port || 22;
+  sshIdentityEl.value = row.identity_file || "";
+  sshKnownHostsEl.value = row.known_hosts || "";
+  sshStrictEl.value = row.strict_host_key_checking || "yes";
+  sshProxyEl.value = row.proxy_jump || "";
+  sshRemoteDirEl.value = row.remote_dir || "";
+  sshRemoteShellEl.value = row.remote_shell || "posix";
+  sshTimeoutEl.value = row.timeout || 60;
+  sshPasswordEnvEl.value = row.password_env || "";
+  sshPasswordEl.value = "";
+  sshReadOnlyEl.checked = !!row.read_only;
+  sshStatusEl.textContent = name ? "编辑 " + name : "";
+}
+
+function collectSSH() {
+  const config = {
+    host: sshHostEl.value.trim(),
+    user: sshUserEl.value.trim(),
+    port: Number(sshPortEl.value || 22),
+    identity_file: sshIdentityEl.value.trim(),
+    known_hosts: sshKnownHostsEl.value.trim(),
+    strict_host_key_checking: sshStrictEl.value,
+    proxy_jump: sshProxyEl.value.trim(),
+    remote_dir: sshRemoteDirEl.value.trim(),
+    remote_shell: sshRemoteShellEl.value,
+    read_only: sshReadOnlyEl.checked,
+    timeout: Number(sshTimeoutEl.value || 60),
+    password_env: sshPasswordEnvEl.value.trim(),
+  };
+  const password = sshPasswordEl.value;
+  if (password) config.password = password;
+  return config;
+}
+
+async function saveSSHForm() {
+  const name = sshEditing || sshNameEl.value.trim();
+  if (!name) {
+    sshStatusEl.textContent = "别名不能为空";
+    return;
+  }
+  sshSaveEl.disabled = true;
+  sshStatusEl.textContent = "保存中…";
+  try {
+    await api(sshEditing ? "/api/ssh/update" : "/api/ssh/add", {
+      name: name,
+      config: collectSSH(),
+    });
+    sshFormEl.hidden = true;
+    sshEditing = "";
+    await loadSSH();
+    sshStatusEl.textContent = "已保存 " + name;
+  } catch (err) {
+    sshStatusEl.textContent = String(err);
+  } finally {
+    sshSaveEl.disabled = false;
+  }
+}
+
+async function removeSSH(name) {
+  if (!confirm("删除 SSH 主机 " + name + "？")) return;
+  try {
+    await api("/api/ssh/remove", { name: name });
+    await loadSSH();
+    sshStatusEl.textContent = "已删除 " + name;
+  } catch (err) { sshStatusEl.textContent = String(err); }
+}
+
+async function testSSH(name) {
+  sshStatusEl.textContent = "测试 " + name + "…";
+  try {
+    const data = await api("/api/ssh/test", { name: name });
+    sshStatusEl.textContent = data.result || "测试完成";
+  } catch (err) { sshStatusEl.textContent = String(err); }
+}
+
+async function setSSHDefault(name) {
+  try {
+    await api("/api/ssh/default", { name: name });
+    await loadSSH();
+    sshStatusEl.textContent = "默认主机: " + name;
+  } catch (err) { sshStatusEl.textContent = String(err); }
+}
+
 async function loadMCP() {
   const data = await api("/api/mcp");
   mcpGlobalEnabledEl.checked = !!data.enabled;
@@ -27863,6 +29256,7 @@ inputEl.addEventListener("keydown", (event) => {
   loadModels();
   refreshMCPStatus();
   refreshSkillStatus();
+  loadSSH();
   await refreshSchedules(false);
   setInterval(() => refreshSchedules(true), 5000);
 })();
@@ -28117,6 +29511,39 @@ def run_web(
         if "gui" in values:
             workspace.allow_gui = bool(values["gui"])
             applied.append("gui")
+        if "ssh" in values:
+            workspace.ssh_enabled = bool(values["ssh"])
+            if workspace.ssh is not None:
+                workspace.ssh.enabled = workspace.ssh_enabled
+            applied.append("ssh")
+            refresh_web_system_message()
+        if "ssh_timeout" in values:
+            workspace.ssh_timeout = max(1, min(int(values["ssh_timeout"]), 3600))
+            if workspace.ssh is not None:
+                workspace.ssh.timeout = workspace.ssh_timeout
+            applied.append("ssh_timeout")
+        if "ssh_max_bytes" in values:
+            workspace.ssh_max_bytes = max(1, int(values["ssh_max_bytes"]))
+            if workspace.ssh is not None:
+                workspace.ssh.max_bytes = workspace.ssh_max_bytes
+            applied.append("ssh_max_bytes")
+        if "ssh_allow_insecure" in values:
+            workspace.ssh_allow_insecure = bool(values["ssh_allow_insecure"])
+            if workspace.ssh is not None:
+                workspace.ssh.allow_insecure = workspace.ssh_allow_insecure
+            applied.append("ssh_allow_insecure")
+        if "ssh_multiplex" in values:
+            workspace.ssh_multiplex = bool(values["ssh_multiplex"])
+            if workspace.ssh is not None:
+                workspace.ssh.multiplex = workspace.ssh_multiplex and os.name != "nt"
+            applied.append("ssh_multiplex")
+        if "ssh_control_persist" in values:
+            workspace.ssh_control_persist = max(
+                0, min(int(values["ssh_control_persist"]), 3600)
+            )
+            if workspace.ssh is not None:
+                workspace.ssh.control_persist = workspace.ssh_control_persist
+            applied.append("ssh_control_persist")
         if "shell_enabled" in values:
             refresh_web_system_message()
         gui_keys = {
@@ -28790,6 +30217,16 @@ def run_web(
                     return
                 self._json(200, {"ok": True, "text": manager.logs_text(name)})
                 return
+            if parsed.path == "/api/ssh":
+                manager = workspace.ssh
+                self._json(200, {
+                    "enabled": bool(workspace.ssh_enabled),
+                    "default": manager.default_host if manager is not None else None,
+                    "hosts": manager.public_hosts() if manager is not None else [],
+                    "available": bool(shutil.which("ssh") and shutil.which("sftp")),
+                    "password_auth": bool(shutil.which("sshpass")),
+                })
+                return
             if parsed.path == "/api/mcp":
                 manager = workspace.mcp
                 if manager is None:
@@ -29412,6 +30849,100 @@ def run_web(
                     self._error(400, str(exc))
                     return
                 self._json(200, {"ok": True, "text": text})
+                return
+
+            if parsed.path.startswith("/api/ssh"):
+                manager = workspace.ssh
+                if manager is None:
+                    manager = SshManager({}, enabled=False)
+                    workspace.ssh = manager
+                action = parsed.path[len("/api/ssh/"):] if parsed.path != "/api/ssh" else ""
+                if action in ("on", "off"):
+                    enabled = action == "on"
+                    manager.enabled = enabled
+                    workspace.ssh_enabled = enabled
+                    with config_lock:
+                        config_state["config"].setdefault("defaults", {})["ssh"] = enabled
+                        try:
+                            save_config(config_state["config"], config_path)
+                        except ConfigError as exc:
+                            self._error(500, str(exc))
+                            return
+                    refresh_web_system_message()
+                    self._json(200, {"ok": True, "enabled": enabled})
+                    return
+                if action == "default":
+                    name = payload.get("name")
+                    if not isinstance(name, str) or not name:
+                        self._error(400, "name must be a non-empty string")
+                        return
+                    if name not in manager.hosts:
+                        self._error(404, f"unknown SSH host: {name}")
+                        return
+                    manager.default_host = name
+                    with config_lock:
+                        config_state["config"]["ssh_default_host"] = name
+                        try:
+                            save_config(config_state["config"], config_path)
+                        except ConfigError as exc:
+                            self._error(500, str(exc))
+                            return
+                    self._json(200, {"ok": True, "default": name})
+                    return
+                if action in ("add", "update", "remove"):
+                    name = payload.get("name")
+                    if not isinstance(name, str) or not name:
+                        self._error(400, "name must be a non-empty string")
+                        return
+                    if action == "remove":
+                        if name not in manager.hosts:
+                            self._error(404, f"unknown SSH host: {name}")
+                            return
+                        del manager.hosts[name]
+                        if manager.default_host == name:
+                            manager.default_host = None
+                            with config_lock:
+                                config_state["config"]["ssh_default_host"] = None
+                    else:
+                        raw_config = payload.get("config")
+                        if not isinstance(raw_config, dict):
+                            self._error(400, "config must be an object")
+                            return
+                        if action == "update" and name in manager.hosts:
+                            merged = dict(manager.hosts[name])
+                            merged.update(raw_config)
+                            raw_config = merged
+                        normalized = _normalize_ssh_hosts({name: raw_config})
+                        if name not in normalized:
+                            self._error(400, "invalid SSH host configuration")
+                            return
+                        manager.hosts[name] = normalized[name]
+                        if action == "add" and not manager.default_host:
+                            manager.default_host = name
+                    with config_lock:
+                        config_state["config"]["sshHosts"] = manager.hosts
+                        config_state["config"]["ssh_default_host"] = manager.default_host
+                        try:
+                            save_config(config_state["config"], config_path)
+                        except ConfigError as exc:
+                            self._error(500, str(exc))
+                            return
+                    refresh_web_system_message()
+                    self._json(200, {"ok": True, "hosts": manager.public_hosts(), "default": manager.default_host})
+                    return
+                if action == "test":
+                    name = payload.get("name")
+                    if not isinstance(name, str) or not name:
+                        self._error(400, "name must be a non-empty string")
+                        return
+                    try:
+                        result = manager.test(name)
+                    except ToolError as exc:
+                        self._error(400, str(exc))
+                        return
+                    self._json(200, {"ok": True, "result": result})
+                    return
+                self._error(404, "not found")
                 return
 
             if parsed.path in (
@@ -31123,6 +32654,37 @@ def main(argv: list[str] | None = None) -> int:
         metavar="SECONDS",
         help="MCP request timeout (default: 60)",
     )
+    ssh_group = parser.add_mutually_exclusive_group()
+    ssh_group.add_argument(
+        "--ssh",
+        dest="ssh",
+        action="store_true",
+        default=None,
+        help="enable configured SSH/SFTP tools (default: off)",
+    )
+    ssh_group.add_argument(
+        "--no-ssh",
+        dest="ssh",
+        action="store_false",
+        help="disable SSH/SFTP tools (default)",
+    )
+    parser.add_argument("--ssh-timeout", type=int, default=None, metavar="SECONDS",
+        help="default SSH command/connection timeout (default: 60)")
+    parser.add_argument("--ssh-max-bytes", type=int, default=None, metavar="N",
+        help="maximum bytes for one SFTP transfer (default: 1 GiB)")
+    parser.add_argument("--ssh-default-host", default=None, metavar="ALIAS",
+        help="host alias used when SSH tools omit host")
+    parser.add_argument("--ssh-allow-insecure", dest="ssh_allow_insecure",
+        action="store_true", default=None,
+        help="allow StrictHostKeyChecking=no in SSH host profiles")
+    parser.add_argument("--ssh-multiplex", dest="ssh_multiplex",
+        action="store_true", default=None,
+        help="reuse SSH connections with ControlMaster (default: on)")
+    parser.add_argument("--no-ssh-multiplex", dest="ssh_multiplex",
+        action="store_false",
+        help="disable SSH connection multiplexing")
+    parser.add_argument("--ssh-control-persist", type=int, default=None, metavar="SECONDS",
+        help="seconds an idle SSH control master stays alive (default: 60)")
     parser.add_argument(
         "-c",
         "--continue",
@@ -31704,6 +33266,38 @@ def main(argv: list[str] | None = None) -> int:
             "[mcp] configured but disabled (use --mcp or /mcp on)",
             file=sys.stderr,
         )
+    ssh_hosts = config.get("sshHosts") or {}
+    ssh_default = config.get("ssh_default_host")
+    ssh_manager = SshManager(
+        ssh_hosts,
+        default_host=ssh_default,
+        timeout=args.ssh_timeout,
+        max_bytes=args.ssh_max_bytes,
+        allow_insecure=args.ssh_allow_insecure,
+        enabled=bool(args.ssh),
+        local_cwd=workspace.root,
+        multiplex=bool(args.ssh_multiplex),
+        control_persist=int(args.ssh_control_persist),
+    )
+    workspace.ssh = ssh_manager
+    workspace.ssh_enabled = bool(args.ssh)
+    workspace.ssh_timeout = int(args.ssh_timeout)
+    workspace.ssh_max_bytes = int(args.ssh_max_bytes)
+    workspace.ssh_allow_insecure = bool(args.ssh_allow_insecure)
+    workspace.ssh_multiplex = bool(args.ssh_multiplex)
+    workspace.ssh_control_persist = int(args.ssh_control_persist)
+    if args.ssh and not ssh_hosts:
+        print(
+            "warning: --ssh is set but no sshHosts are configured",
+            file=sys.stderr,
+        )
+    elif args.ssh:
+        print("[ssh] enabled | " + ssh_manager.status_text(), file=sys.stderr)
+    elif ssh_hosts:
+        print(
+            "[ssh] configured but disabled (use --ssh or /ssh on)",
+            file=sys.stderr,
+        )
     tools = tool_schemas(workspace)
     render_output = not args.plain and sys.stdout.isatty()
     if args.web:
@@ -32067,6 +33661,16 @@ def main(argv: list[str] | None = None) -> int:
                     config_path,
                     args,
                 )
+                continue
+            if user_input == "/ssh" or user_input.startswith("/ssh "):
+                run_ssh_command(
+                    workspace,
+                    user_input[len("/ssh"):].strip(),
+                    config,
+                    config_path,
+                    args,
+                )
+                tools = tool_schemas(workspace)
                 continue
             if user_input == "/memory" or user_input.startswith("/memory "):
                 run_memory_command(memory, user_input[len("/memory"):].strip())

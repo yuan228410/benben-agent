@@ -53,6 +53,13 @@ ws.skill_manager = object()
 ws.memory = object()
 ws.scheduler = object()
 ws.plan_mode = True
+ws.ssh_enabled = True
+ws.ssh = mod.SshManager({"demo": {
+    "host": "example.com", "user": "demo", "port": 22,
+    "identity_file": "", "known_hosts": "", "strict_host_key_checking": "yes",
+    "proxy_jump": "", "remote_dir": "", "remote_shell": "posix",
+    "read_only": False, "timeout": 60, "password_env": "", "password": "",
+}})
 # GUI tools depend on the host display and helper binaries. Pin the full
 # capability set so the documented tool count is deterministic in CI.
 mod.gui_capabilities = lambda: {
