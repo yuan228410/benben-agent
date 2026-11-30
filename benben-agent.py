@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.38.0"
+AGENT_VERSION = "0.39.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -19096,6 +19096,68 @@ def _atomic_write_json(path: str, payload: Any) -> None:
         pass
 
 
+def schedule_connection_record(connection: Connection) -> dict[str, Any]:
+    """Describe a connection for a schedule task without the secret.
+
+    tasks.json used to carry the provider api_key in clear text. Nothing secret
+    belongs in that file: the key is resolved from config.json (or the
+    environment) at run time, and a named connection is looked up by name so a
+    rotated key is picked up automatically.
+    """
+    return {
+        "name": connection.name,
+        "base_url": connection.base_url,
+        "api_format": connection.api_format,
+        "provider": connection.provider,
+        "anthropic_auth": connection.anthropic_auth,
+        "anthropic_version": connection.anthropic_version,
+    }
+
+
+def _blank_api_key(raw: dict[str, Any]) -> dict[str, Any]:
+    """Drop a stored key so an old task file stops carrying the secret."""
+    cleaned = dict(raw)
+    cleaned.pop("api_key", None)
+    return cleaned
+
+
+def resolve_schedule_api_key(raw: dict[str, Any]) -> str:
+    """Find the api key for a schedule task at run time.
+
+    Order: the saved connection by name, then the configured connection with
+    the same base_url, then OPENAI_API_KEY. A task that names no connection and
+    matches nothing falls back to the key the scheduler is running with.
+    """
+    name = raw.get("name")
+    if isinstance(name, str) and name:
+        try:
+            connections = load_config(None).get("connections") or {}
+        except ConfigError:
+            connections = {}
+        stored = connections.get(name)
+        if isinstance(stored, dict):
+            key = stored.get("api_key")
+            if isinstance(key, str) and key:
+                return key
+    base_url = raw.get("base_url")
+    if isinstance(base_url, str) and base_url:
+        try:
+            connections = load_config(None).get("connections") or {}
+        except ConfigError:
+            connections = {}
+        for stored in connections.values():
+            if not isinstance(stored, dict):
+                continue
+            if str(stored.get("base_url") or "") == base_url:
+                key = stored.get("api_key")
+                if isinstance(key, str) and key:
+                    return key
+    env_key = os.environ.get("OPENAI_API_KEY")
+    if env_key:
+        return env_key
+    return ""
+
+
 def load_schedule_tasks(base_dir: str | None = None) -> list[dict[str, Any]]:
     path = _schedule_tasks_path(base_dir)
     if not os.path.exists(path):
@@ -19111,12 +19173,24 @@ def load_schedule_tasks(base_dir: str | None = None) -> list[dict[str, Any]]:
         print(f"warning: {path}: tasks must be a list", file=sys.stderr)
         return []
     tasks = []
+    stripped = False
     for raw in raw_tasks:
         if not isinstance(raw, dict):
             continue
         if not isinstance(raw.get("id"), str) or not raw["id"]:
             continue
+        connection = raw.get("connection")
+        if isinstance(connection, dict) and "api_key" in connection:
+            raw = dict(raw)
+            raw["connection"] = _blank_api_key(connection)
+            stripped = True
         tasks.append(raw)
+    if stripped:
+        # Rewrite once so the key stops living in the task file.
+        try:
+            save_schedule_tasks(tasks, base_dir)
+        except OSError as exc:
+            print(f"warning: cannot rewrite {path}: {exc}", file=sys.stderr)
     return tasks
 
 
@@ -19263,15 +19337,7 @@ class SchedulerService:
                     "enabled": True,
                     "read_only": True,
                     "builtin": "memory_daily",
-                    "connection": {
-                        "name": connection.name,
-                        "base_url": connection.base_url,
-                        "api_format": connection.api_format,
-                        "api_key": connection.api_key,
-                        "provider": connection.provider,
-                        "anthropic_auth": connection.anthropic_auth,
-                        "anthropic_version": connection.anthropic_version,
-                    },
+                    "connection": schedule_connection_record(connection),
                     "model": self.model,
                     "workspace": self.workspace.root,
                     "shell": self.workspace.shell_state.current.path,
@@ -19300,15 +19366,7 @@ class SchedulerService:
                     "max_steps": 3,
                     "model": self.model,
                     "workspace": self.workspace.root,
-                    "connection": {
-                        "name": connection.name,
-                        "base_url": connection.base_url,
-                        "api_format": connection.api_format,
-                        "api_key": connection.api_key,
-                        "provider": connection.provider,
-                        "anthropic_auth": connection.anthropic_auth,
-                        "anthropic_version": connection.anthropic_version,
-                    },
+                    "connection": schedule_connection_record(connection),
                 })
             self._save()
         return copy.deepcopy(task)
@@ -19442,15 +19500,7 @@ class SchedulerService:
                 "next_run": parsed.get("next"),
                 "enabled": True,
                 "read_only": read_only,
-                "connection": {
-                    "name": connection.name,
-                    "base_url": connection.base_url,
-                    "api_format": connection.api_format,
-                    "api_key": connection.api_key,
-                    "provider": connection.provider,
-                    "anthropic_auth": connection.anthropic_auth,
-                    "anthropic_version": connection.anthropic_version,
-                },
+                "connection": schedule_connection_record(connection),
                 "model": self.model,
                 "workspace": self.workspace.root,
                 "shell": self.workspace.shell_state.current.path,
@@ -19648,11 +19698,15 @@ class SchedulerService:
         api_format = raw.get("api_format") or self.connection.api_format
         if api_format not in API_FORMATS:
             raise ToolError(f"stored api format is invalid: {api_format}")
+        # The task file carries no secret. Resolve the key from the saved
+        # connection (which also picks up a rotated key) and fall back to the
+        # key this scheduler is already running with.
+        api_key = resolve_schedule_api_key(raw) or self.connection.api_key
         connection = Connection(
             base_url=base_url,
             model=str(task.get("model") or self.model),
             api_format=api_format,
-            api_key=str(raw.get("api_key") or ""),
+            api_key=api_key,
             provider=str(raw.get("provider") or "custom"),
             name=raw.get("name"),
             anthropic_auth=str(

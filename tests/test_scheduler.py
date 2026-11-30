@@ -105,7 +105,13 @@ created = service.create_task(
 check("create result id", "定时任务已创建" in created and "只读" in created, created)
 task = service.list_tasks()[0]
 check("task fields", task["read_only"] is True and task["model"] == "fake-model", task)
-check("task connection snapshot", task["connection"]["api_key"] == "sk-secret-value")
+# The task file must not carry the key. A named connection is stored instead so
+# the key is resolved from config.json at run time, which also means a rotated
+# key is picked up without recreating the task.
+check("task stores connection name", task["connection"]["name"] == "demo-connection", task["connection"])
+check("task file carries no api key", "api_key" not in task["connection"], task["connection"])
+raw_tasks_file = open(os.path.join(service_dir, "tasks.json"), encoding="utf-8").read()
+check("tasks.json on disk has no key", "sk-secret-value" not in raw_tasks_file)
 check("task next run", bool(task["next_run"]))
 public = agent.public_schedule_task(task)
 check("public task hides key", "sk-secret-value" not in json.dumps(public, ensure_ascii=False), public)
