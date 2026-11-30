@@ -262,7 +262,15 @@ Windows 乱码处理：
 | `--no-shell` | 关 | 禁用 `run_command` |
 | `--shell` | `auto` | shell：`auto`、`pwsh`、`powershell`、`git-bash`、`cmd`、`bash`、`zsh`、`sh` 或绝对路径 |
 | `--no-shell-fallback` | 关 | 当前 shell 不认识命令时，不自动尝试其他 shell |
-| `--gui-use` / `--no-gui-use` | 关 | 启用屏幕工具（`view_screen`、`list_windows`、`click`、`move_mouse`、`type_text`、`press_key`、`focus_window`）；需要 X11（`DISPLAY`）和 `xdotool`，定时任务里始终不提供 |
+| `--gui-use` / `--no-gui-use` | 关 | 启用屏幕工具（截图、窗口、点击、滚动、拖拽、输入、剪贴板、OCR）；需要图形会话和平台辅助工具，定时任务里始终不提供 |
+| `--gui-max-edge` | `0` | 截图缩放后的最长边；`0` 保持原始分辨率（0–8192） |
+| `--gui-image-format` | `png` | 截图格式：`png` 或 `jpeg` |
+| `--gui-jpeg-quality` | `85` | JPEG 截图质量（1–100） |
+| `--gui-screenshot-days` | `7` | 截图保留天数；`0` 不按时间清理 |
+| `--gui-screenshot-max` | `200` | 截图最多保留张数；`0` 不按数量清理 |
+| `--gui-allow-sensitive` | 关 | 允许截取敏感窗口（密码管理器、银行、隐私窗口） |
+| `--gui-no-mask-sensitive` | 关 | 允许敏感窗口截图时不再涂黑，默认涂黑 |
+| `--gui-ocr-lang` | `eng` | tesseract OCR 语言，如 `chi_sim+eng` |
 | `--command-timeout` / `--max-command-timeout` | `60` / `600` | 命令默认超时和最大允许超时 |
 | `--stream` / `--no-stream` | 交互终端开 | 流式读取模型输出；管道和脚本默认关闭，`--no-stream` 保留完整 Markdown 渲染 |
 | `--stream-idle-timeout` | `60` | 流式期间多少秒没有任何事件视为超时 |
@@ -372,6 +380,15 @@ Windows 乱码处理：
     "debug_stream": false,
     "mcp": false,
     "mcp_timeout": 60,
+    "gui_max_edge": 0,
+    "gui_image_format": "png",
+    "gui_jpeg_quality": 85,
+    "gui_screenshot_days": 7,
+    "gui_screenshot_max": 200,
+    "gui_allow_sensitive": false,
+    "gui_mask_sensitive": true,
+    "gui_sensitive_patterns": ["password", "bank", "支付", "密码"],
+    "gui_ocr_lang": "eng",
     "web": {"host": "127.0.0.1", "port": 8765}
   }
 }
@@ -1592,13 +1609,23 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字） | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
 | `list_shells` | 列出检测到的 shell 和当前 shell | 无 |
 | `switch_shell` | 切换默认 shell | 无 |
-| `view_screen` | 截取整个屏幕并把画面附到对话里，模型能直接看到界面（需 `--gui-use`） | 无（只读） |
-| `list_windows` | 列出可操作的窗口：id、pid、位置尺寸、标题，标出当前活动窗口（需 `--gui-use`） | 无（只读） |
-| `click` | 移动鼠标到屏幕坐标并点击，支持左中右键和双击（需 `--gui-use`） | `--confirm` 时询问 |
-| `move_mouse` | 只移动鼠标不点击，用来悬停展开菜单（需 `--gui-use`） | `--confirm` 时询问 |
-| `type_text` | 向当前焦点窗口输入文字（需 `--gui-use`） | `--confirm` 时询问 |
-| `press_key` | 向当前焦点窗口发送按键或组合键，如 `ctrl+s`、`Return`（需 `--gui-use`） | `--confirm` 时询问 |
-| `focus_window` | 激活指定窗口，按 id 或标题片段查找（需 `--gui-use`） | `--confirm` 时询问 |
+| `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
+| `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |
+| `click` | 移动鼠标并点击，支持左中右键、双击、窗口相对坐标（需 `--gui-use`） | `--confirm` 时询问 |
+| `move_mouse` | 只移动鼠标不点击，可相对窗口坐标（需 `--gui-use`） | `--confirm` 时询问 |
+| `scroll` | 上下左右滚动，可在指定坐标或窗口内滚动（需 `--gui-use`） | `--confirm` 时询问 |
+| `drag` | 按住鼠标从起点拖到终点（需 `--gui-use`） | `--confirm` 时询问 |
+| `type_text` | 向焦点或指定窗口输入文字，中文/长文本可用剪贴板（需 `--gui-use`） | `--confirm` 时询问 |
+| `press_key` | 发送按键或组合键，如 `ctrl+s`、`Return`（需 `--gui-use`） | `--confirm` 时询问 |
+| `focus_window` | 按 id 或标题片段激活窗口（需 `--gui-use`） | `--confirm` 时询问 |
+| `window_action` | 移动、缩放、最大化、最小化、恢复、聚焦、关闭窗口（需 `--gui-use`） | `--confirm` 时询问 |
+| `get_screen_info` | 返回后端、能力、显示器、缩放和虚拟屏幕边界（需 `--gui-use`） | 无（只读） |
+| `wait` | 等待秒数、窗口出现或画面稳定（需 `--gui-use`） | 无（只读） |
+| `find_text` | OCR 定位文字并返回屏幕坐标（需 `--gui-use` 和 tesseract） | 无（只读） |
+| `click_text` | OCR 找到文字并点击其中心（需 `--gui-use` 和 tesseract） | `--confirm` 时询问 |
+| `clipboard` | 读取或写入系统剪贴板（需 `--gui-use`） | 读取无；写入询问 |
+| `get_ui_tree` | 返回平台可用的窗口/辅助功能树（需 `--gui-use`） | 无（只读） |
+| `read_screen_text` | 截图并调用 tesseract OCR 提取文字（需 `--gui-use` 和 tesseract） | 无（只读） |
 | `submit_plan` | 提交实施计划并等待用户批准（仅计划模式下提供） | 无 |
 | `load_skill` | 加载技能的完整 SKILL.md（仅启用技能时提供） | 无 |
 | `read_skill_resource` | 读取技能目录内的参考文件（仅存在资源时提供） | 无 |
@@ -1619,7 +1646,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
 | `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式守卫 |
 
-全部功能开启时共 42 个工具（不含 MCP 动态注入的工具）。
+全部功能开启时共 52 个工具（不含 MCP 动态注入的工具）。
 
 审批列的含义：
 
@@ -1675,9 +1702,9 @@ python3 benben-agent.py -i screenshot.png "这个报错是什么原因"
 
 支持 PNG、JPEG、GIF（按静态图）、WEBP、BMP；单张不超过 10 MB，每条消息最多 4 张。全程只用标准库，不缩放、不转码，超过限制会直接报错。
 
-## 屏幕工具（GUI）
+## 屏幕工具（GUI / computer use）
 
-让模型看到你的桌面，并可以移动鼠标、点击、打字。**默认关闭**，要显式打开：
+让模型看到你的桌面，并能移动鼠标、点击、滚动、拖拽、打字、管理窗口。**默认关闭**，要显式打开：
 
 ```bash
 python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
@@ -1685,25 +1712,51 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 
 | 工具 | 作用 | 确认 |
 | --- | --- | --- |
-| `view_screen` | 截取整个屏幕，画面直接附进对话，模型能看见 | 不问（只读） |
-| `list_windows` | 列出可操作的窗口：id、pid、位置尺寸、标题、当前活动窗口 | 不问（只读） |
-| `click` | 移动到坐标并点击，支持左中右键、双击 | `--confirm` 时询问 |
-| `move_mouse` | 只移动不点击，用来悬停展开菜单 | `--confirm` 时询问 |
-| `type_text` | 向当前焦点窗口输入文字 | `--confirm` 时询问 |
-| `press_key` | 发送按键或组合键，如 `ctrl+s`、`Return` | `--confirm` 时询问 |
-| `focus_window` | 按 id 或标题片段激活窗口 | `--confirm` 时询问 |
+| `view_screen` | 全屏/窗口/区域截图，画面直接附进对话；可带 OCR | 只读；敏感窗口需显式允许 |
+| `list_windows` | 窗口 id、pid、位置尺寸、标题、class、活动窗口、敏感标记 | 不问（只读） |
+| `click` | 点击，支持左中右键、1–3 次、窗口相对坐标 | `--confirm` 时询问 |
+| `move_mouse` | 只移动不点击，用于悬停 | `--confirm` 时询问 |
+| `scroll` | 上下左右滚动 | `--confirm` 时询问 |
+| `drag` | 按住拖动 | `--confirm` 时询问 |
+| `type_text` | 输入文字，中文/长文本自动尝试剪贴板 | `--confirm` 时询问 |
+| `press_key` | 按键/组合键，如 `ctrl+s`、`Return` | `--confirm` 时询问 |
+| `focus_window` | 激活窗口 | `--confirm` 时询问 |
+| `window_action` | 移动、缩放、最大化、最小化、恢复、聚焦、关闭 | `--confirm` 时询问 |
+| `get_screen_info` | 后端、能力、显示器、缩放、虚拟屏幕边界 | 不问（只读） |
+| `wait` | 等待秒数、窗口出现或画面稳定 | 不问（只读） |
+| `find_text` | OCR 定位文字并返回屏幕坐标 | 不问（只读） |
+| `click_text` | OCR 找到文字并点击中心 | `--confirm` 时询问 |
+| `clipboard` | 读写剪贴板 | 读不问；写询问 |
+| `get_ui_tree` | 平台可用的窗口/辅助功能树 | 不问（只读） |
+| `read_screen_text` | 截图 + tesseract OCR | 不问（只读） |
 
-依赖：Linux + X11（`DISPLAY`）+ `xdotool`；截图用 `scrot`、ImageMagick 的 `import` 或 `gnome-screenshot` 中任意一个，也可以用 `xwd` + `convert`。缺什么启动时对应的工具就不出现，调用时会说明要装哪个。
+平台依赖（缺什么就少什么能力，启动不失败）：
 
-几点行为需要知道：
+| 能力 | Linux X11 | Wayland | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| 截图 | scrot / import / gnome-screenshot / xwd+convert | grim | screencapture | PowerShell + .NET |
+| 输入 | xdotool | wtype / ydotool | osascript / cliclick | PowerShell / User32 |
+| 窗口 | xdotool + xprop + xrandr | swaymsg / kdotool | System Events | EnumWindows |
+| 剪贴板 | xclip / xsel | wl-copy / wl-paste | pbcopy / pbpaste | Get/Set-Clipboard |
+| 缩放 | ImageMagick | grim / ImageMagick | sips | System.Drawing |
+| OCR | tesseract（可选） | tesseract（可选） | tesseract（可选） | tesseract（可选） |
 
-- **截图会以 base64 进入对话**，和 `-i` 附加的图片一样，会话文件会变大；
-- 工具消息在 OpenAI chat 协议里只能是文本，所以画面作为**紧跟在工具结果后面的一条 user 消息**发出，三种协议都已验证；
-- **定时任务里始终不给**屏幕工具：后台无人值守，截图会把你的屏幕内容发给模型，点击也没人确认；
-- 运行在 `--web` 模式下时，设置页有「启用屏幕工具」开关，切换立即生效；
-- 坐标是绝对屏幕像素，左上角为 `(0, 0)`，和 `view_screen` 报告的尺寸一致。
+行为说明：
 
-`--no-confirm` 关掉确认后，点击和打字也会直接执行，不再询问。这是刻意的：确认开关决定一切。
+- **截图会以 base64 进入对话**，会话文件会变大；默认保持原始分辨率；`--gui-max-edge` 可限制最长边，支持 PNG/JPEG。大图会优先压缩为 JPEG 以保住坐标比例。
+- 工具消息在 OpenAI chat 协议里只能是文本，所以画面作为**紧跟在工具结果后面的一条 user 消息**发出，三种协议都已验证。
+- **定时任务里始终不给**屏幕工具：后台无人值守，截图会把你的屏幕内容发给模型，点击也没人确认。
+- 运行在 `--web` 模式下时，设置页有「启用屏幕工具」开关，切换立即生效。
+- 坐标是绝对屏幕像素，左上角为 `(0, 0)`。
+- **坐标换算**：`view_screen` 会在结果里直接打印换算公式。截图被缩放过、或者截的是窗口/区域时，`screen_x = round(image_x * scale) + offset` 这样的式子会写出来，照着算即可。
+- 更省事的做法是把同一个目标再传给点击类工具：`view_screen(window="…")` 之后用 `click(x, y, window="…")`，`view_screen(region=[…])` 之后用 `click(x, y, region=[…])`，此时 `(x, y)` 直接按**截图上的像素**填，偏移由工具自动加上。`move_mouse`、`drag`、`scroll` 同样支持。
+- `view_screen(grid=100)` 会在截图四边画刻度尺并标注坐标，中央画面不被遮挡；照着刻度读数比目测更准。
+- 支持窗口相对坐标：给 `click` / `move_mouse` / `scroll` / `drag` / `type_text` / `press_key` 传 `window`。
+- 提高准确率：优先用 `click_text` / `find_text` 按文字定位；操作后 `view_screen` 验证；动画界面用 `wait(stable_ms=...)` 等画面稳定。
+- 中文/长文本输入优先 `type_text(use_clipboard=true)`，避免键盘布局导致字符丢失。
+- 截图默认保留 7 天、最多 200 张，可用 `--gui-screenshot-days` / `--gui-screenshot-max` 调整。
+- 敏感窗口（密码管理器、银行、无痕/隐私窗口等）默认拒绝全屏截图；需要时用 `--gui-allow-sensitive` 显式允许，默认会用 ImageMagick 涂黑敏感窗口区域。
+- `--no-confirm` 关掉确认后，点击、拖动、输入、窗口操作和剪贴板写入也会直接执行。确认开关决定一切；敏感窗口截图是例外，仍需要显式允许。
 
 ## 终端输出与 Markdown 渲染
 

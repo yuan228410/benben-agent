@@ -469,7 +469,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.34.0"
+AGENT_VERSION = "0.35.0"
 CONFIG_VERSION = 2
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1150,6 +1150,12 @@ SYSTEM_PROMPT = """你叫笨笨，是一个在终端中工作的 AI 助手。你
   跑起来、入口在哪”即可，不要翻页看实现细节，整轮工具调用控制在十几次以内。
   用户点名要看的文件或明确要细节时才深入。
 - 用户可能用 /image 或 --image 附上图片；直接依据图片内容回答，不要声称不支持图片。
+- 操作 GUI 时优先按文本或窗口定位，不要凭截图尺寸猜绝对坐标：能用 click_text 或
+  find_text 就用它们；需要坐标时先 list_windows，再用 window 参数传窗口相对坐标。
+- view_screen 的截图默认保持原始分辨率；如果它报告了原图和图片尺寸不同，点击坐标
+  仍然使用原始屏幕像素，不要按缩放后的图片尺寸估算。
+- 点击、输入、拖拽或窗口操作后，用 view_screen 确认结果；界面有动画、加载或焦点变化时，
+  先用 wait(stable_ms=...) 等画面稳定。中文或长文本输入优先用 type_text(use_clipboard=true)。
 - 先用只读命令；除非用户明确要求，不要改变系统状态，也不要执行破坏性命令
   （rm -rf、git reset --hard 等）。
 - run_command 默认会在当前 shell 明显不认识命令时尝试其他可用 shell；如果结果出现
@@ -3137,6 +3143,15 @@ def default_settings() -> dict[str, Any]:
         "debug_stream": False,
         "mcp": False,
         "mcp_timeout": 60,
+        "gui_max_edge": SCREENSHOT_MAX_EDGE,
+        "gui_image_format": "png",
+        "gui_jpeg_quality": 85,
+        "gui_screenshot_days": 7,
+        "gui_screenshot_max": 200,
+        "gui_allow_sensitive": False,
+        "gui_mask_sensitive": True,
+        "gui_sensitive_patterns": list(GUI_SENSITIVE_PATTERNS),
+        "gui_ocr_lang": "eng",
         "web": {"host": "127.0.0.1", "port": WEB_PORT},
     }
 
@@ -3157,6 +3172,15 @@ LIVE_DEFAULT_KEYS = frozenset({
     "gui",
     "stream_idle_timeout",
     "stream_connect_timeout",
+    "gui_max_edge",
+    "gui_image_format",
+    "gui_jpeg_quality",
+    "gui_screenshot_days",
+    "gui_screenshot_max",
+    "gui_allow_sensitive",
+    "gui_mask_sensitive",
+    "gui_ocr_lang",
+    "gui_sensitive_patterns",
 })
 
 
@@ -3320,6 +3344,8 @@ def _normalize_defaults(
         "stream",
         "debug_stream",
         "mcp",
+        "gui_allow_sensitive",
+        "gui_mask_sensitive",
     )
     for key in bool_keys:
         if key not in raw:
@@ -3570,6 +3596,10 @@ def _normalize_defaults(
         ("stream_connect_timeout", 5, 600, "seconds"),
         ("stream_flush_ms", 0, 1000, "milliseconds"),
         ("mcp_timeout", 1, 3600, "seconds"),
+        ("gui_max_edge", 0, 8192, "pixels"),
+        ("gui_jpeg_quality", 1, 100, "percent"),
+        ("gui_screenshot_days", 0, 3650, "days"),
+        ("gui_screenshot_max", 0, 100000, "files"),
     ):
         if key not in raw:
             continue
@@ -3582,6 +3612,28 @@ def _normalize_defaults(
             defaults[key] = value
         elif value is not None:
             warn(f"{key} must be an integer between {minimum} and {maximum} {label}")
+    if "gui_image_format" in raw:
+        value = raw["gui_image_format"]
+        if isinstance(value, str) and value.strip().lower() in GUI_IMAGE_FORMATS:
+            defaults["gui_image_format"] = value.strip().lower()
+        elif value is not None:
+            warn("gui_image_format must be png or jpeg")
+    if "gui_ocr_lang" in raw:
+        value = raw["gui_ocr_lang"]
+        if isinstance(value, str) and value.strip():
+            defaults["gui_ocr_lang"] = value.strip()
+        elif value is not None:
+            warn("gui_ocr_lang must be a non-empty string")
+    if "gui_sensitive_patterns" in raw:
+        value = raw["gui_sensitive_patterns"]
+        if isinstance(value, list):
+            # Same trap as _sensitive_patterns: str(None) is a real pattern.
+            patterns = [
+                item.strip() for item in value if isinstance(item, str) and item.strip()
+            ]
+            defaults["gui_sensitive_patterns"] = patterns
+        elif value is not None:
+            warn("gui_sensitive_patterns must be a list of strings")
     if "live_tick_seconds" in raw:
         value = raw["live_tick_seconds"]
         if (
@@ -4551,6 +4603,18 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.debug_stream = bool(pick("debug_stream", False))
     args.mcp = bool(pick("mcp", False))
     args.mcp_timeout = int(pick("mcp_timeout", 60))
+    args.gui_max_edge = int(pick("gui_max_edge", SCREENSHOT_MAX_EDGE))
+    args.gui_image_format = str(pick("gui_image_format", "png") or "png").lower()
+    args.gui_jpeg_quality = int(pick("gui_jpeg_quality", 85))
+    args.gui_screenshot_days = int(pick("gui_screenshot_days", 7))
+    args.gui_screenshot_max = int(pick("gui_screenshot_max", 200))
+    args.gui_allow_sensitive = bool(pick("gui_allow_sensitive", False))
+    args.gui_mask_sensitive = bool(pick("gui_mask_sensitive", True))
+    args.gui_sensitive_patterns = list(
+        pick("gui_sensitive_patterns", GUI_SENSITIVE_PATTERNS)
+        or GUI_SENSITIVE_PATTERNS
+    )
+    args.gui_ocr_lang = str(pick("gui_ocr_lang", "eng") or "eng")
     args.host = pick("host", web.get("host", "127.0.0.1"))
     args.port = int(pick("port", web.get("port", WEB_PORT)))
 
@@ -4619,6 +4683,15 @@ def settings_from_runtime(
         "debug_stream": bool(args.debug_stream),
         "mcp": bool(args.mcp),
         "mcp_timeout": int(args.mcp_timeout),
+        "gui_max_edge": int(args.gui_max_edge),
+        "gui_image_format": str(args.gui_image_format),
+        "gui_jpeg_quality": int(args.gui_jpeg_quality),
+        "gui_screenshot_days": int(args.gui_screenshot_days),
+        "gui_screenshot_max": int(args.gui_screenshot_max),
+        "gui_allow_sensitive": bool(args.gui_allow_sensitive),
+        "gui_mask_sensitive": bool(args.gui_mask_sensitive),
+        "gui_sensitive_patterns": list(args.gui_sensitive_patterns),
+        "gui_ocr_lang": str(args.gui_ocr_lang),
         "web": {"host": args.host, "port": int(args.port)},
     }
 
@@ -5644,14 +5717,75 @@ class ToolImage(NamedTuple):
 
 
 SCREENSHOT_DIR = os.path.join(SESSION_DIR, "screens")
-SCREENSHOT_MAX_EDGE = 1920
+SCREENSHOT_MAX_EDGE = 0
+GUI_IMAGE_FORMATS = ("png", "jpeg")
+GUI_SENSITIVE_PATTERNS = (
+    "1password", "bitwarden", "keepass", "lastpass", "dashlane",
+    "password", "passwd", "keychain", "incognito", "private window",
+    "private browsing", "bank", "banking", "payment", "checkout",
+    "支付", "密码", "登录密码", "密钥", "银行",
+)
+GUI_SETTINGS: dict[str, Any] = {
+    "max_edge": SCREENSHOT_MAX_EDGE,
+    "image_format": "png",
+    "jpeg_quality": 85,
+    "screenshot_days": 7,
+    "screenshot_max": 200,
+    "allow_sensitive": False,
+    "mask_sensitive": True,
+    "sensitive_patterns": list(GUI_SENSITIVE_PATTERNS),
+    "ocr_lang": "eng",
+}
+
+
+def configure_gui_settings(source: Any) -> None:
+    def get(name: str, default: Any) -> Any:
+        if isinstance(source, dict):
+            return source.get(name, default)
+        return getattr(source, name, default)
+
+    GUI_SETTINGS.update({
+        "max_edge": int(get("gui_max_edge", SCREENSHOT_MAX_EDGE)),
+        "image_format": str(get("gui_image_format", "png") or "png").lower(),
+        "jpeg_quality": int(get("gui_jpeg_quality", 85)),
+        "screenshot_days": int(get("gui_screenshot_days", 7)),
+        "screenshot_max": int(get("gui_screenshot_max", 200)),
+        "allow_sensitive": bool(get("gui_allow_sensitive", False)),
+        "mask_sensitive": bool(get("gui_mask_sensitive", True)),
+        "ocr_lang": str(get("gui_ocr_lang", "eng") or "eng"),
+    })
+    patterns = get("gui_sensitive_patterns", GUI_SENSITIVE_PATTERNS)
+    if isinstance(patterns, (list, tuple)) and patterns:
+        GUI_SETTINGS["sensitive_patterns"] = [str(item) for item in patterns]
+
+
+def _has_command(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def detect_gui_backend_name() -> str | None:
+    """Return the GUI backend this process should use, if any."""
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    if os.environ.get("WAYLAND_DISPLAY"):
+        wayland_tools = ("grim", "wtype", "ydotool", "wl-copy", "kdotool", "swaymsg")
+        if any(_has_command(name) for name in wayland_tools):
+            return "wayland"
+    return None
 
 
 def _display_server() -> str | None:
     """The display GUI tools should talk to, or None when there is no screen."""
-    if sys.platform.startswith("win") or sys.platform == "darwin":
-        return None
-    return os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or None
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return os.environ.get("DISPLAY") or None
+    if backend == "wayland":
+        return os.environ.get("WAYLAND_DISPLAY") or None
+    return "desktop" if backend in ("macos", "windows") else None
 
 
 def _gui_x11_tools() -> dict[str, str]:
@@ -5664,32 +5798,131 @@ def _gui_x11_tools() -> dict[str, str]:
     return tools
 
 
-def gui_capture_available() -> bool:
-    if _display_server() is None:
-        return False
+def _x11_capture_available() -> bool:
     tools = _gui_x11_tools()
-    capture = "scrot" in tools or "import" in tools or "gnome-screenshot" in tools
-    if "xwd" in tools and "convert" in tools:
-        capture = True
-    return capture
+    if "scrot" in tools or "import" in tools or "gnome-screenshot" in tools:
+        return True
+    return "xwd" in tools and "convert" in tools
+
+
+def _x11_input_available() -> bool:
+    return bool(shutil.which("xdotool"))
+
+
+def _wayland_capture_available() -> bool:
+    return _has_command("grim")
+
+
+def _wayland_input_available() -> bool:
+    return _has_command("wtype") or _has_command("ydotool")
+
+
+def gui_capture_available() -> bool:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return _x11_capture_available()
+    if backend == "wayland":
+        return _wayland_capture_available()
+    if backend == "macos":
+        return _has_command("screencapture")
+    if backend == "windows":
+        return _has_command("powershell") or _has_command("pwsh")
+    return False
 
 
 def gui_input_available() -> bool:
-    return _display_server() is not None and bool(shutil.which("xdotool"))
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return _x11_input_available()
+    if backend == "wayland":
+        return _wayland_input_available()
+    if backend == "macos":
+        return _has_command("osascript")
+    if backend == "windows":
+        return _has_command("powershell") or _has_command("pwsh")
+    return False
+
+
+def gui_window_available() -> bool:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return _x11_input_available() and (_has_command("xprop") or True)
+    if backend == "wayland":
+        return _has_command("swaymsg") or _has_command("kdotool")
+    if backend == "macos":
+        return _has_command("osascript")
+    if backend == "windows":
+        return _has_command("powershell") or _has_command("pwsh")
+    return False
+
+
+def gui_clipboard_available() -> bool:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return _has_command("xclip") or _has_command("xsel")
+    if backend == "wayland":
+        return _has_command("wl-copy") and _has_command("wl-paste")
+    if backend == "macos":
+        return _has_command("pbcopy") and _has_command("pbpaste")
+    if backend == "windows":
+        return _has_command("powershell") or _has_command("pwsh")
+    return False
+
+
+def gui_ocr_available() -> bool:
+    return _has_command("tesseract")
+
+
+def gui_capabilities() -> dict[str, bool]:
+    """Capabilities used to decide which GUI tools are exposed."""
+    backend = detect_gui_backend_name()
+    capture = gui_capture_available()
+    input_ok = gui_input_available()
+    active = bool(backend) and (capture or input_ok)
+    windows = gui_window_available() and active
+    return {
+        "backend": bool(backend),
+        "capture": capture,
+        "input": input_ok,
+        "windows": windows,
+        "clipboard": gui_clipboard_available() and active,
+        "scroll": input_ok,
+        "drag": input_ok,
+        "window_capture": capture and windows,
+        "region_capture": capture,
+        "window_actions": windows,
+        "multi_monitor": active,
+        "accessibility": (backend in ("macos", "windows") and active) or windows,
+        "ocr": gui_ocr_available() and capture,
+    }
 
 
 def _gui_unavailable_reason(need_input: bool) -> str:
-    if _display_server() is None:
+    backend = detect_gui_backend_name()
+    if backend is None:
+        if sys.platform.startswith("win") or sys.platform == "darwin":
+            return "no supported desktop session was detected"
         return (
             "no display server: set DISPLAY (X11) before starting the agent; "
             "screen tools only work in a graphical session"
         )
-    if need_input and not shutil.which("xdotool"):
-        return "xdotool is not installed; run: sudo apt install xdotool"
-    return (
-        "no screen capture tool found; install one of scrot, ImageMagick (import) "
-        "or gnome-screenshot"
-    )
+    if backend == "x11":
+        if need_input and not shutil.which("xdotool"):
+            return "xdotool is not installed; run: sudo apt install xdotool"
+        return (
+            "no screen capture tool found; install one of scrot, ImageMagick (import) "
+            "or gnome-screenshot"
+        )
+    if backend == "wayland":
+        if need_input and not (_has_command("wtype") or _has_command("ydotool")):
+            return "install wtype or ydotool for Wayland input"
+        return "install grim for Wayland screen capture"
+    if backend == "macos":
+        return (
+            "macOS screen tools need Screen Recording and Accessibility permissions "
+            "for the terminal application"
+        )
+    return "PowerShell is required for Windows screen tools"
 
 
 def _image_dimensions(path: str) -> tuple[int, int]:
@@ -5822,6 +6055,1601 @@ def _xdotool(*args: str, timeout: float = 15.0) -> str:
         stderr = decode_output(proc.stderr, ("utf-8",)).strip()
         raise ToolError(f"xdotool {args[0]} failed: {stderr or 'exit ' + str(proc.returncode)}")
     return stdout
+
+
+class WindowInfo(NamedTuple):
+    id: str
+    pid: str
+    title: str
+    x: int
+    y: int
+    width: int
+    height: int
+    active: bool = False
+    app: str = ""
+    sensitive: bool = False
+
+
+def _run_gui_process(
+    argv: list[str],
+    *,
+    timeout: float = 20.0,
+    input_data: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            timeout=timeout,
+            input=input_data,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(f"GUI helper failed: {exc}") from exc
+
+
+def _powershell(script: str, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+    exe = shutil.which("pwsh") or shutil.which("powershell")
+    if not exe:
+        raise ToolError("PowerShell is required for Windows screen tools")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return _run_gui_process(
+        [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        timeout=timeout,
+    )
+
+
+def _osascript(script: str, timeout: float = 20.0) -> str:
+    exe = shutil.which("osascript")
+    if not exe:
+        raise ToolError("osascript is required for macOS screen tools")
+    proc = _run_gui_process([exe, "-e", script], timeout=timeout)
+    if proc.returncode != 0:
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(f"osascript failed: {stderr or 'exit ' + str(proc.returncode)}")
+    return decode_output(proc.stdout, ("utf-8",)).strip()
+
+
+def _sensitive_patterns() -> tuple[str, ...]:
+    raw = GUI_SETTINGS.get("sensitive_patterns")
+    if isinstance(raw, (list, tuple)):
+        # str(None) is "None", which would become a pattern matching every title
+        # containing "none" - anonymous windows, a window literally called
+        # "None". Skip non-strings and empty entries outright.
+        values = tuple(
+            item.strip().lower()
+            for item in raw
+            if isinstance(item, str) and item.strip()
+        )
+        if values:
+            return values
+    return tuple(item.lower() for item in GUI_SENSITIVE_PATTERNS)
+
+
+def _window_is_sensitive(title: str, app: str = "") -> bool:
+    text = f"{title or ''} {app or ''}".lower()
+    return any(pattern in text for pattern in _sensitive_patterns())
+
+
+def _window_from_parts(
+    wid: str,
+    pid: str,
+    title: str,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    active: bool = False,
+    app: str = "",
+) -> WindowInfo:
+    return WindowInfo(
+        str(wid),
+        str(pid or "?"),
+        title or "(untitled)",
+        int(x),
+        int(y),
+        int(width),
+        int(height),
+        active,
+        app or "",
+        _window_is_sensitive(title, app),
+    )
+
+
+def _x11_window_infos() -> list[WindowInfo]:
+    try:
+        ids = [
+            line.strip()
+            for line in _xdotool("search", "--name", ".+").splitlines()
+            if line.strip()
+        ]
+    except ToolError:
+        ids = []
+    if not ids:
+        return []
+    names: dict[str, str] = {}
+    try:
+        out = _xdotool("search", "--name", ".+", "getwindowname", "%@")
+        for wid, line in zip(ids, out.splitlines()):
+            names[wid] = line.strip()
+    except ToolError:
+        pass
+    geometry: dict[str, dict[str, str]] = {}
+    try:
+        out = _xdotool("search", "--name", ".+", "getwindowgeometry", "--shell", "%@")
+        current = ""
+        for line in out.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key == "WINDOW":
+                current = value
+                geometry[current] = {}
+            elif current:
+                geometry[current][key] = value
+    except ToolError:
+        pass
+    active = ""
+    try:
+        active = _xdotool("getactivewindow").strip()
+    except ToolError:
+        pass
+    rows: list[WindowInfo] = []
+    for wid in ids:
+        geom = geometry.get(wid, {})
+        try:
+            width = int(geom.get("WIDTH", "0"))
+            height = int(geom.get("HEIGHT", "0"))
+            x = int(geom.get("X", "0"))
+            y = int(geom.get("Y", "0"))
+        except ValueError:
+            continue
+        if width < 80 or height < 60:
+            continue
+        if x + width <= 0 or y + height <= 0:
+            continue
+        if not _window_is_managed(wid):
+            continue
+        pid = "?"
+        try:
+            pid = _xdotool("getwindowpid", wid).strip() or "?"
+        except ToolError:
+            pid = "?"
+        app = _x11_window_class(wid)
+        rows.append(
+            _window_from_parts(
+                wid, pid, names.get(wid, ""), x, y, width, height,
+                active=bool(active and wid == active), app=app,
+            )
+        )
+    return rows
+
+
+def _x11_window_class(wid: str) -> str:
+    exe = shutil.which("xprop")
+    if not exe:
+        return ""
+    try:
+        proc = _run_gui_process([exe, "-id", str(wid), "WM_CLASS"], timeout=10)
+    except ToolError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    text = decode_output(proc.stdout, ("utf-8",))
+    match = re.search(r'WM_CLASS.*?=\s*"([^"]*)"', text, re.S)
+    return match.group(1) if match else ""
+
+
+def _sway_tree_windows() -> list[WindowInfo]:
+    exe = shutil.which("swaymsg")
+    if not exe:
+        raise ToolError("swaymsg is required to list windows on this Wayland compositor")
+    proc = _run_gui_process([exe, "-t", "get_tree", "-r"], timeout=15)
+    if proc.returncode != 0:
+        raise ToolError("swaymsg could not read the window tree")
+    try:
+        tree = json.loads(decode_output(proc.stdout, ("utf-8",)))
+    except json.JSONDecodeError as exc:
+        raise ToolError(f"swaymsg returned invalid JSON: {exc}") from exc
+    rows: list[WindowInfo] = []
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        rect = node.get("rect") or {}
+        name = node.get("name") or ""
+        app = node.get("app_id") or node.get("window_properties", {}).get("class") or ""
+        if name and rect:
+            try:
+                rows.append(_window_from_parts(
+                    str(node.get("id") or ""),
+                    str(node.get("pid") or "?"),
+                    str(name),
+                    int(rect.get("x", 0)),
+                    int(rect.get("y", 0)),
+                    int(rect.get("width", 0)),
+                    int(rect.get("height", 0)),
+                    active=bool(node.get("focused")),
+                    app=str(app),
+                ))
+            except (TypeError, ValueError):
+                pass
+        for key in ("nodes", "floating_nodes"):
+            for child in node.get(key) or []:
+                walk(child)
+    walk(tree)
+    return [row for row in rows if row.width >= 80 and row.height >= 60]
+
+
+def _mac_windows() -> list[WindowInfo]:
+    script = """
+tell application "System Events"
+  set output to ""
+  repeat with p in (every application process whose background only is false)
+    try
+      set pname to name of p
+      set ppid to unix id of p
+      repeat with w in windows of p
+        try
+          set p1 to item 1 of (position of w)
+          set p2 to item 2 of (position of w)
+          set s1 to item 1 of (size of w)
+          set s2 to item 2 of (size of w)
+          set output to output & ppid & tab & pname & tab & (name of w) & tab & p1 & tab & p2 & tab & s1 & tab & s2 & linefeed
+        end try
+      end repeat
+    end try
+  end repeat
+  return output
+end tell
+"""
+    try:
+        text = _osascript(script, timeout=25)
+    except ToolError:
+        return []
+    rows: list[WindowInfo] = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        try:
+            rows.append(_window_from_parts(
+                parts[0].strip(),
+                parts[0].strip(),
+                parts[2].strip(),
+                int(float(parts[3])),
+                int(float(parts[4])),
+                int(float(parts[5])),
+                int(float(parts[6])),
+                app=parts[1].strip(),
+            ))
+        except (TypeError, ValueError):
+            continue
+    return [row for row in rows if row.width >= 80 and row.height >= 60]
+
+
+def gui_list_windows() -> list[WindowInfo]:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        return _x11_window_infos()
+    if backend == "wayland":
+        return _sway_tree_windows()
+    if backend == "macos":
+        return _mac_windows()
+    if backend == "windows":
+        return _windows_windows()
+    raise ToolError(_gui_unavailable_reason(need_input=False))
+
+
+def _x11_capture(path: str, window: str | None = None, region: list[int] | None = None) -> None:
+    tools = _gui_x11_tools()
+    if window:
+        if "import" in tools:
+            proc = _run_gui_process(
+                [tools["import"], "-window", str(window), path], timeout=20
+            )
+            if proc.returncode == 0 and os.path.exists(path) and os.path.getsize(path):
+                return
+        if "xwd" in tools and "convert" in tools:
+            dump = _run_gui_process([tools["xwd"], "-id", str(window), "-silent"], timeout=20)
+            if dump.returncode == 0:
+                conv = _run_gui_process(
+                    [tools["convert"], "xwd:-", path], timeout=20, input_data=dump.stdout
+                )
+                if conv.returncode == 0 and os.path.exists(path) and os.path.getsize(path):
+                    return
+        raise ToolError("window capture needs ImageMagick import or xwd+convert")
+    if region:
+        x, y, width, height = region
+        if "import" in tools:
+            proc = _run_gui_process(
+                [tools["import"], "-window", "root", "-crop", f"{width}x{height}+{x}+{y}", path],
+                timeout=20,
+            )
+            if proc.returncode == 0 and os.path.exists(path) and os.path.getsize(path):
+                return
+        if "scrot" in tools:
+            proc = _run_gui_process(
+                [tools["scrot"], "-a", f"{x},{y},{width},{height}", "-o", path],
+                timeout=20,
+            )
+            if proc.returncode == 0 and os.path.exists(path) and os.path.getsize(path):
+                return
+        if "xwd" in tools and "convert" in tools:
+            dump = _run_gui_process([tools["xwd"], "-root", "-silent"], timeout=20)
+            if dump.returncode == 0:
+                conv = _run_gui_process(
+                    [tools["convert"], "xwd:-", "-crop", f"{width}x{height}+{x}+{y}", path],
+                    timeout=20,
+                    input_data=dump.stdout,
+                )
+                if conv.returncode == 0 and os.path.exists(path) and os.path.getsize(path):
+                    return
+        raise ToolError("region capture needs ImageMagick import, scrot, or xwd+convert")
+    capture_screen_png(path)
+
+
+def _wayland_capture(path: str, window: str | None = None, region: list[int] | None = None) -> None:
+    exe = shutil.which("grim")
+    if not exe:
+        raise ToolError("install grim for Wayland screen capture")
+    argv = [exe]
+    if region:
+        x, y, width, height = region
+        argv.extend(["-g", f"{x},{y} {width}x{height}"])
+    elif window:
+        try:
+            info = next((row for row in _sway_tree_windows() if row.id == str(window)), None)
+        except ToolError:
+            info = None
+        if info is None:
+            raise ToolError("window capture on Wayland needs swaymsg and a sway-compatible compositor")
+        argv.extend(["-g", f"{info.x},{info.y} {info.width}x{info.height}"])
+    argv.append(path)
+    proc = _run_gui_process(argv, timeout=25)
+    if proc.returncode != 0 or not os.path.exists(path) or not os.path.getsize(path):
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(f"grim failed: {stderr or 'exit ' + str(proc.returncode)}")
+
+
+def _mac_capture(path: str, window: str | None = None, region: list[int] | None = None) -> None:
+    exe = shutil.which("screencapture")
+    if not exe:
+        raise ToolError("screencapture is required for macOS screen capture")
+    argv = [exe, "-x"]
+    if region:
+        x, y, width, height = region
+        argv.extend(["-R", f"{x},{y},{width},{height}"])
+    elif window:
+        argv.extend(["-l", str(window)])
+    argv.append(path)
+    proc = _run_gui_process(argv, timeout=25)
+    if proc.returncode != 0 or not os.path.exists(path) or not os.path.getsize(path):
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(
+            f"screencapture failed: {stderr or 'exit ' + str(proc.returncode)}; "
+            "check Screen Recording permission"
+        )
+
+
+def _windows_capture(path: str, window: str | None = None, region: list[int] | None = None) -> None:
+    escaped = str(path).replace("'", "''")
+    setup = ""
+    if region:
+        x, y, width, height = region
+        target_expr = f"New-Object System.Drawing.Rectangle {x},{y},{width},{height}"
+    elif window:
+        target_expr = "$target"
+        setup = f"""
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinRect {{
+  [StructLayout(LayoutKind.Sequential)] public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+}}
+"@
+$r = New-Object WinRect+RECT
+[WinRect]::GetWindowRect([IntPtr]{int(window)}, [ref]$r) | Out-Null
+$target = New-Object System.Drawing.Rectangle $r.Left,$r.Top,($r.Right-$r.Left),($r.Bottom-$r.Top)
+"""
+    else:
+        target_expr = "[System.Windows.Forms.SystemInformation]::VirtualScreen"
+    script = f"""
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+{setup}
+$target = {target_expr}
+$bmp = New-Object System.Drawing.Bitmap $target.Width,$target.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($target.Location, [System.Drawing.Point]::Empty, $target.Size)
+$bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+"""
+    proc = _powershell(script, timeout=30)
+    if proc.returncode != 0 or not os.path.exists(path) or not os.path.getsize(path):
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(f"Windows screen capture failed: {stderr or 'exit ' + str(proc.returncode)}")
+
+
+def capture_gui(
+    path: str,
+    *,
+    window: str | None = None,
+    region: list[int] | None = None,
+) -> None:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        _x11_capture(path, window=window, region=region)
+    elif backend == "wayland":
+        _wayland_capture(path, window=window, region=region)
+    elif backend == "macos":
+        _mac_capture(path, window=window, region=region)
+    elif backend == "windows":
+        _windows_capture(path, window=window, region=region)
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=False))
+
+
+def _image_converter() -> list[str] | None:
+    for name in ("magick", "convert"):
+        exe = shutil.which(name)
+        if exe:
+            return [exe]
+    sips = shutil.which("sips")
+    if sips:
+        return [sips]
+    return None
+
+
+def prepare_screenshot(
+    path: str,
+    *,
+    max_edge: int = SCREENSHOT_MAX_EDGE,
+    image_format: str = "png",
+    jpeg_quality: int = 85,
+) -> tuple[str, int, int, int, int]:
+    """Optionally resize/compress a screenshot. Returns final path and sizes."""
+    width, height = _image_dimensions(path)
+    original = (width, height)
+    target_format = image_format if image_format in GUI_IMAGE_FORMATS else "png"
+    raw_edge = max(0, min(int(max_edge or 0), 8192))
+    quality = max(1, min(int(jpeg_quality), 100))
+    needs_resize = raw_edge > 0 and (width > raw_edge or height > raw_edge)
+    needs_format = target_format == "jpeg" and not path.lower().endswith((".jpg", ".jpeg"))
+    too_big = os.path.getsize(path) > MAX_IMAGE_BYTES
+    if too_big and not needs_resize and not needs_format:
+        # Keep native coordinates authoritative: compress to JPEG before
+        # shrinking the image, so a 4K desktop does not force a coordinate
+        # mismatch just because PNG crossed the upload limit.
+        target_format = "jpeg"
+        needs_format = True
+    if not needs_resize and not needs_format and not too_big:
+        return path, width, height, width, height
+    out = path
+    if needs_format:
+        ext = ".jpg" if target_format == "jpeg" else ".png"
+        out = os.path.splitext(path)[0] + ext
+    converter = _image_converter()
+    if converter is None:
+        return path, width, height, original[0], original[1]
+    argv = list(converter)
+    if argv[0].endswith("sips"):
+        if needs_resize:
+            argv.extend(["-Z", str(raw_edge)])
+        if needs_format:
+            argv.extend(["-s", "format", "jpeg"])
+        argv.extend([path, "--out", out])
+    else:
+        argv.append(path)
+        if needs_resize:
+            argv.extend(["-resize", f"{raw_edge}x{raw_edge}>"])
+        if needs_format:
+            argv.extend(["-quality", str(quality), "JPEG:" + out])
+        else:
+            argv.append(out)
+    try:
+        proc = _run_gui_process(argv, timeout=30)
+    except ToolError:
+        return path, width, height, original[0], original[1]
+    if proc.returncode != 0 or not os.path.exists(out) or not os.path.getsize(out):
+        return path, width, height, original[0], original[1]
+    if out != path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    width, height = _image_dimensions(out)
+    return out, width, height, original[0], original[1]
+
+
+def annotate_grid(path: str, width: int, height: int, step: int = 100) -> bool:
+    """Draw measurement ticks along the edges of a screenshot.
+
+    Models read positions far more reliably off a ruler than by estimating
+    where a pixel is, but a grid over the whole image hides the interface the
+    model is trying to inspect. Ticks along the border, plus labels at the top
+    and left, give the same reference without covering anything.
+
+    Ticks are drawn in image pixels; the caller prints the conversion to screen
+    pixels, so the numbers stay consistent with the image being looked at.
+    """
+    converter = _image_converter()
+    if converter is None or converter[0].endswith("sips"):
+        return False
+    spacing = max(20, int(step))
+    # Filled rectangles are used instead of `-draw line`: on a large canvas this
+    # ImageMagick build turns a series of line draws into a filled region. Small
+    # rectangles behave predictably.
+    argv: list[str] = [converter[0], path, "-fill", "red"]
+    for x in range(spacing, width, spacing):
+        argv.extend(["-draw", f"rectangle {x - 1},0 {x + 1},7"])
+        argv.extend(["-draw", f"rectangle {x - 1},{height - 8} {x + 1},{height}"])
+    for y in range(spacing, height, spacing):
+        argv.extend(["-draw", f"rectangle 0,{y - 1} 7,{y + 1}"])
+        argv.extend(["-draw", f"rectangle {width - 8},{y - 1} {width},{y + 1}"])
+    argv.extend(["-pointsize", "13"])
+    for x in range(spacing, width, spacing * 2):
+        argv.extend(["-draw", f"text {x + 3},14 '{x}'"])
+    for y in range(spacing, height, spacing * 2):
+        argv.extend(["-draw", f"text 10,{y - 4} '{y}'"])
+    argv.append(path)
+    try:
+        proc = _run_gui_process(argv, timeout=30)
+    except ToolError:
+        return False
+    return proc.returncode == 0
+
+
+def cleanup_screenshots(days: int | None = None, max_files: int | None = None) -> int:
+    retention_days = int(GUI_SETTINGS.get("screenshot_days", 7)) if days is None else int(days)
+    retention_max = int(GUI_SETTINGS.get("screenshot_max", 200)) if max_files is None else int(max_files)
+    if not os.path.isdir(SCREENSHOT_DIR):
+        return 0
+    now = time.time()
+    removed = 0
+    files: list[tuple[float, str]] = []
+    try:
+        entries = os.listdir(SCREENSHOT_DIR)
+    except OSError:
+        return 0
+    for name in entries:
+        path = os.path.join(SCREENSHOT_DIR, name)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        if not os.path.isfile(path):
+            continue
+        if retention_days > 0 and now - stat.st_mtime > retention_days * 86400:
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+            continue
+        files.append((stat.st_mtime, path))
+    if retention_max > 0 and len(files) > retention_max:
+        files.sort()
+        for _mtime, path in files[: len(files) - retention_max]:
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _mask_regions(path: str, rects: list[tuple[int, int, int, int]]) -> bool:
+    if not rects:
+        return True
+    converter = _image_converter()
+    if converter is None or converter[0].endswith("sips"):
+        return False
+    # Pass the draw commands as separate argv entries instead of building one
+    # shell string: no quoting rules to get wrong, and nothing to escape.
+    argv: list[str] = [converter[0], path, "-fill", "black"]
+    for x, y, width, height in rects:
+        argv.extend(["-draw", f"rectangle {x},{y} {x + width},{y + height}"])
+    argv.append(path)
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def gui_screen_info() -> dict[str, Any]:
+    backend = detect_gui_backend_name()
+    info: dict[str, Any] = {
+        "backend": backend or "none",
+        "capabilities": gui_capabilities(),
+        "monitors": [],
+    }
+    if backend == "x11":
+        try:
+            out = _xdotool("getdisplaygeometry").split()
+            if len(out) >= 2:
+                info["width"], info["height"] = int(out[0]), int(out[1])
+                info["scale"] = 1.0
+        except (ToolError, ValueError):
+            pass
+        exe = shutil.which("xrandr")
+        if exe:
+            try:
+                proc = _run_gui_process([exe, "--listmonitors"], timeout=10)
+                text = decode_output(proc.stdout, ("utf-8",))
+                for line in text.splitlines():
+                    match = re.search(
+                        r"\d+:\s+\S*\s*(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)", line
+                    )
+                    if match:
+                        info["monitors"].append({
+                            "width": int(match.group(1)),
+                            "height": int(match.group(2)),
+                            "x": int(match.group(3)),
+                            "y": int(match.group(4)),
+                        })
+            except ToolError:
+                pass
+    elif backend == "wayland":
+        exe = shutil.which("wlr-randr")
+        if exe:
+            try:
+                proc = _run_gui_process([exe], timeout=10)
+                text = decode_output(proc.stdout, ("utf-8",))
+                for line in text.splitlines():
+                    match = re.match(r"\s*(\d+)x(\d+).*?(\d+)x(\d+)", line)
+                    if match:
+                        info["monitors"].append({
+                            "width": int(match.group(3)),
+                            "height": int(match.group(4)),
+                        })
+            except ToolError:
+                pass
+    elif backend == "macos":
+        try:
+            text = _osascript(
+                'tell application "Finder" to get bounds of window of desktop',
+                timeout=10,
+            )
+            parts = [int(part.strip()) for part in text.split(",") if part.strip().isdigit()]
+            if len(parts) == 4:
+                info["monitors"].append({
+                    "x": parts[0],
+                    "y": parts[1],
+                    "width": parts[2] - parts[0],
+                    "height": parts[3] - parts[1],
+                })
+        except (ToolError, ValueError):
+            pass
+    elif backend == "windows":
+        try:
+            proc = _powershell(
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "[System.Windows.Forms.Screen]::AllScreens |"
+                "ForEach-Object { $_.Bounds.X.ToString() + ',' + $_.Bounds.Y.ToString() + ',' + $_.Bounds.Width.ToString() + ',' + $_.Bounds.Height.ToString() } |"
+                "ConvertTo-Json -Compress",
+                timeout=20,
+            )
+            raw = decode_output(proc.stdout, ("utf-8",)).strip()
+            if raw:
+                values = json.loads(raw)
+                if isinstance(values, dict):
+                    values = [values]
+                for value in values:
+                    parts = [int(part) for part in str(value).split(",")]
+                    if len(parts) == 4:
+                        info["monitors"].append({
+                            "x": parts[0], "y": parts[1],
+                            "width": parts[2], "height": parts[3],
+                        })
+        except (ToolError, ValueError, json.JSONDecodeError):
+            pass
+    if info["monitors"]:
+        min_x = min(item.get("x", 0) for item in info["monitors"])
+        min_y = min(item.get("y", 0) for item in info["monitors"])
+        max_x = max(item.get("x", 0) + item.get("width", 0) for item in info["monitors"])
+        max_y = max(item.get("y", 0) + item.get("height", 0) for item in info["monitors"])
+        info["bounds"] = {"x": min_x, "y": min_y, "width": max_x - min_x, "height": max_y - min_y}
+        info.setdefault("width", max_x - min_x)
+        info.setdefault("height", max_y - min_y)
+    else:
+        width = int(info.get("width") or 0)
+        height = int(info.get("height") or 0)
+        info["bounds"] = {"x": 0, "y": 0, "width": width, "height": height}
+    info["scale"] = float(info.get("scale") or 1.0)
+    return info
+
+
+def _screen_bounds() -> tuple[int, int, int, int]:
+    info = gui_screen_info()
+    bounds = info.get("bounds") or {}
+    return (
+        int(bounds.get("x", 0)),
+        int(bounds.get("y", 0)),
+        int(bounds.get("x", 0)) + int(bounds.get("width", 0)),
+        int(bounds.get("y", 0)) + int(bounds.get("height", 0)),
+    )
+
+
+def _check_point(x: int, y: int, *, window: WindowInfo | None = None) -> None:
+    if window is not None:
+        if x < 0 or y < 0 or x >= window.width or y >= window.height:
+            raise ToolError(
+                f"point ({x}, {y}) is outside window {window.id} "
+                f"({window.width}x{window.height})"
+            )
+        return
+    left, top, right, bottom = _screen_bounds()
+    if right > left and bottom > top and not (left <= x < right and top <= y < bottom):
+        raise ToolError(
+            f"point ({x}, {y}) is outside the virtual screen "
+            f"[{left},{top}..{right},{bottom}]"
+        )
+
+
+def gui_find_window(target: str) -> WindowInfo:
+    wanted = str(target or "").strip()
+    if not wanted:
+        raise ToolError("window target must not be empty")
+    rows = gui_list_windows()
+    if wanted.isdigit():
+        for row in rows:
+            if row.id == wanted:
+                return row
+    matches = [row for row in rows if wanted.lower() in row.title.lower()]
+    if not matches:
+        raise ToolError(f"no window matching {wanted!r} (use list_windows)")
+    if len(matches) > 1:
+        labels = ", ".join(f"{row.id}:{row.title}" for row in matches[:5])
+        raise ToolError(f"window target {wanted!r} is ambiguous: {labels}")
+    return matches[0]
+
+
+def gui_focus_window(target: str) -> WindowInfo:
+    row = gui_find_window(target)
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        _xdotool("windowactivate", "--sync", row.id)
+    elif backend == "wayland":
+        exe = shutil.which("swaymsg")
+        if exe:
+            _run_gui_process([exe, f"[con_id={row.id}]", "focus"], timeout=10)
+        elif _has_command("kdotool"):
+            _run_gui_process(["kdotool", "windowactivate", row.id], timeout=10)
+        else:
+            raise ToolError("window focusing on Wayland needs swaymsg or kdotool")
+    elif backend == "macos":
+        _osascript(
+            f'tell application "System Events" to set frontmost of '
+            f'(first application process whose unix id is {int(row.pid)}) to true',
+            timeout=10,
+        )
+    elif backend == "windows":
+        _powershell(
+            "Add-Type @'\nusing System;\nusing System.Runtime.InteropServices;\n"
+            "public class WinFocus { [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); }\n'@\n"
+            f"[WinFocus]::SetForegroundWindow([IntPtr]{int(row.id)}) | Out-Null",
+            timeout=15,
+        )
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return row
+
+
+def _resolve_window_target(window: str | None) -> WindowInfo | None:
+    if not window:
+        return None
+    return gui_find_window(window)
+
+
+def gui_click(x: int, y: int, button: str = "left", count: int = 1, window: str | None = None) -> str:
+    row = _resolve_window_target(window)
+    _check_point(x, y, window=row)
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        if row is not None:
+            _xdotool("mousemove", "--sync", "--window", row.id, str(x), str(y))
+        else:
+            _xdotool("mousemove", "--sync", str(x), str(y))
+        buttons = {"left": "1", "middle": "2", "right": "3"}
+        _xdotool("click", "--repeat", str(count), "--delay", "80", buttons[button])
+    elif backend == "wayland":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        _run_gui_process(["ydotool", "mousemove", str(ax), str(ay)], timeout=10)
+        code = {"left": "0xC0", "middle": "0xC1", "right": "0xC2"}[button]
+        for _ in range(count):
+            _run_gui_process(["ydotool", "click", code], timeout=10)
+    elif backend == "macos":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        if _has_command("cliclick"):
+            args = ["cliclick"]
+            args.extend([f"c:{ax},{ay}"] * count)
+            _run_gui_process(args, timeout=10)
+        else:
+            _osascript(f'tell application "System Events" to click at {{{ax}, {ay}}}', timeout=10)
+    elif backend == "windows":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        flags = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}[button]
+        script = f"""
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class WinMouse {{
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+}}
+"@
+[WinMouse]::SetCursorPos({ax}, {ay}) | Out-Null
+for ($i=0; $i -lt {count}; $i++) {{
+  [WinMouse]::mouse_event({flags[0]}, 0, 0, 0, [UIntPtr]::Zero)
+  [WinMouse]::mouse_event({flags[1]}, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 80
+}}
+"""
+        _powershell(script, timeout=20)
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"{button} click x{count} at ({x}, {y})" + (f" in window {row.id}" if row else "")
+
+
+def gui_move_mouse(x: int, y: int, window: str | None = None) -> str:
+    row = _resolve_window_target(window)
+    _check_point(x, y, window=row)
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        if row is not None:
+            _xdotool("mousemove", "--sync", "--window", row.id, str(x), str(y))
+        else:
+            _xdotool("mousemove", "--sync", str(x), str(y))
+    elif backend == "wayland":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        _run_gui_process(["ydotool", "mousemove", str(ax), str(ay)], timeout=10)
+    elif backend == "macos":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        if _has_command("cliclick"):
+            _run_gui_process(["cliclick", f"m:{ax},{ay}"], timeout=10)
+        else:
+            _osascript(f'tell application "System Events" to set position of mouse to {{{ax}, {ay}}}', timeout=10)
+    elif backend == "windows":
+        ax, ay = (row.x + x, row.y + y) if row else (x, y)
+        _powershell(
+            "Add-Type @'\nusing System.Runtime.InteropServices;\n"
+            "public class WinMove { [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); }\n'@\n"
+            f"[WinMove]::SetCursorPos({ax}, {ay}) | Out-Null",
+            timeout=15,
+        )
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"moved pointer to ({x}, {y})" + (f" in window {row.id}" if row else "")
+
+
+def gui_scroll(
+    direction: str,
+    amount: int = 3,
+    x: int | None = None,
+    y: int | None = None,
+    window: str | None = None,
+) -> str:
+    row = _resolve_window_target(window)
+    if x is not None or y is not None:
+        if x is None or y is None:
+            raise ToolError("x and y must be provided together")
+        _check_point(int(x), int(y), window=row)
+    amount = max(1, min(int(amount), 50))
+    backend = detect_gui_backend_name()
+    vertical = direction in ("up", "down")
+    if not vertical and direction not in ("left", "right"):
+        raise ToolError("direction must be up, down, left or right")
+    if backend == "x11":
+        if x is not None and y is not None:
+            if row is not None:
+                _xdotool("mousemove", "--sync", "--window", row.id, str(x), str(y))
+            else:
+                _xdotool("mousemove", "--sync", str(x), str(y))
+        button = {"up": "4", "down": "5", "left": "6", "right": "7"}[direction]
+        _xdotool("click", "--repeat", str(amount), "--delay", "30", button)
+    elif backend == "wayland":
+        if x is not None and y is not None:
+            ax, ay = (row.x + x, row.y + y) if row else (x, y)
+            _run_gui_process(["ydotool", "mousemove", str(ax), str(ay)], timeout=10)
+        code = {"up": "0x40", "down": "0x41", "left": "0x42", "right": "0x43"}[direction]
+        for _ in range(amount):
+            _run_gui_process(["ydotool", "click", code], timeout=10)
+    elif backend == "macos":
+        if not _has_command("cliclick"):
+            raise ToolError("scrolling on macOS needs cliclick")
+        if x is not None and y is not None:
+            ax, ay = (row.x + x, row.y + y) if row else (x, y)
+            _run_gui_process(["cliclick", f"m:{ax},{ay}"], timeout=10)
+        sign = 1 if direction in ("down", "right") else -1
+        _run_gui_process(["cliclick", f"w:{sign * amount * 100}"], timeout=10)
+    elif backend == "windows":
+        if x is not None and y is not None:
+            ax, ay = (row.x + x, row.y + y) if row else (x, y)
+            _powershell(
+                "Add-Type @'\nusing System.Runtime.InteropServices;\n"
+                "public class WinMove2 { [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y); }\n'@\n"
+                f"[WinMove2]::SetCursorPos({ax}, {ay}) | Out-Null",
+                timeout=15,
+            )
+        wheel = 0x0800
+        delta = 120 * amount if direction == "up" else -120 * amount
+        if not vertical:
+            wheel = 0x01000
+            delta = 120 * amount if direction == "right" else -120 * amount
+        _powershell(
+            "Add-Type @'\nusing System.Runtime.InteropServices;\n"
+            "public class WinWheel { [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e); }\n'@\n"
+            f"[WinWheel]::mouse_event({wheel}, 0, 0, [uint32]{delta}, [UIntPtr]::Zero)",
+            timeout=15,
+        )
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"scrolled {direction} x{amount}"
+
+
+def gui_drag(
+    x1: int, y1: int, x2: int, y2: int,
+    button: str = "left", duration_ms: int = 300, window: str | None = None,
+) -> str:
+    row = _resolve_window_target(window)
+    _check_point(x1, y1, window=row)
+    _check_point(x2, y2, window=row)
+    duration_ms = max(0, min(int(duration_ms), 5000))
+    steps = max(1, min(30, duration_ms // 20 or 1))
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        def move(px: int, py: int) -> None:
+            if row is not None:
+                _xdotool("mousemove", "--sync", "--window", row.id, str(px), str(py))
+            else:
+                _xdotool("mousemove", "--sync", str(px), str(py))
+        move(x1, y1)
+        _xdotool("mousedown", {"left": "1", "middle": "2", "right": "3"}[button])
+        try:
+            for step in range(1, steps + 1):
+                px = x1 + (x2 - x1) * step // steps
+                py = y1 + (y2 - y1) * step // steps
+                move(px, py)
+                time.sleep(duration_ms / 1000 / steps)
+        finally:
+            _xdotool("mouseup", {"left": "1", "middle": "2", "right": "3"}[button])
+    elif backend == "wayland":
+        ax1, ay1 = (row.x + x1, row.y + y1) if row else (x1, y1)
+        ax2, ay2 = (row.x + x2, row.y + y2) if row else (x2, y2)
+        button_code = {"left": "0xC0", "middle": "0xC1", "right": "0xC2"}[button]
+        _run_gui_process(["ydotool", "mousemove", str(ax1), str(ay1)], timeout=10)
+        _run_gui_process(["ydotool", "mousedown", button_code], timeout=10)
+        try:
+            for step in range(1, steps + 1):
+                px = ax1 + (ax2 - ax1) * step // steps
+                py = ay1 + (ay2 - ay1) * step // steps
+                _run_gui_process(["ydotool", "mousemove", str(px), str(py)], timeout=10)
+                time.sleep(duration_ms / 1000 / steps)
+        finally:
+            _run_gui_process(["ydotool", "mouseup", button_code], timeout=10)
+    elif backend == "macos":
+        if not _has_command("cliclick"):
+            raise ToolError("dragging on macOS needs cliclick")
+        ax1, ay1 = (row.x + x1, row.y + y1) if row else (x1, y1)
+        ax2, ay2 = (row.x + x2, row.y + y2) if row else (x2, y2)
+        _run_gui_process(["cliclick", f"dd:{ax1},{ay1}"], timeout=10)
+        try:
+            for step in range(1, steps + 1):
+                px = ax1 + (ax2 - ax1) * step // steps
+                py = ay1 + (ay2 - ay1) * step // steps
+                _run_gui_process(["cliclick", f"dm:{px},{py}"], timeout=10)
+                time.sleep(duration_ms / 1000 / steps)
+        finally:
+            _run_gui_process(["cliclick", f"du:{ax2},{ay2}"], timeout=10)
+    elif backend == "windows":
+        ax1, ay1 = (row.x + x1, row.y + y1) if row else (x1, y1)
+        ax2, ay2 = (row.x + x2, row.y + y2) if row else (x2, y2)
+        flags = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}[button]
+        script = f"""
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class WinDrag {{
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+}}
+"@
+[WinDrag]::SetCursorPos({ax1}, {ay1}) | Out-Null
+[WinDrag]::mouse_event({flags[0]}, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 80
+for ($i=1; $i -le {steps}; $i++) {{
+  $x = {ax1} + ({ax2} - {ax1}) * $i / {steps}
+  $y = {ay1} + ({ay2} - {ay1}) * $i / {steps}
+  [WinDrag]::SetCursorPos([int]$x, [int]$y) | Out-Null
+  Start-Sleep -Milliseconds ([int]({duration_ms} / {steps}))
+}}
+[WinDrag]::mouse_event({flags[1]}, 0, 0, 0, [UIntPtr]::Zero)
+"""
+        _powershell(script, timeout=30)
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"dragged {button} ({x1}, {y1}) -> ({x2}, {y2})"
+
+
+def gui_type_text(text: str, delay_ms: int = 12, window: str | None = None, use_clipboard: bool = False) -> str:
+    row = _resolve_window_target(window)
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        if row is not None:
+            _xdotool("windowactivate", "--sync", row.id)
+        if use_clipboard and gui_clipboard_available():
+            gui_clipboard_write(text)
+            _xdotool("key", "--clearmodifiers", "ctrl+v")
+        else:
+            _xdotool("type", "--clearmodifiers", "--delay", str(delay_ms), text)
+    elif backend == "wayland":
+        if use_clipboard and gui_clipboard_available():
+            gui_clipboard_write(text)
+            _run_gui_process(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], timeout=10)
+        elif _has_command("wtype"):
+            _run_gui_process(["wtype", text], timeout=10)
+        elif _has_command("ydotool"):
+            _run_gui_process(["ydotool", "type", text], timeout=10)
+        else:
+            raise ToolError("Wayland text input needs wtype or ydotool")
+    elif backend == "macos":
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        _osascript(f'tell application "System Events" to keystroke "{escaped}"', timeout=20)
+    elif backend == "windows":
+        escaped = text.replace("'", "''")
+        if gui_clipboard_available():
+            _powershell(f"Set-Clipboard -Value '{escaped}'; (New-Object -ComObject WScript.Shell).SendKeys('^v')", timeout=20)
+        else:
+            escaped = escaped.replace("+", "{+}").replace("^", "{^}").replace("%", "{%}").replace("~", "{~}")
+            _powershell(f"(New-Object -ComObject WScript.Shell).SendKeys('{escaped}')", timeout=20)
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"typed {len(text)} characters into the focused window"
+
+
+def gui_press_key(keys: str, window: str | None = None) -> str:
+    row = _resolve_window_target(window)
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        if row is not None:
+            _xdotool("windowactivate", "--sync", row.id)
+        _xdotool("key", "--clearmodifiers", keys)
+    elif backend == "wayland":
+        if not _has_command("wtype"):
+            raise ToolError("Wayland key input needs wtype")
+        parts = keys.split("+")
+        mods = parts[:-1]
+        key = parts[-1]
+        argv = ["wtype"]
+        for mod in mods:
+            argv.extend(["-M", mod])
+        argv.extend(["-k", key])
+        for mod in reversed(mods):
+            argv.extend(["-m", mod])
+        _run_gui_process(argv, timeout=10)
+    elif backend == "macos":
+        _mac_press_key(keys)
+    elif backend == "windows":
+        _windows_press_key(keys)
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"pressed {keys}"
+
+
+def _mac_press_key(keys: str) -> None:
+    parts = [part.strip() for part in keys.split("+") if part.strip()]
+    mods = parts[:-1]
+    key = parts[-1] if parts else ""
+    special = {
+        "return": 36, "enter": 36, "tab": 48, "space": 49,
+        "escape": 53, "esc": 53, "delete": 51, "backspace": 51,
+        "left": 123, "right": 124, "down": 125, "up": 126,
+        "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+    }
+    modifier_lines = []
+    if "ctrl" in mods or "control" in mods:
+        modifier_lines.append("using {control down}")
+    if "alt" in mods or "option" in mods:
+        modifier_lines.append("using {option down}")
+    if "shift" in mods:
+        modifier_lines.append("using {shift down}")
+    if "cmd" in mods or "command" in mods or "super" in mods:
+        modifier_lines.append("using {command down}")
+    using = " ".join(modifier_lines)
+    if key.lower() in special:
+        command = f"key code {special[key.lower()]}"
+    else:
+        command = f'keystroke "{key.replace(chr(34), chr(92) + chr(34))}"'
+    script = f'tell application "System Events" to {command}' + (" " + using if using else "")
+    _osascript(script, timeout=15)
+
+
+def _windows_press_key(keys: str) -> None:
+    mapping = {
+        "return": "{ENTER}", "enter": "{ENTER}", "tab": "{TAB}",
+        "escape": "{ESC}", "esc": "{ESC}", "space": " ",
+        "backspace": "{BACKSPACE}", "delete": "{DELETE}",
+        "up": "{UP}", "down": "{DOWN}", "left": "{LEFT}", "right": "{RIGHT}",
+        "home": "{HOME}", "end": "{END}", "pageup": "{PGUP}", "pagedown": "{PGDN}",
+    }
+    parts = [part.strip().lower() for part in keys.split("+") if part.strip()]
+    mods = parts[:-1]
+    key = parts[-1] if parts else ""
+    prefix = ""
+    if "ctrl" in mods or "control" in mods:
+        prefix += "^"
+    if "alt" in mods:
+        prefix += "%"
+    if "shift" in mods:
+        prefix += "+"
+    key_text = mapping.get(key, key)
+    if len(key_text) == 1 and key_text.isalpha():
+        key_text = key_text.upper() if "shift" in mods else key_text
+    escaped = key_text.replace("'", "''")
+    _powershell(f"(New-Object -ComObject WScript.Shell).SendKeys('{prefix}{escaped}')", timeout=15)
+
+
+def gui_window_action(
+    action: str,
+    target: str,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> str:
+    row = gui_find_window(target)
+    backend = detect_gui_backend_name()
+    action = action.strip().lower()
+    if action == "focus":
+        gui_focus_window(row.id)
+        return f"focused window {row.id}"
+    if backend == "x11":
+        if action == "close":
+            _xdotool("windowclose", row.id)
+        elif action == "minimize":
+            _xdotool("windowminimize", row.id)
+        elif action == "move":
+            if x is None or y is None:
+                raise ToolError("move needs x and y")
+            _xdotool("windowmove", row.id, str(int(x)), str(int(y)))
+        elif action == "resize":
+            if width is None or height is None:
+                raise ToolError("resize needs width and height")
+            _xdotool("windowsize", row.id, str(max(1, int(width))), str(max(1, int(height))))
+        elif action in ("maximize", "restore"):
+            wmctrl = shutil.which("wmctrl")
+            if not wmctrl:
+                raise ToolError("maximize/restore on X11 needs wmctrl")
+            flag = "add" if action == "maximize" else "remove"
+            _run_gui_process(
+                [wmctrl, "-i", "-r", row.id, "-b", f"{flag},maximized_vert,maximized_horz"],
+                timeout=10,
+            )
+        else:
+            raise ToolError("action must be focus, move, resize, maximize, minimize, restore or close")
+    elif backend == "wayland":
+        exe = shutil.which("swaymsg")
+        if not exe:
+            raise ToolError("window actions on Wayland need swaymsg")
+        command = {
+            "close": "kill", "minimize": "scratchpad show",
+            "maximize": "fullscreen enable", "restore": "fullscreen disable",
+        }.get(action)
+        if action in ("move", "resize") or command is None:
+            raise ToolError(f"window action {action!r} is not supported on this Wayland compositor")
+        _run_gui_process([exe, f"[con_id={row.id}]", *command.split()], timeout=10)
+    elif backend == "macos":
+        if action == "close":
+            _osascript(f'tell application "System Events" to click button 1 of window 1 of (first application process whose unix id is {int(row.pid)})', timeout=10)
+        elif action == "minimize":
+            _osascript(f'tell application "System Events" to set value of attribute "AXMinimized" of window 1 of (first application process whose unix id is {int(row.pid)}) to true', timeout=10)
+        elif action == "focus":
+            gui_focus_window(row.id)
+        else:
+            raise ToolError(f"window action {action!r} is not supported on macOS")
+    elif backend == "windows":
+        if action == "close":
+            _powershell(f"(Get-Process -Id {int(row.pid)}).CloseMainWindow() | Out-Null", timeout=15)
+        elif action == "minimize":
+            _powershell(
+                "Add-Type @'\nusing System; using System.Runtime.InteropServices;\n"
+                "public class WinShow { [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c); }\n'@\n"
+                f"[WinShow]::ShowWindow([IntPtr]{int(row.id)}, 6) | Out-Null",
+                timeout=15,
+            )
+        elif action == "maximize":
+            _powershell(
+                "Add-Type @'\nusing System; using System.Runtime.InteropServices;\n"
+                "public class WinShow2 { [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c); }\n'@\n"
+                f"[WinShow2]::ShowWindow([IntPtr]{int(row.id)}, 3) | Out-Null",
+                timeout=15,
+            )
+        elif action == "move" or action == "resize":
+            if x is None or y is None or width is None or height is None:
+                raise ToolError(f"{action} needs x, y, width and height")
+            _powershell(
+                "Add-Type @'\nusing System; using System.Runtime.InteropServices;\n"
+                "public class WinMove3 { [DllImport(\"user32.dll\")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint); }\n'@\n"
+                f"[WinMove3]::MoveWindow([IntPtr]{int(row.id)}, {int(x)}, {int(y)}, {int(width)}, {int(height)}, $true) | Out-Null",
+                timeout=15,
+            )
+        else:
+            raise ToolError(f"window action {action!r} is not supported on Windows")
+    else:
+        raise ToolError(_gui_unavailable_reason(need_input=True))
+    return f"{action} window {row.id} ({row.title})"
+
+
+def gui_clipboard_read() -> str:
+    backend = detect_gui_backend_name()
+    if backend == "x11":
+        if _has_command("xclip"):
+            proc = _run_gui_process(["xclip", "-selection", "clipboard", "-o"], timeout=10)
+        elif _has_command("xsel"):
+            proc = _run_gui_process(["xsel", "--clipboard", "--output"], timeout=10)
+        else:
+            raise ToolError("clipboard read on X11 needs xclip or xsel")
+    elif backend == "wayland":
+        proc = _run_gui_process(["wl-paste", "--no-newline"], timeout=10)
+    elif backend == "macos":
+        proc = _run_gui_process(["pbpaste"], timeout=10)
+    elif backend == "windows":
+        proc = _powershell("Get-Clipboard -Raw", timeout=15)
+    else:
+        raise ToolError("clipboard is not available")
+    if proc.returncode != 0:
+        raise ToolError("clipboard read failed")
+    return decode_output(proc.stdout, ("utf-8",))
+
+
+def gui_clipboard_write(text: str) -> None:
+    backend = detect_gui_backend_name()
+    data = str(text).encode("utf-8")
+    if backend == "x11":
+        if _has_command("xclip"):
+            proc = _run_gui_process(["xclip", "-selection", "clipboard", "-i"], timeout=10, input_data=data)
+        elif _has_command("xsel"):
+            proc = _run_gui_process(["xsel", "--clipboard", "--input"], timeout=10, input_data=data)
+        else:
+            raise ToolError("clipboard write on X11 needs xclip or xsel")
+    elif backend == "wayland":
+        proc = _run_gui_process(["wl-copy"], timeout=10, input_data=data)
+    elif backend == "macos":
+        proc = _run_gui_process(["pbcopy"], timeout=10, input_data=data)
+    elif backend == "windows":
+        escaped = str(text).replace("'", "''")
+        proc = _powershell(f"Set-Clipboard -Value '{escaped}'", timeout=15)
+    else:
+        raise ToolError("clipboard is not available")
+    if proc.returncode != 0:
+        raise ToolError("clipboard write failed")
+
+
+def gui_wait(seconds: float = 1.0, window: str | None = None, timeout: float = 30.0) -> str:
+    if window:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            try:
+                gui_find_window(window)
+                return f"window {window!r} is available"
+            except ToolError:
+                time.sleep(0.25)
+        raise ToolError(f"window {window!r} did not appear within {timeout:g}s")
+    seconds = max(0.0, min(float(seconds), 300.0))
+    time.sleep(seconds)
+    return f"waited {seconds:g}s"
+
+
+def gui_ui_tree(target: str | None = None, max_depth: int = 4) -> str:
+    backend = detect_gui_backend_name()
+    max_depth = max(1, min(int(max_depth), 8))
+    if backend in ("x11", "wayland"):
+        rows = gui_list_windows()
+        if target:
+            wanted = gui_find_window(target)
+            rows = [row for row in rows if row.id == wanted.id]
+        lines = [f"backend={backend} windows={len(rows)}"]
+        for row in rows:
+            flag = " [sensitive]" if row.sensitive else ""
+            lines.append(
+                f"- id={row.id} app={row.app or '?'} title={row.title}{flag} "
+                f"geom={row.width}x{row.height}+{row.x}+{row.y}"
+            )
+        return "\n".join(lines)
+    if backend == "macos":
+        script = f"""
+tell application "System Events"
+  set output to ""
+  set processList to every application process whose background only is false
+  repeat with p in processList
+    set output to output & "app: " & (name of p) & linefeed
+    try
+      repeat with w in windows of p
+        set output to output & "  window: " & (name of w) & linefeed
+      end repeat
+    end try
+  end repeat
+  return output
+end tell
+"""
+        return _osascript(script, timeout=25) or "(empty UI tree)"
+    if backend == "windows":
+        root_expr = "[System.Windows.Automation.AutomationElement]::FocusedElement"
+        if target:
+            row = gui_find_window(target)
+            if row.id.isdigit():
+                root_expr = f"[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(row.id)})"
+        script = f"""
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$root = {root_expr}
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$script:count = 0
+function Walk($el, $depth) {{
+  if ($depth -gt {max_depth} -or $script:count -gt 300) {{ return }}
+  $name = $el.Current.Name
+  $type = $el.Current.ControlType.ProgrammaticName
+  $rect = $el.Current.BoundingRectangle
+  Write-Output ("  " * $depth + $type + " " + $name + " @" + [int]$rect.X + "," + [int]$rect.Y + " " + [int]$rect.Width + "x" + [int]$rect.Height)
+  $script:count++
+  $child = $walker.GetFirstChild($el)
+  while ($child -ne $null) {{
+    Walk $child ($depth + 1)
+    $child = $walker.GetNextSibling($child)
+  }}
+}}
+Walk $root 0
+"""
+        proc = _powershell(script, timeout=30)
+        text = decode_output(proc.stdout, ("utf-8",)).strip()
+        return text or "(empty UI tree)"
+    raise ToolError("UI tree is not available on this platform")
+
+
+def gui_ocr(path: str, lang: str = "eng") -> str:
+    exe = shutil.which("tesseract")
+    if not exe:
+        raise ToolError("tesseract is not installed; install it to use read_screen_text")
+    proc = _run_gui_process([exe, path, "stdout", "-l", lang], timeout=60)
+    if proc.returncode != 0:
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(f"tesseract failed: {stderr or 'exit ' + str(proc.returncode)}")
+    return decode_output(proc.stdout, ("utf-8",)).strip()
+
+
+def _ocr_capture_path(note: str = "ocr") -> str:
+    os.makedirs(SCREENSHOT_DIR, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", (note or "ocr").strip())[:40].strip("-.")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return os.path.join(SCREENSHOT_DIR, f"{stamp}-{safe or 'ocr'}-{secrets.token_hex(3)}.png")
+
+
+def _ocr_lines(path: str, lang: str = "eng") -> list[dict[str, Any]]:
+    """Return OCR lines with pixel boxes relative to the captured image."""
+    exe = shutil.which("tesseract")
+    if not exe:
+        raise ToolError("tesseract is not installed; install it to use OCR text search")
+    proc = _run_gui_process([exe, path, "stdout", "-l", lang, "tsv"], timeout=90)
+    if proc.returncode != 0:
+        stderr = decode_output(proc.stderr, ("utf-8",)).strip()
+        raise ToolError(f"tesseract failed: {stderr or 'exit ' + str(proc.returncode)}")
+    text = decode_output(proc.stdout, ("utf-8",))
+    lines = text.splitlines()
+    if not lines:
+        return []
+    header = lines[0].split("\t")
+    index = {name: pos for pos, name in enumerate(header)}
+    required = ("level", "block_num", "par_num", "line_num", "left", "top", "width", "height", "conf", "text")
+    if any(name not in index for name in required):
+        raise ToolError("unexpected tesseract TSV header")
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for raw in lines[1:]:
+        cols = raw.split("\t")
+        if len(cols) < len(header):
+            continue
+        try:
+            if cols[index["level"]] != "5":
+                continue
+            word = cols[index["text"]].strip()
+            if not word:
+                continue
+            confidence = float(cols[index["conf"]])
+        except (ValueError, IndexError):
+            continue
+        if confidence < 0:
+            continue
+        key = (
+            cols[index["block_num"]],
+            cols[index["par_num"]],
+            cols[index["line_num"]],
+        )
+        try:
+            left = int(cols[index["left"]])
+            top = int(cols[index["top"]])
+            width = int(cols[index["width"]])
+            height = int(cols[index["height"]])
+        except ValueError:
+            continue
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = {
+                "text": word,
+                "left": left,
+                "top": top,
+                "right": left + width,
+                "bottom": top + height,
+                "confidence": confidence,
+                "words": 1,
+            }
+        else:
+            entry["text"] += " " + word
+            entry["left"] = min(entry["left"], left)
+            entry["top"] = min(entry["top"], top)
+            entry["right"] = max(entry["right"], left + width)
+            entry["bottom"] = max(entry["bottom"], top + height)
+            entry["confidence"] += confidence
+            entry["words"] += 1
+    rows: list[dict[str, Any]] = []
+    for entry in grouped.values():
+        width = entry["right"] - entry["left"]
+        height = entry["bottom"] - entry["top"]
+        if width <= 0 or height <= 0:
+            continue
+        rows.append({
+            "text": entry["text"],
+            "x": entry["left"],
+            "y": entry["top"],
+            "width": width,
+            "height": height,
+            "confidence": round(entry["confidence"] / max(1, entry["words"]), 1),
+        })
+    rows.sort(key=lambda item: (item["y"], item["x"]))
+    return rows
+
+
+def gui_find_text(
+    text: str,
+    *,
+    window: WindowInfo | None = None,
+    region: list[int] | None = None,
+    lang: str = "",
+) -> list[dict[str, Any]]:
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text must be a non-empty string")
+    if window is not None and region is not None:
+        raise ToolError("use either window or region, not both")
+    language = lang.strip() or str(GUI_SETTINGS.get("ocr_lang", "eng"))
+    path = _ocr_capture_path("find-text")
+    try:
+        capture_gui(
+            path,
+            window=window.id if window is not None else None,
+            region=region,
+        )
+        offset_x = int(region[0]) if region else (window.x if window is not None else 0)
+        offset_y = int(region[1]) if region else (window.y if window is not None else 0)
+        want = text.strip().lower()
+        matches: list[dict[str, Any]] = []
+        for row in _ocr_lines(path, language):
+            if want not in row["text"].lower():
+                continue
+            item = dict(row)
+            item["x"] += offset_x
+            item["y"] += offset_y
+            item["center_x"] = item["x"] + item["width"] // 2
+            item["center_y"] = item["y"] + item["height"] // 2
+            matches.append(item)
+        return matches
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def gui_wait_stable(
+    *,
+    stable_ms: int = 500,
+    timeout: float = 5.0,
+    window: WindowInfo | None = None,
+    region: list[int] | None = None,
+) -> str:
+    stable_ms = max(0, min(int(stable_ms), 10000))
+    timeout = max(0.1, min(float(timeout), 120.0))
+    deadline = time.monotonic() + timeout
+    last_hash: str | None = None
+    stable_since: float | None = None
+    path = _ocr_capture_path("stable")
+    try:
+        while time.monotonic() < deadline:
+            capture_gui(
+                path,
+                window=window.id if window is not None else None,
+                region=region,
+            )
+            try:
+                with open(path, "rb") as handle:
+                    digest = hashlib.sha256(handle.read()).hexdigest()
+            except OSError as exc:
+                raise ToolError(f"cannot read stable-check screenshot: {exc}") from exc
+            now = time.monotonic()
+            if digest == last_hash:
+                if stable_since is not None and (now - stable_since) * 1000 >= stable_ms:
+                    return f"screen stable for {stable_ms}ms"
+            else:
+                last_hash = digest
+                stable_since = now
+            time.sleep(0.15)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    raise ToolError(f"screen did not stabilize within {timeout:g}s")
+
+
+def _windows_windows() -> list[WindowInfo]:
+    script = """
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinList {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+}
+"@
+$rows = @()
+$fg = [WinList]::GetForegroundWindow()
+[WinList]::EnumWindows({
+  param($h, $l)
+  if ([WinList]::IsWindowVisible($h)) {
+    $len = [WinList]::GetWindowTextLength($h)
+    if ($len -gt 0) {
+      $sb = New-Object System.Text.StringBuilder ($len + 1)
+      [WinList]::GetWindowText($h, $sb, $sb.Capacity) | Out-Null
+      $r = New-Object WinList+RECT
+      [WinList]::GetWindowRect($h, [ref]$r) | Out-Null
+      $pid = 0
+      [WinList]::GetWindowThreadProcessId($h, [ref]$pid) | Out-Null
+      $script:rows += [pscustomobject]@{id=$h.ToInt64(); pid=$pid; title=$sb.ToString(); x=$r.Left; y=$r.Top; w=($r.Right-$r.Left); h=($r.Bottom-$r.Top); active=($h -eq $fg)}
+    }
+  }
+  return $true
+}, [IntPtr]::Zero) | Out-Null
+$rows | ConvertTo-Json -Compress
+"""
+    proc = _powershell(script, timeout=30)
+    raw = decode_output(proc.stdout, ("utf-8",)).strip()
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(payload, dict):
+        payload = [payload]
+    rows: list[WindowInfo] = []
+    for item in payload:
+        try:
+            width = int(item.get("w", 0))
+            height = int(item.get("h", 0))
+            if width < 80 or height < 60:
+                continue
+            rows.append(_window_from_parts(
+                str(item.get("id")), str(item.get("pid")),
+                str(item.get("title") or ""),
+                int(item.get("x", 0)), int(item.get("y", 0)),
+                width, height, active=bool(item.get("active")),
+            ))
+        except (TypeError, ValueError):
+            continue
+    return rows
 
 
 def check_data_url(data_url: Any, name: str) -> tuple[str, str]:
@@ -9730,11 +11558,14 @@ LIST_SHELLS_SCHEMA: dict[str, Any] = {
 # needs them to see what it is about to act on.
 READ_ONLY_TOOL_NAMES = frozenset({
     "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
-    "job_output", "job_list", "view_screen", "list_windows",
+    "job_output", "job_list", "view_screen", "list_windows", "get_screen_info",
+    "wait", "find_text", "get_ui_tree", "read_screen_text",
 })
 GUI_TOOL_NAMES = frozenset({
-    "view_screen", "list_windows", "click", "move_mouse", "type_text",
-    "press_key", "focus_window",
+    "view_screen", "list_windows", "click", "move_mouse", "scroll", "drag",
+    "type_text", "press_key", "focus_window", "window_action",
+    "get_screen_info", "wait", "find_text", "click_text", "clipboard",
+    "get_ui_tree", "read_screen_text",
 })
 SCHEDULE_TOOL_NAMES = frozenset({
     "create_schedule",
@@ -10119,6 +11950,34 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     # Screen tools are off unless the user turned them on, and never inside a
     # scheduled run where nobody is watching the desktop.
     gui_enabled = bool(workspace.allow_gui) and not workspace.scheduled_run
+    gui_caps = gui_capabilities() if gui_enabled else {}
+    gui_available = {
+        "view_screen": bool(gui_caps.get("capture")),
+        "list_windows": bool(gui_caps.get("windows")),
+        "click": bool(gui_caps.get("input")),
+        "move_mouse": bool(gui_caps.get("input")),
+        "scroll": bool(gui_caps.get("scroll")),
+        "drag": bool(gui_caps.get("drag")),
+        "type_text": bool(gui_caps.get("input")),
+        "press_key": bool(gui_caps.get("input")),
+        "focus_window": bool(gui_caps.get("windows") and gui_caps.get("input")),
+        "window_action": bool(gui_caps.get("window_actions")),
+        "get_screen_info": bool(
+            gui_caps.get("backend")
+            and (gui_caps.get("capture") or gui_caps.get("input"))
+        ),
+        "wait": bool(
+            gui_caps.get("backend")
+            and (gui_caps.get("capture") or gui_caps.get("input"))
+        ),
+        "find_text": bool(gui_caps.get("capture") and gui_caps.get("ocr")),
+        "click_text": bool(
+            gui_caps.get("capture") and gui_caps.get("ocr") and gui_caps.get("input")
+        ),
+        "clipboard": bool(gui_caps.get("clipboard")),
+        "get_ui_tree": bool(gui_caps.get("accessibility")),
+        "read_screen_text": bool(gui_caps.get("capture") and gui_caps.get("ocr")),
+    }
     if workspace.read_only:
         tools = [
             tool
@@ -10128,9 +11987,7 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         if gui_enabled:
             for schema in GUI_SCHEMAS:
                 name = schema["function"]["name"]
-                if name == "view_screen" and gui_capture_available():
-                    tools.append(schema)
-                elif name == "list_windows" and gui_input_available():
+                if name in READ_ONLY_TOOL_NAMES and gui_available.get(name, False):
                     tools.append(schema)
         if workspace.memory is not None:
             tools.extend(
@@ -10176,18 +12033,9 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         tools.append(list_shells)
         tools.append(SWITCH_SHELL_SCHEMA)
         if gui_enabled:
-            available_gui = {
-                "view_screen": gui_capture_available(),
-                "list_windows": gui_input_available(),
-                "click": gui_input_available(),
-                "move_mouse": gui_input_available(),
-                "type_text": gui_input_available(),
-                "press_key": gui_input_available(),
-                "focus_window": gui_input_available(),
-            }
             for schema in GUI_SCHEMAS:
                 name = schema["function"]["name"]
-                if available_gui.get(name, False):
+                if gui_available.get(name, False):
                     tools.append(schema)
         if workspace.memory is not None:
             tools.extend(MEMORY_SCHEMAS)
@@ -10665,20 +12513,34 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "view_screen",
             "description": (
-                "Capture the whole screen and look at it. The picture is attached "
-                "to the conversation, so you can read the interface and decide "
-                "what to do next. Use it before clicking and again afterwards to "
-                "confirm the result. Read-only: it does not move the pointer or "
-                "type anything."
+                "Capture the screen, a window, or a region and look at it. The "
+                "picture is attached to the conversation. Use it before clicking "
+                "and again afterwards to confirm the result. Read-only.\n"
+                "The result states the exact conversion from image pixels to "
+                "screen pixels; when the capture is scaled or offset the formula "
+                "is 'screen_x = round(image_x * scale) + offset'. Pass screen "
+                "coordinates to click, or repeat window=... to click in image "
+                "coordinates."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "note": {
-                        "type": "string",
+                    "note": {"type": "string", "description": "Short label for this capture."},
+                    "window": {"type": "string", "description": "Optional window id or title substring; captures that window."},
+                    "region": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "Optional [x, y, width, height] capture region.",
+                    },
+                    "include_ocr": {"type": "boolean", "description": "Append OCR text when tesseract is available."},
+                    "max_edge": {"type": "integer", "description": "Maximum image edge in pixels (320-4096)."},
+                    "grid": {
+                        "type": "integer",
                         "description": (
-                            "Short label for this capture, used in the file name "
-                            "and in the text you see, e.g. 'before click'."
+                            "Draw a labelled coordinate grid every N image pixels "
+                            "(100 is a good default). Reading a position off the "
+                            "grid is far more accurate than estimating it; the "
+                            "labels are image pixels, so apply the printed "
+                            "conversion before clicking. Pass 0 to disable."
                         ),
                     },
                 },
@@ -10691,9 +12553,11 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "list_windows",
             "description": (
-                "List open windows with their id, pid, geometry and title. Use it "
-                "to find a window before focusing it, and to read coordinates. "
-                "Read-only."
+                "List open windows with id, pid, geometry, title, class and "
+                "sensitive marker. Read-only. The x/y in geometry is where the "
+                "window content starts on screen, which is what view_screen and "
+                "the click tools use; window-manager decorations are not included, "
+                "so there is no need to cross-check with xwininfo or similar."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -10703,23 +12567,27 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "click",
             "description": (
-                "Move the pointer to a screen position and click. Coordinates are "
-                "absolute screen pixels with the top-left corner as (0, 0) - the "
-                "same coordinates view_screen reports. Changes the screen: it "
-                "needs approval unless confirmation is switched off."
+                "Move the pointer and click. Coordinates are absolute screen pixels "
+                "by default, or relative to the capture you are looking at: pass "
+                "the same window=... or region=... you gave view_screen and (x, y) "
+                "are read straight off that image. Changes the screen."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "x": {"type": "integer", "description": "Horizontal pixel, 0 at the left edge."},
-                    "y": {"type": "integer", "description": "Vertical pixel, 0 at the top edge."},
-                    "button": {
-                        "type": "string",
-                        "description": "left (default), middle or right.",
-                    },
-                    "count": {
-                        "type": "integer",
-                        "description": "Clicks to send: 1 (default), 2 for a double click, 3 maximum.",
+                    "x": {"type": "integer", "description": "Horizontal pixel."},
+                    "y": {"type": "integer", "description": "Vertical pixel."},
+                    "button": {"type": "string", "description": "left, middle or right."},
+                    "count": {"type": "integer", "description": "1-3 clicks."},
+                    "window": {"type": "string", "description": "Window id or title substring; (x, y) become window-relative."},
+                    "region": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": (
+                            "[x, y, width, height] of the region you captured; "
+                            "(x, y) become region-relative and are offset "
+                            "automatically. Use the same values you passed to "
+                            "view_screen."
+                        ),
                     },
                 },
                 "required": ["x", "y"],
@@ -10731,14 +12599,19 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "move_mouse",
             "description": (
-                "Move the pointer without clicking. Useful to hover and reveal a "
-                "menu or tooltip. Changes the pointer position."
+                "Move the pointer without clicking, optionally relative to a window "
+                "or the captured region. Changes the pointer position."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "integer", "description": "Horizontal pixel."},
                     "y": {"type": "integer", "description": "Vertical pixel."},
+                    "window": {"type": "string", "description": "Window id or title substring; (x, y) become window-relative."},
+                    "region": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "[x, y, width, height] you captured; (x, y) become region-relative.",
+                    },
                 },
                 "required": ["x", "y"],
             },
@@ -10747,25 +12620,67 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "scroll",
+            "description": "Scroll vertically or horizontally at the current or given position. Changes the screen.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "description": "up, down, left or right."},
+                    "amount": {"type": "integer", "description": "Scroll clicks, 1-50."},
+                    "x": {"type": "integer", "description": "Optional horizontal pixel."},
+                    "y": {"type": "integer", "description": "Optional vertical pixel."},
+                    "window": {"type": "string", "description": "Window id or title substring; (x, y) become window-relative."},
+                    "region": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": (
+                            "[x, y, width, height] you captured; scrolls at the "
+                            "centre of it. (x, y) become region-relative if given."
+                        ),
+                    },
+                },
+                "required": ["direction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "drag",
+            "description": "Drag from one point to another with a mouse button. Changes the screen.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x1": {"type": "integer", "description": "Start horizontal pixel."},
+                    "y1": {"type": "integer", "description": "Start vertical pixel."},
+                    "x2": {"type": "integer", "description": "End horizontal pixel."},
+                    "y2": {"type": "integer", "description": "End vertical pixel."},
+                    "button": {"type": "string", "description": "left, middle or right."},
+                    "duration_ms": {"type": "integer", "description": "Drag duration in milliseconds."},
+                    "window": {"type": "string", "description": "Window id or title substring; points become window-relative."},
+                    "region": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "[x, y, width, height] you captured; both points become region-relative.",
+                    },
+                },
+                "required": ["x1", "y1", "x2", "y2"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "type_text",
             "description": (
-                "Type text into whichever window has focus. Call focus_window "
-                "first when the target is not focused. Changes the screen."
+                "Type text into the focused or specified window. Non-ASCII text "
+                "automatically uses the clipboard when available. Changes the screen."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Text to type. Up to 5000 characters.",
-                    },
-                    "delay_ms": {
-                        "type": "integer",
-                        "description": (
-                            "Delay between keystrokes in milliseconds "
-                            "(default 12, max 500). Raise it for slow applications."
-                        ),
-                    },
+                    "text": {"type": "string", "description": "Text to type (up to 5000 characters)."},
+                    "delay_ms": {"type": "integer", "description": "Delay between keystrokes (default 12, max 500)."},
+                    "window": {"type": "string", "description": "Optional window id or title substring."},
+                    "use_clipboard": {"type": "boolean", "description": "Paste via clipboard instead of typing keys."},
                 },
                 "required": ["text"],
             },
@@ -10775,17 +12690,12 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "press_key",
-            "description": (
-                "Press a key or key combination in the focused window, e.g. "
-                "'Return', 'Escape', 'ctrl+s', 'alt+Tab'. Changes the screen."
-            ),
+            "description": "Press a key or combination, e.g. Return, Escape, ctrl+s, alt+Tab. Changes the screen.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "keys": {
-                        "type": "string",
-                        "description": "Key names joined with '+', e.g. ctrl+shift+t.",
-                    },
+                    "keys": {"type": "string", "description": "Key names joined with '+', e.g. ctrl+shift+t."},
+                    "window": {"type": "string", "description": "Optional window id or title substring."},
                 },
                 "required": ["keys"],
             },
@@ -10795,19 +12705,139 @@ GUI_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "focus_window",
-            "description": (
-                "Activate a window so keystrokes reach it. Accepts a numeric id "
-                "from list_windows or part of a window title. Changes the screen."
-            ),
+            "description": "Activate a window by id or title substring. Changes the screen.",
+            "parameters": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "description": "Window id or title substring."}},
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "window_action",
+            "description": "Move, resize, maximize, minimize, restore, focus or close a window. Changes the screen.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Window id, or a substring of the title.",
-                    },
+                    "action": {"type": "string", "description": "focus, move, resize, maximize, minimize, restore or close."},
+                    "target": {"type": "string", "description": "Window id or title substring."},
+                    "x": {"type": "integer", "description": "X for move."},
+                    "y": {"type": "integer", "description": "Y for move."},
+                    "width": {"type": "integer", "description": "Width for resize."},
+                    "height": {"type": "integer", "description": "Height for resize."},
                 },
-                "required": ["target"],
+                "required": ["action", "target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_screen_info",
+            "description": "Return display backend, capabilities, monitors, scale and virtual screen bounds. Read-only.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait",
+            "description": "Wait for seconds, or poll until a window appears. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "number", "description": "Seconds to wait when no window is given."},
+                    "window": {"type": "string", "description": "Optional window id or title substring to wait for."},
+                    "timeout": {"type": "number", "description": "Maximum seconds to wait."},
+                    "stable_ms": {"type": "integer", "description": "Wait until the screen is unchanged for this many milliseconds."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, width, height] for stable checks."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_text",
+            "description": "OCR the screen/window/region and locate text with screen coordinates. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to find (case-insensitive substring)."},
+                    "window": {"type": "string", "description": "Optional window id or title substring."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, width, height]."},
+                    "lang": {"type": "string", "description": "Tesseract language, e.g. eng or chi_sim+eng."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_text",
+            "description": "Find text with OCR and click its center. Much safer than guessing coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to click."},
+                    "window": {"type": "string", "description": "Optional window id or title substring."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, width, height]."},
+                    "lang": {"type": "string", "description": "Tesseract language."},
+                    "occurrence": {"type": "integer", "description": "Which match to click (1-based)."},
+                    "button": {"type": "string", "description": "left, middle or right."},
+                    "double": {"type": "boolean", "description": "Double click."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard",
+            "description": "Read or write the system clipboard. Writing needs approval.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "read or write."},
+                    "text": {"type": "string", "description": "Text to write."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_ui_tree",
+            "description": "Return a compact platform UI/window tree when accessibility APIs are available. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Optional window id or title substring."},
+                    "max_depth": {"type": "integer", "description": "Maximum tree depth, 1-8."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_screen_text",
+            "description": "Capture a screen/window/region and run OCR with tesseract. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "description": "Optional window id or title substring."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, width, height]."},
+                    "lang": {"type": "string", "description": "Tesseract language, e.g. eng or chi_sim+eng."},
+                },
+                "required": [],
             },
         },
     },
@@ -14683,33 +16713,103 @@ class Workspace:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         return os.path.join(SCREENSHOT_DIR, f"{stamp}-{safe or 'screen'}.png")
 
-    def view_screen(self, save_path: str = "", note: str = "") -> "ToolImage":
-        """Capture the screen and hand the picture to the model.
+    def _normalize_region(self, region: Any) -> list[int] | None:
+        if region is None:
+            return None
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            raise ToolError("region must be [x, y, width, height]")
+        values = [int(item) for item in region]
+        x, y, width, height = values
+        if width <= 0 or height <= 0:
+            raise ToolError("region width and height must be positive")
+        return [x, y, width, height]
 
-        The image is returned as ToolImage rather than a plain string: tool
-        messages in the OpenAI chat format cannot carry images, so run_turn
-        appends it as a separate user message.
-        """
+    def _sensitive_policy(self, rows: list[Any], action: str) -> list[tuple[int, int, int, int]]:
+        sensitive = [row for row in rows if getattr(row, "sensitive", False)]
+        if not sensitive:
+            return []
+        if not bool(GUI_SETTINGS.get("allow_sensitive", False)):
+            names = ", ".join(f"{row.id}:{row.title}" for row in sensitive[:5])
+            raise ToolError(
+                "refusing to capture a sensitive window (" + names + "); "
+                "use view_screen(window=...) on a safe window, or enable "
+                "--gui-allow-sensitive"
+            )
+        if not self._approve(action, "capture a sensitive window", require_confirm=True):
+            raise ToolError("permission denied by user")
+        if bool(GUI_SETTINGS.get("mask_sensitive", True)):
+            return [(row.x, row.y, row.width, row.height) for row in sensitive]
+        return []
+
+    def view_screen(
+        self,
+        save_path: str = "",
+        note: str = "",
+        window: str | None = None,
+        region: Any = None,
+        include_ocr: bool = False,
+        max_edge: int | None = None,
+        grid: bool | int | None = None,
+    ) -> "ToolImage":
+        """Capture the screen/window/region and hand the picture to the model."""
         if not gui_capture_available():
             raise ToolError(_gui_unavailable_reason(need_input=False))
+        region_values = self._normalize_region(region)
+        if window and region_values:
+            raise ToolError("use either window or region, not both")
+        target = None
+        if window:
+            target = gui_find_window(window)
+            if target.sensitive:
+                self._sensitive_policy([target], "view_screen")
+        mask_rects: list[tuple[int, int, int, int]] = []
+        if not window and not region_values:
+            try:
+                rows = gui_list_windows()
+            except ToolError:
+                rows = []
+            mask_rects = self._sensitive_policy(rows, "view_screen")
         if not self._approve(
             "view_screen",
             f"capture the screen{f' ({note})' if note else ''}",
-            read_only=True,
+            read_only=not mask_rects,
         ):
             raise ToolError("permission denied by user")
         path = self._resolve(save_path) if save_path else self._screenshot_path(note)
         if not path.lower().endswith(".png"):
             path += ".png"
         try:
-            capture_screen_png(path)
+            capture_gui(
+                path,
+                window=target.id if target is not None else None,
+                region=region_values,
+            )
         except ToolError:
             raise
         except OSError as exc:
             raise ToolError(f"screen capture failed: {exc}") from exc
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             raise ToolError("screen capture produced an empty file")
-        width, height = _image_dimensions(path)
+        if mask_rects and not _mask_regions(path, mask_rects):
+            raise ToolError(
+                "sensitive windows were detected but ImageMagick is unavailable "
+                "to mask them; install ImageMagick or enable --gui-no-mask-sensitive"
+            )
+        edge = max_edge if max_edge is not None else int(GUI_SETTINGS.get("max_edge", SCREENSHOT_MAX_EDGE))
+        path, width, height, original_width, original_height = prepare_screenshot(
+            path,
+            max_edge=edge,
+            image_format=str(GUI_SETTINGS.get("image_format", "png")),
+            jpeg_quality=int(GUI_SETTINGS.get("jpeg_quality", 85)),
+        )
+        cleanup_screenshots()
+        grid_step = 0
+        if grid is True:
+            grid_step = int(GUI_SETTINGS.get("grid_step", 100) or 100)
+        elif isinstance(grid, int) and not isinstance(grid, bool) and grid > 0:
+            grid_step = max(20, min(int(grid), 1000))
+        if grid_step:
+            annotate_grid(path, width, height, grid_step)
         try:
             data_url, _name = load_image(path)
         except ImageError as exc:
@@ -14725,110 +16825,140 @@ class Workspace:
             f"captured {self._display(path)} as {label}",
             f"image: {width}x{height}px, {size // 1024} KB",
         ]
-        if width > SCREENSHOT_MAX_EDGE or height > SCREENSHOT_MAX_EDGE:
+        # 坐标换算是点击准确率的关键。模型看到的图可能被缩小过，也可能只是
+        # 屏幕的一块（窗口/区域），所以必须把"怎么从图上的点换算到屏幕上的点"
+        # 写清楚，而不是让模型照着图的大小去猜。
+        offset_x, offset_y = 0, 0
+        if target is not None:
+            offset_x, offset_y = target.x, target.y
             lines.append(
-                f"note: screen is larger than {SCREENSHOT_MAX_EDGE}px on one edge; "
-                "click coordinates still refer to the real screen size"
+                f"window: {target.id} ({target.title}) at +{target.x}+{target.y}"
+            )
+        elif region_values:
+            offset_x, offset_y = region_values[0], region_values[1]
+            lines.append(
+                f"region: {region_values[0]},{region_values[1]} "
+                f"{region_values[2]}x{region_values[3]}"
+            )
+        scale_x = (original_width / width) if width else 1.0
+        scale_y = (original_height / height) if height else 1.0
+        scaled = (width, height) != (original_width, original_height)
+        if scaled or (offset_x or offset_y):
+            lines.append(
+                f"coordinates: this image is {width}x{height}, the captured area on "
+                f"the screen is {original_width}x{original_height}"
+            )
+            if scaled:
+                lines.append(
+                    f"  screen_x = round(image_x * {scale_x:g}) + {offset_x}\n"
+                    f"  screen_y = round(image_y * {scale_y:g}) + {offset_y}"
+                )
+            else:
+                lines.append(
+                    f"  screen_x = image_x + {offset_x}\n"
+                    f"  screen_y = image_y + {offset_y}"
+                )
+            lines.append(
+                "  pass screen_x/screen_y to click, or repeat window=/region= "
+                "to click straight from this image. These offsets already account "
+                "for window decorations; no other tool needs to be consulted."
             )
         if note.strip():
             lines.append(f"note: {note.strip()}")
+        if include_ocr:
+            try:
+                text = gui_ocr(path, str(GUI_SETTINGS.get("ocr_lang", "eng")))
+                if text:
+                    lines.append("ocr:\n" + text[:8000])
+            except ToolError as exc:
+                lines.append(f"ocr unavailable: {exc}")
         return ToolImage("\n".join(lines), data_url, label)
 
     def list_windows(self) -> str:
-        """Read-only window inventory built from chained xdotool calls.
-
-        xdotool binds a window stack to %@ and applies the rest of the command
-        to every window in it, so one call fills the whole table. Windows with
-        no title and a tiny geometry are desktop helper windows (ibus panels,
-        mutter guards); they cannot be clicked meaningfully, so they are dropped.
-        """
-        if not gui_input_available():
+        if not gui_window_available():
             raise ToolError(_gui_unavailable_reason(need_input=True))
         try:
-            ids = [
-                line.strip()
-                for line in _xdotool("search", "--name", ".+").splitlines()
-                if line.strip()
-            ]
-        except ToolError:
-            ids = []
-        if not ids:
-            return "no windows found (xdotool search --name .+ returned nothing)"
-
-        names: dict[str, str] = {}
-        try:
-            out = _xdotool("search", "--name", ".+", "getwindowname", "%@")
-            for wid, line in zip(ids, out.splitlines()):
-                names[wid] = line.strip()
-        except ToolError:
-            pass
-        geometry: dict[str, dict[str, str]] = {}
-        try:
-            out = _xdotool("search", "--name", ".+", "getwindowgeometry", "--shell", "%@")
-            current = ""
-            for line in out.splitlines():
-                if "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                if key == "WINDOW":
-                    current = value
-                    geometry[current] = {}
-                elif current:
-                    geometry[current][key] = value
-        except ToolError:
-            pass
-        active = ""
-        try:
-            active = _xdotool("getactivewindow").strip()
-        except ToolError:
-            active = ""
-
-        rows: list[str] = []
-        for wid in ids:
-            name = names.get(wid, "")
-            geom = geometry.get(wid, {})
-            try:
-                width = int(geom.get("WIDTH", "0"))
-                height = int(geom.get("HEIGHT", "0"))
-                x = int(geom.get("X", "0"))
-                y = int(geom.get("Y", "0"))
-            except ValueError:
-                continue
-            # 托盘图标、输入法候选窗、剪贴板所有者这类窗口是 10x10 甚至 1x1
-            # 的不可见窗口，或者被摆到屏幕外（负坐标）。它们点不到，列出来
-            # 只会让模型误以为能操作，所以统一丢掉。
-            if width < 80 or height < 60:
-                continue
-            if x + width <= 0 or y + height <= 0:
-                continue
-            # 窗口管理器托管的顶层窗口带 _NET_WM_STATE；Chrome / VS Code 会建
-            # 一些同样 200x200 的内部窗口，它们没有这一项，按"不是真窗口"处理。
-            if not _window_is_managed(wid):
-                continue
-            pid = "?"
-            try:
-                pid = _xdotool("getwindowpid", wid).strip() or "?"
-            except ToolError:
-                pid = "?"
-            marker = " <- active" if active and wid == active else ""
-            rows.append(
-                f"id={wid} pid={pid} geom={width}x{height}+{x}+{y} "
-                f"name={name or '(untitled)'}{marker}"
-            )
+            rows = gui_list_windows()
+        except ToolError as exc:
+            raise ToolError(str(exc)) from exc
         if not rows:
             return "no user-visible windows found (only desktop helper windows are open)"
-        return "\n".join(rows)
+        lines = []
+        for row in rows:
+            marker = " <- active" if row.active else ""
+            flag = " [sensitive]" if row.sensitive else ""
+            app = f" app={row.app}" if row.app else ""
+            lines.append(
+                f"id={row.id} pid={row.pid}{app} geom={row.width}x{row.height}+{row.x}+{row.y} "
+                f"name={row.title}{flag}{marker}"
+            )
+        return "\n".join(lines)
 
-    def click(self, x: int, y: int, button: str = "left", count: int = 1) -> str:
+    def _window_arg(self, window: str | None) -> Any:
+        if not window:
+            return None
+        if not gui_window_available():
+            raise ToolError("window targeting is not available on this platform")
+        return gui_find_window(window)
+
+    def _point_to_screen(
+        self,
+        x: int,
+        y: int,
+        window: str | None,
+        region: Any,
+        *,
+        action: str,
+    ) -> tuple[int, int, Any, list[int] | None, str]:
+        """Turn the coordinates the model read off a capture into screen pixels.
+
+        view_screen prints the mapping it used, so a click can accept the same
+        target: window=... or region=... puts (x, y) in the coordinates of that
+        capture, and no conversion is left for the model to get wrong. A bare
+        (x, y) keeps meaning absolute screen pixels.
+        """
+        if window and region:
+            raise ToolError("use either window or region, not both")
+        target = self._window_arg(window)
+        region_values = self._normalize_region(region)
+        if target is not None:
+            _check_point(x, y, window=target)
+            return x, y, target, None, f"{action} at image ({x}, {y}) in window {target.id}"
+        if region_values is not None:
+            rx, ry, rwidth, rheight = region_values
+            if x < 0 or y < 0 or x >= rwidth or y >= rheight:
+                raise ToolError(
+                    f"point ({x}, {y}) is outside region "
+                    f"{rx},{ry} {rwidth}x{rheight}"
+                )
+            screen_x, screen_y = rx + x, ry + y
+            _check_point(screen_x, screen_y)
+            return (
+                screen_x,
+                screen_y,
+                None,
+                region_values,
+                f"{action} at image ({x}, {y}) in region "
+                f"{rx},{ry} {rwidth}x{rheight} -> screen ({screen_x}, {screen_y})",
+            )
+        _check_point(x, y)
+        return x, y, None, None, f"{action} at ({x}, {y})"
+
+    def click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        count: int = 1,
+        window: str | None = None,
+        region: Any = None,
+    ) -> str:
         if not gui_input_available():
             raise ToolError(_gui_unavailable_reason(need_input=True))
         if not isinstance(x, int) or not isinstance(y, int) or isinstance(x, bool):
             raise ToolError("x and y must be integers (screen pixels)")
-        if x < 0 or y < 0:
-            raise ToolError("x and y must be non-negative")
         mode = str(button or "left").strip().lower()
-        buttons = {"left": "1", "middle": "2", "right": "3"}
-        if mode not in buttons:
+        if mode not in ("left", "middle", "right"):
             raise ToolError("button must be left, middle or right")
         try:
             times = int(count)
@@ -14836,21 +16966,114 @@ class Workspace:
             raise ToolError("count must be an integer") from None
         if times < 1 or times > 3:
             raise ToolError("count must be between 1 and 3")
-        if not self._approve("click", f"{mode} click x{times} at ({x}, {y})"):
+        screen_x, screen_y, target, _region, detail = self._point_to_screen(
+            x, y, window, region, action=f"{mode} click x{times}"
+        )
+        if not self._approve("click", detail):
             raise ToolError("permission denied by user")
-        _xdotool("mousemove", "--sync", str(x), str(y))
-        _xdotool("click", "--repeat", str(times), "--delay", "80", buttons[mode])
-        return f"{mode} click x{times} at ({x}, {y})"
+        return gui_click(
+            screen_x, screen_y, mode, times, target.id if target is not None else None
+        )
 
-    def move_mouse(self, x: int, y: int) -> str:
+    def move_mouse(self, x: int, y: int, window: str | None = None, region: Any = None) -> str:
         if not gui_input_available():
             raise ToolError(_gui_unavailable_reason(need_input=True))
         if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, int) or not isinstance(y, int):
             raise ToolError("x and y must be integers (screen pixels)")
-        _xdotool("mousemove", "--sync", str(x), str(y))
-        return f"moved pointer to ({x}, {y})"
+        screen_x, screen_y, target, _region, detail = self._point_to_screen(
+            x, y, window, region, action="move pointer"
+        )
+        if not self._approve("move_mouse", detail):
+            raise ToolError("permission denied by user")
+        return gui_move_mouse(
+            screen_x, screen_y, target.id if target is not None else None
+        )
 
-    def type_text(self, text: str, delay_ms: int = 12) -> str:
+    def scroll(
+        self,
+        direction: str,
+        amount: int = 3,
+        x: int | None = None,
+        y: int | None = None,
+        window: str | None = None,
+        region: Any = None,
+    ) -> str:
+        if not gui_input_available():
+            raise ToolError(_gui_unavailable_reason(need_input=True))
+        direction = str(direction or "down").strip().lower()
+        if direction not in ("up", "down", "left", "right"):
+            raise ToolError("direction must be up, down, left or right")
+        if (x is None) != (y is None):
+            raise ToolError("x and y must be provided together")
+        if window and region:
+            raise ToolError("use either window or region, not both")
+        target = self._window_arg(window)
+        region_values = self._normalize_region(region)
+        screen_x: int | None = None
+        screen_y: int | None = None
+        detail = f"scroll {direction} x{int(amount)}"
+        if x is not None and y is not None:
+            screen_x, screen_y, target, _region, detail = self._point_to_screen(
+                int(x), int(y), window, region, action=f"scroll {direction} x{int(amount)}"
+            )
+        elif region_values is not None:
+            rx, ry, rwidth, rheight = region_values
+            screen_x, screen_y = rx + rwidth // 2, ry + rheight // 2
+            detail = (
+                f"scroll {direction} x{int(amount)} in region "
+                f"{rx},{ry} {rwidth}x{rheight} -> screen ({screen_x}, {screen_y})"
+            )
+        if not self._approve("scroll", detail):
+            raise ToolError("permission denied by user")
+        return gui_scroll(
+            direction,
+            int(amount),
+            screen_x,
+            screen_y,
+            target.id if target is not None else None,
+        )
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        duration_ms: int = 300,
+        window: str | None = None,
+        region: Any = None,
+    ) -> str:
+        if not gui_input_available():
+            raise ToolError(_gui_unavailable_reason(need_input=True))
+        mode = str(button or "left").strip().lower()
+        if mode not in ("left", "middle", "right"):
+            raise ToolError("button must be left, middle or right")
+        _sx1, _sy1, target, _r1, _d1 = self._point_to_screen(
+            int(x1), int(y1), window, region, action="drag start"
+        )
+        sx2, sy2, _t2, _r2, _d2 = self._point_to_screen(
+            int(x2), int(y2), window, region, action="drag end"
+        )
+        detail = f"drag {mode} ({_sx1}, {_sy1}) -> ({sx2}, {sy2})"
+        if target is not None:
+            detail += f" in window {target.id}"
+        elif region is not None:
+            detail += " (region coordinates)"
+        if not self._approve("drag", detail):
+            raise ToolError("permission denied by user")
+        return gui_drag(
+            _sx1, _sy1, sx2, sy2, mode, int(duration_ms),
+            target.id if target is not None else None,
+        )
+
+    def type_text(
+        self,
+        text: str,
+        delay_ms: int = 12,
+        window: str | None = None,
+        use_clipboard: bool = False,
+    ) -> str:
         if not gui_input_available():
             raise ToolError(_gui_unavailable_reason(need_input=True))
         if not isinstance(text, str) or not text:
@@ -14862,13 +17085,20 @@ class Workspace:
         except (TypeError, ValueError):
             raise ToolError("delay_ms must be an integer") from None
         delay = max(0, min(delay, 500))
+        target = self._window_arg(window)
         preview = text if len(text) <= 80 else text[:80] + "..."
-        if not self._approve("type_text", f"type into the focused window: {preview}"):
+        detail = f"type into the focused window: {preview}"
+        if target is not None:
+            detail += f" (window {target.id})"
+        if not self._approve("type_text", detail):
             raise ToolError("permission denied by user")
-        _xdotool("type", "--clearmodifiers", "--delay", str(delay), text)
-        return f"typed {len(text)} characters into the focused window"
+        if not use_clipboard and gui_clipboard_available() and any(ord(ch) > 127 for ch in text):
+            use_clipboard = True
+        return gui_type_text(
+            text, delay, target.id if target else None, use_clipboard
+        )
 
-    def press_key(self, keys: str) -> str:
+    def press_key(self, keys: str, window: str | None = None) -> str:
         if not gui_input_available():
             raise ToolError(_gui_unavailable_reason(need_input=True))
         if not isinstance(keys, str) or not keys.strip():
@@ -14880,10 +17110,13 @@ class Workspace:
             raise ToolError(
                 "keys may only contain key names and '+', e.g. ctrl+s, alt+Tab, Return"
             )
-        if not self._approve("press_key", f"press {combo} in the focused window"):
+        target = self._window_arg(window)
+        detail = f"press {combo} in the focused window"
+        if target is not None:
+            detail += f" (window {target.id})"
+        if not self._approve("press_key", detail):
             raise ToolError("permission denied by user")
-        _xdotool("key", "--clearmodifiers", combo)
-        return f"pressed {combo}"
+        return gui_press_key(combo, target.id if target else None)
 
     def focus_window(self, target: str) -> str:
         if not gui_input_available():
@@ -14893,19 +17126,206 @@ class Workspace:
         wanted = target.strip()
         if not self._approve("focus_window", f"focus window {wanted}"):
             raise ToolError("permission denied by user")
-        if re.fullmatch(r"\d+", wanted):
-            _xdotool("windowactivate", "--sync", wanted)
-            return f"focused window id {wanted}"
-        found = _xdotool("search", "--name", wanted).split()
-        if not found:
-            raise ToolError(f"no window title matching {wanted!r} (use list_windows)")
-        wid = found[0].strip()
-        _xdotool("windowactivate", "--sync", wid)
+        row = gui_focus_window(wanted)
+        return f"focused window id {row.id} ({row.title})"
+
+    def window_action(
+        self,
+        action: str,
+        target: str,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> str:
+        if not gui_window_available():
+            raise ToolError(_gui_unavailable_reason(need_input=True))
+        row = gui_find_window(target)
+        detail = f"{action} window {row.id} ({row.title})"
+        if not self._approve("window_action", detail):
+            raise ToolError("permission denied by user")
+        return gui_window_action(action, row.id, x, y, width, height)
+
+    def get_screen_info(self) -> str:
+        info = gui_screen_info()
+        return json.dumps(info, ensure_ascii=False, indent=2)
+
+    def wait(
+        self,
+        seconds: float = 1.0,
+        window: str | None = None,
+        timeout: float = 30.0,
+        stable_ms: int = 0,
+        region: Any = None,
+    ) -> str:
+        region_values = self._normalize_region(region)
+        target = self._window_arg(window)
+        if stable_ms and int(stable_ms) > 0:
+            return gui_wait_stable(
+                stable_ms=int(stable_ms),
+                timeout=timeout,
+                window=target,
+                region=region_values,
+            )
+        if target is not None:
+            return gui_wait(seconds, window.id, timeout)
+        return gui_wait(seconds, None, timeout)
+
+    def _check_ocr_target(self, target: Any, region_values: Any, action: str) -> None:
+        if target is not None and region_values is not None:
+            raise ToolError("use either window or region, not both")
+        if target is not None:
+            if target.sensitive:
+                self._sensitive_policy([target], action)
+            return
+        if region_values is None:
+            try:
+                rows = gui_list_windows()
+            except ToolError:
+                rows = []
+            self._sensitive_policy(rows, action)
+
+    def find_text(
+        self,
+        text: str,
+        window: str | None = None,
+        region: Any = None,
+        lang: str = "",
+    ) -> str:
+        if not gui_capture_available():
+            raise ToolError(_gui_unavailable_reason(need_input=False))
+        if not gui_ocr_available():
+            raise ToolError("tesseract is not installed; install it to use find_text")
+        region_values = self._normalize_region(region)
+        target = self._window_arg(window)
+        self._check_ocr_target(target, region_values, "find_text")
+        matches = gui_find_text(
+            text,
+            window=target,
+            region=region_values,
+            lang=lang,
+        )
+        if not matches:
+            return f"no text matching {text!r} found"
+        lines = [f"matches for {text!r}:"]
+        for index, item in enumerate(matches, 1):
+            lines.append(
+                f"{index}. {item['text']} | center=({item['center_x']}, {item['center_y']}) "
+                f"box={item['width']}x{item['height']}+{item['x']}+{item['y']} "
+                f"conf={item['confidence']}"
+            )
+        return "\n".join(lines)
+
+    def click_text(
+        self,
+        text: str,
+        window: str | None = None,
+        region: Any = None,
+        lang: str = "",
+        occurrence: int = 1,
+        button: str = "left",
+        double: bool = False,
+    ) -> str:
+        if not gui_input_available():
+            raise ToolError(_gui_unavailable_reason(need_input=True))
+        if not gui_ocr_available():
+            raise ToolError("tesseract is not installed; install it to use click_text")
+        region_values = self._normalize_region(region)
+        target = self._window_arg(window)
+        self._check_ocr_target(target, region_values, "click_text")
+        mode = str(button or "left").strip().lower()
+        if mode not in ("left", "middle", "right"):
+            raise ToolError("button must be left, middle or right")
         try:
-            title = _xdotool("getwindowname", wid).strip()
-        except ToolError:
-            title = wanted
-        return f"focused window id {wid} ({title})"
+            number = int(occurrence)
+        except (TypeError, ValueError):
+            raise ToolError("occurrence must be an integer") from None
+        if number < 1:
+            raise ToolError("occurrence must be at least 1")
+        matches = gui_find_text(
+            text,
+            window=target,
+            region=region_values,
+            lang=lang,
+        )
+        if not matches:
+            raise ToolError(f"no text matching {text!r} found; use find_text or view_screen")
+        if number > len(matches):
+            raise ToolError(
+                f"only {len(matches)} match(es) for {text!r}; occurrence {number} is out of range"
+            )
+        item = matches[number - 1]
+        if not self._approve(
+            "click_text",
+            f"click {item['text']!r} at ({item['center_x']}, {item['center_y']})",
+        ):
+            raise ToolError("permission denied by user")
+        if target is not None:
+            x = item["center_x"] - target.x
+            y = item["center_y"] - target.y
+            window_id = target.id
+        else:
+            x = item["center_x"]
+            y = item["center_y"]
+            window_id = None
+        gui_click(x, y, mode, 2 if double else 1, window_id)
+        where = f"window {window_id}" if window_id else "screen"
+        return f"clicked {text!r} at ({item['center_x']}, {item['center_y']}) in {where}"
+
+    def clipboard(self, action: str = "read", text: str = "") -> str:
+        mode = str(action or "read").strip().lower()
+        if mode == "read":
+            return gui_clipboard_read()
+        if mode != "write":
+            raise ToolError("action must be read or write")
+        if not isinstance(text, str):
+            raise ToolError("text must be a string")
+        if not self._approve("clipboard", f"write {len(text)} characters to the clipboard"):
+            raise ToolError("permission denied by user")
+        gui_clipboard_write(text)
+        return f"wrote {len(text)} characters to the clipboard"
+
+    def get_ui_tree(self, target: str | None = None, max_depth: int = 4) -> str:
+        if not gui_window_available():
+            raise ToolError("UI tree is not available on this platform")
+        return gui_ui_tree(target, max_depth)
+
+    def read_screen_text(
+        self,
+        window: str | None = None,
+        region: Any = None,
+        lang: str = "",
+    ) -> str:
+        if not gui_capture_available():
+            raise ToolError(_gui_unavailable_reason(need_input=False))
+        region_values = self._normalize_region(region)
+        if window and region_values:
+            raise ToolError("use either window or region, not both")
+        target = None
+        if window:
+            target = gui_find_window(window)
+            if target.sensitive:
+                self._sensitive_policy([target], "read_screen_text")
+        if not window and not region_values:
+            try:
+                rows = gui_list_windows()
+            except ToolError:
+                rows = []
+            sensitive = [row for row in rows if getattr(row, "sensitive", False)]
+            if sensitive and not bool(GUI_SETTINGS.get("allow_sensitive", False)):
+                names = ", ".join(f"{row.id}:{row.title}" for row in sensitive[:5])
+                raise ToolError(
+                    "refusing to OCR a screen with a sensitive window ("
+                    + names + "); use a window or region target"
+                )
+        if not self._approve("read_screen_text", "capture and OCR the screen", read_only=True):
+            raise ToolError("permission denied by user")
+        path = self._screenshot_path("ocr")
+        capture_gui(path, window=target.id if target else None, region=region_values)
+        language = lang.strip() or str(GUI_SETTINGS.get("ocr_lang", "eng"))
+        text = gui_ocr(path, language)
+        cleanup_screenshots()
+        return text or "(no text detected)"
 
     def switch_shell(self, name: str) -> str:
         if not isinstance(name, str) or not name.strip():
@@ -15059,9 +17479,19 @@ class Workspace:
             "list_windows": self.list_windows,
             "click": self.click,
             "move_mouse": self.move_mouse,
+            "scroll": self.scroll,
+            "drag": self.drag,
             "type_text": self.type_text,
             "press_key": self.press_key,
             "focus_window": self.focus_window,
+            "window_action": self.window_action,
+            "get_screen_info": self.get_screen_info,
+            "wait": self.wait,
+            "find_text": self.find_text,
+            "click_text": self.click_text,
+            "clipboard": self.clipboard,
+            "get_ui_tree": self.get_ui_tree,
+            "read_screen_text": self.read_screen_text,
             "create_schedule": self.create_schedule,
             "list_schedules": self.list_schedules,
             "delete_schedule": self.delete_schedule,
@@ -15087,7 +17517,25 @@ class Workspace:
         handler = handlers.get(name)
         if handler is None:
             raise ToolError(f"unknown tool: {name}")
+        if name in GUI_TOOL_NAMES and isinstance(arguments, dict):
+            self._validate_gui_arguments(name, arguments)
         return handler(**arguments)
+
+    def _validate_gui_arguments(self, name: str, arguments: dict[str, Any]) -> None:
+        schema = next(
+            (item for item in GUI_SCHEMAS if item["function"]["name"] == name),
+            None,
+        )
+        if schema is None:
+            return
+        properties = set(
+            (schema["function"].get("parameters") or {}).get("properties") or {}
+        )
+        unknown = sorted(set(arguments) - properties)
+        if unknown:
+            raise ToolError(
+                f"{name} does not accept: {', '.join(unknown)}"
+            )
 
 
 class PlanModeController:
@@ -20300,6 +22748,46 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     </details>
 
     <details class="settings-section">
+      <summary>屏幕工具</summary>
+      <div class="settings-hint">截图缩放、格式、保留策略和敏感窗口；保存后立即生效。</div>
+      <div class="settings-grid">
+        <div class="form-row">
+          <label class="toggle"><input id="set-gui-allow-sensitive" type="checkbox"> 允许截取敏感窗口</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-gui-mask-sensitive" type="checkbox"> 敏感窗口涂黑</label>
+        </div>
+        <div class="form-row">
+          <label for="set-gui-max-edge">截图最长边（像素）</label>
+          <input id="set-gui-max-edge" type="number" min="320" max="4096">
+        </div>
+        <div class="form-row">
+          <label for="set-gui-image-format">截图格式</label>
+          <select id="set-gui-image-format">
+            <option value="png">png</option>
+            <option value="jpeg">jpeg</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="set-gui-jpeg-quality">JPEG 质量</label>
+          <input id="set-gui-jpeg-quality" type="number" min="1" max="100">
+        </div>
+        <div class="form-row">
+          <label for="set-gui-screenshot-days">截图保留天数</label>
+          <input id="set-gui-screenshot-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
+          <label for="set-gui-screenshot-max">截图最多张数</label>
+          <input id="set-gui-screenshot-max" type="number" min="0" max="100000">
+        </div>
+        <div class="form-row">
+          <label for="set-gui-ocr-lang">OCR 语言</label>
+          <input id="set-gui-ocr-lang" autocomplete="off" placeholder="eng 或 chi_sim+eng">
+        </div>
+      </div>
+    </details>
+
+    <details class="settings-section">
       <summary>技能、定时、记忆</summary>
       <div class="settings-hint">保存后下次启动生效。</div>
       <div class="settings-grid">
@@ -22615,6 +25103,14 @@ function populateSettings(defaults) {
   settingsSet("shell", d.shell);
   settingsSet("shell-enabled", d.shell_enabled);
   settingsSet("gui", d.gui);
+  settingsSet("gui-max-edge", d.gui_max_edge);
+  settingsSet("gui-image-format", d.gui_image_format || "png");
+  settingsSet("gui-jpeg-quality", d.gui_jpeg_quality);
+  settingsSet("gui-screenshot-days", d.gui_screenshot_days);
+  settingsSet("gui-screenshot-max", d.gui_screenshot_max);
+  settingsSet("gui-allow-sensitive", d.gui_allow_sensitive);
+  settingsSet("gui-mask-sensitive", d.gui_mask_sensitive);
+  settingsSet("gui-ocr-lang", d.gui_ocr_lang);
   settingsSet("shell-fallback", d.shell_fallback);
   settingsSet("command-timeout", d.command_timeout);
   settingsSet("max-command-timeout", d.max_command_timeout);
@@ -22656,6 +25152,14 @@ function collectSettings() {
     shell: settingsText("shell") || "auto",
     shell_enabled: settingsBool("shell-enabled"),
     gui: settingsBool("gui"),
+    gui_max_edge: settingsNumber("gui-max-edge"),
+    gui_image_format: settingsText("gui-image-format") || "png",
+    gui_jpeg_quality: settingsNumber("gui-jpeg-quality"),
+    gui_screenshot_days: settingsNumber("gui-screenshot-days"),
+    gui_screenshot_max: settingsNumber("gui-screenshot-max"),
+    gui_allow_sensitive: settingsBool("gui-allow-sensitive"),
+    gui_mask_sensitive: settingsBool("gui-mask-sensitive"),
+    gui_ocr_lang: settingsText("gui-ocr-lang") || "eng",
     shell_fallback: settingsBool("shell-fallback"),
     command_timeout: settingsNumber("command-timeout"),
     max_command_timeout: settingsNumber("max-command-timeout"),
@@ -25615,6 +28119,21 @@ def run_web(
             applied.append("gui")
         if "shell_enabled" in values:
             refresh_web_system_message()
+        gui_keys = {
+            "gui_max_edge": "max_edge",
+            "gui_image_format": "image_format",
+            "gui_jpeg_quality": "jpeg_quality",
+            "gui_screenshot_days": "screenshot_days",
+            "gui_screenshot_max": "screenshot_max",
+            "gui_allow_sensitive": "allow_sensitive",
+            "gui_mask_sensitive": "mask_sensitive",
+            "gui_ocr_lang": "ocr_lang",
+            "gui_sensitive_patterns": "sensitive_patterns",
+        }
+        for source_key, target_key in gui_keys.items():
+            if source_key in values:
+                GUI_SETTINGS[target_key] = values[source_key]
+                applied.append(source_key)
         return applied
 
     def switch_web_workspace(path: str) -> tuple[bool, str | None]:
@@ -25910,6 +28429,12 @@ def run_web(
                     chat_state["cancel"].clear()
 
         def _handle_chat_inner(self, payload: dict[str, Any], stream: bool) -> None:
+            def release_turn() -> None:
+                cancel_pending_approval()
+                with chat_lock:
+                    chat_state["active"] = False
+                    chat_state["cancel"].clear()
+
             message = payload.get("message")
             images = payload.get("images") or []
             if not isinstance(message, str):
@@ -26095,6 +28620,7 @@ def run_web(
                     detail = f"model request failed: {exc}"
                     if stream:
                         self._sse({"type": "error", "text": detail})
+                        release_turn()
                         self._sse({
                             "type": "done",
                             "session": turn_session.uuid,
@@ -26103,6 +28629,7 @@ def run_web(
                             "truncated": active_client.last_turn_truncated,
                         })
                     else:
+                        release_turn()
                         self._error(502, detail)
                     return
             finally:
@@ -26118,6 +28645,7 @@ def run_web(
             }
             with lock:
                 state["last_activity"] = time.monotonic()
+            release_turn()
             if stream:
                 self._sse({"type": "done", **result})
             else:
@@ -28270,9 +30798,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=None,
         help=(
-            "expose screen tools (view_screen, list_windows, click, type_text, "
-            "press_key, focus_window); needs an X11 display and xdotool "
-            "(default: config or off)"
+            "expose screen tools (view_screen, list_windows, click, scroll, drag, "
+            "type_text, press_key, focus_window, clipboard, OCR); needs a graphical "
+            "session and platform helper tools (default: config or off)"
         ),
     )
     gui_group.add_argument(
@@ -28281,6 +30809,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="disable screen tools (default)",
     )
+    parser.add_argument("--gui-max-edge", type=int, default=None, metavar="PIXELS",
+        help="resize screenshots so the longest edge is at most this size; 0 keeps native resolution (default 0)")
+    parser.add_argument("--gui-image-format", choices=GUI_IMAGE_FORMATS, default=None,
+        help="screenshot format: png or jpeg (default png)")
+    parser.add_argument("--gui-jpeg-quality", type=int, default=None, metavar="1-100",
+        help="JPEG quality when gui-image-format=jpeg (default 85)")
+    parser.add_argument("--gui-screenshot-days", type=int, default=None, metavar="DAYS",
+        help="delete screenshots older than this many days; 0 disables (default 7)")
+    parser.add_argument("--gui-screenshot-max", type=int, default=None, metavar="N",
+        help="keep at most N screenshots; 0 disables (default 200)")
+    parser.add_argument("--gui-allow-sensitive", dest="gui_allow_sensitive",
+        action="store_true", default=None,
+        help="allow capturing windows that look sensitive (passwords, banking, private)")
+    parser.add_argument("--gui-no-mask-sensitive", dest="gui_mask_sensitive",
+        action="store_false", default=None,
+        help="do not black out sensitive windows when capture is explicitly allowed")
+    parser.add_argument("--gui-ocr-lang", default=None, metavar="LANG",
+        help="tesseract language for OCR, e.g. eng or chi_sim+eng (default eng)")
     plain_group = parser.add_mutually_exclusive_group()
     plain_group.add_argument(
         "--plain",
@@ -28762,6 +31308,7 @@ def main(argv: list[str] | None = None) -> int:
         ensure_models_file()
     model_registry = ModelRegistry(use_file=not args.no_config)
     resolve_settings(args, startup_config)
+    configure_gui_settings(args)
     if args.compress_limit is not None and not (
         COMPRESS_MIN_LIMIT <= args.compress_limit <= COMPRESS_MAX_LIMIT
     ):

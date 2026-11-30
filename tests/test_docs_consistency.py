@@ -53,6 +53,14 @@ ws.skill_manager = object()
 ws.memory = object()
 ws.scheduler = object()
 ws.plan_mode = True
+# GUI tools depend on the host display and helper binaries. Pin the full
+# capability set so the documented tool count is deterministic in CI.
+mod.gui_capabilities = lambda: {
+    "backend": True, "capture": True, "input": True, "windows": True,
+    "clipboard": True, "scroll": True, "drag": True, "window_capture": True,
+    "region_capture": True, "window_actions": True, "multi_monitor": True,
+    "accessibility": True, "ocr": True,
+}
 all_tools = {schema["function"]["name"] for schema in mod.tool_schemas(ws)}
 
 # README 的工具表：以 "| `tool_name` |" 开头的行，且该行剩余部分像描述

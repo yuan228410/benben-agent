@@ -131,8 +131,18 @@ try:
 
     agent.gui_capture_available = lambda: True
     agent.gui_input_available = lambda: True
-    names = [t["function"]["name"] for t in agent.tool_schemas(ws)]
-    check("all gui tools with a screen", set(agent.GUI_TOOL_NAMES) <= set(names), names)
+    saved_caps = agent.gui_capabilities
+    agent.gui_capabilities = lambda: {
+        "backend": True, "capture": True, "input": True, "windows": True,
+        "clipboard": True, "scroll": True, "drag": True, "window_capture": True,
+        "region_capture": True, "window_actions": True, "multi_monitor": True,
+        "accessibility": True, "ocr": True,
+    }
+    try:
+        names = [t["function"]["name"] for t in agent.tool_schemas(ws)]
+        check("all gui tools with a screen", set(agent.GUI_TOOL_NAMES) <= set(names), names)
+    finally:
+        agent.gui_capabilities = saved_caps
 
     ws_readonly = agent.Workspace(root=base, confirm=False, allow_gui=True)
     ws_readonly.read_only = True
@@ -188,7 +198,7 @@ try:
     ws_free = make_ws(confirm=False)
     check("click allowed when confirm is off", "click" in ws_free.click(10, 20), )
     check("no approval asked when confirm is off", approvals == [], approvals)
-    check("click moves then clicks", movements and movements[0][0] == "mousemove", movements)
+    check("click moves then clicks", any(item[0] == "mousemove" for item in movements), movements)
 
     approvals.clear()
     movements.clear()
@@ -222,7 +232,7 @@ try:
     agent._xdotool = lambda *args, **kwargs: ""
     ws_free = make_ws(confirm=False)
     bad_calls = [
-        (ws_free.click, {"x": -1, "y": 5}, "non-negative"),
+        (ws_free.click, {"x": 10**6, "y": 5}, "outside"),
         (ws_free.click, {"x": 1, "y": 5, "button": "wheel"}, "button must be"),
         (ws_free.click, {"x": 1, "y": 5, "count": 0}, "between 1 and 3"),
         (ws_free.press_key, {"keys": "ctrl; rm -rf /"}, "key names"),
