@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.39.0"
+AGENT_VERSION = "0.40.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1154,13 +1154,6 @@ SYSTEM_PROMPT = """你叫笨笨，是一个在终端中工作的 AI 助手。你
   主要模块目录）读，读之前说明打算读哪几个。够用就停：说清“做什么、怎么组织、从哪
   跑起来、入口在哪”即可，不要翻页看实现细节，整轮工具调用控制在十几次以内。
   用户点名要看的文件或明确要细节时才深入。
-- 用户可能用 /image 或 --image 附上图片；直接依据图片内容回答，不要声称不支持图片。
-- 操作 GUI 时优先按文本或窗口定位，不要凭截图尺寸猜绝对坐标：能用 click_text 或
-  find_text 就用它们；需要坐标时先 list_windows，再用 window 参数传窗口相对坐标。
-- view_screen 的截图默认保持原始分辨率；如果它报告了原图和图片尺寸不同，点击坐标
-  仍然使用原始屏幕像素，不要按缩放后的图片尺寸估算。
-- 点击、输入、拖拽或窗口操作后，用 view_screen 确认结果；界面有动画、加载或焦点变化时，
-  先用 wait(stable_ms=...) 等画面稳定。中文或长文本输入优先用 type_text(use_clipboard=true)。
 - 先用只读命令；除非用户明确要求，不要改变系统状态，也不要执行破坏性命令
   （rm -rf、git reset --hard 等）。
 - run_command 默认会在当前 shell 明显不认识命令时尝试其他可用 shell；如果结果出现
@@ -1191,6 +1184,22 @@ SYSTEM_PROMPT = """你叫笨笨，是一个在终端中工作的 AI 助手。你
   验证通过再下结论，无法验证时说明原因和未验证部分。然后给简短报告：改了什么、跑了哪些验证、
   结果如何、还有什么风险；不再做无关的工具调用。
 """
+
+# Sections that only make sense when the matching tool family is switched on.
+# They used to live in SYSTEM_PROMPT, where they cost tokens on every turn even
+# with GUI and SSH off by default.
+GUI_PROMPT_SECTION = """屏幕与图像：
+- 用户可能用 /image 或 --image 附上图片；直接依据图片内容回答，不要声称不支持图片。
+- 操作 GUI 时优先按文本或窗口定位，不要凭截图尺寸猜绝对坐标：能用 click_text 或
+  find_text 就用它们；需要坐标时先 list_windows，再用 window 参数传窗口相对坐标。
+- view_screen 的截图默认保持原始分辨率；如果它报告了原图和图片尺寸不同，点击坐标
+  仍然使用原始屏幕像素，不要按缩放后的图片尺寸估算。
+- 点击、输入、拖拽或窗口操作后，用 view_screen 确认结果；界面有动画、加载或焦点变化时，
+  先用 wait(stable_ms=...) 等画面稳定。中文或长文本输入优先用 type_text(use_clipboard=true)。"""
+
+SSH_PROMPT_SECTION = """SSH 与 SFTP：
+- 远端命令的语法按主机的 remote_shell 判断（posix 或 powershell），不要套用本机规则。
+- sshpass 缺失时密码认证会直接失败；不要反复重试，改用密钥或让用户安装 sshpass。"""
 
 
 class ChatError(Exception):
@@ -11513,6 +11522,8 @@ def build_system_prompt(
     memory_digest: str = "",
     plan_mode: bool = False,
     skills_enabled: bool = False,
+    gui_enabled: bool = False,
+    ssh_enabled: bool = False,
 ) -> str:
     prompt = SYSTEM_PROMPT.format(
         root=root,
@@ -11522,6 +11533,12 @@ def build_system_prompt(
         mode_note=_prompt_mode_note(mode),
     )
     sections: list[str] = []
+    # Tool-family guidance is injected only when that family is actually
+    # exposed, so a default workspace does not pay for GUI or SSH rules.
+    if gui_enabled:
+        sections.append(GUI_PROMPT_SECTION)
+    if ssh_enabled:
+        sections.append(SSH_PROMPT_SECTION)
     sections.append(
         "工作模式：\n"
         "- 默认是执行模式：直接完成任务。\n"
@@ -19808,6 +19825,10 @@ class SchedulerService:
                             else ""
                         ),
                         skills_enabled=scheduled.skills_enabled,
+                        gui_enabled=bool(scheduled.allow_gui),
+                        ssh_enabled=bool(
+                            scheduled.ssh_enabled and scheduled.ssh is not None
+                        ),
                     ),
                 },
                 build_user_message(str(task.get("prompt") or "")),
@@ -29697,6 +29718,8 @@ def run_web(
             ),
             plan_mode=workspace.plan_mode,
             skills_enabled=workspace.skills_enabled,
+            gui_enabled=bool(workspace.allow_gui),
+            ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
         ),
     }
     state: dict[str, Any] = {
@@ -29742,6 +29765,8 @@ def run_web(
                 ),
                 plan_mode=workspace.plan_mode,
                 skills_enabled=workspace.skills_enabled,
+                gui_enabled=bool(workspace.allow_gui),
+                ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
             ),
         }
         tools = tool_schemas(workspace)
@@ -33767,6 +33792,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 plan_mode=workspace.plan_mode,
                 skills_enabled=workspace.skills_enabled,
+                gui_enabled=bool(workspace.allow_gui),
+                ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
             ),
         }
     ]
@@ -33799,6 +33826,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 plan_mode=workspace.plan_mode,
                 skills_enabled=workspace.skills_enabled,
+                gui_enabled=bool(workspace.allow_gui),
+                ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
             ),
         }
         tools = tool_schemas(workspace)
