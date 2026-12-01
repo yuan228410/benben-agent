@@ -249,60 +249,25 @@ Windows 乱码处理：
 | `--base-url` | `$OPENAI_BASE_URL` 或 `https://api.deepseek.com/v1` | 接口地址，末尾的 `/v1` 由此参数给出 |
 | `--api-key` | `$OPENAI_API_KEY` | DeepSeek key，也可用环境变量或此参数提供 |
 | `-m, --model` | `$OPENAI_MODEL` 或 `Deepseek-V4.1-Flash` | 模型名 |
-| `--temperature` | 不发送 | 采样温度；部分推理模型不接受该字段，因此默认省略 |
-| `--max-tokens` | 不发送；Anthropic/Responses 默认 8192 | 最大输出 token |
 | `--api-format` | `openai-chat-completions` | `openai-chat-completions`（`/chat/completions`）、`openai-responses`（`/responses`）、`anthropic-messages`（`/v1/messages`）；默认值可在代码顶部 `DEFAULT_API_FORMAT` 修改 |
 | `--anthropic-version` | `2023-06-01` | Anthropic API 版本头 |
 | `--anthropic-auth` | `x-api-key` | Anthropic 认证方式：`x-api-key` 或 `bearer` |
-| `--max-steps` | `100` | 每轮最多调用模型多少次 |
-| `--timeout` | `120` | HTTP 超时（秒） |
 | `--cwd` | 当前目录 | 默认工作目录、相对路径基准和新会话的默认工作空间；文件工具支持绝对路径访问其他目录 |
 | `-i, --image` | 无 | 给任务附加图片，可重复，最多 4 张、单张 10 MB |
 | `--confirm` / `--no-confirm` | 关 | 是否在写文件和会修改状态的命令前询问；只读命令从不询问，`--yes` 是 `--no-confirm` 的别名 |
-| `--confirm-skip-path` | 平台临时目录 | 写这些目录下的文件不询问，可重复；默认 POSIX 上是 `/tmp`、`/var/tmp`，Windows 上是 `%TEMP%`、`%TMP%`、`%SystemDrive%\Windows\Temp`，并总是包含 `tempfile.gettempdir()`。传空字符串表示每个写入都询问 |
 | `--no-shell` | 关 | 禁用 `run_command` |
 | `--shell` | `auto` | shell：`auto`、`pwsh`、`powershell`、`git-bash`、`cmd`、`bash`、`zsh`、`sh` 或绝对路径 |
 | `--no-shell-fallback` | 关 | 当前 shell 不认识命令时，不自动尝试其他 shell |
 | `--gui-use` / `--no-gui-use` | 关 | 启用屏幕工具（截图、窗口、点击、滚动、拖拽、输入、剪贴板、OCR）；需要图形会话和平台辅助工具，定时任务里始终不提供 |
-| `--gui-max-edge` | `0` | 截图缩放后的最长边；`0` 保持原始分辨率（0–8192） |
-| `--gui-image-format` | `png` | 截图格式：`png` 或 `jpeg` |
-| `--gui-jpeg-quality` | `85` | JPEG 截图质量（1–100） |
-| `--gui-screenshot-days` | `7` | 截图保留天数；`0` 不按时间清理 |
-| `--gui-screenshot-max` | `200` | 截图最多保留张数；`0` 不按数量清理 |
-| `--gui-allow-sensitive` | 关 | 允许截取敏感窗口（密码管理器、银行、隐私窗口） |
-| `--gui-no-mask-sensitive` | 关 | 允许敏感窗口截图时不再涂黑，默认涂黑 |
-| `--gui-ocr-lang` | `eng` | tesseract OCR 语言，如 `chi_sim+eng` |
-| `--command-timeout` / `--max-command-timeout` | `60` / `600` | 命令默认超时和最大允许超时 |
 | `--stream` / `--no-stream` | 交互终端开 | 流式读取模型输出；管道和脚本默认关闭，`--no-stream` 保留完整 Markdown 渲染 |
-| `--stream-idle-timeout` | `60` | 流式期间多少秒没有任何事件视为超时 |
-| `--stream-connect-timeout` | `30` | 请求发出后多少秒还没收到响应头就放弃 |
-| `--stream-flush-ms` | `40` | CLI 流式刷新间隔；`0` 表示每块都刷新 |
 | `--debug-stream` / `--no-debug-stream` | 关 | 只向 stderr 打印 SSE 事件类型，不打印正文；除了 `content_delta` 等正文事件，还能看到 `usage_live`（每次模型调用后的实时用量，Web 端用它刷新上下文指示器） |
 | `--mcp` / `--no-mcp` | 关 | 是否启用配置文件里的 MCP 服务；默认关闭，需要显式开启 |
-| `--mcp-timeout` | `60` | MCP 请求超时（秒） |
 | `--ssh` / `--no-ssh` | 关 | 启用 SSH/SFTP 工具；需要系统 `ssh`、`sftp`，密码认证还需要 `sshpass` |
-| `--ssh-timeout` | `60` | SSH 默认连接/命令超时（秒） |
-| `--ssh-max-bytes` | `1073741824` | 单次 SFTP 传输大小上限（字节） |
-| `--ssh-default-host` | 无 | 不传 `host` 时使用的 SSH 主机别名 |
-| `--ssh-allow-insecure` | 关 | 允许主机配置 `strict_host_key_checking=no` |
-| `--ssh-multiplex` / `--no-ssh-multiplex` | 开 | 用 ControlMaster 复用 SSH 连接 |
-| `--ssh-control-persist` | `60` | 空闲 SSH 控制连接保留秒数 |
 | `--skill` / `--no-skill` | 关 | 是否扫描 Agent Skills 并向模型暴露技能工具；默认关闭，需显式加 `--skill` |
 | `--only-own-skills` | 关 | 配合 `--skill`：只加载 `~/.benben-agent/skills/`，忽略 Claude、Codex 和跨客户端目录 |
 | `--no-skill-scripts` | 关 | 启用技能时禁用 `run_skill_script`；技能说明和资源仍可用 |
 | `--schedule` / `--no-schedule` | 关 | 是否启用定时任务并暴露调度工具；默认关闭，需显式加 `--schedule` |
 | `--memory` / `--no-memory` | 关 | 是否启用长期记忆和情景记忆工具；默认关闭 |
-| `--memory-daily` / `--no-memory-daily` | 关 | 启动时补写昨天的自动情景记忆 |
-| `--memory-daily-time` | 无 | 配合 `--schedule`：每天到这个本地时间生成情景记忆 |
-| `--auto-compact` / `--no-auto-compact` | 关 | 上下文达到阈值时自动压缩 |
-| `--auto-compact-level` | `normal` | 8 档预设之一 |
-| `--auto-compact-threshold` / `--auto-compact-target` / `--auto-compact-keep` | 档位预设 | 覆盖触发百分比、目标保留百分比和最多保留回合 |
-| `--idle-compact` / `--no-idle-compact` | 关 | 空闲后下一次对话前自动压缩 |
-| `--idle-compact-minutes` | `10` | 空闲分钟数 |
-| `--idle-compact-level` | 跟随 auto | 空闲压缩档位 |
-| `--idle-compact-min-percent` / `--idle-compact-min-messages` | `20` / `6` | 空闲压缩的最低上下文和消息门槛 |
-| `--compress` / `--no-compress` | 开 | 工具输出超过字符上限时按内容压缩而不是从头截断；`--no-compress` 恢复旧行为 |
-| `--compress-limit` | `20000` | 工具输出的字符上限（>= 600） |
 | `--plain` / `--no-plain` | 关 | 非流式时是否渲染 Markdown；`--no-plain` 可覆盖配置文件 |
 | `--verbose-tools` / `--no-verbose-tools` | 关 | 显示完整工具参数和工具结果（最多 20000 字符） |
 | `--thinking` / `--no-thinking` | 关 | 在回答前用暗色打印模型的 `reasoning_content`；交互模式可用 `/thinking on\|off` 切换 |
@@ -325,6 +290,45 @@ Windows 乱码处理：
 | `--no-env` | 关 | 忽略 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` |
 
 > 有 active 保存连接时，`--base-url`、`--api-key`、`-m`、`--api-format` 的默认值来自保存连接；环境变量和显式参数会按上节优先级覆盖它。
+
+### 只放配置文件的参数
+
+下面这些参数**没有命令行开关**，只能在 `config.json` 的 `defaults` 段里设置。它们是装一次就不动、或者只在个别机器上要改的细节值；放在命令行里只是噪音。
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `gui_max_edge` | `0` | 截图缩放后的最长边；`0` 保持原始分辨率（0–8192） |
+| `gui_image_format` | `png` | 截图格式：`png` 或 `jpeg` |
+| `gui_jpeg_quality` | `85` | JPEG 截图质量（1–100） |
+| `gui_screenshot_days` | `7` | 截图保留天数；`0` 不按时间清理 |
+| `gui_screenshot_max` | `200` | 截图最多保留张数；`0` 不按数量清理 |
+| `gui_allow_sensitive` | `false` | 允许截取敏感窗口（密码管理器、银行、隐私窗口） |
+| `gui_mask_sensitive` | `true` | 敏感窗口截图是否涂黑 |
+| `gui_ocr_lang` | `eng` | tesseract OCR 语言，如 `chi_sim+eng` |
+| `temperature` | 不发送 | 采样温度；部分推理模型不接受该字段，因此默认省略 |
+| `max_tokens` | 不发送；Anthropic/Responses 默认 8192 | 最大输出 token |
+| `max_steps` | `100` | 每轮最多调用模型多少次 |
+| `timeout` | `120` | HTTP 超时（秒） |
+| `confirm_skip_paths` | 平台临时目录 | 写这些目录下的文件不询问；默认 POSIX 上是 `/tmp`、`/var/tmp`，Windows 上是 `%TEMP%`、`%TMP%`、`%SystemDrive%\Windows\Temp`，并总是包含 `tempfile.gettempdir()`。空列表表示每个写入都询问 |
+| `command_timeout` / `max_command_timeout` | `60` / `600` | 命令默认超时和最大允许超时 |
+| `live_flush_ms` / `live_max_lines` / `live_tick_seconds` | `200` / `10` / `5` | 运行中命令的实时输出节流、保留行数和心跳间隔 |
+| `stream_idle_timeout` | `60` | 流式期间多少秒没有任何事件视为超时 |
+| `stream_connect_timeout` | `30` | 请求发出后多少秒还没收到响应头就放弃 |
+| `stream_flush_ms` | `40` | CLI 流式刷新间隔；`0` 表示每块都刷新 |
+| `mcp_timeout` | `60` | MCP 请求超时（秒） |
+| `ssh_timeout` | `60` | SSH 默认连接/命令超时（秒） |
+| `ssh_max_bytes` | `1073741824` | 单次 SFTP 传输大小上限（字节） |
+| `ssh_default_host` | `null` | 不传 `host` 时使用的 SSH 主机别名 |
+| `ssh_allow_insecure` | `false` | 允许主机配置 `strict_host_key_checking=no` |
+| `ssh_multiplex` | `true` | 用 ControlMaster 复用 SSH 连接 |
+| `ssh_control_persist` | `60` | 空闲 SSH 控制连接保留秒数 |
+| `memory_daily` | `false` | 启动时补写昨天的自动情景记忆 |
+| `memory_daily_time` | `null` | 配合 `schedule`：每天到这个本地时间生成情景记忆 |
+| `auto_compact` | `{enabled:false, level:"normal"}` | 上下文达到阈值时自动压缩；可带 `threshold` / `target_ratio` / `keep` |
+| `idle_compact` | `{enabled:false, minutes:10}` | 空闲后下一次对话前自动压缩；可带 `level` / `min_context_percent` / `min_messages` |
+| `compress` | `{enabled:true, limit:20000}` | 工具输出压缩开关和字符上限 |
+
+改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
 `--no-config` 不只跳过 `config.json`：它把 `models.json` 也一起跳过（`ModelRegistry(use_file=False)`），模型注册表因此为空，任何模型都落到 `fallback`。后果是上下文窗口按 256000 计算，页面和 CLI 的占用百分比、自动压缩的触发点、`max_output_tokens` 都按兜底值走。排障时用它可以，跑长会话前记得确认窗口数是不是想要的。
 
@@ -483,8 +487,10 @@ ssh_hosts(action="save", name="prod", host="10.0.0.5", user="deploy", password="
 例如先运行一次：
 
 ```bash
-python3 benben-agent.py --memory --thinking --max-steps 50
+python3 benben-agent.py --memory --thinking
 ```
+
+`max_steps` 等值写在 `config.json` 的 `defaults` 里。
 
 然后在交互模式执行：
 
@@ -625,7 +631,7 @@ notes
 - 上下文接近 80% 时提示 `/compact`
 - 模型信息明确为 text-only 时，CLI 和 Web 会拒绝发送图片
 - 模型信息未知时允许图片，但会显示 fallback 来源
-- `--max-tokens` 超过模型最大输出时打印警告
+- 配置项 `max_tokens` 超过模型最大输出时打印警告
 - `supports_reasoning=false` 或 provider 不匹配时打印警告
 - `/api/models` 会尝试从上游 `/models` 响应解析上下文和模态信息；解析结果只在当前进程内使用，不写回 `models.json`
 
@@ -660,7 +666,7 @@ python3 benben-agent.py --api-format anthropic-messages \
   - `openai-chat-completions`：deepseek / kimi / minimax / openai
   - `anthropic-messages`：anthropic
   - `openai-responses`：openai
-- Anthropic 的 `budget_tokens` 会根据 `--max-tokens` 自动限制，确保小于输出上限。
+- Anthropic 的 `budget_tokens` 会根据配置项 `max_tokens` 自动限制，确保小于输出上限。
 - 切换模型时如果 provider 与模型名明显不匹配，会给出警告，但不会自动清除配置。
 - `/compact` 的摘要调用复用同一份配置，`off` 时摘要也更省 token。
 
@@ -678,7 +684,7 @@ python3 benben-agent.py \
 ```
 
 - 默认认证是 `x-api-key` + `anthropic-version: 2023-06-01`；只认 Bearer 的兼容网关用 `--anthropic-auth bearer`；
-- Anthropic 必须传 `max_tokens`，默认 8192，可用 `--max-tokens` 调整；
+- Anthropic 必须传 `max_tokens`，默认 8192，可用配置项 `max_tokens` 调整；
 - 支持文本、工具调用、PNG/JPEG/GIF/WEBP 图片；BMP 会直接报错；
 - 支持流式文本、思考和工具调用；支持 extended thinking（`--reasoning anthropic:low/medium/high`），不支持 prompt caching、PDF；
 - 内网 A 系列本身走 OpenAI 兼容接口，不需要加 `--api-format anthropic-messages`。
@@ -693,14 +699,13 @@ python3 benben-agent.py \
   --base-url https://api.openai.com/v1 \
   --api-key sk-... \
   -m gpt-5 \
-  --max-tokens 4096 \
   "..."
 ```
 
 - 系统提示放在顶层 `instructions`；
 - 工具使用 Responses 的扁平 function schema，工具结果用 `function_call_output` 回传；
 - 不使用 `previous_response_id`，每次发送完整历史，保证 `-c` 恢复一致；
-- `max_output_tokens` 默认 8192，可用 `--max-tokens` 调整；
+- `max_output_tokens` 默认 8192，可用配置项 `max_tokens` 调整；
 - 支持 PNG/JPEG/GIF/WEBP 图片，BMP 会报错；
 - `store` 固定为 `false`；
 - 支持流式输出和 `reasoning.effort` 映射（`--reasoning openai:low/medium/high`）；
@@ -728,7 +733,7 @@ python3 benben-agent.py --ssh --ssh-default-host prod "检查生产机上的 ngi
 - 密钥 / `ssh-agent`：默认 `BatchMode=yes`。
 - 密码：需要系统 `sshpass`；密码经 `SSHPASS` 环境变量传入，不出现在 argv。
 - `password_env` 优先于 `password`；推荐用环境变量，不要把密码写进配置文件。
-- 默认 `StrictHostKeyChecking=yes`；`accept-new` 可按主机配置；`no` 需要 `--ssh-allow-insecure`。
+- 默认 `StrictHostKeyChecking=yes`；`accept-new` 可按主机配置；`no` 需要配置项 `ssh_allow_insecure`。
 - `host` 可省略，使用 `ssh_default_host`；也可直接写 `user@host[:port]`，交给 `~/.ssh/config`。
 
 CLI：
@@ -752,8 +757,8 @@ CLI：
 - 定时任务默认不提供 SSH/SFTP。
 - 本地杀掉 `ssh` 不代表远端命令停止。
 - SFTP 递归删除通过远端 shell 执行 `rm -rf`/`Remove-Item`/`rmdir`。
-- 默认用 ControlMaster 复用连接：同一主机第二次调用不再重新握手；`--no-ssh-multiplex` 可关闭。
-- 控制 socket 放在 `~/.benben-agent/ssh-control`，退出时尽量关闭；空闲连接按 `--ssh-control-persist` 保留。
+- 默认用 ControlMaster 复用连接：同一主机第二次调用不再重新握手；`ssh_multiplex: false` 可关闭。
+- 控制 socket 放在 `~/.benben-agent/ssh-control`，退出时尽量关闭；空闲连接按配置项 `ssh_control_persist` 保留。
 
 ## MCP
 
@@ -999,11 +1004,14 @@ Web 端点击「+ 新建」会打开工作空间对话框，默认填当前全�
 
 ### 自动压缩
 
-默认关闭。开启后，上下文达到阈值时，在发送下一次请求前自动压缩：
+默认关闭。开启后，上下文达到阈值时，在发送下一次请求前自动压缩。这是配置文件选项（没有命令行开关）：
 
-```bash
-python3 benben-agent.py --auto-compact
-python3 benben-agent.py --auto-compact --auto-compact-level aggressive
+```json
+{
+  "defaults": {
+    "auto_compact": {"enabled": true, "level": "aggressive"}
+  }
+}
 ```
 
 8 档预设：
@@ -1019,12 +1027,17 @@ python3 benben-agent.py --auto-compact --auto-compact-level aggressive
 | `extreme` | 50% | 12% | 1 |
 | `maximum` | 40% | 5% | 1 |
 
-自动压缩至少保留当前用户回合。自定义覆盖：
+自动压缩至少保留当前用户回合。自定义覆盖（同样是 `auto_compact` 段里的字段）：
 
-```bash
---auto-compact-threshold 75
---auto-compact-target 40
---auto-compact-keep 3
+```json
+{
+  "auto_compact": {
+    "enabled": true,
+    "threshold": 75,
+    "target_ratio": 40,
+    "keep": 3
+  }
+}
 ```
 
 Web 端可以不重启直接改：侧边栏「压缩设置」，或 `POST /api/compact/config`。请求体形如：
@@ -1047,16 +1060,20 @@ Web 端可以不重启直接改：侧边栏「压缩设置」，或 `POST /api/c
 
 ### 空闲压缩
 
-默认关闭。开启后，如果距离上一次对话已经超过设定时间，用户下一次发消息前会先压缩旧上下文，再处理新消息：
+默认关闭。开启后，如果距离上一次对话已经超过设定时间，用户下一次发消息前会先压缩旧上下文，再处理新消息。同样是配置文件选项：
 
-```bash
-python3 benben-agent.py --idle-compact --idle-compact-minutes 10
+```json
+{
+  "defaults": {
+    "idle_compact": {"enabled": true, "minutes": 10}
+  }
+}
 ```
 
 保护条件：
 
-- 上下文至少占窗口 `--idle-compact-min-percent`，默认 20%
-- 消息数至少 `--idle-compact-min-messages`，默认 6
+- 上下文至少占窗口 `min_context_percent`，默认 20%
+- 消息数至少 `min_messages`，默认 6
 - 空闲档位默认跟随自动压缩档位
 - 同一轮最多自动压缩一次
 - 压缩失败只提示，不阻塞对话
@@ -1107,9 +1124,9 @@ python3 benben-agent.py --idle-compact --idle-compact-minutes 10
 /compress test <文本>             预览一段文本的压缩效果
 ```
 
-命令行等价写法：`--compress` / `--no-compress` / `--compress-limit N`；配置文件里是 `compress: { enabled, limit }`。Web 端的入口在侧边栏「压缩设置」弹窗底部的「工具输出压缩」，改完立即生效，勾选「同时写入配置文件」才会持久化。
+命令行等价写法：只有配置文件的 `compress: { enabled, limit }`（压缩本身没有命令行开关，用 `/compress` 在会话内改）。Web 端的入口在侧边栏「压缩设置」弹窗底部的「工具输出压缩」，改完立即生效，勾选「同时写入配置文件」才会持久化。
 
-`--no-compress` 恢复成旧行为：保留开头、丢掉结尾的硬截断。压缩是有损的，只作用于送进上下文的内容，不改磁盘上的文件、日志和会话。需要完整输出时应该直接读文件或把输出重定向到文件，不要依赖压缩。
+把 `enabled` 设成 `false` 就回到旧行为：保留开头、丢掉结尾的硬截断。压缩是有损的，只作用于送进上下文的内容，不改磁盘上的文件、日志和会话。需要完整输出时应该直接读文件或把输出重定向到文件，不要依赖压缩。
 
 ## 技能（Agent Skills）
 
@@ -1499,7 +1516,7 @@ BENBEN_DEBUG_STREAM=1 python3 benben-agent.py --stream ...
 }
 ```
 
-- 必须传 `timeout_seconds`，上限由 `--max-command-timeout`（默认 600 秒）决定
+- 必须传 `timeout_seconds`，上限由配置项 `max_command_timeout`（默认 600 秒）决定
 - 超时后杀掉整个进程树，并返回已经捕获的部分输出
 - 输出每路最多保留 20000 字符，超出会截断
 - 当前 shell 不认识命令时，会自动尝试其他已安装的 shell（`--no-shell-fallback` 关闭）
@@ -1512,13 +1529,13 @@ BENBEN_DEBUG_STREAM=1 python3 benben-agent.py --stream ...
 - **没有输出时**每 5 秒报一次 `still running · Ns`
 - 实时预览单独限流 8000 字符；最终结果仍是完整的 20000 字符
 
-这三个参数都可调（命令行或 `config.json` 的 `defaults`，网页设置面板同样可改）：
+这三个值只能写在 `config.json` 的 `defaults` 里（网页设置面板同样可改）：
 
-| 参数 | 默认 | 范围 | 说明 |
+| 配置键 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- |
-| `--live-flush-ms` / `live_flush_ms` | `200` | 0–5000 | 推给前端的节流间隔，`0` 表示每块都推 |
-| `--live-max-lines` / `live_max_lines` | `10` | 1–1000 | 实时输出窗口保留的行数 |
-| `--live-tick-seconds` / `live_tick_seconds` | `5` | 1–3600 | 静默命令的心跳间隔 |
+| `live_flush_ms` | `200` | 0–5000 | 推给前端的节流间隔，`0` 表示每块都推 |
+| `live_max_lines` | `10` | 1–1000 | 实时输出窗口保留的行数 |
+| `live_tick_seconds` | `5` | 1–3600 | 静默命令的心跳间隔 |
 
 需要跑很久的任务请把 `timeout_seconds` 设得足够大；没有后台模式。
 
@@ -1528,13 +1545,23 @@ BENBEN_DEBUG_STREAM=1 python3 benben-agent.py --stream ...
 
 ```bash
 python3 benben-agent.py --memory
-python3 benben-agent.py --memory --memory-daily
-python3 benben-agent.py --memory --memory-daily --schedule --memory-daily-time 23:50
+```
+
+配合配置文件：
+
+```json
+{
+  "defaults": {
+    "memory": true,
+    "memory_daily": true,
+    "memory_daily_time": "23:50"
+  }
+}
 ```
 
 - `--memory`：启用记忆工具
-- `--memory-daily`：启动时补写昨天的自动情景记忆
-- `--memory-daily-time HH:MM`：配合 `--schedule`，由内置定时任务每天生成当天情景记忆
+- `memory_daily`：启动时补写昨天的自动情景记忆
+- `memory_daily_time HH:MM`：配合 `schedule`，由内置定时任务每天生成当天情景记忆
 - 自动生成失败不会影响正常聊天；失败不写完成标记，下次可以重试
 
 数据位置：
@@ -1582,8 +1609,8 @@ python3 benben-agent.py --memory --memory-daily --schedule --memory-daily-time 2
 自动情景记忆有三种入口：
 
 - 模型主动调用 `save_episode`
-- 启用 `--memory-daily` 后，启动时后台检查并补写昨天
-- 同时启用 `--schedule` 和 `--memory-daily-time` 后，内置 daily 任务调用 `generate_daily_episode`
+- 启用 `memory_daily` 后，启动时后台检查并补写昨天
+- 同时启用 `schedule` 和 `memory_daily_time` 后，内置 daily 任务调用 `generate_daily_episode`
 
 自动总结会写入标记：
 
@@ -1770,9 +1797,9 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 - **计划模式守卫**：不经过 `--confirm`，但计划模式下按 `--plan-guard` 处理（`approve` 询问、`deny` 直接拒绝）；`off` 档不拦。
 - **待确认**：走独立的待确认队列，不受 `--confirm` 影响，必须由用户在 CLI `/skill approve` 或 Web「技能 → 管理技能 → 待确认」里放行。`remove_skill` 一律走这条路径；`install_skill` 只在风险等级为 medium/high/unknown 时走。
 
-`run_command` 的 `timeout_seconds` 是必填参数：快速查询建议 10-30 秒，构建/测试/安装 60-180 秒，最大 600 秒（`--max-command-timeout`）。命令超时或用户按 Ctrl+C 时会杀掉整个进程树，保留已捕获的部分输出，并提示模型提高超时或拆分任务。不要在前台运行服务器、守护进程、`tail -f`、`watch` 或交互式编辑器。
+`run_command` 的 `timeout_seconds` 是必填参数：快速查询建议 10-30 秒，构建/测试/安装 60-180 秒，最大 600 秒（配置项 `max_command_timeout`）。命令超时或用户按 Ctrl+C 时会杀掉整个进程树，保留已捕获的部分输出，并提示模型提高超时或拆分任务。不要在前台运行服务器、守护进程、`tail -f`、`watch` 或交互式编辑器。
 
-默认不询问，写文件和命令直接执行。加 `--confirm` 后，写文件和会修改状态的命令会询问 `Allow? [Y/n]`（直接回车即允许）；只读命令和前述「结果可撤销」的 git 写操作任何时候都不询问。POSIX 下未知命令、包装器（sudo、timeout、env）、重定向、命令替换和危险参数按修改状态处理；`curl` 带 `-o/-d/-X` 等写文件或发数据的参数、`wget` 不带 `-O -`/`--spider` 时都要求批准。PowerShell 下按危险动词/别名/解释器过滤，详见「只读判断」。标准输入不是终端（例如管道、CI）时直接拒绝，并把原因返回给模型。交互模式里可以随时用 `/confirm on` 和 `/confirm off` 切换。模型最多执行 `--max-steps` 次模型调用，一次性任务达到上限会以退出码 1 结束，交互模式只提示后继续。交互模式下 Ctrl+C 需要连按两次才退出：第一次取消当前输入或中断正在执行的任务，2 秒内再按一次才退出。
+默认不询问，写文件和命令直接执行。加 `--confirm` 后，写文件和会修改状态的命令会询问 `Allow? [Y/n]`（直接回车即允许）；只读命令和前述「结果可撤销」的 git 写操作任何时候都不询问。POSIX 下未知命令、包装器（sudo、timeout、env）、重定向、命令替换和危险参数按修改状态处理；`curl` 带 `-o/-d/-X` 等写文件或发数据的参数、`wget` 不带 `-O -`/`--spider` 时都要求批准。PowerShell 下按危险动词/别名/解释器过滤，详见「只读判断」。标准输入不是终端（例如管道、CI）时直接拒绝，并把原因返回给模型。交互模式里可以随时用 `/confirm on` 和 `/confirm off` 切换。模型最多执行配置项 `max_steps` 次模型调用，一次性任务达到上限会以退出码 1 结束，交互模式只提示后继续。交互模式下 Ctrl+C 需要连按两次才退出：第一次取消当前输入或中断正在执行的任务，2 秒内再按一次才退出。
 
 #### 临时目录免确认
 
@@ -1783,7 +1810,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 - **工作区内的文件始终询问**，即使工作区本身就在 `/tmp` 下。否则把项目放在 `/tmp` 里就会悄悄关掉整个项目的确认。
 - `multi_edit` 跨多个文件时，只要有一个不在白名单内就询问。
 - 划定范围只影响“要不要问”，不影响写入能力：只读运行（`read_only`）照样拒绝写这些目录。
-- 配置：`--confirm-skip-path PATH`（可重复，替换默认值）或 `config.json` 的 `defaults.confirm_skip_paths`；传空字符串/空列表表示每个写入都询问。
+- 配置：`config.json` 的 `defaults.confirm_skip_paths`（列表）；空列表表示每个写入都询问。
 
 ### 读取策略
 
@@ -1869,7 +1896,7 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 
 行为说明：
 
-- **截图会以 base64 进入对话**，会话文件会变大；默认保持原始分辨率；`--gui-max-edge` 可限制最长边，支持 PNG/JPEG。大图会优先压缩为 JPEG 以保住坐标比例。
+- **截图会以 base64 进入对话**，会话文件会变大；默认保持原始分辨率；配置项 `gui_max_edge` 可限制最长边，支持 PNG/JPEG。大图会优先压缩为 JPEG 以保住坐标比例。
 - 工具消息在 OpenAI chat 协议里只能是文本，所以画面作为**紧跟在工具结果后面的一条 user 消息**发出，三种协议都已验证。
 - **定时任务里始终不给**屏幕工具：后台无人值守，截图会把你的屏幕内容发给模型，点击也没人确认。
 - 运行在 `--web` 模式下时，设置页有「启用屏幕工具」开关，切换立即生效。
@@ -1880,8 +1907,8 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 - 支持窗口相对坐标：给 `click` / `move_mouse` / `scroll` / `drag` / `type_text` / `press_key` 传 `window`。
 - 提高准确率：优先用 `click_text` / `find_text` 按文字定位；操作后 `view_screen` 验证；动画界面用 `wait(stable_ms=...)` 等画面稳定。
 - 中文/长文本输入优先 `type_text(use_clipboard=true)`，避免键盘布局导致字符丢失。
-- 截图默认保留 7 天、最多 200 张，可用 `--gui-screenshot-days` / `--gui-screenshot-max` 调整。
-- 敏感窗口（密码管理器、银行、无痕/隐私窗口等）默认拒绝全屏截图；需要时用 `--gui-allow-sensitive` 显式允许，默认会用 ImageMagick 涂黑敏感窗口区域。
+- 截图默认保留 7 天、最多 200 张，可用配置项 `gui_screenshot_days` / `gui_screenshot_max` 调整。
+- 敏感窗口（密码管理器、银行、无痕/隐私窗口等）默认拒绝全屏截图；需要时用配置项 `gui_allow_sensitive` 显式允许，默认会用 ImageMagick 涂黑敏感窗口区域。
 - `--no-confirm` 关掉确认后，点击、拖动、输入、窗口操作和剪贴板写入也会直接执行。确认开关决定一切；敏感窗口截图是例外，仍需要显式允许。
 
 ## 终端输出与 Markdown 渲染
@@ -1898,7 +1925,7 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 - HTTP 使用 `urllib.request`，JSON 使用 `json`，命令使用 `subprocess`，没有任何第三方依赖。
 - `429`、`5xx` 和网络错误会按指数退避重试（最多 3 次），遵守 `Retry-After`。
 - 模型返回的工具调用参数如果不是合法 JSON，错误会作为工具结果回传给模型，让它自行修正。
-- 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。`--no-compress` 恢复成从头截断。`run_command` 在读取输出时就按上限截断，不会把整份输出缓冲进内存；文件读取默认最多 3000 行。
+- 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。把 `compress.enabled` 设为 `false` 则恢复成从头截断。`run_command` 在读取输出时就按上限截断，不会把整份输出缓冲进内存；文件读取默认最多 3000 行。
 - `search`/`glob` 是纯 Python 实现，跳过 `.git`、`node_modules`、`__pycache__` 等目录，支持工作区外路径；`glob` 在遍历阶段就剪枝并限制 10 秒扫描预算，`search` 跳过常见二进制扩展名，并限制单文件 2 MB、默认最多 20k 文件/200 MB/10 秒。
 - `read_file_outline` 的解析结果按 `(realpath, mtime_ns, size)` 做 LRU 缓存（上限 128 个文件，带锁）：`ast.parse` 在 3 万行的文件上要 0.5 秒左右，而模型经常反复看同一个文件，命中后降到 0.2 毫秒。缓存的是解析出的结构列表而非最终字符串，所以不同 `max_items` 不会串结果；文件一改，`mtime`/`size` 变化会自动重算。
 - 文件工具不再限制在工作区内：`write_file`、`edit_file` 可以写任意可写路径。默认 `--confirm` 关闭，Web 模式默认也不审批；需要写操作确认时请加 `--confirm`（Web 用 `--confirm --web`），不要让不可信的网页或文件内容驱动写系统配置。
@@ -1917,7 +1944,7 @@ python3 tests/run_all.py
 ## 限制
 
 - 流式输出依赖网关支持；网关拒绝时会自动回退非流式，CLI 管道和脚本默认非流式。
-- 历史消息默认不裁剪；长对话需要手动 `/compact`，或开启 `--auto-compact` / `--idle-compact`，否则可能超出模型上下文。
+- 历史消息默认不裁剪；长对话需要手动 `/compact`，或在配置里开启 `auto_compact` / `idle_compact`，否则可能超出模型上下文。
 - 模型必须支持 OpenAI 风格的 `tools` / `tool_calls`；不支持 function calling 的模型只能当聊天机器人用。
 - 图片不会缩放或转码，单张上限 10 MB，不支持 HEIC；图片会占用较多上下文 token。
 - MiniMax-M3.1-Flash 不能关闭思考，只能降低 `reasoning_effort`；Qwen、GLM、Claude、OpenAI/Codex、Gemini、Grok 未纳入思考映射。

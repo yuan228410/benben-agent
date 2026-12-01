@@ -211,14 +211,22 @@ check("models natural sort", models == ["claude-3", "claude-10"], models)
 
 print("== CLI ==")
 home = tempfile.mkdtemp(prefix="anthropic-home-")
-env = dict(os.environ, HOME=home)
+# max_tokens is a config-only value now. Set BENBEN_CONFIG explicitly because
+# run_all.py also exports it, and that value would win over HOME.
+cli_config = os.path.join(home, ".benben-agent", "config.json")
+os.makedirs(os.path.dirname(cli_config), exist_ok=True)
+json.dump(
+    {"version": 3, "defaults": {"max_tokens": 123}},
+    open(cli_config, "w", encoding="utf-8"),
+)
+env = dict(os.environ, HOME=home, BENBEN_CONFIG=cli_config)
 Handler.mode = "text"
 Handler.calls = 0
 Handler.requests.clear()
 Handler.headers.clear()
 result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "anthropic-messages", "--base-url", BASE,
-     "--api-key", "t", "-m", "claude-test", "--max-tokens", "123", "只回复 ok"],
+     "--api-key", "t", "-m", "claude-test", "只回复 ok"],
     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
 )
 check("cli exit", result.returncode == 0, result.stderr[-300:])
@@ -231,7 +239,10 @@ check("cli auth", Handler.headers[-1].get("x-api-key") == "t", Handler.headers[-
 result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "anthropic-messages", "--base-url", BASE,
      "--api-key", "t", "-m", "claude-test", "--reasoning", "anthropic:high", "hi"],
-    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
+    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    # A thinking budget has a floor of 1024, so it needs the default
+    # max_tokens rather than the 123 pinned for the test above.
+    env=dict(env, BENBEN_CONFIG=os.path.join(tempfile.mkdtemp(prefix="anthropic-think-"), "cfg.json")),
 )
 check("anthropic reasoning exit", result.returncode == 0, result.stderr[-300:])
 sent = Handler.requests[-1]

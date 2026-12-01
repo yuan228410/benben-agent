@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.40.0"
+AGENT_VERSION = "0.41.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -32606,13 +32606,6 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="model name (default: saved connection, $OPENAI_MODEL, then built-in)",
     )
-    parser.add_argument("--temperature", type=float, default=None, help="sampling temperature (omitted by default)")
-    parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=None,
-        help="max output tokens; Anthropic/Responses default to 8192, OpenAI omits it by default",
-    )
     parser.add_argument(
         "--api-format",
         choices=API_FORMATS,
@@ -32658,18 +32651,6 @@ def main(argv: list[str] | None = None) -> int:
         help="open the connection wizard before starting (exits when no prompt/web is given)",
     )
     parser.add_argument(
-        "--max-steps",
-        type=int,
-        default=None,
-        help="max model calls per turn (default: config or 100)",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=None,
-        help="HTTP timeout in seconds (default: config or 120)",
-    )
-    parser.add_argument(
         "--cwd",
         default=None,
         help=(
@@ -32695,19 +32676,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         default=None,
         help="never ask; auto-approve writes and commands (alias: --yes)",
-    )
-    parser.add_argument(
-        "--confirm-skip-path",
-        dest="confirm_skip_paths",
-        action="append",
-        default=None,
-        metavar="PATH",
-        help=(
-            "directory where file writes need no confirmation even with "
-            "--confirm (repeatable; replaces the platform defaults, which are "
-            "/tmp and /var/tmp on POSIX and %%TEMP%% on Windows). "
-            "Pass an empty string to ask for every write"
-        ),
     )
     parser.add_argument(
         "--no-shell",
@@ -32750,24 +32718,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="disable screen tools (default)",
     )
-    parser.add_argument("--gui-max-edge", type=int, default=None, metavar="PIXELS",
-        help="resize screenshots so the longest edge is at most this size; 0 keeps native resolution (default 0)")
-    parser.add_argument("--gui-image-format", choices=GUI_IMAGE_FORMATS, default=None,
-        help="screenshot format: png or jpeg (default png)")
-    parser.add_argument("--gui-jpeg-quality", type=int, default=None, metavar="1-100",
-        help="JPEG quality when gui-image-format=jpeg (default 85)")
-    parser.add_argument("--gui-screenshot-days", type=int, default=None, metavar="DAYS",
-        help="delete screenshots older than this many days; 0 disables (default 7)")
-    parser.add_argument("--gui-screenshot-max", type=int, default=None, metavar="N",
-        help="keep at most N screenshots; 0 disables (default 200)")
-    parser.add_argument("--gui-allow-sensitive", dest="gui_allow_sensitive",
-        action="store_true", default=None,
-        help="allow capturing windows that look sensitive (passwords, banking, private)")
-    parser.add_argument("--gui-no-mask-sensitive", dest="gui_mask_sensitive",
-        action="store_false", default=None,
-        help="do not black out sensitive windows when capture is explicitly allowed")
-    parser.add_argument("--gui-ocr-lang", default=None, metavar="LANG",
-        help="tesseract language for OCR, e.g. eng or chi_sim+eng (default eng)")
     plain_group = parser.add_mutually_exclusive_group()
     plain_group.add_argument(
         "--plain",
@@ -32850,144 +32800,6 @@ def main(argv: list[str] | None = None) -> int:
             "state-changing actions), deny (block them)"
         ),
     )
-    auto_compact_group = parser.add_mutually_exclusive_group()
-    auto_compact_group.add_argument(
-        "--auto-compact",
-        dest="auto_compact_enabled",
-        action="store_true",
-        default=None,
-        help="automatically compact when context usage reaches the threshold",
-    )
-    auto_compact_group.add_argument(
-        "--no-auto-compact",
-        dest="auto_compact_enabled",
-        action="store_false",
-        help="disable automatic threshold compaction (default)",
-    )
-    parser.add_argument(
-        "--auto-compact-level",
-        choices=AUTO_COMPACT_LEVELS,
-        default=None,
-        help=f"auto-compaction preset (default: {AUTO_COMPACT_DEFAULT_LEVEL})",
-    )
-    parser.add_argument(
-        "--auto-compact-threshold",
-        type=int,
-        default=None,
-        metavar="PERCENT",
-        help="override auto-compaction trigger percentage (1-100)",
-    )
-    parser.add_argument(
-        "--auto-compact-target",
-        type=int,
-        default=None,
-        metavar="PERCENT",
-        help="override target retained context percentage (1-100)",
-    )
-    parser.add_argument(
-        "--auto-compact-keep",
-        type=int,
-        default=None,
-        metavar="N",
-        help="override maximum retained user turns (1-100)",
-    )
-    compress_group = parser.add_mutually_exclusive_group()
-    compress_group.add_argument(
-        "--compress",
-        dest="compress_enabled",
-        action="store_true",
-        default=None,
-        help="compress tool output, keeping errors and the tail (default)",
-    )
-    compress_group.add_argument(
-        "--no-compress",
-        dest="compress_enabled",
-        action="store_false",
-        help="disable tool output compression and cut at the limit",
-    )
-    parser.add_argument(
-        "--compress-limit",
-        type=int,
-        default=None,
-        metavar="CHARS",
-        help=f"character budget for tool output (>= {COMPRESS_MIN_LIMIT})",
-    )
-    idle_compact_group = parser.add_mutually_exclusive_group()
-    idle_compact_group.add_argument(
-        "--idle-compact",
-        dest="idle_compact_enabled",
-        action="store_true",
-        default=None,
-        help="compact before the next turn after an idle period",
-    )
-    idle_compact_group.add_argument(
-        "--no-idle-compact",
-        dest="idle_compact_enabled",
-        action="store_false",
-        help="disable idle compaction (default)",
-    )
-    parser.add_argument(
-        "--idle-compact-minutes",
-        type=int,
-        default=None,
-        metavar="MINUTES",
-        help="idle minutes before compaction (default: 10)",
-    )
-    parser.add_argument(
-        "--idle-compact-level",
-        choices=AUTO_COMPACT_LEVELS,
-        default=None,
-        help="idle-compaction preset; defaults to auto-compaction level",
-    )
-    parser.add_argument(
-        "--idle-compact-min-percent",
-        type=int,
-        default=None,
-        metavar="PERCENT",
-        help="minimum context usage before idle compaction (default: 20)",
-    )
-    parser.add_argument(
-        "--idle-compact-min-messages",
-        type=int,
-        default=None,
-        metavar="N",
-        help="minimum messages before idle compaction (default: 6)",
-    )
-    parser.add_argument(
-        "--command-timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help="default run_command timeout (default: 60)",
-    )
-    parser.add_argument(
-        "--max-command-timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help="maximum allowed run_command timeout (default: 600)",
-    )
-    parser.add_argument(
-        "--live-flush-ms",
-        type=int,
-        default=None,
-        metavar="MS",
-        help="how often to push running command output in ms (default: 200)",
-    )
-    parser.add_argument(
-        "--live-max-lines",
-        type=int,
-        default=None,
-        metavar="N",
-        help="lines kept in the live output window (default: 10)",
-    )
-    parser.add_argument(
-        "--live-tick-seconds",
-        type=float,
-        default=None,
-        metavar="SECONDS",
-        help="heartbeat interval for silent commands (default: 5)",
-    )
     stream_group = parser.add_mutually_exclusive_group()
     stream_group.add_argument(
         "--stream",
@@ -33001,33 +32813,6 @@ def main(argv: list[str] | None = None) -> int:
         dest="stream",
         action="store_false",
         help="wait for the full response (keeps terminal Markdown rendering)",
-    )
-    parser.add_argument(
-        "--stream-idle-timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help=(
-            "drop a stream after this many seconds without events "
-            "(default: 60)"
-        ),
-    )
-    parser.add_argument(
-        "--stream-connect-timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help=(
-            "give up when the response headers do not arrive within this many "
-            "seconds (default: 30)"
-        ),
-    )
-    parser.add_argument(
-        "--stream-flush-ms",
-        type=int,
-        default=None,
-        metavar="MS",
-        help="CLI stream flush interval in milliseconds (default: 40; 0 = every chunk)",
     )
     debug_stream_group = parser.add_mutually_exclusive_group()
     debug_stream_group.add_argument(
@@ -33057,13 +32842,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="disable MCP servers (default)",
     )
-    parser.add_argument(
-        "--mcp-timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help="MCP request timeout (default: 60)",
-    )
     ssh_group = parser.add_mutually_exclusive_group()
     ssh_group.add_argument(
         "--ssh",
@@ -33078,23 +32856,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="disable SSH/SFTP tools (default)",
     )
-    parser.add_argument("--ssh-timeout", type=int, default=None, metavar="SECONDS",
-        help="default SSH command/connection timeout (default: 60)")
-    parser.add_argument("--ssh-max-bytes", type=int, default=None, metavar="N",
-        help="maximum bytes for one SFTP transfer (default: 1 GiB)")
-    parser.add_argument("--ssh-default-host", default=None, metavar="ALIAS",
-        help="host alias used when SSH tools omit host")
-    parser.add_argument("--ssh-allow-insecure", dest="ssh_allow_insecure",
-        action="store_true", default=None,
-        help="allow StrictHostKeyChecking=no in SSH host profiles")
-    parser.add_argument("--ssh-multiplex", dest="ssh_multiplex",
-        action="store_true", default=None,
-        help="reuse SSH connections with ControlMaster (default: on)")
-    parser.add_argument("--no-ssh-multiplex", dest="ssh_multiplex",
-        action="store_false",
-        help="disable SSH connection multiplexing")
-    parser.add_argument("--ssh-control-persist", type=int, default=None, metavar="SECONDS",
-        help="seconds an idle SSH control master stays alive (default: 60)")
     parser.add_argument(
         "-c",
         "--continue",
@@ -33203,29 +32964,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="disable memory (default; do not expose memory tools)",
     )
-    memory_daily_group = parser.add_mutually_exclusive_group()
-    memory_daily_group.add_argument(
-        "--memory-daily",
-        dest="memory_daily",
-        action="store_true",
-        default=None,
-        help="enable automatic catch-up of yesterday's episodic memory",
-    )
-    memory_daily_group.add_argument(
-        "--no-memory-daily",
-        dest="memory_daily",
-        action="store_false",
-        help="disable automatic daily episodic memory (default)",
-    )
-    parser.add_argument(
-        "--memory-daily-time",
-        default=None,
-        metavar="HH:MM",
-        help=(
-            "with --schedule, keep a built-in daily task that generates today's "
-            "episodic memory at this local time"
-        ),
-    )
     args = parser.parse_args(argv)
 
     # `-c` may be followed by a prompt; only an 8-hex value is a session id.
@@ -33240,8 +32978,10 @@ def main(argv: list[str] | None = None) -> int:
     raw_reasoning = args.reasoning
     raw_stream = args.stream
     raw_memory = args.memory
-    raw_memory_daily = args.memory_daily
-    raw_memory_daily_time = args.memory_daily_time
+    # memory_daily and memory_daily_time only come from the config file now, so
+    # resolve_settings has not run yet and the attributes may be absent.
+    raw_memory_daily = getattr(args, "memory_daily", None)
+    raw_memory_daily_time = getattr(args, "memory_daily_time", None)
     if raw_memory is False and (raw_memory_daily or raw_memory_daily_time):
         print(
             "error: --no-memory conflicts with --memory-daily/--memory-daily-time",

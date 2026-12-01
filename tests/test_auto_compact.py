@@ -253,6 +253,19 @@ home = tempfile.mkdtemp(prefix="auto-compact-")
 workspace = tempfile.mkdtemp(prefix="auto-compact-ws-")
 config_path = os.path.join(home, ".benben-agent", "config.json")
 env = dict(os.environ, HOME=home, BENBEN_CONFIG=config_path)
+# Auto/idle compaction are config-only now, so seed the file instead of
+# passing flags that no longer exist.
+os.makedirs(os.path.dirname(config_path), exist_ok=True)
+json.dump(
+    {
+        "version": 3,
+        "defaults": {
+            "auto_compact": {"enabled": True, "level": "aggressive"},
+            "idle_compact": {"enabled": True, "minutes": 5},
+        },
+    },
+    open(config_path, "w", encoding="utf-8"),
+)
 result = subprocess.run(
     [
         sys.executable,
@@ -266,12 +279,6 @@ result = subprocess.run(
         "m",
         "--shell",
         "auto",
-        "--auto-compact",
-        "--auto-compact-level",
-        "aggressive",
-        "--idle-compact",
-        "--idle-compact-minutes",
-        "5",
     ],
     input=(
         "/compact auto\n"

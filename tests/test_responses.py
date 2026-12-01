@@ -209,14 +209,22 @@ check("models natural sort", models == ["resp-3", "resp-10"], models)
 
 print("== CLI ==")
 home = tempfile.mkdtemp(prefix="responses-home-")
-env = dict(os.environ, HOME=home)
+# max_tokens is a config-only value now. Set BENBEN_CONFIG explicitly because
+# run_all.py also exports it, and that value would win over HOME.
+cli_config = os.path.join(home, ".benben-agent", "config.json")
+os.makedirs(os.path.dirname(cli_config), exist_ok=True)
+json.dump(
+    {"version": 3, "defaults": {"max_tokens": 123}},
+    open(cli_config, "w", encoding="utf-8"),
+)
+env = dict(os.environ, HOME=home, BENBEN_CONFIG=cli_config)
 Handler.mode = "text"
 Handler.calls = 0
 Handler.requests.clear()
 Handler.headers.clear()
 result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "openai-responses", "--base-url", BASE,
-     "--api-key", "t", "-m", "resp-test", "--max-tokens", "123", "hi"],
+     "--api-key", "t", "-m", "resp-test", "hi"],
     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
 )
 check("cli exit", result.returncode == 0, result.stderr[-300:])

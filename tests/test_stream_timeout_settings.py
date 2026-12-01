@@ -78,6 +78,7 @@ os.makedirs(workspace, exist_ok=True)
 config = {
     "version": 2,
     "active": "alpha",
+    "defaults": {"max_steps": 2},
     "connections": {
         "alpha": {
             "provider": "custom",
@@ -103,7 +104,7 @@ os.chmod(config_path, 0o600)
 proc = subprocess.Popen(
     [
         sys.executable, AGENT, "--web", "--port", "0", "--cwd", workspace,
-        "--config", config_path, "--stream", "--max-steps", "2",
+        "--config", config_path, "--stream",
     ],
     cwd=ROOT,
     stdout=subprocess.PIPE,

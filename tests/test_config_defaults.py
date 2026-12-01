@@ -330,10 +330,13 @@ check("cli thinking override", "thinking: off" in result.stdout, result.stdout[-
 home3 = tempfile.mkdtemp(prefix="config-save-")
 workspace3 = tempfile.mkdtemp(prefix="config-save-ws-")
 config_path3 = os.path.join(home3, ".benben-agent", "config.json")
+# max_steps is a config-only value now, so seed it rather than passing a flag.
+os.makedirs(os.path.dirname(config_path3), exist_ok=True)
+json.dump({"version": 3, "defaults": {"max_steps": 7}}, open(config_path3, "w", encoding="utf-8"))
 result = run_agent(
     home3,
     workspace3,
-    ["--memory", "--thinking", "--max-steps", "7"],
+    ["--memory", "--thinking"],
     "/config save\n/exit\n",
 )
 check("config save exit", result.returncode == 0, result.stderr[-500:])
