@@ -98,7 +98,7 @@ if node is None:
     print("skip web meter runtime (node not found)")
 else:
     scripts = re.findall(r"<script>\n(.*?)\n</script>", text, re.S)
-    check("single inline script", len(scripts) == 1, len(scripts))
+    check("at least one inline script", len(scripts) >= 1, len(scripts))
     js = scripts[-1]
     runner = tempfile.mkdtemp(prefix="ctx-meter-")
     runner_path = str(Path(runner) / "run.js")
@@ -161,6 +161,8 @@ const sandbox = {
     querySelector: () => el(), querySelectorAll: () => [],
     createElement: () => el(), createDocumentFragment: () => el(),
     addEventListener: () => {}, body: el(), hidden: false,
+    // 主题切换脚本会读 documentElement.dataset
+    documentElement: { dataset: {} },
   },
   window: { addEventListener() {}, removeEventListener() {},
             matchMedia: () => ({ matches: false, addEventListener() {} }) },

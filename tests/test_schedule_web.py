@@ -163,7 +163,13 @@ try:
 
     with urllib.request.urlopen(base + "/?token=" + token, timeout=30) as response:
         html = response.read().decode("utf-8")
-    check("html schedule button", 'id="schedules-open"' in html)
+    # 定时任务的入口现在在「设置 → 默认设置」里，不再是侧栏独立按钮。
+    check(
+        "html schedule entry",
+        'id="schedules-open-panel"' in html
+        and 'id="schedule-section"' in html
+        and "scheduleSectionEl" in html,
+    )
     check("html schedule modal", 'id="schedule-modal"' in html and "refreshSchedules" in html)
 
     disabled = api("/api/schedules/enable", {"id": "aaaa1111", "enabled": False})

@@ -474,7 +474,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.41.0"
+AGENT_VERSION = "0.42.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -23476,126 +23476,253 @@ WEB_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>benben-agent</title>
-<style>
+<script>
+// 在样式生效前把主题属性写好，否则强制深色的用户会先看到一帧白屏。
+try {
+  var savedTheme = localStorage.getItem("benben-theme");
+  if (savedTheme === "light" || savedTheme === "dark") {
+    document.documentElement.dataset.theme = savedTheme;
+  }
+} catch (e) {}
+</script>
+<style>:root {
+  --bg: #f6f7f9;
+  --surface: #fff;
+  --surface-2: #fafbfc;
+  --surface-3: #f9fafb;
+  --surface-4: #fcfcfd;
+  --hover: #f1f3f6;
+  --hover-2: #f4f5f7;
+  --divider-soft: #eef0f3;
+  --badge-bg: #eef2f6;
+  --border: #e3e6ea;
+  --border-strong: #c9ced6;
+  --border-input: #d9dee6;
+  --border-mid: #d0d5dd;
+  --border-muted: #c4c9d0;
+  --text: #222;
+  --text-strong: #344054;
+  --text-body: #475467;
+  --text-muted: #667085;
+  --text-dim: #8a919c;
+  --text-faint: #b0b6c0;
+  --text-faint-2: #a0a6b0;
+  --accent: #4a6cf7;
+  --accent-strong: #2b5cd9;
+  --accent-strong-2: #3b5bdb;
+  --accent-soft-2: #a9b8f8;
+  --accent-bg: #eef4ff;
+  --accent-bg-2: #eef2ff;
+  --accent-bg-3: #f5f8ff;
+  --accent-border: #b9d2ff;
+  --user-bubble: #dcebff;
+  --danger: #d92d20;
+  --danger-strong: #b42318;
+  --danger-border: #f04438;
+  --danger-bg: #fef3f2;
+  --danger-bg-2: #fff7f6;
+  --danger-border-2: #f5c2c0;
+  --danger-border-3: #e0b4b0;
+  --danger-text: #6b3f3c;
+  --warn: #b54708;
+  --warn-text: #93640b;
+  --warn-bg: #fff7e6;
+  --ok: #067647;
+  --ok-2: #0e9384;
+}
+
+
 * { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: #222; background: #f6f7f9; }
+body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
 #app { display: flex; height: 100vh; }
-aside { width: 250px; flex: none; background: #fff; border-right: 1px solid #e3e6ea; padding: 12px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .brand { font-weight: 600; margin-bottom: 12px; flex: none; }
 .sessions-group { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: #475467; font-size: 12px; font-weight: 600; }
+.group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--text-body); font-size: 12px; font-weight: 600; }
 .group-head > span { min-width: 0; }
 #sessions { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
-.session-search { width: 100%; margin-bottom: 6px; padding: 5px 7px; border: 1px solid #d9dee6; border-radius: 6px; background: #fafbfc; font: inherit; font-size: 12px; }
-.session-archived { display: flex; align-items: center; gap: 4px; margin: 0 0 6px; color: #8a919c; font-size: 11px; }
-.session-group { margin: 8px 0 4px; color: #8a919c; font-size: 11px; font-weight: 600; }
-.mcp-item { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px; margin-bottom: 8px; background: #fafbfc; }
+.session-archived { display: flex; align-items: center; gap: 4px; margin: 0 0 6px; color: var(--text-dim); font-size: 11px; }
+.session-group { margin: 6px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600; }
+.mcp-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .mcp-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-item .name { font-weight: 600; }
-.mcp-item .state { color: #667085; font-size: 12px; }
-.mcp-item .error { color: #b42318; font-size: 12px; margin-top: 4px; word-break: break-word; }
+.mcp-item .state { color: var(--text-muted); font-size: 12px; }
+.mcp-item .error { color: var(--danger-strong); font-size: 12px; margin-top: 4px; word-break: break-word; }
 .mcp-item .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.mcp-item .actions button { padding: 3px 8px; border: 1px solid #c9ced6; border-radius: 5px; background: #fff; cursor: pointer; font-size: 12px; }
-.mcp-item .actions button.danger { color: #d92d20; }
-.mcp-form { border-top: 1px solid #e3e6ea; margin-top: 10px; padding-top: 10px; }
+.mcp-item .actions button { padding: 3px 8px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+.mcp-item .actions button.danger { color: var(--danger); }
+.mcp-form { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
 .mcp-form[hidden] { display: none; }
-.mcp-browser-content { margin: 10px 0 0; padding: 8px; border: 1px solid #e3e6ea; border-radius: 6px; background: #fafbfc; white-space: pre-wrap; word-break: break-word; max-height: 50vh; overflow: auto; font-size: 12px; }
-.mcp-browser-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-bottom: 1px solid #eef0f3; }
+.mcp-browser-content { margin: 10px 0 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); white-space: pre-wrap; word-break: break-word; max-height: 50vh; overflow: auto; font-size: 12px; }
+.mcp-browser-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-bottom: 1px solid var(--divider-soft); }
 .mcp-browser-item .label { flex: 1; min-width: 0; word-break: break-word; }
-.mcp-browser-item button { padding: 3px 8px; border: 1px solid #c9ced6; border-radius: 5px; background: #fff; cursor: pointer; font-size: 12px; }
-.session-more { width: 100%; margin: 2px 0 8px; padding: 5px 7px; border: 1px dashed #c9ced6; border-radius: 6px; background: #fff; color: #667085; cursor: pointer; font-size: 12px; }
-.session-more:hover { background: #f9fafb; }
-.side-group { flex: none; border-top: 1px solid #e3e6ea; margin-top: 8px; padding-top: 6px; }
-.side-group > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: #475467; font-size: 12px; font-weight: 600; }
+.mcp-browser-item button { padding: 3px 8px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+.session-more { width: 100%; margin: 2px 0 8px; padding: 5px 7px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text-muted); cursor: pointer; font-size: 12px; }
+.session-more:hover { background: var(--surface-3); }
+.side-group { flex: none; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; }
+.side-group:last-child { min-height: 0; }
+.side-group:last-child[open] { flex: 1 1 auto; display: flex; flex-direction: column; }
+.side-group:last-child[open] > .group-body { overflow-y: auto; min-height: 0; max-height: none; }
+.side-group > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--text-body); font-size: 12px; font-weight: 600; }
 .side-group > summary::-webkit-details-marker { display: none; }
-.side-group > summary::before { content: "▸"; color: #8a919c; flex: none; }
+.side-group > summary::before { content: "▸"; color: var(--text-dim); flex: none; }
 .side-group[open] > summary::before { content: "▾"; }
 .summary-label { flex: none; }
-.group-note { flex: 1; min-width: 0; text-align: right; color: #8a919c; font-weight: 400; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-note { flex: 1; min-width: 0; text-align: right; color: var(--text-dim); font-weight: 400; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-group .group-body { padding-top: 8px; max-height: 48vh; overflow-y: auto; }
 .side-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+/* 侧栏底部工具条：一行横排，替代原来的五个折叠组。 */
+.side-toolbar { flex: none; display: flex; gap: 4px; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.toolbar-button { flex: 1 1 0; min-width: 0; padding: 6px 4px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.toolbar-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.toolbar-button[hidden] { display: none; }
+.head-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.archived-toggle { display: inline-flex; align-items: center; gap: 3px; color: var(--text-dim); font-size: 11px; font-weight: 400; cursor: pointer; white-space: nowrap; }
+.archived-toggle input { margin: 0; }
+/* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
+   否则会被后面定义的 .modal-card 宽度和 max-height 覆盖掉。 */
+.modal-card.settings-card {
+  width: min(1080px, 94vw);
+  max-width: 94vw;
+  height: calc(100vh - 48px);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-card.settings-card .settings-tabs { flex: 1; min-height: 0; }
+.settings-tabs { display: flex; gap: 18px; flex: 1; min-height: 0; }
+.settings-tabbar { flex: none; width: 138px; display: flex; flex-direction: column; gap: 2px; border-right: 1px solid var(--border); padding-right: 12px; }
+.settings-tab { text-align: left; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: 13px; }
+.settings-tab:hover { background: var(--hover); color: var(--text-body); }
+.settings-tab.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.settings-panels { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; }
+.settings-panel[hidden] { display: none; }
+.theme-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--text-dim); font-size: 12px; }
+.theme-row select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }
 .model-row { margin-bottom: 10px; }
-.model-row label { display: block; color: #8a919c; font-size: 12px; margin-bottom: 4px; }
-#model { width: 100%; padding: 6px; border: 1px solid #c9ced6; border-radius: 6px; background: #fff; }
-.model-info { margin-top: 6px; color: #8a919c; font-size: 11px; line-height: 1.45; word-break: break-word; }
+.model-row label { display: block; color: var(--text-dim); font-size: 12px; margin-bottom: 4px; }
+#model { width: 100%; padding: 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); }
+.model-info { margin-top: 6px; color: var(--text-dim); font-size: 11px; line-height: 1.45; word-break: break-word; }
 .group-head-actions { display: flex; align-items: center; gap: 6px; }
-#new, #trash-open { padding: 3px 9px; border: 1px solid #c9ced6; background: #f9fafb; border-radius: 6px; cursor: pointer; font-size: 12px; }
+#new, #trash-open { padding: 3px 9px; border: 1px solid var(--border-strong); background: var(--surface-3); border-radius: 6px; cursor: pointer; font-size: 12px; }
 #trash-open { font-weight: 400; }
-.session-row { display: flex; gap: 6px; margin-bottom: 6px; }
-.session { display: block; flex: 1; min-width: 0; text-align: left; padding: 8px; border: 1px solid transparent; background: transparent; border-radius: 6px; cursor: pointer; }
-.session:hover { background: #f1f3f6; }
-.session.active { background: #eef4ff; border-color: #b9d2ff; }
-.session-menu { position: fixed; z-index: 95; min-width: 120px; padding: 4px; background: #fff; border: 1px solid #e3e6ea; border-radius: 6px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18); }
+.session-row { display: flex; gap: 6px; margin-bottom: 2px; }
+.session { display: block; flex: 1; min-width: 0; text-align: left; padding: 5px 7px; border: 1px solid transparent; background: transparent; border-radius: 5px; cursor: pointer; line-height: 1.35; }
+.session:hover { background: var(--hover); }
+.session.active { background: var(--accent-bg); border-color: var(--accent-border); }
+.session-menu { position: fixed; z-index: 95; min-width: 120px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18); }
 .session-menu[hidden] { display: none; }
-.session-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-radius: 4px; background: transparent; color: #344054; cursor: pointer; font: inherit; }
-.session-menu button:hover { background: #f1f3f6; }
-.session-menu button.danger { color: #d92d20; }
-.session-menu button.danger:hover { background: #fef3f2; }
-.session .title { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session .meta { display: block; color: #8a919c; font-size: 12px; }
+.session-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-radius: 4px; background: transparent; color: var(--text-strong); cursor: pointer; font: inherit; }
+.session-menu button:hover { background: var(--hover); }
+.session-menu button.danger { color: var(--danger); }
+.session-menu button.danger:hover { background: var(--danger-bg); }
+.session .title { display: block; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session .meta { display: block; color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #log { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; }
+.empty-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; color: var(--text-muted); }
+.empty-state[hidden] { display: none; }
+.empty-title { font-size: 17px; font-weight: 600; color: var(--text-strong); }
+.empty-sub { font-size: 13px; color: var(--text-dim); max-width: 34em; }
+.empty-hints { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 8px; max-width: 40em; }
+.empty-hints button { padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: 16px; background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; }
+.empty-hints button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.empty-tip { margin-top: 12px; font-size: 11px; color: var(--text-faint); }
 .msg { max-width: 92%; margin-bottom: 12px; padding: 10px 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
-.msg.user { align-self: flex-end; background: #dcebff; }
-.msg.assistant { align-self: flex-start; background: #fff; border: 1px solid #e3e6ea; white-space: normal; }
-.tool { align-self: flex-start; max-width: 92%; color: #8a919c; font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
-.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -6px 0 10px; color: #667085; font-size: 12px; }
+.msg.user { align-self: flex-end; background: var(--user-bubble); }
+.msg.assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); white-space: normal; }
+.tool { align-self: flex-start; max-width: 92%; color: var(--text-dim); font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
+.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -6px 0 10px; color: var(--text-muted); font-size: 12px; }
 .tool-detail summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tool-detail pre { white-space: pre-wrap; word-break: break-word; background: #f9fafb; border: 1px solid #e3e6ea; border-radius: 6px; padding: 8px; margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 12px; }
-.tool-detail pre.tool-result { background: #fff; }
-.tool-detail pre.tool-live { background: #fcfcfd; color: #667085; border-style: dashed; max-height: 200px; }
-.warning { align-self: flex-start; max-width: 92%; color: #d92d20; font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
-.compact { align-self: stretch; max-width: 92%; margin: -2px 0 12px; padding: 8px 12px; border: 1px dashed #c9ced6; border-radius: 8px; background: #fafbfc; color: #667085; font-size: 12px; white-space: normal; }
+.tool-detail pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-3); border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 12px; }
+.tool-detail pre.tool-result { background: var(--surface); }
+.tool-detail pre.tool-live { background: var(--surface-4); color: var(--text-muted); border-style: dashed; max-height: 200px; }
+.warning { align-self: flex-start; max-width: 92%; color: var(--danger); font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
+.compact { align-self: stretch; max-width: 92%; margin: -2px 0 12px; padding: 8px 12px; border: 1px dashed var(--border-strong); border-radius: 8px; background: var(--surface-2); color: var(--text-muted); font-size: 12px; white-space: normal; }
 .compact summary { cursor: pointer; }
-.compact-body { margin-top: 8px; color: #344054; font-size: 13px; }
+.compact-body { margin-top: 8px; color: var(--text-strong); font-size: 13px; }
 .compact-body p { margin: 6px 0; }
 .compact-body h1, .compact-body h2, .compact-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .compact-body ul, .compact-body ol { margin: 6px 0; padding-left: 22px; }
-.compact-body code { background: #f4f5f7; padding: 1px 4px; border-radius: 4px; }
-.plan { align-self: stretch; margin: -2px 0 12px; padding: 10px 12px; border: 1px solid #b9d2ff; border-radius: 8px; background: #f5f8ff; color: #344054; font-size: 13px; white-space: normal; }
-.plan-title { font-weight: 600; color: #2b5cd9; margin-bottom: 6px; }
+.compact-body code { background: var(--hover-2); padding: 1px 4px; border-radius: 4px; }
+.plan { align-self: stretch; margin: -2px 0 12px; padding: 10px 12px; border: 1px solid var(--accent-border); border-radius: 8px; background: var(--accent-bg-3); color: var(--text-strong); font-size: 13px; white-space: normal; }
+.plan-title { font-weight: 600; color: var(--accent-strong); margin-bottom: 6px; }
 .plan-body h1, .plan-body h2, .plan-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .plan-body ul, .plan-body ol { margin: 6px 0; padding-left: 22px; }
-.plan-body code { background: #eef2ff; padding: 1px 4px; border-radius: 4px; }
+.plan-body code { background: var(--accent-bg-2); padding: 1px 4px; border-radius: 4px; }
 .plan-actions { display: flex; gap: 8px; margin-top: 10px; }
-.plan-actions button { padding: 4px 12px; border: 1px solid #c9ced6; border-radius: 6px; background: #fff; color: #344054; cursor: pointer; font: inherit; font-size: 12px; }
-.plan-actions button.primary { border-color: #4a6cf7; background: #4a6cf7; color: #fff; }
+.plan-actions button { padding: 4px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: 12px; }
+.plan-actions button.primary { border-color: var(--accent); background: var(--accent); color: var(--surface); }
 .plan-actions button:hover { filter: brightness(0.97); }
 .plan-actions button[disabled] { opacity: 0.6; cursor: default; }
 /* 实时上下文指示器：单独占一行放在输入框上方，跟着每次模型调用的
    usage_live 事件更新，而不是等整轮结束。放在 composer 里而不是 #status 里，
    因为页面有 90 多处会直接赋值 statusEl.textContent，会把子元素一起清掉。 */
-.ctx-meter { display: block; margin: 0 0 6px; padding: 0; color: #8a919c; font-size: 11px; line-height: 1.5; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
+.ctx-meter { display: block; margin: 0 0 6px; padding: 0; color: var(--text-dim); font-size: 11px; line-height: 1.5; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
-.ctx-meter .seg-inputs { color: #a0a6b0; }
-.ctx-meter .seg-hit { color: #0e9384; }
-.ctx-meter .seg-ctx { color: #3b5bdb; }
-.ctx-meter .seg-sep { color: #c4c9d0; }
+.ctx-meter .seg-inputs { color: var(--text-faint-2); }
+.ctx-meter .seg-hit { color: var(--ok-2); }
+.ctx-meter .seg-ctx { color: var(--accent-strong-2); }
+.ctx-meter .seg-sep { color: var(--border-muted); }
 /* 上下文紧张时只让 ctx 段变色，不影响 hit 和输入构成。 */
-.ctx-meter.warn .seg-ctx { color: #b54708; }
-.ctx-meter.danger .seg-ctx { color: #d92d20; font-weight: 600; }
+.ctx-meter.warn .seg-ctx { color: var(--warn); }
+.ctx-meter.danger .seg-ctx { color: var(--danger); font-weight: 600; }
 
 /* 窄屏收起“输入构成”那一组（in/cached/new），只留 hit 和 ctx。 */
 @media (max-width: 900px) { .ctx-meter .seg-inputs { display: none; } .ctx-meter .seg-inputs + .seg-sep { display: none; } }
-#composer { border-top: 1px solid #e3e6ea; background: #fff; padding: 12px 18px; }
-#input { width: 100%; height: 72px; resize: vertical; padding: 8px; border: 1px solid #c9ced6; border-radius: 6px; font: inherit; }
+@media (max-width: 760px) {
+  aside { width: 200px; padding: 10px; }
+  #log { padding: 12px; }
+  .msg { max-width: 98%; }
+  .empty-hints { gap: 6px; }
+  .empty-hints button { padding: 6px 10px; font-size: 11px; }
+}
+@media (max-width: 560px) {
+  aside { width: 168px; padding: 8px; }
+  .brand { font-size: 13px; }
+  #log { padding: 10px; }
+  .row { gap: 6px; }
+  .empty-title { font-size: 15px; }
+  .empty-sub, .empty-tip { display: none; }
+}
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px; }
+#input { width: 100%; height: 72px; resize: vertical; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; font: inherit; }
+/* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
+   color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
+input, select, textarea, button { color: var(--text); font-family: inherit; }
+input:not([type="checkbox"]):not([type="radio"]), select, textarea {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+input::placeholder, textarea::placeholder { color: var(--text-faint); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+option { background: var(--surface); color: var(--text); }
 .row { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
-.toggle { display: inline-flex; align-items: center; gap: 4px; color: #475467; font-size: 12px; white-space: nowrap; }
+.toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--text-body); font-size: 12px; white-space: nowrap; }
 .toggle input { margin: 0; }
-#reasoning { max-width: 150px; padding: 5px 6px; border: 1px solid #c9ced6; border-radius: 6px; background: #fff; font: inherit; }
-#reasoning:disabled { color: #b0b6c0; background: #f9fafb; }
-.file { color: #4a6cf7; cursor: pointer; }
-#files-label { color: #8a919c; font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#send { padding: 6px 18px; border: 0; border-radius: 6px; background: #4a6cf7; color: #fff; cursor: pointer; }
-#send:disabled { background: #a9b8f8; cursor: default; }
-#stop { padding: 6px 14px; border: 1px solid #f04438; border-radius: 6px; background: #fff; color: #d92d20; cursor: pointer; }
-#stop:hover { background: #fef3f2; }
-#stop:disabled { color: #b0b6c0; border-color: #c9ced6; cursor: default; }
+#reasoning { max-width: 150px; padding: 5px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); font: inherit; }
+#reasoning:disabled { color: var(--text-faint); background: var(--surface-3); }
+.file { color: var(--accent); cursor: pointer; }
+#files-label { color: var(--text-dim); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#send { padding: 6px 18px; border: 0; border-radius: 6px; background: var(--accent); color: var(--surface); cursor: pointer; }
+#send:disabled { background: var(--accent-soft-2); cursor: default; }
+#stop { padding: 6px 14px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--surface); color: var(--danger); cursor: pointer; }
+#stop:hover { background: var(--danger-bg); }
+#stop:disabled { color: var(--text-faint); border-color: var(--border-strong); cursor: default; }
 #stop[hidden] { display: none; }
-#compact { padding: 6px 12px; border: 1px solid #c9ced6; border-radius: 6px; background: #f9fafb; color: #475467; cursor: pointer; }
-#compact:disabled { color: #b0b6c0; cursor: default; }
+#compact { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-body); cursor: pointer; }
+#compact:disabled { color: var(--text-faint); cursor: default; }
 .msg.assistant > :first-child { margin-top: 0; }
 .msg.assistant > :last-child { margin-bottom: 0; }
 .msg.assistant p { margin: 6px 0; }
@@ -23604,93 +23731,187 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .msg.assistant h2 { font-size: 18px; }
 .msg.assistant h3 { font-size: 16px; }
 .msg.assistant h4, .msg.assistant h5, .msg.assistant h6 { font-size: 14px; }
-.msg.assistant pre { background: #f4f5f7; padding: 10px; border-radius: 6px; overflow-x: auto; }
-.msg.assistant code { background: #f4f5f7; padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.msg.assistant pre { background: var(--hover-2); padding: 10px; border-radius: 6px; overflow-x: auto; }
+.msg.assistant code { background: var(--hover-2); padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .msg.assistant pre code { background: none; padding: 0; }
-.msg.assistant blockquote { border-left: 3px solid #d0d5dd; margin: 6px 0; padding-left: 10px; color: #667085; }
+.msg.assistant blockquote { border-left: 3px solid var(--border-mid); margin: 6px 0; padding-left: 10px; color: var(--text-muted); }
 .msg.assistant ul, .msg.assistant ol { margin: 6px 0; padding-left: 22px; }
 .msg.assistant table { border-collapse: collapse; margin: 8px 0; font-size: 13px; }
-.msg.assistant th, .msg.assistant td { border: 1px solid #d0d5dd; padding: 4px 8px; }
-.msg.assistant th { background: #f4f5f7; }
-.msg.assistant a { color: #4a6cf7; }
-.msg.assistant hr { border: 0; border-top: 1px solid #e3e6ea; margin: 10px 0; }
+.msg.assistant th, .msg.assistant td { border: 1px solid var(--border-mid); padding: 4px 8px; }
+.msg.assistant th { background: var(--hover-2); }
+.msg.assistant a { color: var(--accent); }
+.msg.assistant hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
 .msg.assistant img { max-width: 100%; border-radius: 6px; margin: 6px 0; }
-.msg.user img.upload { display: block; max-width: 260px; max-height: 200px; margin-top: 6px; border-radius: 6px; border: 1px solid #c9ced6; }
-.lazy-image { display: block; margin-top: 6px; padding: 6px 10px; border: 1px dashed #c9ced6; border-radius: 6px; background: #f9fafb; color: #475467; cursor: pointer; font: inherit; font-size: 12px; text-align: left; }
-.lazy-image:hover { background: #f1f3f6; }
+.msg.user img.upload { display: block; max-width: 260px; max-height: 200px; margin-top: 6px; border-radius: 6px; border: 1px solid var(--border-strong); }
+.lazy-image { display: block; margin-top: 6px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; text-align: left; }
+.lazy-image:hover { background: var(--hover); }
 .previews { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.previews img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; border: 1px solid #c9ced6; }
+.previews img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border-strong); }
 .msg img, .previews img { cursor: zoom-in; }
 .lightbox { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 100; background: rgba(0, 0, 0, 0.82); display: flex; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out; }
 .lightbox[hidden] { display: none; }
 .lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 6px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5); }
-.link-button { width: 100%; margin-top: 6px; padding: 5px 8px; border: 1px solid #c9ced6; border-radius: 6px; background: #f9fafb; color: #475467; cursor: pointer; }
-.link-button:hover { background: #f1f3f6; }
+.link-button { width: 100%; margin-top: 6px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-body); cursor: pointer; }
+.link-button:hover { background: var(--hover); }
 .modal { position: fixed; inset: 0; z-index: 90; background: rgba(15, 23, 42, 0.45); display: flex; align-items: center; justify-content: center; padding: 20px; }
 .modal[hidden] { display: none; }
-.modal-card { width: 520px; max-width: 100%; max-height: 90vh; overflow-y: auto; background: #fff; border-radius: 10px; box-shadow: 0 18px 60px rgba(15, 23, 42, 0.3); padding: 16px 18px; }
+.modal-card { width: 520px; max-width: 100%; max-height: 90vh; overflow-y: auto; background: var(--surface); border-radius: 10px; box-shadow: 0 18px 60px rgba(15, 23, 42, 0.3); padding: 16px 18px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-.modal-head .close { border: 0; background: transparent; font-size: 22px; line-height: 1; color: #8a919c; cursor: pointer; }
-.modal-head .close:hover { color: #222; }
+.modal-head .close { border: 0; background: transparent; font-size: 22px; line-height: 1; color: var(--text-dim); cursor: pointer; }
+.modal-head .close:hover { color: var(--text); }
 .form-row { margin-bottom: 10px; }
-.form-row label { display: block; color: #667085; font-size: 12px; margin-bottom: 4px; }
-.form-row input, .form-row select, .form-row textarea { width: 100%; padding: 7px 8px; border: 1px solid #c9ced6; border-radius: 6px; background: #fff; font: inherit; }
+.form-row label { display: block; color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
+.form-row input, .form-row select, .form-row textarea { width: 100%; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); font: inherit; }
 .form-row input[type="checkbox"] { width: auto; margin-right: 6px; }
 .form-row textarea { min-height: 64px; resize: vertical; }
 .form-row label.check { display: inline-flex; align-items: center; margin-right: 14px; }
 .conn-model-row { display: flex; gap: 6px; }
 .conn-model-row input { flex: 1; min-width: 0; }
-.conn-model-row button { flex: none; padding: 6px 10px; border: 1px solid #c9ced6; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+.conn-model-row button { flex: none; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); cursor: pointer; }
 .modal-actions { display: flex; gap: 8px; margin-top: 14px; }
-.modal-actions button { padding: 6px 12px; border: 1px solid #c9ced6; border-radius: 6px; background: #f9fafb; cursor: pointer; }
-.modal-actions button.primary { background: #4a6cf7; border-color: #4a6cf7; color: #fff; }
-.modal-actions button.danger { color: #d92d20; }
-.modal-actions button:disabled { color: #b0b6c0; cursor: default; }
-.modal-warning { margin-bottom: 10px; padding: 7px 9px; border-radius: 6px; background: #fff7e6; color: #93640b; font-size: 12px; }
-.modal-note { margin: 6px 0 10px; color: #8a919c; font-size: 12px; }
-.modal-status { min-height: 18px; color: #667085; font-size: 12px; white-space: pre-wrap; }
+.modal-actions button { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); cursor: pointer; }
+.modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.modal-actions button.danger { color: var(--danger); }
+.modal-actions button:disabled { color: var(--text-faint); cursor: default; }
+.modal-warning { margin-bottom: 10px; padding: 7px 9px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-text); font-size: 12px; }
+.modal-note { margin: 6px 0 10px; color: var(--text-dim); font-size: 12px; }
+.modal-status { min-height: 18px; color: var(--text-muted); font-size: 12px; white-space: pre-wrap; }
 .help-body h3 { margin: 14px 0 6px; font-size: 14px; }
 .help-body h3:first-child { margin-top: 0; }
 .help-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.help-table td { border-bottom: 1px solid #eef0f3; padding: 5px 6px; vertical-align: top; }
-.help-table td:first-child { width: 42%; color: #344054; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
-.help-note { margin: 8px 0; padding: 7px 9px; border-radius: 6px; background: #f9fafb; color: #667085; font-size: 12px; }
-.skill-item { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px; margin-bottom: 8px; background: #fafbfc; }
+.help-table td { border-bottom: 1px solid var(--divider-soft); padding: 5px 6px; vertical-align: top; }
+.help-table td:first-child { width: 42%; color: var(--text-strong); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
+.help-note { margin: 8px 0; padding: 7px 9px; border-radius: 6px; background: var(--surface-3); color: var(--text-muted); font-size: 12px; }
+.skill-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .skill-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .skill-item .name { font-weight: 600; }
-.skill-item .badge { padding: 1px 6px; border-radius: 10px; background: #eef2f6; color: #475467; font-size: 11px; }
-.skill-item .badge.readonly { background: #fef3f2; color: #b42318; }
-.skill-item .meta { color: #8a919c; font-size: 12px; margin-top: 4px; word-break: break-word; }
-.skill-item .description { color: #475467; font-size: 12px; margin-top: 4px; white-space: pre-wrap; }
+.skill-item .badge { padding: 1px 6px; border-radius: 10px; background: var(--badge-bg); color: var(--text-body); font-size: 11px; }
+.skill-item .badge.readonly { background: var(--danger-bg); color: var(--danger-strong); }
+.skill-item .meta { color: var(--text-dim); font-size: 12px; margin-top: 4px; word-break: break-word; }
+.skill-item .description { color: var(--text-body); font-size: 12px; margin-top: 4px; white-space: pre-wrap; }
 .skill-item .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.skill-item .actions button { padding: 4px 8px; border: 1px solid #c9ced6; border-radius: 5px; background: #fff; cursor: pointer; font-size: 12px; }
-.skill-item .actions button.danger { color: #d92d20; }
-.skill-pending { border: 1px solid #f5c2c0; border-radius: 8px; padding: 10px; margin-bottom: 10px; background: #fff7f6; }
+.skill-item .actions button { padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+.skill-item .actions button.danger { color: var(--danger); }
+.skill-pending { border: 1px solid var(--danger-border-2); border-radius: 8px; padding: 10px; margin-bottom: 10px; background: var(--danger-bg-2); }
 .skill-pending .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.skill-pending .risk { padding: 1px 6px; border-radius: 10px; font-size: 11px; color: #fff; background: #b42318; }
-.skill-pending .risk.medium { background: #b54708; }
-.skill-pending .risk.low { background: #067647; }
-.skill-pending .meta { color: #6b3f3c; font-size: 12px; margin-top: 4px; word-break: break-word; }
-.skill-pending ul { margin: 6px 0 0; padding-left: 18px; color: #6b3f3c; font-size: 12px; }
+.skill-pending .risk { padding: 1px 6px; border-radius: 10px; font-size: 11px; color: var(--surface); background: var(--danger-strong); }
+.skill-pending .risk.medium { background: var(--warn); }
+.skill-pending .risk.low { background: var(--ok); }
+.skill-pending .meta { color: var(--danger-text); font-size: 12px; margin-top: 4px; word-break: break-word; }
+.skill-pending ul { margin: 6px 0 0; padding-left: 18px; color: var(--danger-text); font-size: 12px; }
 .skill-pending .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.skill-pending .actions button { padding: 4px 8px; border: 1px solid #e0b4b0; border-radius: 5px; background: #fff; cursor: pointer; font-size: 12px; }
-.skill-detail-files { color: #667085; font-size: 12px; max-height: 140px; overflow: auto; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
-.approval-detail { margin: 0; padding: 8px; border: 1px solid #e3e6ea; border-radius: 6px; background: #fafbfc; white-space: pre-wrap; word-break: break-word; max-height: 45vh; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.settings-section { border-top: 1px solid #eef0f3; padding: 8px 0; }
-.settings-section summary { cursor: pointer; color: #344054; font-weight: 600; margin-bottom: 6px; }
+.skill-pending .actions button { padding: 4px 8px; border: 1px solid var(--danger-border-3); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+.skill-detail-files { color: var(--text-muted); font-size: 12px; max-height: 140px; overflow: auto; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
+.approval-detail { margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); white-space: pre-wrap; word-break: break-word; max-height: 45vh; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.settings-section { border-top: 1px solid var(--divider-soft); padding: 8px 0; }
+.settings-section summary { cursor: pointer; color: var(--text-strong); font-weight: 600; margin-bottom: 6px; }
 .settings-section .form-row { margin-bottom: 8px; }
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
-.settings-hint { color: #8a919c; font-size: 11px; margin: 0 0 8px; }
-.trash-item { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px; margin-bottom: 8px; background: #fafbfc; }
+.settings-hint { color: var(--text-dim); font-size: 11px; margin: 0 0 8px; }
+.trash-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .trash-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .trash-item .title { font-weight: 600; min-width: 0; word-break: break-word; }
-.trash-item .uuid { color: #667085; font-size: 12px; }
-.trash-item .meta { color: #8a919c; font-size: 12px; margin-top: 4px; word-break: break-word; }
+.trash-item .uuid { color: var(--text-muted); font-size: 12px; }
+.trash-item .meta { color: var(--text-dim); font-size: 12px; margin-top: 4px; word-break: break-word; }
 .trash-item .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.trash-item .actions button { padding: 4px 8px; border: 1px solid #c9ced6; border-radius: 5px; background: #fff; cursor: pointer; font-size: 12px; }
-.trash-item .actions button.danger { color: #d92d20; }
+.trash-item .actions button { padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+.trash-item .actions button.danger { color: var(--danger); }
 .skill-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .skill-toolbar input[type="search"] { flex: 1; min-width: 180px; }
+
+/* 手动切换：data-theme="dark" 强制深色，"light" 强制浅色，不设则跟随系统。 */
+:root[data-theme="dark"] {
+    --bg: #0f1115;
+    --surface: #181b21;
+    --surface-2: #1c2027;
+    --surface-3: #22262e;
+    --surface-4: #1e2229;
+    --hover: #262b34;
+    --hover-2: #2a2f39;
+    --divider-soft: #262b34;
+    --badge-bg: #262b34;
+    --border: #2c313a;
+    --border-strong: #3a404b;
+    --border-input: #343943;
+    --border-mid: #3a404b;
+    --border-muted: #454b57;
+    --text: #e6e9ee;
+    --text-strong: #d8dde5;
+    --text-body: #c2c8d2;
+    --text-muted: #9aa2af;
+    --text-dim: #858d9a;
+    --text-faint: #6b7380;
+    --text-faint-2: #6b7380;
+    --accent: #5b7cfa;
+    --accent-strong: #8aa4ff;
+    --accent-strong-2: #8aa4ff;
+    --accent-soft-2: #33406b;
+    --accent-bg: #1e2740;
+    --accent-bg-2: #1e2740;
+    --accent-bg-3: #1a2235;
+    --accent-border: #3a4a78;
+    --user-bubble: #243a5e;
+    --danger: #f97066;
+    --danger-strong: #ff8a80;
+    --danger-border: #7a2b25;
+    --danger-bg: #2d1a18;
+    --danger-bg-2: #2a1816;
+    --danger-border-2: #5c2b28;
+    --danger-border-3: #5c2b28;
+    --danger-text: #e8b4b0;
+    --warn: #dc9a2e;
+    --warn-text: #e8c07a;
+    --warn-bg: #2c2416;
+    --ok: #3ccb7f;
+    --ok-2: #35b8a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    --bg: #0f1115;
+    --surface: #181b21;
+    --surface-2: #1c2027;
+    --surface-3: #22262e;
+    --surface-4: #1e2229;
+    --hover: #262b34;
+    --hover-2: #2a2f39;
+    --divider-soft: #262b34;
+    --badge-bg: #262b34;
+    --border: #2c313a;
+    --border-strong: #3a404b;
+    --border-input: #343943;
+    --border-mid: #3a404b;
+    --border-muted: #454b57;
+    --text: #e6e9ee;
+    --text-strong: #d8dde5;
+    --text-body: #c2c8d2;
+    --text-muted: #9aa2af;
+    --text-dim: #858d9a;
+    --text-faint: #6b7380;
+    --text-faint-2: #6b7380;
+    --accent: #5b7cfa;
+    --accent-strong: #8aa4ff;
+    --accent-strong-2: #8aa4ff;
+    --accent-soft-2: #33406b;
+    --accent-bg: #1e2740;
+    --accent-bg-2: #1e2740;
+    --accent-bg-3: #1a2235;
+    --accent-border: #3a4a78;
+    --user-bubble: #243a5e;
+    --danger: #f97066;
+    --danger-strong: #ff8a80;
+    --danger-border: #7a2b25;
+    --danger-bg: #2d1a18;
+    --danger-bg-2: #2a1816;
+    --danger-border-2: #5c2b28;
+    --danger-border-3: #5c2b28;
+    --danger-text: #e8b4b0;
+    --warn: #dc9a2e;
+    --warn-text: #e8c07a;
+    --warn-bg: #2c2416;
+    --ok: #3ccb7f;
+    --ok-2: #35b8a8;
+  }
+}
 </style>
 </head>
 <body>
@@ -23699,86 +23920,39 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     <div class="brand">benben-agent</div>
     <section id="sessions-group" class="sessions-group">
       <div class="group-head">
-        <span>会话</span>
+        <span class="head-left">
+          会话
+          <label class="archived-toggle" title="显示归档会话">
+            <input id="session-archived" type="checkbox"> 归档
+          </label>
+        </span>
         <div class="group-head-actions">
           <button id="trash-open" type="button">回收站</button>
           <button id="new" type="button">+ 新建</button>
         </div>
       </div>
-      <input id="session-search" class="session-search" type="search" placeholder="搜索标题、uuid、模型、工作空间">
-      <label class="session-archived"><input id="session-archived" type="checkbox"> 显示归档</label>
       <div id="sessions"></div>
     </section>
-    <details id="mcp-group" class="side-group">
-      <summary>
-        <span class="summary-label">MCP</span>
-        <span id="mcp-summary" class="group-note"></span>
-      </summary>
-      <div class="group-body">
-        <div class="side-actions">
-          <button id="mcp-open" class="link-button" type="button">管理 MCP</button>
-        </div>
-      </div>
-    </details>
-    <details id="ssh-group" class="side-group">
-      <summary>
-        <span class="summary-label">SSH</span>
-        <span id="ssh-summary" class="group-note"></span>
-      </summary>
-      <div class="group-body">
-        <div class="side-actions">
-          <button id="ssh-open" class="link-button" type="button">管理 SSH</button>
-        </div>
-      </div>
-    </details>
-    <details id="skill-group" class="side-group">
-      <summary>
-        <span class="summary-label">技能</span>
-        <span id="skill-summary" class="group-note"></span>
-      </summary>
-      <div class="group-body">
-        <div class="side-actions">
-          <button id="skill-open" class="link-button" type="button">管理技能</button>
-        </div>
-      </div>
-    </details>
-    <details id="settings-group" class="side-group">
-      <summary>
-        <span class="summary-label">连接与模型</span>
-        <span id="settings-summary" class="group-note"></span>
-      </summary>
-      <div class="group-body">
-        <div class="model-row">
-          <label for="connection-select">连接</label>
-          <select id="connection-select"></select>
-        </div>
-        <div class="model-row">
-          <label for="model">模型</label>
-          <select id="model"></select>
-          <div id="model-info" class="model-info"></div>
-          <div class="side-actions">
-            <button id="model-info-edit" class="link-button">模型能力</button>
-            <button id="connect" class="link-button">连接设置</button>
-          </div>
-        </div>
-      </div>
-    </details>
-    <details id="tools-group" class="side-group">
-      <summary>
-        <span class="summary-label">工具与帮助</span>
-      </summary>
-      <div class="group-body">
-        <div class="side-actions">
-          <button id="schedules-open" class="link-button" hidden>定时任务</button>
-          <button id="settings-open" class="link-button">默认设置</button>
-          <button id="compact-config-open" class="link-button">压缩设置</button>
-          <button id="help-open" class="link-button">帮助 / 指令</button>
-        </div>
-      </div>
-    </details>
+    <div class="side-toolbar">
+      <button id="settings-open" class="toolbar-button" type="button" title="连接、模型、默认值、压缩、主题、帮助">设置</button>
+      <button id="mcp-open" class="toolbar-button" type="button" title="管理 MCP 服务">MCP</button>
+      <button id="ssh-open" class="toolbar-button" type="button" title="管理 SSH 主机">SSH</button>
+      <button id="skill-open" class="toolbar-button" type="button" title="管理技能">技能</button>
+    </div>
   </aside>
   <main>
     <div id="log"></div>
+    <div id="empty-state" class="empty-state">
+      <div class="empty-title">笨笨 · 在终端里做事的 AI 助手</div>
+      <div class="empty-sub">能读写文件、跑命令、查资料。直接说要做什么就行。</div>
+      <div class="empty-hints">
+        <button type="button" data-prompt="看看当前目录的结构，说明这个项目是做什么的">介绍一下这个项目</button>
+        <button type="button" data-prompt="查一下最近的 git 提交，总结这段时间改了什么">总结最近的改动</button>
+        <button type="button" data-prompt="检查磁盘使用率和内存占用，有没有异常">检查系统状态</button>
+        <button type="button" data-prompt="帮我看看这个报错是什么原因：">排查一个报错</button>
+      </div>
+      <div class="empty-tip">Enter 发送 · Shift+Enter 换行 · 左侧可切换模型和会话</div>
+    </div>
     <div id="status"></div>
     <div id="composer">
       <span id="ctx-meter" class="ctx-meter" hidden></span>
@@ -24156,14 +24330,37 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   </div>
 </div>
 <div id="settings-modal" class="modal" hidden>
-  <div class="modal-card" style="width: 780px;">
+  <div class="modal-card settings-card">
     <div class="modal-head">
-      <strong>默认设置</strong>
+      <strong>设置</strong>
       <button id="settings-close" class="close" type="button" title="关闭">×</button>
     </div>
-    <div class="modal-note">
-      保存到 config.json 的 defaults。启动时没有传对应 -- 选项就使用这些值；命令行参数仍然优先。
-    </div>
+    <div class="settings-tabs">
+      <nav class="settings-tabbar" role="tablist">
+        <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="help">帮助</button>
+      </nav>
+      <div class="settings-panels">
+        <section class="settings-panel" data-panel="model" hidden>
+          <div class="modal-note">切换连接和模型；改动立即生效。</div>
+          <div class="model-row">
+            <label for="connection-select">连接</label>
+            <select id="connection-select"></select>
+          </div>
+          <div class="model-row">
+            <label for="model">模型</label>
+            <select id="model"></select>
+            <div id="model-info" class="model-info"></div>
+            <div class="side-actions">
+              <button id="model-info-edit" class="link-button" type="button">模型能力</button>
+              <button id="connect" class="link-button" type="button">连接设置</button>
+            </div>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="defaults" hidden>
 
     <details class="settings-section" open>
       <summary>常用</summary>
@@ -24414,8 +24611,240 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
       </div>
     </details>
 
-    <div class="modal-actions" style="justify-content: flex-start;">
-      <button id="settings-compact" type="button">压缩设置</button>
+    <details class="settings-section" id="schedule-section" hidden>
+      <summary>定时任务</summary>
+      <div class="settings-hint">任务列表、启停、立即运行和运行记录。</div>
+      <div class="modal-actions" style="justify-content: flex-start;">
+        <button id="schedules-open-panel" type="button">打开定时任务</button>
+      </div>
+    </details>
+
+        </section>
+        <section class="settings-panel" data-panel="compact" hidden>
+          <div class="modal-note">自动压缩、空闲压缩和工具输出压缩；改完点保存立即生效。</div>
+    <h3 style="margin:14px 0 6px;">自动压缩</h3>
+    <div class="form-row">
+      <label class="check"><input id="cc-auto-enabled" type="checkbox"> 上下文达到阈值时自动压缩</label>
+    </div>
+    <div class="form-row">
+      <label for="cc-auto-level">档位</label>
+      <select id="cc-auto-level"></select>
+    </div>
+    <div class="form-row">
+      <label for="cc-auto-threshold">触发阈值 %</label>
+      <input id="cc-auto-threshold" type="number" min="1" max="100" placeholder="跟随档位">
+    </div>
+    <div class="form-row">
+      <label for="cc-auto-target">压缩后保留 %</label>
+      <input id="cc-auto-target" type="number" min="1" max="100" placeholder="跟随档位">
+    </div>
+    <div class="form-row">
+      <label for="cc-auto-keep">最多保留用户回合</label>
+      <input id="cc-auto-keep" type="number" min="1" max="100" placeholder="跟随档位">
+    </div>
+    <h3 style="margin:14px 0 6px;">空闲压缩</h3>
+    <div class="form-row">
+      <label class="check"><input id="cc-idle-enabled" type="checkbox"> 空闲后压缩旧上下文</label>
+    </div>
+    <div class="form-row">
+      <label for="cc-idle-minutes">空闲分钟数</label>
+      <input id="cc-idle-minutes" type="number" min="1" max="1440">
+    </div>
+    <div class="form-row">
+      <label for="cc-idle-level">档位</label>
+      <select id="cc-idle-level"></select>
+    </div>
+    <div class="form-row">
+      <label for="cc-idle-min-percent">最低上下文 %</label>
+      <input id="cc-idle-min-percent" type="number" min="1" max="100">
+    </div>
+    <div class="form-row">
+      <label for="cc-idle-min-messages">最少消息数</label>
+      <input id="cc-idle-min-messages" type="number" min="0" max="10000">
+    </div>
+    <h3 style="margin:14px 0 6px;">工具输出压缩</h3>
+    <div class="form-row">
+      <label class="check"><input id="cc-compress-enabled" type="checkbox"> 超长工具输出按内容压缩（保留报错和结尾）</label>
+    </div>
+    <div class="form-row">
+      <label for="cc-compress-limit">字符上限</label>
+      <input id="cc-compress-limit" type="number" min="600" placeholder="留空用默认 20000">
+    </div>
+    <div class="form-row">
+      <label class="check"><input id="cc-persist" type="checkbox"> 同时写入配置文件</label>
+    </div>
+    <div id="compact-config-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="compact-config-save" class="primary" type="button">保存</button>
+      <button id="compact-config-reset" type="button">恢复默认</button>
+    </div>
+        </section>
+        <section class="settings-panel" data-panel="theme" hidden>
+          <div class="modal-note">深色模式；手动选择会记住，默认跟随系统。</div>
+          <div class="theme-row">
+            <label for="theme-select">主题</label>
+            <select id="theme-select" title="深色模式；手动选择会记住">
+              <option value="auto">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="help" hidden>
+          <div class="modal-note">快捷键、斜杠指令和界面说明。</div>
+          <div class="help-body">
+            <h3>对话</h3>
+            <table class="help-table">
+              <tr><td>Enter</td><td>发送消息</td></tr>
+              <tr><td>Shift+Enter</td><td>输入换行</td></tr>
+              <tr><td>选择图片</td><td>附加图片到下一条消息</td></tr>
+              <tr><td>停止</td><td>中断当前模型生成和工具执行</td></tr>
+              <tr><td>压缩</td><td>把较早对话总结成摘要，减少上下文</td></tr>
+            </table>
+
+            <h3>会话</h3>
+            <table class="help-table">
+              <tr><td>/session</td><td>列出最近会话</td></tr>
+              <tr><td>/session list all</td><td>列出全部会话</td></tr>
+              <tr><td>/session new [工作空间]</td><td>新建会话，可指定工作空间</td></tr>
+              <tr><td>/session use 编号|uuid</td><td>切换会话并恢复其工作空间</td></tr>
+              <tr><td>/session info</td><td>查看当前会话</td></tr>
+              <tr><td>/session rename 新标题</td><td>修改当前会话标题</td></tr>
+              <tr><td>/session delete 编号|uuid</td><td>移到回收站</td></tr>
+              <tr><td>/session pin 编号|uuid</td><td>置顶会话</td></tr>
+              <tr><td>/session unpin 编号|uuid</td><td>取消置顶</td></tr>
+              <tr><td>/session archive 编号|uuid</td><td>归档会话</td></tr>
+              <tr><td>/session unarchive 编号|uuid</td><td>取消归档</td></tr>
+              <tr><td>/session trash</td><td>查看回收站</td></tr>
+              <tr><td>/session trash delete 编号|uuid</td><td>从回收站永久删除</td></tr>
+              <tr><td>/session trash empty</td><td>清空回收站</td></tr>
+              <tr><td>/session restore 编号|uuid</td><td>从回收站恢复</td></tr>
+              <tr><td>/session prune --keep 100</td><td>批量移到回收站，默认 dry-run</td></tr>
+            </table>
+            <div class="help-note">右键会话可以置顶、归档、修改名称、导出或移到回收站；会话区顶部「回收站」可以恢复、永久删除或清空。归档会话默认隐藏，可在会话区勾选「显示归档」。</div>
+
+            <h3>工作空间</h3>
+            <table class="help-table">
+              <tr><td>/workspace</td><td>查看当前和最近工作空间</td></tr>
+              <tr><td>/workspace list</td><td>列出最近工作空间</td></tr>
+              <tr><td>/workspace use 编号</td><td>切换工作空间并开始新会话</td></tr>
+              <tr><td>/workspace 路径</td><td>指定工作空间并开始新会话</td></tr>
+            </table>
+            <div class="help-note">新建按钮会打开工作空间对话框；留空使用当前全局工作空间。</div>
+
+            <h3>上下文</h3>
+            <table class="help-table">
+              <tr><td>/compact</td><td>压缩上下文，保留默认用户回合数</td></tr>
+              <tr><td>/compact 3</td><td>压缩后保留最近 3 个用户回合</td></tr>
+              <tr><td>/compact 0</td><td>只保留摘要，不保留最近回合</td></tr>
+              <tr><td>/compact auto</td><td>打开压缩设置（自动压缩和空闲压缩）</td></tr>
+            </table>
+
+            <h3>输出</h3>
+            <table class="help-table">
+              <tr><td>/stream</td><td>查看当前流式输出模式</td></tr>
+              <tr><td>/stream on</td><td>后续轮次流式输出</td></tr>
+              <tr><td>/stream off</td><td>后续轮次等待完整回复</td></tr>
+              <tr><td>/stream auto</td><td>恢复本次启动时的默认值</td></tr>
+            </table>
+            <div class="help-note">输入框下方也可以直接切换「流式输出」和「显示思考」。</div>
+
+            <h3>MCP</h3>
+            <table class="help-table">
+              <tr><td>/mcp</td><td>查看 MCP 服务状态</td></tr>
+              <tr><td>/mcp on|off</td><td>全局启用或关闭 MCP</td></tr>
+              <tr><td>/mcp add [服务]</td><td>引导式添加服务</td></tr>
+              <tr><td>/mcp edit|remove 服务</td><td>编辑或删除服务</td></tr>
+              <tr><td>/mcp enable|disable 服务</td><td>启用或禁用单个服务</td></tr>
+              <tr><td>/mcp tools [服务]</td><td>查看 MCP 工具</td></tr>
+              <tr><td>/mcp resources [服务]</td><td>列出资源</td></tr>
+              <tr><td>/mcp resource 服务 URI</td><td>读取资源</td></tr>
+              <tr><td>/mcp prompts [服务]</td><td>列出提示词模板</td></tr>
+              <tr><td>/mcp prompt 服务 名称</td><td>渲染提示词</td></tr>
+              <tr><td>/mcp test|restart 服务</td><td>测试连接或重启服务</td></tr>
+            </table>
+            <div class="help-note">左侧栏「MCP → 管理 MCP」提供可视化增删改和启停。MCP 默认关闭。</div>
+
+            <h3>技能</h3>
+            <table class="help-table">
+              <tr><td>/skill</td><td>列出技能</td></tr>
+              <tr><td>/skill 名称</td><td>查看技能说明</td></tr>
+              <tr><td>/skill 名称 问题</td><td>强制加载技能来回答</td></tr>
+              <tr><td>/skill create</td><td>引导式创建或更新技能</td></tr>
+              <tr><td>/skill install</td><td>从目录、zip 或 git URL 安装</td></tr>
+              <tr><td>/skill remove 名称</td><td>删除技能并移动到备份</td></tr>
+              <tr><td>/skill reload</td><td>重新扫描技能目录</td></tr>
+              <tr><td>/skill pending</td><td>查看待确认操作</td></tr>
+              <tr><td>/skill approve|reject id</td><td>批准或拒绝待确认操作</td></tr>
+            </table>
+            <div class="help-note">左侧栏「技能 → 管理技能」支持列表、搜索、创建、编辑、安装、删除和待确认批准。技能默认关闭，用 --skill 开启。</div>
+
+            <h3>审批</h3>
+            <table class="help-table">
+              <tr><td>--confirm --web</td><td>启用 Web 工具审批</td></tr>
+              <tr><td>允许一次</td><td>执行当前的写文件、命令或脚本操作</td></tr>
+              <tr><td>拒绝</td><td>取消当前操作，工具返回 permission denied</td></tr>
+            </table>
+            <div class="help-note">
+              审批弹窗会显示动作和完整内容。120 秒内没有响应、点击停止、关闭页面或连接中断都会按拒绝处理。
+              计划模式「守卫」为 approve 时也使用同一个弹窗。审批只在 --confirm --web 或计划模式守卫下出现。
+            </div>
+
+            <h3>计划模式</h3>
+            <table class="help-table">
+              <tr><td>/plan</td><td>查看当前模式和守卫档位</td></tr>
+              <tr><td>/plan on</td><td>进入计划模式：先调查、出计划，等批准后再动手</td></tr>
+              <tr><td>/plan off</td><td>退出计划模式</td></tr>
+              <tr><td>/plan guard off</td><td>守卫关：只靠提示词约束，工具全部可用</td></tr>
+              <tr><td>/plan guard approve</td><td>守卫需确认：改状态的操作要用户批准</td></tr>
+              <tr><td>/plan guard deny</td><td>守卫拒绝：计划模式下禁止改状态的操作</td></tr>
+            </table>
+            <div class="help-note">
+              输入框下方的「计划模式」和「守卫」下拉框是同一套开关。计划模式下工具不会被削减，
+              模型靠提示词约束只做调查；提交计划后会显示「批准执行」按钮。
+            </div>
+
+            <h3>默认设置</h3>
+            <table class="help-table">
+              <tr><td>工具与帮助 → 默认设置</td><td>打开默认值配置</td></tr>
+              <tr><td>保存默认值</td><td>写入 config.json 的 defaults</td></tr>
+              <tr><td>恢复内置默认值</td><td>填回内置值，点击保存后生效</td></tr>
+            </table>
+            <div class="help-note">
+              启动时没有传对应 -- 选项就使用保存的默认值，命令行参数仍然优先。
+              保存后部分开关立即生效，标记「重启生效」的项下次启动才应用。压缩设置继续使用独立弹窗。
+            </div>
+
+            <h3>连接、模型和 Shell</h3>
+            <table class="help-table">
+              <tr><td>/connect</td><td>打开连接设置</td></tr>
+              <tr><td>/model</td><td>查看当前模型和能力</td></tr>
+              <tr><td>/model 名称</td><td>切换当前连接的模型</td></tr>
+              <tr><td>/model list all</td><td>列出所有已保存连接和模型</td></tr>
+              <tr><td>/model use 连接 [模型]</td><td>切换连接，可同时切换模型</td></tr>
+              <tr><td>/status</td><td>查看连接、模型、上下文、shell 和会话</td></tr>
+              <tr><td>/shell</td><td>查看当前和可用 shell</td></tr>
+              <tr><td>/shell 名称|路径</td><td>切换 shell</td></tr>
+              <tr><td>/shell auto</td><td>重新自动检测 shell</td></tr>
+            </table>
+            <div class="help-note">模型切换也可以用侧边栏下拉框；模型能力使用「模型能力」按钮。</div>
+
+            <h3>其他入口</h3>
+            <table class="help-table">
+              <tr><td>/help</td><td>打开这个帮助弹窗</td></tr>
+              <tr><td>连接设置</td><td>管理 API 连接、模型和 key</td></tr>
+              <tr><td>模型能力</td><td>编辑上下文、模态、工具和 reasoning 信息</td></tr>
+              <tr><td>定时任务</td><td>启用 --schedule 后显示，管理定时任务</td></tr>
+            </table>
+
+            <h3>CLI 专属</h3>
+            <div class="help-note">
+              以下命令只在 CLI 支持，Web 使用对应按钮或设置项：
+              /exit、/image、/save、/model info、/model config、/memory、/schedule、/config、
+              /confirm、/thinking、/reasoning。
+          </div>
+        </section>
+      </div>
     </div>
     <div id="settings-status" class="modal-status"></div>
     <div class="modal-actions">
@@ -24463,169 +24892,6 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     <div class="modal-actions">
       <button id="export-start" class="primary" type="button">导出 Markdown</button>
       <button id="export-cancel" type="button">取消</button>
-    </div>
-  </div>
-</div>
-<div id="help-modal" class="modal" hidden>
-  <div class="modal-card" style="width: 760px;">
-    <div class="modal-head">
-      <strong>帮助与常用指令</strong>
-      <button id="help-close" class="close" type="button" title="关闭">×</button>
-    </div>
-    <div class="help-body">
-      <h3>对话</h3>
-      <table class="help-table">
-        <tr><td>Enter</td><td>发送消息</td></tr>
-        <tr><td>Shift+Enter</td><td>输入换行</td></tr>
-        <tr><td>选择图片</td><td>附加图片到下一条消息</td></tr>
-        <tr><td>停止</td><td>中断当前模型生成和工具执行</td></tr>
-        <tr><td>压缩</td><td>把较早对话总结成摘要，减少上下文</td></tr>
-      </table>
-
-      <h3>会话</h3>
-      <table class="help-table">
-        <tr><td>/session</td><td>列出最近会话</td></tr>
-        <tr><td>/session list all</td><td>列出全部会话</td></tr>
-        <tr><td>/session new [工作空间]</td><td>新建会话，可指定工作空间</td></tr>
-        <tr><td>/session use 编号|uuid</td><td>切换会话并恢复其工作空间</td></tr>
-        <tr><td>/session info</td><td>查看当前会话</td></tr>
-        <tr><td>/session rename 新标题</td><td>修改当前会话标题</td></tr>
-        <tr><td>/session delete 编号|uuid</td><td>移到回收站</td></tr>
-        <tr><td>/session pin 编号|uuid</td><td>置顶会话</td></tr>
-        <tr><td>/session unpin 编号|uuid</td><td>取消置顶</td></tr>
-        <tr><td>/session archive 编号|uuid</td><td>归档会话</td></tr>
-        <tr><td>/session unarchive 编号|uuid</td><td>取消归档</td></tr>
-        <tr><td>/session trash</td><td>查看回收站</td></tr>
-        <tr><td>/session trash delete 编号|uuid</td><td>从回收站永久删除</td></tr>
-        <tr><td>/session trash empty</td><td>清空回收站</td></tr>
-        <tr><td>/session restore 编号|uuid</td><td>从回收站恢复</td></tr>
-        <tr><td>/session prune --keep 100</td><td>批量移到回收站，默认 dry-run</td></tr>
-      </table>
-      <div class="help-note">右键会话可以置顶、归档、修改名称、导出或移到回收站；会话区顶部「回收站」可以恢复、永久删除或清空。归档会话默认隐藏，可在会话区勾选「显示归档」。</div>
-
-      <h3>工作空间</h3>
-      <table class="help-table">
-        <tr><td>/workspace</td><td>查看当前和最近工作空间</td></tr>
-        <tr><td>/workspace list</td><td>列出最近工作空间</td></tr>
-        <tr><td>/workspace use 编号</td><td>切换工作空间并开始新会话</td></tr>
-        <tr><td>/workspace 路径</td><td>指定工作空间并开始新会话</td></tr>
-      </table>
-      <div class="help-note">新建按钮会打开工作空间对话框；留空使用当前全局工作空间。</div>
-
-      <h3>上下文</h3>
-      <table class="help-table">
-        <tr><td>/compact</td><td>压缩上下文，保留默认用户回合数</td></tr>
-        <tr><td>/compact 3</td><td>压缩后保留最近 3 个用户回合</td></tr>
-        <tr><td>/compact 0</td><td>只保留摘要，不保留最近回合</td></tr>
-        <tr><td>/compact auto</td><td>打开压缩设置（自动压缩和空闲压缩）</td></tr>
-      </table>
-
-      <h3>输出</h3>
-      <table class="help-table">
-        <tr><td>/stream</td><td>查看当前流式输出模式</td></tr>
-        <tr><td>/stream on</td><td>后续轮次流式输出</td></tr>
-        <tr><td>/stream off</td><td>后续轮次等待完整回复</td></tr>
-        <tr><td>/stream auto</td><td>恢复本次启动时的默认值</td></tr>
-      </table>
-      <div class="help-note">输入框下方也可以直接切换「流式输出」和「显示思考」。</div>
-
-      <h3>MCP</h3>
-      <table class="help-table">
-        <tr><td>/mcp</td><td>查看 MCP 服务状态</td></tr>
-        <tr><td>/mcp on|off</td><td>全局启用或关闭 MCP</td></tr>
-        <tr><td>/mcp add [服务]</td><td>引导式添加服务</td></tr>
-        <tr><td>/mcp edit|remove 服务</td><td>编辑或删除服务</td></tr>
-        <tr><td>/mcp enable|disable 服务</td><td>启用或禁用单个服务</td></tr>
-        <tr><td>/mcp tools [服务]</td><td>查看 MCP 工具</td></tr>
-        <tr><td>/mcp resources [服务]</td><td>列出资源</td></tr>
-        <tr><td>/mcp resource 服务 URI</td><td>读取资源</td></tr>
-        <tr><td>/mcp prompts [服务]</td><td>列出提示词模板</td></tr>
-        <tr><td>/mcp prompt 服务 名称</td><td>渲染提示词</td></tr>
-        <tr><td>/mcp test|restart 服务</td><td>测试连接或重启服务</td></tr>
-      </table>
-      <div class="help-note">左侧栏「MCP → 管理 MCP」提供可视化增删改和启停。MCP 默认关闭。</div>
-
-      <h3>技能</h3>
-      <table class="help-table">
-        <tr><td>/skill</td><td>列出技能</td></tr>
-        <tr><td>/skill 名称</td><td>查看技能说明</td></tr>
-        <tr><td>/skill 名称 问题</td><td>强制加载技能来回答</td></tr>
-        <tr><td>/skill create</td><td>引导式创建或更新技能</td></tr>
-        <tr><td>/skill install</td><td>从目录、zip 或 git URL 安装</td></tr>
-        <tr><td>/skill remove 名称</td><td>删除技能并移动到备份</td></tr>
-        <tr><td>/skill reload</td><td>重新扫描技能目录</td></tr>
-        <tr><td>/skill pending</td><td>查看待确认操作</td></tr>
-        <tr><td>/skill approve|reject id</td><td>批准或拒绝待确认操作</td></tr>
-      </table>
-      <div class="help-note">左侧栏「技能 → 管理技能」支持列表、搜索、创建、编辑、安装、删除和待确认批准。技能默认关闭，用 --skill 开启。</div>
-
-      <h3>审批</h3>
-      <table class="help-table">
-        <tr><td>--confirm --web</td><td>启用 Web 工具审批</td></tr>
-        <tr><td>允许一次</td><td>执行当前的写文件、命令或脚本操作</td></tr>
-        <tr><td>拒绝</td><td>取消当前操作，工具返回 permission denied</td></tr>
-      </table>
-      <div class="help-note">
-        审批弹窗会显示动作和完整内容。120 秒内没有响应、点击停止、关闭页面或连接中断都会按拒绝处理。
-        计划模式「守卫」为 approve 时也使用同一个弹窗。审批只在 --confirm --web 或计划模式守卫下出现。
-      </div>
-
-      <h3>计划模式</h3>
-      <table class="help-table">
-        <tr><td>/plan</td><td>查看当前模式和守卫档位</td></tr>
-        <tr><td>/plan on</td><td>进入计划模式：先调查、出计划，等批准后再动手</td></tr>
-        <tr><td>/plan off</td><td>退出计划模式</td></tr>
-        <tr><td>/plan guard off</td><td>守卫关：只靠提示词约束，工具全部可用</td></tr>
-        <tr><td>/plan guard approve</td><td>守卫需确认：改状态的操作要用户批准</td></tr>
-        <tr><td>/plan guard deny</td><td>守卫拒绝：计划模式下禁止改状态的操作</td></tr>
-      </table>
-      <div class="help-note">
-        输入框下方的「计划模式」和「守卫」下拉框是同一套开关。计划模式下工具不会被削减，
-        模型靠提示词约束只做调查；提交计划后会显示「批准执行」按钮。
-      </div>
-
-      <h3>默认设置</h3>
-      <table class="help-table">
-        <tr><td>工具与帮助 → 默认设置</td><td>打开默认值配置</td></tr>
-        <tr><td>保存默认值</td><td>写入 config.json 的 defaults</td></tr>
-        <tr><td>恢复内置默认值</td><td>填回内置值，点击保存后生效</td></tr>
-      </table>
-      <div class="help-note">
-        启动时没有传对应 -- 选项就使用保存的默认值，命令行参数仍然优先。
-        保存后部分开关立即生效，标记「重启生效」的项下次启动才应用。压缩设置继续使用独立弹窗。
-      </div>
-
-      <h3>连接、模型和 Shell</h3>
-      <table class="help-table">
-        <tr><td>/connect</td><td>打开连接设置</td></tr>
-        <tr><td>/model</td><td>查看当前模型和能力</td></tr>
-        <tr><td>/model 名称</td><td>切换当前连接的模型</td></tr>
-        <tr><td>/model list all</td><td>列出所有已保存连接和模型</td></tr>
-        <tr><td>/model use 连接 [模型]</td><td>切换连接，可同时切换模型</td></tr>
-        <tr><td>/status</td><td>查看连接、模型、上下文、shell 和会话</td></tr>
-        <tr><td>/shell</td><td>查看当前和可用 shell</td></tr>
-        <tr><td>/shell 名称|路径</td><td>切换 shell</td></tr>
-        <tr><td>/shell auto</td><td>重新自动检测 shell</td></tr>
-      </table>
-      <div class="help-note">模型切换也可以用侧边栏下拉框；模型能力使用「模型能力」按钮。</div>
-
-      <h3>其他入口</h3>
-      <table class="help-table">
-        <tr><td>/help</td><td>打开这个帮助弹窗</td></tr>
-        <tr><td>连接设置</td><td>管理 API 连接、模型和 key</td></tr>
-        <tr><td>模型能力</td><td>编辑上下文、模态、工具和 reasoning 信息</td></tr>
-        <tr><td>定时任务</td><td>启用 --schedule 后显示，管理定时任务</td></tr>
-      </table>
-
-      <h3>CLI 专属</h3>
-      <div class="help-note">
-        以下命令只在 CLI 支持，Web 使用对应按钮或设置项：
-        /exit、/image、/save、/model info、/model config、/memory、/schedule、/config、
-        /confirm、/thinking、/reasoning。
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button id="help-close-bottom" class="primary" type="button">关闭</button>
     </div>
   </div>
 </div>
@@ -24706,71 +24972,6 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     </div>
   </div>
 </div>
-<div id="compact-config-modal" class="modal" hidden>
-  <div class="modal-card" style="width: 620px;">
-    <div class="modal-head">
-      <strong>压缩设置</strong>
-      <button id="compact-config-close" class="close" type="button" title="关闭">×</button>
-    </div>
-    <h3 style="margin:14px 0 6px;">自动压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-auto-enabled" type="checkbox"> 上下文达到阈值时自动压缩</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-level">档位</label>
-      <select id="cc-auto-level"></select>
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-threshold">触发阈值 %</label>
-      <input id="cc-auto-threshold" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-target">压缩后保留 %</label>
-      <input id="cc-auto-target" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-keep">最多保留用户回合</label>
-      <input id="cc-auto-keep" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <h3 style="margin:14px 0 6px;">空闲压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-idle-enabled" type="checkbox"> 空闲后压缩旧上下文</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-minutes">空闲分钟数</label>
-      <input id="cc-idle-minutes" type="number" min="1" max="1440">
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-level">档位</label>
-      <select id="cc-idle-level"></select>
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-min-percent">最低上下文 %</label>
-      <input id="cc-idle-min-percent" type="number" min="1" max="100">
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-min-messages">最少消息数</label>
-      <input id="cc-idle-min-messages" type="number" min="0" max="10000">
-    </div>
-    <h3 style="margin:14px 0 6px;">工具输出压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-compress-enabled" type="checkbox"> 超长工具输出按内容压缩（保留报错和结尾）</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-compress-limit">字符上限</label>
-      <input id="cc-compress-limit" type="number" min="600" placeholder="留空用默认 20000">
-    </div>
-    <div class="form-row">
-      <label class="check"><input id="cc-persist" type="checkbox"> 同时写入配置文件</label>
-    </div>
-    <div id="compact-config-status" class="modal-status"></div>
-    <div class="modal-actions">
-      <button id="compact-config-save" class="primary" type="button">保存</button>
-      <button id="compact-config-reset" type="button">恢复默认</button>
-      <button id="compact-config-cancel" type="button">取消</button>
-    </div>
-  </div>
-</div>
 <div id="lightbox" class="lightbox" hidden>
   <img id="lightbox-img" alt="">
 </div>
@@ -24780,11 +24981,9 @@ let currentSession = null;
 let currentWorkspace = "";
 let globalWorkspace = "";
 let sessionsData = [];
-let sessionQuery = "";
 let sessionOffset = 0;
 let sessionTotal = 0;
 let sessionRows = [];
-let sessionSearchTimer = null;
 let lastRuntimeSignature = "";
 let runtimeDriftShown = "";
 let mcpItems = [];
@@ -24822,9 +25021,56 @@ let modelInfoProvider = "";
 let modelInfoModel = "";
 
 const logEl = document.getElementById("log");
+const emptyStateEl = document.getElementById("empty-state");
+
+// 主题：auto 跟随系统，light/dark 强制。存 localStorage，刷新后保留。
+// 在 <head> 里已有一小段同步脚本先把属性设好，避免首屏闪白。
+const THEME_KEY = "benben-theme";
+function applyTheme(mode) {
+  const root = document.documentElement;
+  if (mode === "light" || mode === "dark") root.dataset.theme = mode;
+  else delete root.dataset.theme;
+}
+const themeSelectEl = document.getElementById("theme-select");
+if (themeSelectEl) {
+  let saved = "auto";
+  try { saved = localStorage.getItem(THEME_KEY) || "auto"; } catch (e) { saved = "auto"; }
+  themeSelectEl.value = saved;
+  applyTheme(saved);
+  themeSelectEl.addEventListener("change", () => {
+    const mode = themeSelectEl.value;
+    applyTheme(mode);
+    try { localStorage.setItem(THEME_KEY, mode); } catch (e) { /* 隐私模式忽略 */ }
+  });
+}
+// 空状态里的示例按钮只把提示词填进输入框，不直接发送：用户可能想改一改再发。
+if (emptyStateEl) {
+  emptyStateEl.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-prompt]");
+    if (!button) return;
+    const inputEl = document.getElementById("input");
+    inputEl.value = button.dataset.prompt;
+    inputEl.focus();
+    inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+  });
+}
 
 function atLogBottom() {
   return logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80;
+}
+
+// 空状态只在会话完全没有消息时显示。往 logEl 里追加内容的路径不止
+// renderHistory 一条（发送消息、工具结果、流式气泡都直接 append），
+// 逐个改容易漏，这里统一盯着 logEl 的子节点变化来同步。
+function syncEmptyState() {
+  if (!emptyStateEl) return;
+  const hasContent = logEl.childElementCount > 0;
+  logEl.hidden = !hasContent;
+  emptyStateEl.hidden = hasContent;
+}
+
+if (typeof MutationObserver === "function") {
+  new MutationObserver(syncEmptyState).observe(logEl, { childList: true });
 }
 
 function scrollLog(force) {
@@ -24855,6 +25101,10 @@ function restoreSideGroup(el, openByDefault) {
 
 const statusEl = document.getElementById("status");
 const ctxMeterEl = document.getElementById("ctx-meter");
+// 最近一次上下文指示器的内容，模型切换时用来重渲染前缀（模型名）。
+let ctxMeterLastLabel = "";
+let ctxMeterLastPercent = null;
+let ctxMeterLastEstimated = false;
 const inputEl = document.getElementById("input");
 const sendEl = document.getElementById("send");
 const stopEl = document.getElementById("stop");
@@ -24863,20 +25113,12 @@ const thinkingToggleEl = document.getElementById("thinking-toggle");
 const streamToggleEl = document.getElementById("stream-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
 const planGuardEl = document.getElementById("plan-guard");
-const settingsGroupEl = document.getElementById("settings-group");
-const toolsGroupEl = document.getElementById("tools-group");
-const mcpGroupEl = document.getElementById("mcp-group");
-const skillGroupEl = document.getElementById("skill-group");
-const settingsSummaryEl = document.getElementById("settings-summary");
-restoreSideGroup(settingsGroupEl, false);
-restoreSideGroup(toolsGroupEl, false);
-restoreSideGroup(mcpGroupEl, false);
-restoreSideGroup(skillGroupEl, false);
+// 底部的折叠组换成了横向工具条，这里只保留 Tab 切换需要的节点。
+const settingsModelInfoEl = document.getElementById("model-info");
 const reasoningEl = document.getElementById("reasoning");
 const filesEl = document.getElementById("files");
 const filesLabel = document.getElementById("files-label");
 const sessionsEl = document.getElementById("sessions");
-const sessionSearchEl = document.getElementById("session-search");
 const sessionArchivedEl = document.getElementById("session-archived");
 const newSessionModalEl = document.getElementById("new-session-modal");
 const newSessionWorkspaceEl = document.getElementById("new-session-workspace");
@@ -24929,10 +25171,8 @@ const mcpFormStatusEl = document.getElementById("mcp-form-status");
 const mcpTestEl = document.getElementById("mcp-test");
 const mcpSaveEl = document.getElementById("mcp-save");
 const mcpCancelEl = document.getElementById("mcp-cancel");
-const mcpSummaryEl = document.getElementById("mcp-summary");
 const mcpOpenEl = document.getElementById("mcp-open");
 const sshOpenEl = document.getElementById("ssh-open");
-const sshSummaryEl = document.getElementById("ssh-summary");
 const sshModalEl = document.getElementById("ssh-modal");
 const sshCloseEl = document.getElementById("ssh-close");
 const sshListEl = document.getElementById("ssh-list");
@@ -24964,7 +25204,6 @@ const mcpBrowserListEl = document.getElementById("mcp-browser-list");
 const mcpBrowserContentEl = document.getElementById("mcp-browser-content");
 const mcpBrowserCloseEl = document.getElementById("mcp-browser-close");
 const mcpBrowserCloseBottomEl = document.getElementById("mcp-browser-close-bottom");
-const skillSummaryEl = document.getElementById("skill-summary");
 const skillOpenEl = document.getElementById("skill-open");
 const skillModalEl = document.getElementById("skill-modal");
 const skillCloseEl = document.getElementById("skill-close");
@@ -25013,7 +25252,8 @@ const exportToolsEl = document.getElementById("export-tools");
 const exportStartEl = document.getElementById("export-start");
 const exportCancelEl = document.getElementById("export-cancel");
 const exportStatusEl = document.getElementById("export-status");
-const schedulesOpenEl = document.getElementById("schedules-open");
+const schedulesOpenPanelEl = document.getElementById("schedules-open-panel");
+const scheduleSectionEl = document.getElementById("schedule-section");
 const scheduleModalEl = document.getElementById("schedule-modal");
 const scheduleCloseEl = document.getElementById("schedule-close");
 const scheduleCloseBottomEl = document.getElementById("schedule-close-bottom");
@@ -25029,24 +25269,15 @@ const modelEl = document.getElementById("model");
 const connectionSelectEl = document.getElementById("connection-select");
 const modelInfoEl = document.getElementById("model-info");
 const modelInfoEditEl = document.getElementById("model-info-edit");
-const helpOpenEl = document.getElementById("help-open");
-const helpModalEl = document.getElementById("help-modal");
-const helpCloseEl = document.getElementById("help-close");
-const helpCloseBottomEl = document.getElementById("help-close-bottom");
-const compactConfigOpenEl = document.getElementById("compact-config-open");
-const compactConfigModalEl = document.getElementById("compact-config-modal");
 const settingsOpenEl = document.getElementById("settings-open");
 const settingsModalEl = document.getElementById("settings-modal");
 const settingsCloseEl = document.getElementById("settings-close");
 const settingsCloseBottomEl = document.getElementById("settings-close-bottom");
 const settingsSaveEl = document.getElementById("settings-save");
 const settingsResetEl = document.getElementById("settings-reset");
-const settingsCompactEl = document.getElementById("settings-compact");
 const settingsStatusEl = document.getElementById("settings-status");
 let settingsBuiltin = null;
 let settingsData = null;
-const compactConfigCloseEl = document.getElementById("compact-config-close");
-const compactConfigCancelEl = document.getElementById("compact-config-cancel");
 const compactConfigSaveEl = document.getElementById("compact-config-save");
 const compactConfigResetEl = document.getElementById("compact-config-reset");
 const compactConfigStatusEl = document.getElementById("compact-config-status");
@@ -25157,8 +25388,6 @@ document.addEventListener("keydown", (event) => {
     respondApproval(false);
   } else if (!settingsModalEl.hidden) {
     closeSettingsModal();
-  } else if (!helpModalEl.hidden) {
-    closeHelpModal();
   } else if (!modelInfoModalEl.hidden) {
     closeModelInfoModal();
   } else if (!scheduleModalEl.hidden) {
@@ -25812,6 +26041,7 @@ function renderHistory(messages, inplaceCompact = false) {
   }
   // 整个历史建完后只滚一次。以前每条消息都 scrollLog(true)，一千多条就是
   // 一千多次强制同步排版。
+  syncEmptyState();
   scrollLog(true);
 }
 
@@ -25980,7 +26210,8 @@ async function refreshSchedules(showNotifications) {
     const data = await api("/api/schedules" + (showNotifications ? "" : "?notifications=0"));
     scheduleEnabled = Boolean(data.enabled);
     scheduleTasks = data.tasks || [];
-    schedulesOpenEl.hidden = !scheduleEnabled;
+    // 定时任务的入口在「默认设置」里，未开启 --schedule 时整段藏起来。
+    if (scheduleSectionEl) scheduleSectionEl.hidden = !scheduleEnabled;
     if (!scheduleEnabled) return;
     if (!scheduleModalEl.hidden) renderSchedules(scheduleTasks);
     if (showNotifications && data.notifications && data.notifications.length) {
@@ -26041,7 +26272,12 @@ async function scheduleAction(action, id) {
   }
 }
 
-schedulesOpenEl.onclick = openScheduleModal;
+if (schedulesOpenPanelEl) {
+  schedulesOpenPanelEl.onclick = () => {
+    closeSettingsModal();
+    openScheduleModal();
+  };
+}
 scheduleCloseEl.onclick = closeScheduleModal;
 scheduleCloseBottomEl.onclick = closeScheduleModal;
 scheduleRefreshEl.onclick = () => refreshSchedules(false);
@@ -26182,11 +26418,20 @@ function renderSessionRows() {
     title.textContent = s.title;
     const meta = document.createElement("span");
     meta.className = "meta";
-    const workspaceName = (s.workspace || "").split(/[\\\\/]/).filter(Boolean).pop();
     const flags = (s.pinned ? " · 置顶" : "") + (s.archived ? " · 归档" : "");
-    meta.textContent = s.uuid + " · " + s.date + " · " + s.count + " 条" +
-      (workspaceName ? " · " + workspaceName : "") + flags +
-      (s.size ? " · " + formatBytes(s.size) : "");
+    // 日期已经在分组标题上，不再重复；其余信息（uuid、工作空间、条数、大小）保留。
+    const workspaceName = (s.workspace || "").split(/[\\\\/]/).filter(Boolean).pop();
+    const parts = [s.uuid];
+    if (workspaceName) parts.push(workspaceName);
+    parts.push(s.count + " 条");
+    if (s.size) parts.push(formatBytes(s.size));
+    meta.textContent = parts.join(" · ") + flags;
+    button.title = [
+      s.title,
+      "uuid: " + s.uuid,
+      s.workspace ? "工作空间: " + s.workspace : "",
+      s.size ? "大小: " + formatBytes(s.size) : "",
+    ].filter(Boolean).join("\n");
     button.appendChild(title);
     button.appendChild(meta);
     button.onclick = () => openSession(s.uuid);
@@ -26218,7 +26463,6 @@ async function loadSessions(reset = true) {
       limit: String(SESSION_PAGE_SIZE),
       offset: String(sessionOffset),
     });
-    if (sessionQuery) params.set("q", sessionQuery);
     if (sessionArchivedEl.checked) params.set("archived", "1");
     const data = await api("/api/sessions?" + params.toString());
     const page = data.sessions || [];
@@ -26232,14 +26476,6 @@ async function loadSessions(reset = true) {
     statusEl.textContent = String(err);
   }
 }
-
-sessionSearchEl.addEventListener("input", () => {
-  if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
-  sessionSearchTimer = setTimeout(() => {
-    sessionQuery = sessionSearchEl.value.trim();
-    loadSessions(true);
-  }, 250);
-});
 
 sessionArchivedEl.addEventListener("change", () => {
   loadSessions(true);
@@ -26355,10 +26591,19 @@ function renderUsageMeter(text) {
 
 function setContextMeter(label, percent, estimated) {
   if (!ctxMeterEl) return;
+  // 记住最后一次的值：模型切换时没有新的 usage 事件，但要重新渲染前缀。
+  ctxMeterLastLabel = label;
+  ctxMeterLastPercent = percent;
+  ctxMeterLastEstimated = estimated;
   ctxMeterEl.hidden = false;
   // label 里含分段 span（窄屏要整组藏起“输入构成”），所以用 innerHTML。
   // 内容全部来自本地拼装、数字与固定标签，不包含用户输入。
-  ctxMeterEl.innerHTML = label;
+  // 模型名放最前面：界面上不再有单独的“连接与模型”摘要，这里是唯一常驻显示。
+  const prefix = currentModel
+    ? '<span class="ctx-model" title="' + escapeHtml(currentModel) + '">' +
+      escapeHtml(currentModel) + '</span><span class="ctx-sep"> · </span>'
+    : "";
+  ctxMeterEl.innerHTML = prefix + label;
   ctxMeterEl.classList.toggle("estimate", !!estimated);
   ctxMeterEl.classList.toggle(
     "warn", typeof percent === "number" && percent >= 70 && percent < 90
@@ -26491,11 +26736,12 @@ async function saveModelInfo() {
 }
 
 function openHelpModal() {
-  helpModalEl.hidden = false;
+  // 帮助已经是设置弹窗里的一个 Tab，不再单开一层。
+  openSettingsModal("help");
 }
 
 function closeHelpModal() {
-  helpModalEl.hidden = true;
+  closeSettingsModal();
 }
 
 function fillCompactLevels(select, presets, current, allowEmpty) {
@@ -26527,6 +26773,7 @@ function compactRawValue(value) {
   return value === null || value === undefined ? "" : value;
 }
 
+// 压缩设置现在是设置弹窗里的一个 Tab，不再单独弹窗，所以这里只负责把数据填进去。
 async function openCompactConfigModal() {
   compactConfigStatusEl.textContent = "";
   try {
@@ -26552,15 +26799,13 @@ async function openCompactConfigModal() {
     ccCompressEnabledEl.checked = compress.enabled !== false;
     ccCompressLimitEl.value = compress.limit === undefined
       || compress.limit === null ? "" : compress.limit;
-    compactConfigModalEl.hidden = false;
   } catch (err) {
     statusEl.textContent = "压缩设置读取失败: " + String(err);
   }
 }
 
-function closeCompactConfigModal() {
-  compactConfigModalEl.hidden = true;
-}
+// 保留这个函数名：保存/重置后原本用它关窗，现在不用关任何东西。
+function closeCompactConfigModal() {}
 
 async function saveCompactConfig() {
   const minutes = compactNumber(ccIdleMinutesEl.value);
@@ -26813,8 +27058,30 @@ async function loadSettings() {
   }
 }
 
-async function openSettingsModal() {
+function switchSettingsTab(name) {
+  const tabs = document.querySelectorAll(".settings-tab");
+  const panels = document.querySelectorAll(".settings-panel");
+  tabs.forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
+  panels.forEach(panel => { panel.hidden = panel.dataset.panel !== name; });
+  try { localStorage.setItem("benben-settings-tab", name); } catch (e) {}
+  // 压缩 Tab 的数据要在打开时才拉，避免每次开设置都多一次请求。
+  if (name === "compact") openCompactConfigModal();
+}
+
+document.querySelectorAll(".settings-tab").forEach(tab => {
+  tab.onclick = () => switchSettingsTab(tab.dataset.tab);
+});
+
+async function openSettingsModal(tabName) {
   settingsModalEl.hidden = false;
+  // 直接作为 onclick 绑定时第一个参数是事件对象，只有字符串才算指定 Tab。
+  let target = typeof tabName === "string" ? tabName : "";
+  if (!target) {
+    try { target = localStorage.getItem("benben-settings-tab") || "model"; } catch (e) { target = "model"; }
+  }
+  // localStorage 里可能存着已删除的 Tab 名，回退到第一个。
+  if (!document.querySelector('.settings-tab[data-tab="' + target + '"]')) target = "model";
+  switchSettingsTab(target);
   await loadSettings();
 }
 
@@ -26863,12 +27130,6 @@ function resetSettings() {
   settingsStatusEl.textContent = "已填入内置默认值，点击保存后生效";
 }
 
-helpOpenEl.onclick = openHelpModal;
-helpCloseEl.onclick = closeHelpModal;
-helpCloseBottomEl.onclick = closeHelpModal;
-helpModalEl.addEventListener("click", (event) => {
-  if (event.target === helpModalEl) closeHelpModal();
-});
 
 modelInfoEditEl.onclick = openCurrentModelInfo;
 modelInfoCloseEl.onclick = closeModelInfoModal;
@@ -26878,9 +27139,6 @@ modelInfoModalEl.addEventListener("click", (event) => {
   if (event.target === modelInfoModalEl) closeModelInfoModal();
 });
 
-compactConfigOpenEl.onclick = openCompactConfigModal;
-compactConfigCloseEl.onclick = closeCompactConfigModal;
-compactConfigCancelEl.onclick = closeCompactConfigModal;
 compactConfigSaveEl.onclick = saveCompactConfig;
 compactConfigResetEl.onclick = resetCompactConfig;
 settingsOpenEl.onclick = openSettingsModal;
@@ -26888,15 +27146,8 @@ settingsCloseEl.onclick = closeSettingsModal;
 settingsCloseBottomEl.onclick = closeSettingsModal;
 settingsSaveEl.onclick = saveSettings;
 settingsResetEl.onclick = resetSettings;
-settingsCompactEl.onclick = () => {
-  closeSettingsModal();
-  openCompactConfigModal();
-};
 settingsModalEl.addEventListener("click", (event) => {
   if (event.target === settingsModalEl) closeSettingsModal();
-});
-compactConfigModalEl.addEventListener("click", (event) => {
-  if (event.target === compactConfigModalEl) closeCompactConfigModal();
 });
 
 function setModelOptions(models, current) {
@@ -27262,15 +27513,18 @@ function loadConnectionForm(name) {
 }
 
 function updateSettingsSummary() {
-  if (!settingsSummaryEl) return;
-  const items = (connectionsData && connectionsData.connections) || [];
-  const runtime = items.find(item => item.runtime) || items.find(item => item.active);
-  const parts = [];
-  if (runtime && runtime.name) parts.push(runtime.name);
-  if (currentModel) parts.push(currentModel);
-  const text = parts.join(" · ");
-  settingsSummaryEl.textContent = text;
-  settingsSummaryEl.title = text;
+  // 侧栏的连接/模型摘要已移除，模型名现在显示在上下文指示器前面。
+  // 保留函数是因为多个地方会调用它，改成刷新那块显示。
+  if (settingsModelInfoEl && connectionsData) {
+    const items = (connectionsData.connections) || [];
+    const runtime = items.find(item => item.runtime) || items.find(item => item.active);
+    if (runtime && runtime.name) {
+      settingsModelInfoEl.dataset.connection = runtime.name;
+    }
+  }
+  if (typeof ctxMeterLastLabel !== "undefined" && ctxMeterLastLabel) {
+    setContextMeter(ctxMeterLastLabel, ctxMeterLastPercent, ctxMeterLastEstimated);
+  }
 }
 
 function renderConnectionSelect(data) {
@@ -28230,10 +28484,10 @@ async function handleModelCommand(argument) {
 }
 
 function updateMCPSummary(data) {
-  if (!mcpSummaryEl) return;
+  // 按钮上不写状态，只把状态放进 tooltip。
+  if (!mcpOpenEl) return;
   const count = (data.configs || []).length;
-  mcpSummaryEl.textContent =
-    (data.enabled ? "on" : "off") + " · " + count + " 服务";
+  mcpOpenEl.title = "MCP：" + (data.enabled ? "已启用" : "已关闭") + " · " + count + " 个服务";
 }
 
 async function refreshMCPStatus() {
@@ -28330,12 +28584,14 @@ async function loadSSH() {
     const data = await api("/api/ssh");
     sshData = data;
     sshGlobalEnabledEl.checked = !!data.enabled;
-    sshSummaryEl.textContent = data.hosts && data.hosts.length
-      ? data.hosts.length + " 台" + (data.default ? " · 默认 " + data.default : "")
-      : "未配置";
+    if (sshOpenEl) {
+      sshOpenEl.title = data.hosts && data.hosts.length
+        ? "SSH：" + data.hosts.length + " 台主机" + (data.default ? " · 默认 " + data.default : "")
+        : "SSH：未配置主机";
+    }
     renderSSH();
   } catch (err) {
-    sshSummaryEl.textContent = "读取失败";
+    if (sshOpenEl) sshOpenEl.title = "SSH：读取失败";
     sshStatusEl.textContent = String(err);
   }
 }
@@ -28821,15 +29077,14 @@ let currentSkill = null;
 let skillSearchTimer = null;
 
 function updateSkillSummary(data) {
-  if (!skillSummaryEl) return;
+  if (!skillOpenEl) return;
   if (!data || data.enabled === false) {
-    skillSummaryEl.textContent = "off";
+    skillOpenEl.title = "技能：未启用（用 --skill 开启）";
     return;
   }
   const count = (data.skills || []).length;
   const pending = (data.pending || []).length;
-  skillSummaryEl.textContent =
-    "on · " + count + " 个" + (pending ? " · " + pending + " 待确认" : "");
+  skillOpenEl.title = "技能：" + count + " 个" + (pending ? " · " + pending + " 待确认" : "");
 }
 
 async function refreshSkillStatus() {

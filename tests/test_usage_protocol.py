@@ -135,7 +135,7 @@ if node is None:
 source = AGENT.read_text(encoding="utf-8")
 scripts = re.findall(r"<script>\n(.*?)\n</script>", source, re.S)
 print("\n== 前端解析真实输出 ==")
-check("page has one inline script", len(scripts) == 1, len(scripts))
+check("page has at least one inline script", len(scripts) >= 1, len(scripts))
 js = scripts[-1]
 
 runner_js = r"""
@@ -177,6 +177,7 @@ const sandbox = {
               querySelectorAll: () => [], addEventListener() {},
               createElement: () => stubEl(),
               createTextNode: (t) => ({ textContent: t }),
+              documentElement: { dataset: {} },
               body: { appendChild() {}, classList: mkClassList() } },
   window: { addEventListener() {}, location: { search: "", pathname: "/" } },
   localStorage: { getItem: () => null, setItem() {}, removeItem() {} },

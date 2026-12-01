@@ -25,7 +25,10 @@ if node is None:
 
 text = AGENT.read_text(encoding="utf-8")
 scripts = re.findall(r"<script>\n(.*?)\n</script>", text, re.S)
-check("single inline script", len(scripts) == 1, len(scripts))
+# 页面里可以有多段内联脚本：一段在 <head> 里抢在样式前设置主题，
+# 避免深色用户看到白屏；主脚本永远在最后。
+check("at least one inline script", len(scripts) >= 1, len(scripts))
+check("theme bootstrap script present", any("benben-theme" in s for s in scripts))
 js = scripts[-1]
 
 base = tempfile.mkdtemp(prefix="web-js-")

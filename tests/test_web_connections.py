@@ -224,10 +224,11 @@ try:
     check("web html no model datalist", 'id="conn-model-options"' not in html)
     check("web html connection select", 'id="connection-select"' in html)
     check(
-        "web html help modal",
-        'id="help-open"' in html
-        and 'id="help-modal"' in html
-        and "openHelpModal" in html
+        "web html help panel",
+        # 帮助已经是设置弹窗里的一个 Tab，不再单开一层弹窗。
+        'data-panel="help"' in html
+        and 'id="help-modal"' not in html
+        and "openSettingsModal(\"help\")" in html
         and "/session" in html
         and "/compact" in html,
     )
@@ -331,9 +332,20 @@ try:
     check(
         "web html sidebar groups",
         'id="sessions-group"' in html
-        and 'id="settings-group"' in html
-        and 'id="settings-summary"' in html
-        and 'id="session-search"' in html,
+        and 'id="sessions"' in html
+        and 'class="side-toolbar"' in html
+        and 'id="mcp-open"' in html
+        and 'id="ssh-open"' in html
+        and 'id="skill-open"' in html
+        and 'id="settings-open"' in html,
+    )
+    check(
+        "web html settings tabs",
+        'class="settings-tabbar"' in html
+        and html.count('class="settings-tab') >= 5
+        and 'data-panel="model"' in html
+        and 'id="connection-select"' in html
+        and 'id="theme-select"' in html,
     )
     check(
         "web html session extras",
@@ -371,9 +383,10 @@ try:
         and "openMCPPrompts" in html,
     )
     check(
-        "web html groups init order",
-        html.find("const settingsGroupEl") < html.find("restoreSideGroup(settingsGroupEl")
-        and html.find("const toolsGroupEl") < html.find("restoreSideGroup(toolsGroupEl"),
+        "web html settings tab switching",
+        "function switchSettingsTab" in html
+        and "switchSettingsTab(tab.dataset.tab)" in html
+        and 'dataset.panel !== name' in html,
     )
 
     model_info_payload = api_json("/api/model/info")

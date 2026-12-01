@@ -30,7 +30,7 @@ if node is None:
 
 text = AGENT.read_text(encoding="utf-8")
 scripts = re.findall(r"<script>\n(.*?)\n</script>", text, re.S)
-check("single inline script", len(scripts) == 1, len(scripts))
+check("at least one inline script", len(scripts) >= 1, len(scripts))
 js = scripts[-1]
 
 # 抽出流式相关函数与所需常量/辅助函数
