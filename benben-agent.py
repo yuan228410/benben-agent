@@ -250,8 +250,9 @@ import atexit
 import base64
 import binascii
 import codecs
-import copy
 from collections import deque, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import copy
 from datetime import datetime, timedelta
 import difflib
 import fnmatch
@@ -267,6 +268,7 @@ import platform
 import queue
 import re
 import secrets
+import sre_parse
 import shlex
 import shutil
 import stat
@@ -278,6 +280,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.request
@@ -368,6 +371,8 @@ DEFAULT_MODEL = "Deepseek-V4.1-Flash"
 # DeepSeek 官方接口需要在 OPENAI_API_KEY 或 --api-key 中提供 key，不在代码里内置。
 DEFAULT_API_KEY = ""
 MAX_TOOL_OUTPUT = 20_000
+# job_output 最多能在工具内部阻塞多久等任务退出。
+JOB_OUTPUT_MAX_WAIT = 120.0
 # 运行中的命令实时输出的默认参数，都可由配置/命令行覆盖。
 # 每次推给前端的间隔（毫秒），节流用。
 LIVE_FLUSH_MS = 200
@@ -474,7 +479,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.42.0"
+AGENT_VERSION = "0.43.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -4241,6 +4246,7 @@ def context_usage(
     messages: list[dict[str, Any]],
     info: ModelInfo,
     client: BaseChatClient | None = None,
+    counter: "IncrementalTokenCounter | None" = None,
 ) -> dict[str, Any]:
     """Estimate context usage.
 
@@ -4250,9 +4256,14 @@ def context_usage(
 
     The local estimate is computed once and reused for the projection: computing
     it twice doubled the cost of ``/api/runtime``, which runs every five seconds
-    while it holds the session lock.
+    while it holds the session lock. Passing a ``counter`` lets a caller that
+    polls the same list skip the full rescan entirely.
     """
-    local = estimate_tokens(messages)
+    local = (
+        counter.total(messages)
+        if counter is not None
+        else estimate_tokens(messages)
+    )
     tokens = local
     if client is not None:
         projected = project_context_tokens(client, messages, local)
@@ -4304,7 +4315,9 @@ def project_context_tokens(
         return None
     if not isinstance(base, int) or base < 0:
         return None
-    delta = (estimate_tokens(messages) if local is None else local) - base
+    if local is None:
+        local = estimate_tokens(messages)
+    delta = local - base
     projected = real + delta
     return max(0, projected)
 
@@ -9090,6 +9103,59 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(_message_tokens(message) for message in messages)
 
 
+class IncrementalTokenCounter:
+    """Running ``estimate_tokens`` over a list that only grows by append.
+
+    The web runtime endpoint re-computes the context size every few seconds
+    while a turn is running. Re-scanning a thousand-message history each time
+    costs tens of milliseconds under the session lock; tracking the prefix
+    length and the list's identity turns that into a delta over the few
+    messages appended since the last call.
+
+    ``compact_history`` rewrites the list in place (``messages[:] = ...``) and
+    keeps ``messages[0]``, so neither the list identity nor the head changes.
+    To catch that, the ``id()`` of every message seen so far is remembered and
+    compared on each call: comparing ids is ~25x cheaper than re-estimating
+    tokens, and any in-place replacement (same length, changed head, swapped
+    tail) shows up as a mismatch. ``invalidate()`` is the explicit fallback.
+
+    Cost: one O(n) id list per call, ~0.1ms and ~50KB transient for a
+    thousand messages (measured; a full estimate of the same list is ~1.5ms).
+    Fine for the 5s runtime poll; revisit only if histories reach tens of
+    thousands of messages.
+    """
+
+    def __init__(self) -> None:
+        self._list: list[dict[str, Any]] | None = None
+        self._ids: list[int] = []
+        self._total = 0
+
+    def invalidate(self) -> None:
+        """Forget the cached prefix; the next call rescans everything."""
+        self._list = None
+        self._ids = []
+        self._total = 0
+
+    def total(self, messages: list[dict[str, Any]]) -> int:
+        """Token estimate for ``messages``; full rescan if the prefix changed."""
+        size = len(messages)
+        current = [id(message) for message in messages]
+        prefix_intact = (
+            messages is self._list
+            and size >= len(self._ids)
+            and current[: len(self._ids)] == self._ids
+        )
+        if not prefix_intact:
+            # 持有的是调用方自己也在持有的那个 list，替换后最多多活一个轮询周期。
+            self._list = messages
+            self._ids = []
+            self._total = 0
+        for message in islice(messages, len(self._ids), size):
+            self._total += _message_tokens(message)
+        self._ids = current
+        return self._total
+
+
 def _compact_split(messages: list[dict[str, Any]], keep: int) -> int:
     """Index where the retained tail starts; cuts only before a user turn."""
     if keep <= 0:
@@ -11822,6 +11888,13 @@ READ_ONLY_TOOL_NAMES = frozenset({
     "job_output", "job_list", "view_screen", "list_windows", "get_screen_info",
     "wait", "find_text", "get_ui_tree", "read_screen_text", "ssh_hosts",
 })
+# 只读工具里真正可以安全并发的那一部分：纯文件系统读取和后台任务查询，
+# 不碰屏幕、不带图片结果、不依赖任何共享可变状态。GUI 工具虽然只读，
+# 但截图/取窗口列表有时间和外部状态依赖，并行会让模型看到不一致的画面。
+PARALLEL_SAFE_TOOL_NAMES = frozenset({
+    "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
+    "job_output", "job_list",
+})
 GUI_TOOL_NAMES = frozenset({
     "view_screen", "list_windows", "click", "move_mouse", "scroll", "drag",
     "type_text", "press_key", "focus_window", "window_action",
@@ -12204,6 +12277,16 @@ SWITCH_SHELL_SCHEMA: dict[str, Any] = {
 
 
 def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
+    key = workspace.tool_schema_signature()
+    if workspace._schema_cache_key == key and workspace._schema_cache_value is not None:
+        return workspace._schema_cache_value
+    tools = _build_tool_schemas(workspace)
+    workspace._schema_cache_key = key
+    workspace._schema_cache_value = tools
+    return tools
+
+
+def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     if workspace.memory_only:
         if workspace.memory is None:
             return []
@@ -12280,10 +12363,12 @@ def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                         "description"
                     ] = shell_hint
                 tool["function"]["description"] = (
-                    "Run a shell command in the workspace root. Requires user approval. "
-                    "Always estimate duration and set timeout_seconds. Do not run servers, "
-                    "daemons, tail -f, watch, or interactive programs in the foreground. "
-                    "Write the command in the syntax of the shell you select: "
+                    "Run a shell command in the workspace root (the command already "
+                    "starts there, so do not prefix it with cd <workspace>). Requires "
+                    "user approval. Always estimate duration and set timeout_seconds. "
+                    "Do not run servers, daemons, tail -f, watch, or interactive programs "
+                    "in the foreground. Write the command in the syntax of the shell you "
+                    "select: "
                     + shell_hint
                 )
             tools.append(tool)
@@ -12679,10 +12764,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "job_output",
             "description": (
                 "Return the status and recent output of a background job started "
-                "with run_command(background=true). A server needs a moment to bind "
-                "its port: if the output is still empty, wait briefly and read again "
-                "instead of assuming the start failed. Stop the job with job_cancel "
-                "when done."
+                "with run_command(background=true). Pass wait_seconds to block until "
+                "the job exits (up to 120s) instead of polling; one call with "
+                "wait_seconds=60 usually replaces several turns. A server needs a "
+                "moment to bind its port: if the output is still empty, wait briefly "
+                "and read again instead of assuming the start failed. Stop the job "
+                "with job_cancel when done."
             ),
             "parameters": {
                 "type": "object",
@@ -12691,6 +12778,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "tail_chars": {
                         "type": "integer",
                         "description": "How many trailing characters to return. Default 4000.",
+                    },
+                    "wait_seconds": {
+                        "type": "number",
+                        "description": (
+                            "Block up to this many seconds for the job to exit before "
+                            "returning (max 120). Default 0: return immediately."
+                        ),
                     },
                 },
                 "required": ["id"],
@@ -13669,6 +13763,18 @@ def _posix_words_are_read_only(words: list[str], allowed: set[str]) -> bool:
     program = words[0]
     if program == "git":
         return is_read_only_git(words[1:])
+    if program in ("cd", "pushd", "popd", "dirs"):
+        # cd 只改当前子 shell 的工作目录，不碰文件系统。模型几乎总是写
+        # `cd <workspace> && ls`（历史会话里 94% 的命令如此），不认它的话
+        # 一条纯只读命令在 confirm 模式下就会被当成写操作去询问。
+        # 带选项（-L/-P 除外）、变量、命令替换的 cd 不放行。
+        args = words[1:]
+        for arg in args:
+            if arg in ("-L", "-P", "--"):
+                continue
+            if arg.startswith("-") or "$" in arg or "`" in arg or "(" in arg or ")" in arg:
+                return False
+        return True
     if "/" in program or program not in allowed:
         return False
     args = words[1:]
@@ -15194,6 +15300,7 @@ class McpManager:
         self.enabled = bool(enabled)
         self.states: dict[str, dict[str, Any]] = {}
         self.tools: dict[str, dict[str, Any]] = {}
+        self._tools_revision = 0
         self._lock = threading.RLock()
         for name in servers:
             self._start_server(name)
@@ -15426,6 +15533,17 @@ class McpManager:
                 }
         with self._lock:
             self.tools = mapping
+            self._tools_revision += 1
+
+    def tool_count(self) -> int:
+        with self._lock:
+            return len(self.tools)
+
+    def tools_revision(self) -> int:
+        """Bumped whenever ``tools`` is rebuilt, so caches can tell a same-size
+        rebuild (server reconnected with changed schemas) from no change."""
+        with self._lock:
+            return self._tools_revision
 
     def _notification(self, server: str, message: dict[str, Any]) -> None:
         method = message.get("method")
@@ -16371,6 +16489,36 @@ class SshManager:
         return "\n".join(lines)
 
 
+def _required_literal(pattern: str) -> str | None:
+    """Longest plain substring every match of ``pattern`` must contain.
+
+    ``search`` runs the regex on every line of every file; a plain ``in`` test
+    is 15-30x cheaper and rejects almost all lines before the regex runs. Only
+    top-level ``LITERAL`` runs are trusted: anything optional, alternated or
+    repeated may match without them. Requires 3+ chars so the test is worth it.
+    """
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error:
+        return None
+    best = ""
+    run: list[int] = []
+
+    def flush() -> None:
+        nonlocal best
+        if len(run) > len(best):
+            best = "".join(map(chr, run))
+
+    for op, _av in parsed:
+        if op is sre_parse.LITERAL:
+            run.append(_av)
+        else:
+            flush()
+            run = []
+    flush()
+    return best if len(best) >= 3 else None
+
+
 class Workspace:
 
     def __init__(
@@ -16441,6 +16589,51 @@ class Workspace:
         self.ssh_allow_insecure = False
         self.ssh_multiplex = True
         self.ssh_control_persist = SSH_CONTROL_PERSIST_DEFAULT
+        # tool_schemas() 的结果缓存：key 是所有影响输出的输入的签名。
+        # run_turn 每一步模型调用都会要一次工具列表，而构造它要 deepcopy
+        # run_command 的 schema 并探测 GUI 能力（多次 shutil.which）。
+        # 配置项散落在几十处直接赋值，按签名比对而不是逐处失效，漏掉一处
+        # 最多多算一次，不会给出过期的工具列表。
+        self._schema_cache_key: tuple[Any, ...] | None = None
+        self._schema_cache_value: list[dict[str, Any]] | None = None
+
+    def tool_schema_signature(self) -> "tuple[Any, ...]":
+        """Everything tool_schemas() reads that can change after construction."""
+        skills = self.skills or {}
+        mcp = self.mcp
+        return (
+            self.memory_only,
+            self.read_only,
+            self.scheduled_run,
+            self.allow_gui,
+            self.allow_shell,
+            self.allow_skill_scripts,
+            self.skills_enabled,
+            self.plan_mode,
+            self.ssh_enabled,
+            self.ssh is not None,
+            self.memory is not None,
+            self.scheduler is not None,
+            self.skill_manager is not None,
+            self.max_command_timeout,
+            tuple(sorted(skills)),
+            tuple(
+                (name, bool(skill.get("has_resources")), bool(skill.get("has_scripts")))
+                for name, skill in sorted(skills.items())
+            ),
+            self.shell_state.current.name if self.shell_state.current else "",
+            tuple(item.name for item in self.shell_state.available),
+            self.mcp.tools_revision() if mcp is not None else 0,
+            self.mcp.has_resources() if mcp is not None else False,
+            self.mcp.has_prompts() if mcp is not None else False,
+            # GUI 能力依赖外部工具是否安装，开启时每次重新探测，保证
+            # 刚装好的截图/输入工具能立刻出现在工具列表里。
+            tuple(sorted(gui_capabilities().items())) if self.allow_gui and not self.scheduled_run else (),
+        )
+
+    def invalidate_tool_schemas(self) -> None:
+        self._schema_cache_key = None
+        self._schema_cache_value = None
 
     @property
     def shell(self) -> ShellInfo:
@@ -16718,7 +16911,7 @@ class Workspace:
         chunk = lines[:limit]
         if not chunk:
             return f"(no lines at offset {offset})"
-        if "\x00" in "".join(chunk[:8]):
+        if any("\x00" in line for line in chunk[:8]):
             raise ToolError("this looks like a binary file; attach pictures with /image or --image")
         if numbered:
             rendered = [
@@ -16812,6 +17005,26 @@ class Workspace:
             regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
         except re.error as exc:
             raise ToolError(f"invalid regular expression: {exc}") from exc
+        # 必然出现的字面量子串：先用 str in 过滤掉绝大多数行，再跑正则。
+        # 大小写敏感性看编译后的 flags：内联 (?i) 和 IGNORECASE 参数都算。
+        literal = _required_literal(pattern)
+        folded_regex = bool(regex.flags & re.IGNORECASE)
+        if literal is None:
+            check_line: Callable[[str], Any] = regex.search
+        elif folded_regex:
+            if not literal.isascii():
+                # re.IGNORECASE 和 str.casefold() 对非 ASCII 的折叠规则不一致，
+                # 预过滤可能漏掉匹配；这种模式放弃预过滤。
+                check_line = regex.search
+            else:
+                folded = literal.casefold()
+
+                def check_line(raw: str, _regex=regex, _needle=folded) -> Any:
+                    return _regex.search(raw) if _needle in raw.casefold() else None
+
+        else:
+            def check_line(raw: str, _regex=regex, _needle=literal) -> Any:
+                return _regex.search(raw) if _needle in raw else None
         mode = (output or "content").strip().lower()
         if mode not in ("content", "lines"):
             raise ToolError("output must be 'content' or 'lines'")
@@ -16858,6 +17071,26 @@ class Workspace:
                     window: "deque[tuple[int, str]]" = deque(maxlen=pads or 1)
                     blocks: list[list[str]] = []   # [text, last_after_line]
                     with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
+                        if not pads:
+                            # Fast path (the default): no context lines, so no
+                            # sliding window and no per-line formatting. Only
+                            # matching lines pay for rstrip/slice. Profiling the
+                            # generic loop showed ~80% of search time going to
+                            # bookkeeping that this path skips.
+                            for number, raw in enumerate(handle, 1):
+                                if "\x00" in raw:
+                                    break
+                                if check_line(raw):
+                                    if mode == "lines":
+                                        hits.append(f"{shown}:{number}")
+                                    else:
+                                        hits.append(
+                                            f"{shown}:{number}: {raw.rstrip(chr(10))[:300]}"
+                                        )
+                                    if len(hits) >= limit:
+                                        hits.append(f"... (stopped at {limit} matches)")
+                                        return "\n".join(hits)
+                            continue
                         for number, raw in enumerate(handle, 1):
                             if "\x00" in raw:
                                 break
@@ -16865,7 +17098,7 @@ class Workspace:
                             for block in blocks:
                                 if number <= block[1]:
                                     block[0] += f"\n> {shown}:{number}: {text}"
-                            if regex.search(raw):
+                            if check_line(raw):
                                 if mode == "lines":
                                     hits.append(f"{shown}:{number}")
                                 elif pads:
@@ -17545,11 +17778,38 @@ class Workspace:
         result = attempts[0][1] if attempts else (1, "", "", False, False)
         return self._format_command_result(current, result[:4], note=note)
 
-    def job_output(self, id: str = "", tail_chars: int = 4000) -> str:
+    def job_output(
+        self, id: str = "", tail_chars: int = 4000, wait_seconds: float = 0
+    ) -> str:
         if not isinstance(id, str) or not id.strip():
             raise ToolError("id must be a non-empty job id")
         limit = max(200, min(int(tail_chars or 4000), BACKGROUND_JOB_OUTPUT_CHARS))
         job = self.background_jobs.get(id.strip())
+        # 历史会话里 24 次 job_output 有 14 次拿到 running，每次都是一整轮
+        # 模型调用。让工具自己等一会儿（有上限、可被停止），多数情况下
+        # 一次调用就能拿到最终状态。
+        try:
+            wait_for = max(0.0, min(float(wait_seconds or 0), JOB_OUTPUT_MAX_WAIT))
+        except (TypeError, ValueError):
+            wait_for = 0.0
+        if wait_for > 0 and job.running():
+            process = job.process
+            if process is not None:
+                deadline = time.monotonic() + wait_for
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        break
+                    try:
+                        process.wait(timeout=min(0.25, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                    except OSError:
+                        break
+            self.background_jobs.reap()
         head = (
             f"{job.id}  {job.status()}  {job.elapsed():.1f}s  rc={job.returncode}"
         )
@@ -18646,6 +18906,7 @@ class Workspace:
             self.mcp.close()
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
+        name, arguments = _normalize_tool_call(name, arguments)
         if self.memory_only and name not in MEMORY_TOOL_NAMES:
             raise ToolError(f"tool {name} is disabled for this memory task")
         if name in GUI_TOOL_NAMES:
@@ -18861,6 +19122,57 @@ class PlanModeController:
         """Record new startup defaults (used when settings are reloaded)."""
         self.defaults["mode"] = bool(mode)
         self.defaults["guard"] = str(guard)
+
+
+# 模型偶尔会把工具名或参数名写错（历史会话里 read_command 8 次、timeout 9 次、
+# cmd 4 次、timeout_ms 1 次，每次都白费一轮模型调用）。这里做一层无害的
+# 规范化：只映射到语义完全相同的工具/参数，且不覆盖模型自己给出的正确名。
+TOOL_NAME_ALIASES: dict[str, str] = {
+    "read_command": "run_command",  # 模型用它表示"只读地跑一条命令"，审批流程不变
+}
+TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
+    "run_command": {"cmd": "command", "timeout": "timeout_seconds", "timeout_ms": "timeout_seconds"},
+    "read_file": {"file": "path", "file_path": "path"},
+    "edit_file": {"file": "path", "file_path": "path"},
+    "write_file": {"file": "path", "file_path": "path", "text": "content"},
+    "search": {"query": "pattern", "regex": "pattern", "dir": "path", "directory": "path"},
+    "glob": {"dir": "path", "directory": "path"},
+    "list_dir": {"dir": "path", "directory": "path"},
+}
+
+
+def _normalize_tool_call(
+    name: str, arguments: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Map common hallucinated tool/argument names onto the real ones.
+
+    Only semantically identical spellings are mapped; an argument the model
+    already spelled correctly is never overwritten. ``timeout_ms`` is
+    converted to whole seconds rather than just renamed.
+    """
+    if not isinstance(arguments, dict):
+        return name, arguments
+    canonical = TOOL_NAME_ALIASES.get(name)
+    aliases = TOOL_ARG_ALIASES.get(canonical or name)
+    if canonical is None and not aliases:
+        return name, arguments
+    fixed = dict(arguments)
+    if aliases:
+        for wrong, right in aliases.items():
+            if wrong not in fixed:
+                continue
+            value = fixed.pop(wrong)
+            if right not in fixed:
+                fixed[right] = value
+        if name == "run_command" and "timeout_ms" in arguments and "timeout_seconds" in fixed:
+            # 毫秒换算只在 timeout_ms 真的被用作 timeout_seconds 时才做。
+            if "timeout_seconds" not in arguments:
+                value = fixed["timeout_seconds"]
+                try:
+                    fixed["timeout_seconds"] = max(1, int(float(value)) // 1000)
+                except (TypeError, ValueError):
+                    pass
+    return canonical or name, fixed
 
 
 # --------------------------------------------------------------------------- #
@@ -22175,7 +22487,9 @@ def run_turn(
             if not tool_calls:
                 return True
 
-            pending_images: list[tuple[str, ToolImage]] = []
+            # 先把 tool_calls 规范化，保持模型给出的顺序（OpenAI 要求 tool
+            # 消息和 tool_call 一一对应且顺序一致）。
+            calls: list[tuple[str, str, str]] = []
             for index, call in enumerate(tool_calls):
                 if not isinstance(call, dict):
                     continue
@@ -22194,17 +22508,10 @@ def run_turn(
                 call_id = call.get("id")
                 if not isinstance(call_id, str) or not call_id:
                     call_id = f"call_{index}"
-                if cancel_event is not None and cancel_event.is_set():
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": "cancelled by user",
-                    })
-                    continue
-                if verbose_tools:
-                    report("tool", f"[{name}] {_clip_tool_text(raw_arguments)}")
-                else:
-                    report("tool", f"[{name}] {_one_line(raw_arguments, 120)}")
+                calls.append((name, call_id, raw_arguments))
+
+            def execute_tool(name: str, raw_arguments: str) -> tuple[Any, ToolImage | None]:
+                """Run one tool; returns (text result, optional image)."""
                 try:
                     arguments = json.loads(raw_arguments)
                     if not isinstance(arguments, dict):
@@ -22218,24 +22525,115 @@ def run_turn(
                     KeyError,
                     OSError,
                 ) as exc:
-                    result = f"error: {exc}"
-
-                # 工具可以带回图片（目前只有 view_screen）。OpenAI chat 的 tool
-                # 消息只允许文本，所以图片走紧随其后的一条 user 消息；打上
-                # _tool_image 标记，让压缩不把它当成一个用户回合。
+                    return f"error: {exc}", None
                 tool_image: ToolImage | None = None
                 if isinstance(result, ToolImage):
                     tool_image = result
                     result = result.text
                 elif not isinstance(result, str):
                     result = str(result)
-                messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
-                if tool_image is not None:
-                    pending_images.append((name, tool_image))
+                return result, tool_image
+
+            # 同一回合里模型经常重复请求同一个文件/搜索（尤其是并行调用时），
+            # 结果已经要回到上下文里了，再执行一次只是浪费 I/O 和 token。
+            # 只对无副作用的工具去重；重复的那一条回一句提示而不是完整副本。
+            seen_calls: dict[tuple[str, str], str] = {}
+            parallel_safe = len(calls) > 1 and all(
+                name in PARALLEL_SAFE_TOOL_NAMES for name, _id, _args in calls
+            )
+            results: list[tuple[str, str, Any, ToolImage | None]] = []
+
+            def run_serial() -> None:
+                plan_submitted_this_turn = False
+                for name, call_id, raw_arguments in calls:
+                    if cancel_event is not None and cancel_event.is_set():
+                        results.append((name, call_id, "cancelled by user", None))
+                        continue
+                    if plan_submitted_this_turn:
+                        # 本回合里 submit_plan 已提交：排在它后面的工具不再执行
+                        # （计划模式下不该在用户批准前继续动手），但必须回填一条
+                        # tool 消息，否则 assistant 的 tool_call 没有对应响应，下一轮
+                        # 请求会被网关拒绝。只看本回合，上一轮被拒绝的计划不影响。
+                        results.append((name, call_id, "skipped: a plan was submitted in this turn", None))
+                        continue
+                    if verbose_tools:
+                        report("tool", f"[{name}] {_clip_tool_text(raw_arguments)}")
+                    else:
+                        report("tool", f"[{name}] {_one_line(raw_arguments, 120)}")
+                    key = (name, raw_arguments)
+                    if name in PARALLEL_SAFE_TOOL_NAMES:
+                        if key in seen_calls:
+                            result_text = f"(same request as call {seen_calls[key]}; result above)"
+                            image = None
+                        else:
+                            result_text, image = execute_tool(name, raw_arguments)
+                            seen_calls[key] = call_id
+                    else:
+                        # 有副作用的工具：之前的读取结果可能已经过期，不再去重。
+                        seen_calls.clear()
+                        result_text, image = execute_tool(name, raw_arguments)
+                    results.append((name, call_id, result_text, image))
+                    if name == "submit_plan" and not str(result_text).startswith("error:"):
+                        plan_submitted_this_turn = True
+                    if verbose_tools:
+                        report("tool_result", _clip_tool_text(result_text))
+
+            def run_parallel() -> None:
+                # 纯读取类工具之间没有依赖，用线程池同时跑，按原顺序收集结果。
+                # 执行阶段不再响应 cancel（单个读取很快，而中断会让结果列表
+                # 缺项），下一轮模型调用前会检查。
+                unique: dict[tuple[str, str], str] = {}
+                for name, call_id, raw_arguments in calls:
+                    key = (name, raw_arguments)
+                    unique.setdefault(key, call_id)
+                    if verbose_tools:
+                        report("tool", f"[{name}] {_clip_tool_text(raw_arguments)}")
+                    else:
+                        report("tool", f"[{name}] {_one_line(raw_arguments, 120)}")
+                with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
+                    future_map = {
+                        pool.submit(execute_tool, key[0], key[1]): key
+                        for key in unique
+                    }
+                    executed: dict[tuple[str, str], tuple[Any, ToolImage | None]] = {}
+                    for future, key in future_map.items():
+                        try:
+                            executed[key] = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            # 一个 future 抛出意外异常不能让整批结果丢失：那会让
+                            # tool 消息缺项，下一轮请求直接被网关拒绝。串行路径
+                            # 下这类异常会冒泡终止回合，这里为了保住其余结果
+                            # 转成错误文本，traceback 仍然打到 stderr。
+                            traceback.print_exc()
+                            executed[key] = (f"error: {type(exc).__name__}: {exc}", None)
+                for name, call_id, raw_arguments in calls:
+                    key = (name, raw_arguments)
+                    first_id = unique[key]
+                    if first_id == call_id:
+                        result_text, image = executed[key]
+                    else:
+                        result_text, image = (
+                            f"(same request as call {first_id}; result above)",
+                            None,
+                        )
+                    results.append((name, call_id, result_text, image))
                 if verbose_tools:
-                    report("tool_result", _clip_tool_text(result))
-                if workspace.plan_result is not None:
-                    break
+                    for _name, _call_id, result_text, _image in results:
+                        report("tool_result", _clip_tool_text(result_text))
+
+            pending_images: list[tuple[str, ToolImage]] = []
+            if parallel_safe:
+                run_parallel()
+            else:
+                run_serial()
+
+            for _name, call_id, result_text, tool_image in results:
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
+                if tool_image is not None:
+                    pending_images.append((_name, tool_image))
+            # submit_plan 之后的工具结果也一并回填：OpenAI 要求 assistant 的每个
+            # tool_call 都有对应的 tool 消息，少一条下一轮请求就会被拒。取消时
+            # 未执行的工具也已经以 "cancelled by user" 占位，同样不会缺项。
 
             # 图片统一放到这一轮所有 tool 消息之后：OpenAI 要求 assistant 的
             # 每个 tool_call 紧跟着对应的 tool 消息，中间插 user 会打断这个配对。
@@ -29944,6 +30342,9 @@ def run_web(
     lock = threading.Lock()
     config_lock = threading.Lock()
     chat_lock = threading.Lock()
+    # /api/runtime 每 5 秒一次，在 lock 内算上下文大小；用增量计数器
+    # 避免每次都全量扫描历史。
+    runtime_token_counter = IncrementalTokenCounter()
     chat_state: dict[str, Any] = {
         "active": False,
         "cancel": threading.Event(),
@@ -30612,6 +31013,9 @@ def run_web(
                         request_model_info,
                         resolved_compact()["auto"],
                     )
+                    # compact_history 原地改写 messages[:]，/api/runtime 的增量计数器
+                    # 需要显式作废（它自己也能靠 tail 身份兜底，这里再保险一道）。
+                    runtime_token_counter.invalidate()
                     if auto_stats is not None:
                         if auto_stats.get("error"):
                             auto_notes.append(
@@ -31163,7 +31567,8 @@ def run_web(
                 active_reasoning = active_client.reasoning
                 with lock:
                     context_state = context_usage(
-                        state["messages"], current_info, active_client
+                        state["messages"], current_info, active_client,
+                        counter=runtime_token_counter,
                     )
                 self._json(200, {
                     "busy": bool(chat_state["active"]),
@@ -32523,6 +32928,7 @@ def run_web(
                             keep,
                             context_window=int(current_model_info().context_window),
                         )
+                        runtime_token_counter.invalidate()
                     except CompactError as exc:
                         self._error(400, str(exc))
                         return

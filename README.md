@@ -233,7 +233,7 @@ Windows 乱码处理：
 
 判定原则是**尽量少弹框，只拦真正会破坏系统的命令**。判断按本次实际使用的 shell 走。
 
-**POSIX / Git Bash**：用只读命令白名单，并补了 `awk` / `sed` / `xargs`（各自排除危险形态：`sed -i`、`awk` 里的 `system()`/重定向、`xargs rm`）。白名单会按 shell / 平台裁剪：Git Bash 不含 `journalctl`、`ss`、`rg` 等；macOS 不含 `dmesg`、`free`、`sha256sum` 等。
+**POSIX / Git Bash**：用只读命令白名单，并补了 `awk` / `sed` / `xargs`（各自排除危险形态：`sed -i`、`awk` 里的 `system()`/重定向、`xargs rm`）。`cd` / `pushd` / `popd` / `dirs` 只改子 shell 的工作目录，也算只读，所以 `cd /path && grep ...` 这类复合命令不会被当成写操作（带变量、命令替换或未知选项的 `cd` 除外）。白名单会按 shell / 平台裁剪：Git Bash 不含 `journalctl`、`ss`、`rg` 等；macOS 不含 `dmesg`、`free`、`sha256sum` 等。
 
 **git**：大部分写操作不弹确认 —— 它们的结果都记在 git 里，一条命令就能撤销（`git add` / `commit` / `stash` / `branch` / `tag` / `fetch` / `merge` / `rebase` / `reset` / `switch`…）。只拦历史救不回来的：`reset --hard`、`clean -fd`、`restore`、`checkout`（难以区分切分支和丢弃改动，改用 `git switch`）、`push --force`、`gc --prune`、`reflog expire`、`stash drop/clear`、`branch -D`、`tag -d`、以及会执行任意代码的 `bisect run` / `config` 写入。
 
@@ -1741,8 +1741,8 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `write_file` | 创建或覆盖文件 | `--confirm` 时询问 |
 | `edit_file` | 替换文件中的一段文本（类似 patch），成功后返回 unified diff（上下各 3 行、最多 4000 字符） | `--confirm` 时询问 |
 | `multi_edit` | 一次提交多处替换，可跨多个文件：每个编辑可带自己的 `path`，未带则用工具级 `path`。按顺序应用、每个编辑基于上一个的结果；任一文件任一编辑失败则全部不改。成功后每个文件返回一份 unified diff | `--confirm` 时询问 |
-| `run_command` | 在工作区执行 shell 命令（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
-| `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度） | 无 |
+| `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
+| `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
 | `job_list` | 列出后台任务的状态、已运行时间和命令 | 无 |
 | `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字） | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
@@ -1926,8 +1926,11 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 - `429`、`5xx` 和网络错误会按指数退避重试（最多 3 次），遵守 `Retry-After`。
 - 模型返回的工具调用参数如果不是合法 JSON，错误会作为工具结果回传给模型，让它自行修正。
 - 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。把 `compress.enabled` 设为 `false` 则恢复成从头截断。`run_command` 在读取输出时就按上限截断，不会把整份输出缓冲进内存；文件读取默认最多 3000 行。
-- `search`/`glob` 是纯 Python 实现，跳过 `.git`、`node_modules`、`__pycache__` 等目录，支持工作区外路径；`glob` 在遍历阶段就剪枝并限制 10 秒扫描预算，`search` 跳过常见二进制扩展名，并限制单文件 2 MB、默认最多 20k 文件/200 MB/10 秒。
+- `search`/`glob` 是纯 Python 实现，跳过 `.git`、`node_modules`、`__pycache__` 等目录，支持工作区外路径；`glob` 在遍历阶段就剪枝并限制 10 秒扫描预算，`search` 跳过常见二进制扩展名，并限制单文件 2 MB、默认最多 20k 文件/200 MB/10 秒。`search` 会从正则里提取必然出现的字面量子串（如 `class\s+Workspace` 中的 `Workspace`），先用 `in` 过滤掉绝大多数行再跑正则，有字面量的模式快 1.5–3 倍，结果与不加预过滤完全一致；`foo|bar`、`x?` 这类提取不出必然子串的模式自动退回纯正则。
 - `read_file_outline` 的解析结果按 `(realpath, mtime_ns, size)` 做 LRU 缓存（上限 128 个文件，带锁）：`ast.parse` 在 3 万行的文件上要 0.5 秒左右，而模型经常反复看同一个文件，命中后降到 0.2 毫秒。缓存的是解析出的结构列表而非最终字符串，所以不同 `max_items` 不会串结果；文件一改，`mtime`/`size` 变化会自动重算。
+- 工具列表（`tool_schemas`）按输入签名缓存：每个模型调用都要带一份工具 schema，而构造它要复制 `run_command` 的描述（含 shell 提示）并探测 GUI 能力。签名覆盖所有影响输出的开关（shell、skills、MCP、计划模式等），任一变化即重算，所以 `switch_shell` 后下一步模型看到的 `run_command` 描述是最新的。
+- 同一个 assistant 回合里的多个 `tool_calls`，若全是纯读取类工具（`read_file`/`read_files`/`search`/`glob`/`list_dir`/`read_file_outline`/`job_output`/`job_list`），会用最多 4 个线程并发执行，结果仍按模型给出的顺序回填；含写类或 GUI 工具时保持串行。同一回合里重复的 `(工具, 参数)` 只执行一次，后续重复项收到一句指向首个结果的提示而不是完整副本。
+- 模型写错的工具名和参数名会被规范化而不是直接报错（历史会话里每次写错都白费一轮模型调用）：`read_command` 按 `run_command` 处理，`cmd`/`timeout`/`timeout_ms` 按 `command`/`timeout_seconds` 处理，文件工具的 `file`/`file_path` 按 `path`、`write_file` 的 `text` 按 `content`、搜索的 `query`/`regex`/`dir` 按 `pattern`/`path` 处理。只映射语义完全相同的名字，模型自己拼对的参数不会被覆盖；映射后仍走原工具的审批和只读检查。
 - 文件工具不再限制在工作区内：`write_file`、`edit_file` 可以写任意可写路径。默认 `--confirm` 关闭，Web 模式默认也不审批；需要写操作确认时请加 `--confirm`（Web 用 `--confirm --web`），不要让不可信的网页或文件内容驱动写系统配置。
 - `write_file`、`edit_file` 和 `/save` 使用同目录临时文件 + `os.replace` 原子替换，中断时不会留下半个文件。
 - 文件路径经过 `realpath` 规范化，相对路径按工作区根目录解析；绝对路径和 `~` 会原样解析到工作区之外，不会被限制在某个根目录内。
