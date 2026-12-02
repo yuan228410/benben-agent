@@ -54,6 +54,7 @@ python3 tests/test_read_files_diff.py
 python3 tests/test_web_hardening.py
 python3 tests/test_web_markdown.py
 python3 tests/test_web_stream_render.py
+python3 tests/test_web_token.py
 python3 tests/test_docs_consistency.py
 python3 tests/test_plan_controller.py
 python3 tests/test_compact_single_request.py
@@ -131,6 +132,7 @@ python3 tests/test_tool_fixes.py
 | `test_web_compress.py` | Web 工具输出压缩设置、GET/POST、范围校验、持久化 |
 | `test_web_markdown.py` | Web Markdown 渲染：基础语法、行内代码跨边界的强调/链接、引用块内列表、HTML 转义 |
 | `test_web_stream_render.py` | 流式增量渲染：中途出现标题/加粗/列表/表格/代码块、节流、结束时内容完整、取消清理 |
+| `test_web_token.py` | Web token 开关：默认不需要 token（且忽略传来的 X-Token）、`--web-token` 后页面/API 均拦截错误或缺失的 token、`healthz` 始终免 token、配置 `defaults.web.token` 生效、`--no-web-token` 能覆盖配置 |
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |

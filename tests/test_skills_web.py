@@ -62,7 +62,7 @@ def start_web(home, extra_args):
     )
     process = subprocess.Popen(
         [
-            sys.executable, AGENT, "--web", "--port", "0",
+            sys.executable, AGENT, "--web", "--web-token", "--port", "0",
             "--config", config_path,
             "--cwd", workspace_dir,
             "--base-url", model_base,

@@ -91,7 +91,7 @@ env = dict(
 )
 process = subprocess.Popen(
     [
-        sys.executable, AGENT, "--web", "--port", "0",
+        sys.executable, AGENT, "--web", "--web-token", "--port", "0",
         "--config", config_path,
         "--cwd", workspace,
         "-m", "m1",

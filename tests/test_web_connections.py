@@ -126,7 +126,7 @@ env = dict(
 )
 web = subprocess.Popen(
     [
-        sys.executable, AGENT, "--web", "--port", "0",
+        sys.executable, AGENT, "--web", "--web-token", "--port", "0",
         "--config", config_path,
         "--base-url", model_base,
         "--api-key", "cli-key",

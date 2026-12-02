@@ -138,7 +138,7 @@ def _free_port() -> int:
 PORT = _free_port()
 
 process = subprocess.Popen(
-    [sys.executable, str(AGENT), "--web", "--port", str(PORT),
+    [sys.executable, str(AGENT), "--web", "--web-token", "--port", str(PORT),
      "--no-shell", "--plain"],
     stdout=log_handle, stderr=subprocess.STDOUT, cwd=str(ROOT), env=env)
 

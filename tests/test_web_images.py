@@ -68,7 +68,7 @@ env = dict(os.environ, HOME=home)
 log_path = os.path.join(home, "web.log")
 log_handle = open(log_path, "w+", encoding="utf-8")
 web = subprocess.Popen(
-    [sys.executable, AGENT, "--web", "--port", "0",
+    [sys.executable, AGENT, "--web", "--web-token", "--port", "0",
      "--base-url", f"http://127.0.0.1:{model.server_port}/v1",
      "--api-key", "t", "-m", "m1"],
     stdout=log_handle, stderr=log_handle, text=True, env=env,

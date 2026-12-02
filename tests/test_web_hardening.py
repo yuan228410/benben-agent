@@ -44,7 +44,7 @@ env = dict(
     BENBEN_WEB_BODY_TIMEOUT="1",
 )
 process = subprocess.Popen(
-    [sys.executable, str(AGENT), "--web", "--port", "0", "--host", "127.0.0.1"],
+    [sys.executable, str(AGENT), "--web", "--web-token", "--port", "0", "--host", "127.0.0.1"],
     stdout=log_handle,
     stderr=log_handle,
     env=env,

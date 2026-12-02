@@ -479,7 +479,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.43.0"
+AGENT_VERSION = "0.44.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -3218,7 +3218,7 @@ def default_settings() -> dict[str, Any]:
         "gui_mask_sensitive": True,
         "gui_sensitive_patterns": list(GUI_SENSITIVE_PATTERNS),
         "gui_ocr_lang": "eng",
-        "web": {"host": "127.0.0.1", "port": WEB_PORT},
+        "web": {"host": "127.0.0.1", "port": WEB_PORT, "token": False},
     }
 
 
@@ -3655,6 +3655,11 @@ def _normalize_defaults(
                 defaults["web"]["port"] = port
             elif port is not None:
                 warn("web.port must be an integer between 0 and 65535")
+            token = value.get("token")
+            if isinstance(token, bool):
+                defaults["web"]["token"] = token
+            elif token is not None:
+                warn("web.token must be true or false")
         elif value is not None:
             warn("web must be an object")
 
@@ -4864,6 +4869,10 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
         args.ssh_default_host = config.get("ssh_default_host")
     args.host = pick("host", web.get("host", "127.0.0.1"))
     args.port = int(pick("port", web.get("port", WEB_PORT)))
+    # token 存在 defaults.web.token（跟 host/port 一起），不在 defaults 顶层，
+    # 所以不能走 pick("web_token") —— 那查的是 defaults.web_token，永远取不到。
+    if getattr(args, "web_token", None) is None:
+        args.web_token = bool(web.get("token", False))
 
 
 def settings_from_runtime(
@@ -4958,7 +4967,7 @@ def settings_from_runtime(
             getattr(getattr(workspace, "ssh", None), "default_host", None)
             or getattr(args, "ssh_default_host", None)
         ),
-        "web": {"host": args.host, "port": int(args.port)},
+        "web": {"host": args.host, "port": int(args.port), "token": bool(args.web_token)},
     }
 
 
@@ -25759,7 +25768,6 @@ function closeLightbox() {
 }
 
 async function loadStoredImage(id, name) {
-  if (!token) { statusEl.textContent = "缺少 token"; return; }
   statusEl.textContent = "加载图片…";
   try {
     const response = await fetch("/api/image?id=" + encodeURIComponent(id), {
@@ -28396,7 +28404,6 @@ async function newSession(workspace, fromDialog = false) {
 
 async function compactContext(keep) {
   if (reading > 0 || sendEl.disabled) return;
-  if (!token) { statusEl.textContent = "缺少 token"; return; }
   if (!confirm("把较早的对话压缩成摘要？原记录仍保留在会话文件里，但不再发送给模型。")) return;
   const value = Number.isInteger(keep) && keep >= 0 ? keep : 2;
   compactEl.disabled = true;
@@ -29967,7 +29974,6 @@ async function send(explicitText) {
   const auto = typeof explicitText === "string";
   const text = auto ? explicitText : inputEl.value.trim();
   if ((!text && uploads.length === 0) || reading > 0 || sendEl.disabled) return;
-  if (!token) { statusEl.textContent = "缺少 token"; return; }
   if (!auto && /^\/help\s*$/.test(text)) {
     inputEl.value = "";
     openHelpModal();
@@ -30273,7 +30279,7 @@ inputEl.addEventListener("keydown", (event) => {
 });
 
 (async () => {
-  if (!token) { statusEl.textContent = "缺少 token，请用启动时打印的地址打开"; return; }
+  // token 为空表示服务端没开校验，直接用即可。
   try {
     const state = await api("/api/state");
     currentSession = state.session;
@@ -30318,6 +30324,7 @@ def run_web(
     scheduler: "SchedulerService | None" = None,
     model_registry: "ModelRegistry | None" = None,
     compact_settings: dict[str, Any] | None = None,
+    require_token: bool = False,
 ) -> int:
     workspace.prompt_mode = "web"
     started_at = time.time()
@@ -30337,7 +30344,9 @@ def run_web(
             "auto": resolve_auto_compact(raw_auto),
             "idle": resolve_idle_compact(raw_auto, raw_idle),
         }
-    token = secrets.token_urlsafe(16)
+    # Token 是可选的：默认不生成，这样本机打开 web UI 不用带一长串随机串。
+    # 一旦开启（--web-token），行为与以前一致：页面要 ?token=，API 要 X-Token。
+    token = secrets.token_urlsafe(16) if require_token else ""
     token_bytes = token.encode("utf-8")
     lock = threading.Lock()
     config_lock = threading.Lock()
@@ -30832,6 +30841,9 @@ def run_web(
                 self._client_gone = True
 
         def _authorized(self, value: str | None) -> bool:
+            # 不开 token 时一切放行；开了就照旧只认完全一致的值。
+            if not token_bytes:
+                return True
             if not value:
                 return False
             return secrets.compare_digest(value.encode("utf-8"), token_bytes)
@@ -31150,7 +31162,7 @@ def run_web(
                 return
             if parsed.path == "/":
                 supplied = (parse_qs(parsed.query).get("token") or [""])[0]
-                if not secrets.compare_digest(supplied.encode("utf-8"), token_bytes):
+                if not self._authorized(supplied):
                     self._send(403, "invalid or missing token\n", "text/plain; charset=utf-8")
                     return
                 self._send(200, WEB_HTML, "text/html; charset=utf-8")
@@ -33043,7 +33055,15 @@ def run_web(
         return 1
     bound_port = server.server_address[1]
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    print(f"web ui: http://{display_host}:{bound_port}/?token={token}", flush=True)
+    suffix = f"?token={token}" if token else ""
+    print(f"web ui: http://{display_host}:{bound_port}/{suffix}", flush=True)
+    if not token and host not in ("127.0.0.1", "::1", "localhost"):
+        # 绑到非回环地址又没有 token，等于把执行命令的能力开放给这个网络。
+        print(
+            f"warning: no web token; anyone who can reach {host}:{bound_port} "
+            "can run commands as you. add --web-token to require one.",
+            file=sys.stderr,
+        )
     active_client = runtime["client"]
     active_connection = runtime["connection"]
     print(
@@ -33558,6 +33578,25 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help="web port (default: config or 8765; 0 lets the system choose)",
+    )
+    web_token_group = parser.add_mutually_exclusive_group()
+    web_token_group.add_argument(
+        "--web-token",
+        dest="web_token",
+        action="store_true",
+        default=None,
+        help=(
+            "require a token in the web UI URL and on every API request "
+            "(default: off). Anyone who can reach the port can otherwise run "
+            "commands as you, so turn this on when binding to a non-loopback "
+            "--host."
+        ),
+    )
+    web_token_group.add_argument(
+        "--no-web-token",
+        dest="web_token",
+        action="store_false",
+        help="do not require a web token (default)",
     )
     parser.add_argument(
         "--no-skill-scripts",
@@ -34158,6 +34197,7 @@ def main(argv: list[str] | None = None) -> int:
                 "auto": auto_compact_raw(args),
                 "idle": idle_compact_raw(args),
             },
+            require_token=bool(args.web_token),
         )
     messages: list[dict[str, Any]] = []
     resume_uuid: str | None = None

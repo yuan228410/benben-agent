@@ -281,7 +281,7 @@ Handler.requests.clear()
 log_path = os.path.join(home, "web.log")
 log_handle = open(log_path, "w+", encoding="utf-8")
 web = subprocess.Popen(
-    [sys.executable, AGENT, "--web", "--port", "0", "--api-format", "anthropic-messages",
+    [sys.executable, AGENT, "--web", "--web-token", "--port", "0", "--api-format", "anthropic-messages",
      "--base-url", BASE, "--api-key", "t", "-m", "claude-test"],
     stdout=log_handle, stderr=log_handle, text=True, env=env,
 )

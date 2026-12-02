@@ -108,6 +108,7 @@ process = subprocess.Popen(
         sys.executable,
         AGENT,
         "--web",
+        "--web-token",
         "--port",
         "0",
         "--config",

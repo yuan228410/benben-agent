@@ -176,7 +176,7 @@ Handler.requests.clear()
 log_path = os.path.join(home, "web.log")
 log_handle = open(log_path, "w+", encoding="utf-8")
 web = subprocess.Popen(
-    [sys.executable, AGENT, "--web", "--port", "0", "--base-url", BASE,
+    [sys.executable, AGENT, "--web", "--web-token", "--port", "0", "--base-url", BASE,
      "--api-key", "t", "-m", "Kimi-K3.1-Pro", "--reasoning", "kimi:low"],
     stdout=log_handle, stderr=log_handle, text=True, env=env,
 )

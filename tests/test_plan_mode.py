@@ -393,7 +393,7 @@ web_log = open(web_log_path, "w+", encoding="utf-8")
 web_env = dict(os.environ, HOME=web_home, BENBEN_CONFIG=web_config)
 web = subprocess.Popen(
     [
-        sys.executable, AGENT, "--web", "--port", "0",
+        sys.executable, AGENT, "--web", "--web-token", "--port", "0",
         "--config", web_config,
         "--base-url", model_base,
         "--api-key", "cli-key",
