@@ -54,7 +54,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     --ssh-max-bytes N       单次 SFTP 传输上限（默认 1 GiB）
     --ssh-default-host NAME 不传 host 时使用的 SSH 主机别名
     --ssh-allow-insecure    允许 StrictHostKeyChecking=no
-    --plain / --no-plain    是否渲染终端 Markdown（仅非流式）
+    --plain / --no-plain    是否渲染终端 Markdown（流式与非流式都生效）
     --verbose-tools / --no-verbose-tools
                             是否显示完整工具参数和工具结果（最多 20000 字符）
     -i, --image PATH        给任务附加图片，可重复，最多 4 张、单张 10 MB
@@ -444,6 +444,10 @@ SESSION_VERSION = 1
 MAX_SESSION_TITLE = 200
 COMPACT_VERSION = 1
 COMPACT_DEFAULT_KEEP = 2
+# How many recent user turns ``-c``/``/session use`` replays on restore. This is
+# display only: the whole history is still loaded into the context. 0 disables
+# the replay and restores the previous behaviour of printing just one line.
+RESUME_HISTORY_TURNS = 5
 # 拿不到模型窗口时用的乐观预算（token）。真正的兜底是缩减重试：
 # 估算偏高导致请求被拒时，compact_history 会按 COMPACT_SHRINK_STEPS 逐级收缩再试。
 COMPACT_FALLBACK_BUDGET = 48_000
@@ -3219,6 +3223,7 @@ def default_settings() -> dict[str, Any]:
         "gui_sensitive_patterns": list(GUI_SENSITIVE_PATTERNS),
         "gui_ocr_lang": "eng",
         "web": {"host": "127.0.0.1", "port": WEB_PORT, "token": False},
+        "resume_history_turns": RESUME_HISTORY_TURNS,
     }
 
 
@@ -3802,6 +3807,7 @@ def _normalize_defaults(
         ("gui_jpeg_quality", 1, 100, "percent"),
         ("gui_screenshot_days", 0, 3650, "days"),
         ("gui_screenshot_max", 0, 100000, "files"),
+        ("resume_history_turns", 0, 200, "turns"),
     ):
         if key not in raw:
             continue
@@ -4857,6 +4863,9 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
         or GUI_SENSITIVE_PATTERNS
     )
     args.gui_ocr_lang = str(pick("gui_ocr_lang", "eng") or "eng")
+    args.resume_history_turns = int(
+        pick("resume_history_turns", RESUME_HISTORY_TURNS)
+    )
     args.ssh = bool(pick("ssh", False))
     args.ssh_timeout = int(pick("ssh_timeout", SSH_TIMEOUT_DEFAULT))
     args.ssh_max_bytes = int(pick("ssh_max_bytes", SSH_MAX_TRANSFER_DEFAULT))
@@ -22062,10 +22071,165 @@ class _AnsiCarry:
         return _sanitize(data)
 
 
-class _CliStreamPrinter:
-    """Print streamed assistant text without terminal Markdown rendering."""
+class _StreamMarkdownRenderer:
+    """Render Markdown incrementally as chunks arrive.
 
-    def __init__(self, flush_ms: int = 40) -> None:
+    A terminal cannot rewrite a line once its newline is out, so this never
+    repaints: a completed line is rendered once and emitted for good. That
+    keeps long replies from smearing (a cursor-up redraw only reaches the
+    current viewport) and avoids guessing how many rows the terminal wrapped a
+    long line into.
+
+    Two constructs need context:
+
+    * fenced code blocks keep an ``in_fence`` flag;
+    * tables need every row before column widths are known, so a candidate
+      table is buffered and emitted once its end is known (blank line, other
+      block-level start, or end of stream). This is the one visible difference
+      from ``render_markdown``: a streamed table appears when it finishes.
+
+    Exactly one line of lookahead is held in ``_carry``, which is all the block
+    grammar here needs. With an empty ``_carry``, an empty ``_table`` and
+    ``in_fence`` false, no lookbehind is pending, so that state is equivalent to
+    a line boundary in ``render_markdown`` and the two paths agree on output.
+
+    The ``agent> `` prefix is written by ``_CliStreamPrinter.begin_content``, so
+    this only indents continuation lines by two spaces, matching
+    ``_print_markdown``.
+    """
+
+    def __init__(self, color: bool = True) -> None:
+        self.color = color
+        self._pending = ""
+        self._carry: str | None = None
+        self._in_fence = False
+        self._table: list[str] = []
+        self._started = False
+        self._blank_run = 0
+
+    # -- output ------------------------------------------------------------ #
+
+    def _emit(self, lines: list[str]) -> str:
+        """Format rendered lines the way ``_print_markdown`` prints them."""
+        parts: list[str] = []
+        for line in lines:
+            if not self._started:
+                # ``_print_markdown`` strips leading newlines, so leading blank
+                # lines never reach the terminal.
+                if not line:
+                    continue
+                self._started = True
+                parts.append(line + "\n")
+                continue
+            if not line:
+                self._blank_run += 1
+                continue
+            if self._blank_run:
+                parts.append("\n" * self._blank_run)
+                self._blank_run = 0
+            parts.append("  " + line + "\n")
+        return "".join(parts)
+
+    def _emit_rendered(self, rendered: str) -> str:
+        # A rendered table is multi-line; ``_print_markdown`` prints each row as
+        # its own indented line.
+        return self._emit(rendered.split("\n"))
+
+    def _emit_code(self, line: str) -> str:
+        if self.color:
+            return self._emit_rendered(_style("    " + line, CYAN, self.color))
+        return self._emit_rendered("    " + line)
+
+    # -- feeding ----------------------------------------------------------- #
+
+    def feed(self, text: str) -> str:
+        """Feed raw text; returns rendered text ready to be written."""
+        if not text:
+            return ""
+        data = self._pending + text
+        parts = data.split("\n")
+        self._pending = parts.pop()
+        out: list[str] = []
+        for line in parts:
+            out.append(self._handle_line(line))
+        return "".join(out)
+
+    def finish(self) -> str:
+        """Flush whatever is still buffered (end of reply or interruption)."""
+        out: list[str] = []
+        tail = self._pending
+        self._pending = ""
+        if tail:
+            out.append(self._handle_line(tail))
+        if self._table:
+            out.append(self._flush_table())
+        if self._carry is not None:
+            carry = self._carry
+            self._carry = None
+            if not re.match(r"^\s*```", carry):
+                # An unterminated fence opener is dropped by ``render_markdown``.
+                out.append(self._emit_rendered(_render_line(carry, self.color)))
+        self._in_fence = False
+        # Trailing blank lines are stripped from the whole-block output too.
+        self._blank_run = 0
+        return "".join(out)
+
+    # -- line handling ----------------------------------------------------- #
+
+    def _handle_line(self, line: str) -> str:
+        if self._in_fence:
+            if re.match(r"^\s*```\s*$", line):
+                self._in_fence = False
+                return ""
+            return self._emit_code(line)
+
+        if self._table:
+            if not _ends_table(line):
+                self._table.append(line)
+                return ""
+            flushed = self._flush_table()
+            return flushed + self._handle_line(line)
+
+        if self._carry is None:
+            self._carry = line
+            return ""
+
+        carry = self._carry
+        if (
+            "|" in carry
+            and _is_table_separator(line)
+            and _table_columns(carry, line) is not None
+        ):
+            self._carry = None
+            self._table = [carry, line]
+            return ""
+
+        if re.match(r"^\s*```", carry):
+            # The fence is open now, so the current line is already its content.
+            self._carry = None
+            self._in_fence = True
+            language = re.match(r"^\s*```(.*)$", carry).group(1).strip()
+            out = self._emit_rendered(_style(language, DIM, self.color)) if language else ""
+            return out + self._handle_line(line)
+
+        self._carry = line
+        return self._emit_rendered(_render_line(carry, self.color))
+
+    def _flush_table(self) -> str:
+        header, separator, rows = self._table[0], self._table[1], self._table[2:]
+        self._table = []
+        return self._emit_rendered(_render_table(header, separator, rows, self.color))
+
+
+class _CliStreamPrinter:
+    """Print streamed assistant text, optionally rendered as terminal Markdown.
+
+    Rendering goes through ``_StreamMarkdownRenderer``, which emits a line only
+    once it is complete and never repaints. ``render=False`` keeps the raw
+    passthrough used when stdout is a pipe or ``--plain`` is set.
+    """
+
+    def __init__(self, flush_ms: int = 40, render: bool = False) -> None:
         self.flush_ms = max(0, int(flush_ms))
         self.buffer: list[str] = []
         self.last_flush = time.monotonic()
@@ -22075,6 +22239,9 @@ class _CliStreamPrinter:
         self.content_carry = _AnsiCarry()
         self.thinking_carry = _AnsiCarry()
         self.last_char = ""
+        self.renderer = (
+            _StreamMarkdownRenderer(color=supports_color()) if render else None
+        )
 
     def _write(self, text: str, force: bool = False) -> None:
         if not text:
@@ -22114,6 +22281,9 @@ class _CliStreamPrinter:
         if not clean:
             return
         self.begin_content()
+        if self.renderer is not None:
+            self._write(self.renderer.feed(clean))
+            return
         self._write(clean)
 
     def thinking(self, text: str) -> None:
@@ -22142,6 +22312,10 @@ class _CliStreamPrinter:
     def finish_reply(self) -> None:
         self.end_thinking()
         if self.started:
+            if self.renderer is not None:
+                tail = self.renderer.finish()
+                if tail:
+                    self._write(tail)
             if self.last_char != "\n":
                 self._write("\n", force=True)
             else:
@@ -22169,7 +22343,7 @@ def run_turn(
     """Let the model call tools until it produces a final answer. Returns True if it did."""
 
     printer = (
-        _CliStreamPrinter(stream_flush_ms)
+        _CliStreamPrinter(stream_flush_ms, render=render and supports_color())
         if stream and emit is None
         else None
     )
@@ -23552,11 +23726,62 @@ def _sanitize(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
 
 
+_ESCAPABLE = set(r"""!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+_ESCAPE_BASE = 0xE000
+_ESCAPE_RE = re.compile("[\ue000-\ue0ff]")
+
+
+def _protect_escapes(text: str) -> str:
+    """Swap backslash escapes for placeholders so emphasis cannot eat them.
+
+    CommonMark turns ``\\*`` into a literal asterisk before emphasis parsing, so
+    ``\\*x\\*`` must stay plain text. The placeholders live in the Unicode
+    private use area and are restored by ``_restore_escapes``; model output
+    essentially never contains those code points.
+    """
+    if "\\" not in text:
+        return text
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length and text[index + 1] in _ESCAPABLE:
+            out.append(chr(_ESCAPE_BASE + ord(text[index + 1])))
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _restore_escapes(text: str) -> str:
+    if not _ESCAPE_RE.search(text):
+        return text
+    return _ESCAPE_RE.sub(lambda match: chr(ord(match.group(0)) - _ESCAPE_BASE), text)
+
+
 def _inline_markdown(text: str, color: bool) -> str:
     text = _sanitize(text)
+    text = _protect_escapes(text)
+    # Images first: they share the bracket/paren syntax with links and the
+    # leading ``!`` must be consumed here, not turned into a stray character.
+    text = re.sub(
+        r"!\[([^\]]*)\]\(([^)\s]*)\)",
+        lambda m: f"{_style('[图片]', DIM, color)} {m.group(1)}"
+        if m.group(1)
+        else f"{_style('[图片]', DIM, color)} ({_style(m.group(2), DIM, color)})",
+        text,
+    )
     text = re.sub(
         r"\[([^\]]+)\]\(([^)\s]+)\)",
         lambda m: f"{m.group(1)} ({_style(m.group(2), DIM, color)})",
+        text,
+    )
+    # Autolinks: CommonMark drops the angle brackets and keeps the target.
+    text = re.sub(
+        r"<(https?://[^>\s]+|mailto:[^>\s]+)>",
+        lambda m: _style(m.group(1), DIM, color),
         text,
     )
     text = re.sub(r"\*\*\*(.+?)\*\*\*", lambda m: _style(m.group(1), BOLD + ITALIC, color), text)
@@ -23565,7 +23790,7 @@ def _inline_markdown(text: str, color: bool) -> str:
     text = re.sub(r"~~(.+?)~~", lambda m: _style(m.group(1), STRIKE, color), text)
     text = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", lambda m: _style(m.group(1), ITALIC, color), text)
     text = re.sub(r"(?<!\w)_([^_\n]+?)_(?!\w)", lambda m: _style(m.group(1), ITALIC, color), text)
-    return text
+    return _restore_escapes(text)
 
 
 def _inline(text: str, color: bool) -> str:
@@ -23579,44 +23804,272 @@ def _inline(text: str, color: bool) -> str:
     return "".join(rendered)
 
 
+def _split_table_row(line: str) -> list[str]:
+    """Split a table row on unescaped pipes, the way GFM does.
+
+    GFM lets a cell contain a literal pipe written as ``\\|``, and recommends
+    (without requiring) a leading and trailing pipe. A leading pipe and an
+    unescaped trailing pipe are delimiters, not empty cells.
+    """
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    cells: list[str] = []
+    current: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length:
+            if text[index + 1] == "|":
+                current.append("|")
+            else:
+                # Leave other escapes for the inline parser.
+                current.append(char)
+                current.append(text[index + 1])
+            index += 2
+            continue
+        if char == "|":
+            cells.append("".join(current).strip())
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    cells.append("".join(current).strip())
+    return cells
+
+
 def _table_cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return _split_table_row(line)
 
 
 def _is_table_separator(line: str) -> bool:
     cells = _table_cells(line)
-    return bool(cells) and all(re.fullmatch(r":?-{1,}:?", cell) for cell in cells)
+    return bool(cells) and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
 
 
-def _render_table(header: str, separator: str, rows: list[str], color: bool) -> str:
+def _table_columns(header: str, separator: str) -> int | None:
+    """Return the column count, or None when this is not a GFM table.
+
+    GFM requires the header and delimiter rows to agree on the cell count; a
+    mismatch means the lines are not a table at all.
+    """
+    header_cells = _table_cells(header)
+    separator_cells = _table_cells(separator)
+    if len(header_cells) != len(separator_cells):
+        return None
+    return len(header_cells)
+
+
+def _ends_table(line: str) -> bool:
+    """True when a line terminates a GFM table body.
+
+    GFM: "The table is broken at the first empty line, or beginning of another
+    block-level structure". A line without a pipe is still a table row, which
+    is why ``"|" not in line`` is not the test.
+    """
+    if not line.strip():
+        return True
+    if re.match(r"^\s*```", line):
+        return True
+    if re.match(r"^#{1,6}\s", line):
+        return True
+    if re.match(r"^\s*>", line):
+        return True
+    if re.fullmatch(r"\s*([-*_])(\s*\1){2,}\s*", line):
+        return True
+    if re.match(r"^\s*([-*+]|\d+[.)])\s+", line):
+        return True
+    return False
+
+
+def _terminal_columns() -> int:
+    """Width available for a rendered line, minus the two-space indent.
+
+    Falls back to 80 columns when there is no terminal (pipes, redirected
+    output, test runs); ``COLUMNS`` is honoured so a caller can pin the width.
+    """
+    try:
+        columns = shutil.get_terminal_size((80, 24)).columns
+    except (OSError, ValueError):
+        columns = 80
+    # Continuation lines are indented by two spaces in ``_print_markdown``.
+    return max(20, columns - 2)
+
+
+def _wrap_ansi(text: str, width: int) -> list[str]:
+    """Wrap styled text so every line is at most ``width`` display columns.
+
+    ANSI sequences are zero-width and must never be split; a style still open
+    when a line breaks is reset at the end and reopened on the next line so the
+    colouring survives the wrap. Wrapping counts display columns, not
+    characters, because CJK glyphs occupy two.
+    """
+    if width <= 0:
+        return [text]
+    if _display_width(text) <= width:
+        return [text]
+
+    lines: list[str] = []
+    current: list[str] = []
+    current_width = 0
+    active: list[str] = []
+    position = 0
+
+    for match in list(ANSI_RE.finditer(text)) + [None]:
+        end = match.start() if match is not None else len(text)
+        for char in text[position:end]:
+            char_width = _char_width(char)
+            if current_width + char_width > width and current_width > 0:
+                if active:
+                    current.append(RESET)
+                lines.append("".join(current))
+                current = list(active)
+                current_width = 0
+            current.append(char)
+            current_width += char_width
+        if match is not None:
+            sequence = match.group(0)
+            current.append(sequence)
+            if sequence == RESET:
+                active = []
+            elif sequence.endswith("m"):
+                active.append(sequence)
+            position = match.end()
+
+    lines.append("".join(current))
+    return lines
+
+
+def _fit_column_widths(natural: list[int], limit: int) -> list[int]:
+    """Shrink columns so the table fits ``limit`` display columns.
+
+    Columns keep their natural width when the table already fits, so ordinary
+    tables render exactly as before. When it does not fit, narrow columns are
+    preserved and only the wide ones give up space: folding a label like
+    ``Agent 主体`` reads worse than wrapping a long description. This is the
+    water-filling allocation rich's Table uses, adapted to display columns.
+    """
+    columns = len(natural)
+    if columns == 0:
+        return []
+    available = limit - 3 * (columns - 1)
+    if sum(natural) <= available:
+        return list(natural)
+
+    widths = [0] * columns
+    remaining = available
+    pending = sorted(range(columns), key=lambda index: natural[index])
+    while pending:
+        share = remaining // len(pending)
+        narrowest = pending[0]
+        if natural[narrowest] <= share:
+            # This column fits in an equal split; freeze it and keep going.
+            widths[narrowest] = natural[narrowest]
+            remaining -= natural[narrowest]
+            pending.pop(0)
+            continue
+        # Everyone left is wider than an equal share: hand out the share.
+        for index in pending:
+            widths[index] = max(3, share)
+        break
+
+    # CJK glyphs are two columns wide, so an odd remainder can appear; give it
+    # to the widest column instead of overflowing the terminal by one.
+    while sum(widths) + 3 * (columns - 1) > limit:
+        widest = max(range(columns), key=lambda index: widths[index])
+        if widths[widest] <= 3:
+            break
+        widths[widest] -= 1
+    return widths
+
+
+def _render_table(
+    header: str,
+    separator: str,
+    rows: list[str],
+    color: bool,
+    max_width: int | None = None,
+) -> str:
+    header_cells = _table_cells(header)
+    separator_cells = _table_cells(separator)
+    # GFM: a header/delimiter cell-count mismatch means no table. Callers
+    # normally check this already; guard here so the render can never index
+    # past the alignment list.
+    columns = min(len(header_cells), len(separator_cells)) or 1
     aligns = [
         "center" if cell.startswith(":") and cell.endswith(":")
         else "right" if cell.endswith(":") else "left"
-        for cell in _table_cells(separator)
+        for cell in separator_cells[:columns]
     ]
 
-    table = [[_inline(cell, color) for cell in _table_cells(header)]]
+    table = [[_inline(cell, color) for cell in header_cells[:columns]]]
     for row in rows:
-        table.append([_inline(cell, color) for cell in _table_cells(row)])
+        # GFM: extra cells are ignored, missing cells are filled in empty.
+        cells = _table_cells(row)[:columns]
+        cells.extend([""] * (columns - len(cells)))
+        table.append([_inline(cell, color) for cell in cells])
 
-    columns = max(len(row) for row in table)
-    for row in table:
-        row.extend([""] * (columns - len(row)))
-    widths = [
+    natural = [
         max(_display_width(row[column]) for row in table)
         for column in range(columns)
     ]
+    limit = _terminal_columns() if max_width is None else max_width
+    widths = _fit_column_widths(natural, limit)
+
+    # Wrap only when a cell does not fit; a table that fits is untouched.
+    wrapped = [
+        [_wrap_ansi(cell, widths[index]) for index, cell in enumerate(row)]
+        for row in table
+    ]
 
     output = []
-    for index, row in enumerate(table):
-        cells = [
-            _pad(row[column], widths[column], aligns[column])
-            for column in range(columns)
-        ]
-        output.append(" │ ".join(cells).rstrip())
-        if index == 0:
+    for row_index, row in enumerate(wrapped):
+        height = max(len(cell) for cell in row)
+        for line_index in range(height):
+            parts = []
+            for column in range(columns):
+                segment = row[column][line_index] if line_index < len(row[column]) else ""
+                parts.append(_pad(segment, widths[column], aligns[column]))
+            output.append(" │ ".join(parts).rstrip())
+        if row_index == 0:
             output.append("─┼─".join("─" * width for width in widths))
     return "\n".join(output)
+
+
+def _render_line(line: str, color: bool) -> str:
+    """Render one Markdown line whose result needs no surrounding context.
+
+    Shared by ``render_markdown`` and ``_StreamMarkdownRenderer`` so the
+    streamed and whole-block paths cannot drift apart. Constructs that need
+    lookahead or lookbehind (fenced code blocks, tables) are handled by the
+    callers.
+    """
+    heading = re.match(r"^(#{1,6})\s+(.*)$", line)
+    if heading:
+        title = re.sub(r"\s+#+\s*$", "", heading.group(2).strip())
+        style = BOLD + UNDERLINE if len(heading.group(1)) == 1 else BOLD
+        return _style(_inline(title, color), style, color)
+
+    if re.fullmatch(r"\s*([-*_])(\s*\1){2,}\s*", line):
+        return _style("─" * 40, DIM, color)
+
+    quote = re.match(r"^\s*>\s?(.*)$", line)
+    if quote:
+        return _style("│ ", DIM, color) + _inline(quote.group(1), color)
+
+    bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+    if bullet:
+        return f"{bullet.group(1)}• {_inline(bullet.group(2), color)}"
+
+    numbered = re.match(r"^(\s*)(\d+[.)])\s+(.*)$", line)
+    if numbered:
+        return f"{numbered.group(1)}{numbered.group(2)} {_inline(numbered.group(3), color)}"
+
+    return _inline(line, color)
 
 
 def render_markdown(text: str, color: bool = True) -> str:
@@ -23637,56 +24090,36 @@ def render_markdown(text: str, color: bool = True) -> str:
             while index < len(lines) and not re.match(r"^\s*```\s*$", lines[index]):
                 code.append(lines[index])
                 index += 1
-            if index < len(lines):
+            closed = index < len(lines)
+            if closed:
                 index += 1
+            elif code and code[-1] == "":
+                # Unterminated fence at end of input: the final empty string is
+                # just the terminator of the last newline, not a code line.
+                # Keeping it printed a stray line of four spaces.
+                code.pop()
             if language:
                 output.append(_style(language, DIM, color))
             for code_line in code:
                 output.append(_style("    " + code_line, CYAN, color) if color else "    " + code_line)
             continue
 
-        if "|" in line and index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
+        if (
+            "|" in line
+            and index + 1 < len(lines)
+            and _is_table_separator(lines[index + 1])
+            and _table_columns(line, lines[index + 1]) is not None
+        ):
             rows = []
             cursor = index + 2
-            while cursor < len(lines) and lines[cursor].strip() and "|" in lines[cursor]:
+            while cursor < len(lines) and not _ends_table(lines[cursor]):
                 rows.append(lines[cursor])
                 cursor += 1
             output.append(_render_table(line, lines[index + 1], rows, color))
             index = cursor
             continue
 
-        heading = re.match(r"^(#{1,6})\s+(.*)$", line)
-        if heading:
-            title = re.sub(r"\s+#+\s*$", "", heading.group(2).strip())
-            style = BOLD + UNDERLINE if len(heading.group(1)) == 1 else BOLD
-            output.append(_style(_inline(title, color), style, color))
-            index += 1
-            continue
-
-        if re.fullmatch(r"\s*([-*_])(\s*\1){2,}\s*", line):
-            output.append(_style("─" * 40, DIM, color))
-            index += 1
-            continue
-
-        quote = re.match(r"^\s*>\s?(.*)$", line)
-        if quote:
-            output.append(_style("│ ", DIM, color) + _inline(quote.group(1), color))
-            index += 1
-            continue
-
-        bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
-        if bullet:
-            output.append(f"{bullet.group(1)}• {_inline(bullet.group(2), color)}")
-            index += 1
-            continue
-
-        numbered = re.match(r"^(\s*)(\d+[.)])\s+(.*)$", line)
-        if numbered:
-            output.append(f"{numbered.group(1)}{numbered.group(2)} {_inline(numbered.group(3), color)}")
-            index += 1
-            continue
-
-        output.append(_inline(line, color))
+        output.append(_render_line(line, color))
         index += 1
 
     return "\n".join(output)
@@ -23850,6 +24283,135 @@ def render_history(
         elif role == "tool" and include_tools:
             lines.extend(["", "### 工具结果", "", "```text", content, "```"])
     return "\n".join(lines).strip() + "\n"
+
+
+def _replay_text(content: Any) -> str:
+    """Text of a message's content with newlines intact.
+
+    ``_message_text`` collapses whitespace for one-line summaries, which would
+    flatten a replayed Markdown table into a single line. The replay renders
+    Markdown, so line structure has to survive.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text") or ""
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+def _replay_block(prefix: str, text: str, color: bool) -> str:
+    """Render one replayed message the way a live reply is printed.
+
+    Reuses ``render_markdown`` so a replayed table is aligned and bold text is
+    styled exactly like it was during the conversation.
+    """
+    rendered = render_markdown(text, color=color).strip("\n")
+    lines = rendered.split("\n") if rendered else [""]
+    out = [prefix + lines[0]]
+    for line in lines[1:]:
+        out.append(("  " + line) if line else "")
+    return "\n".join(out)
+
+
+def replay_history(
+    messages: list[dict[str, Any]],
+    turns: int,
+    color: bool | None = None,
+) -> str:
+    """Render the last ``turns`` user turns for a terminal replay on resume.
+
+    Display only: the caller's ``messages`` list is untouched, so the whole
+    history stays in the context. A "turn" is a user message plus everything
+    after it, which is the same boundary ``_compact_split`` uses.
+
+    Tool plumbing is folded into a one-line summary per turn; what the user
+    typed and what the assistant finally said is shown in full. Returns an empty
+    string when ``turns`` is not positive or there is nothing to show.
+    """
+    if turns <= 0 or not messages:
+        return ""
+    if color is None:
+        color = supports_color()
+
+    # User turns are the indices of real user messages: not compact summaries
+    # and not the hint message that carries tool images.
+    starts = [
+        index
+        for index, message in enumerate(messages)
+        if message.get("role") == "user"
+        and not message.get("_compact")
+        and not message.get("_tool_image")
+    ]
+    if not starts:
+        return ""
+    starts = starts[-turns:]
+
+    blocks: list[str] = []
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(messages)
+        question = _replay_text(messages[start].get("content")).strip()
+        if not question:
+            question = "(无文字)" if not messages[start].get("_images") else "(图片)"
+        lines = [_replay_block(_style("you> ", BOLD + CYAN, color), question, color)]
+
+        answers: list[str] = []
+        tool_calls = 0
+        tools_used: list[str] = []
+        for message in messages[start + 1:end]:
+            if message.get("role") == "assistant":
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    name = str(function.get("name") or "")
+                    tool_calls += 1
+                    if name and name not in tools_used:
+                        tools_used.append(name)
+                text = _replay_text(message.get("content")).strip()
+                if text:
+                    answers.append(text)
+        if answers:
+            # A turn can end with tool calls, so keep every assistant text
+            # block rather than only the last one.
+            lines.append(
+                _replay_block(
+                    _style("agent> ", BOLD + MAGENTA, color),
+                    "\n\n".join(answers),
+                    color,
+                )
+            )
+        if tool_calls:
+            names = "、".join(tools_used[:3])
+            if len(tools_used) > 3:
+                names += " 等"
+            summary = f"[{tool_calls} 次工具调用" + (f"：{names}]" if names else "]")
+            lines.append(_style("  " + summary, DIM, color))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def print_replay_history(
+    messages: list[dict[str, Any]],
+    turns: int,
+    total_messages: int,
+) -> None:
+    """Print the tail of a resumed session, then a note about what is omitted."""
+    body = replay_history(messages, turns)
+    if not body:
+        return
+    print()
+    print(
+        _style(
+            f"── 最近 {turns} 轮（共 {total_messages} 条消息，完整历史都在上下文里）──",
+            DIM,
+            supports_color(),
+        )
+    )
+    print(body)
+    print(_style("── 以上为回显，直接继续提问即可 ──", DIM, supports_color()))
+    print()
 
 
 def session_export_filename(uuid: str, title: str) -> str:
@@ -34249,6 +34811,9 @@ def main(argv: list[str] | None = None) -> int:
             f"resumed session: {os.path.basename(session.path)} "
             f"({len(messages) - 1} messages)"
         )
+        print_replay_history(
+            messages[1:], args.resume_history_turns, len(messages) - 1
+        )
 
     def refresh_system_prompt() -> None:
         """Rebuild the system prompt after workspace or plan changes."""
@@ -34890,6 +35455,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"resumed session: {os.path.basename(session.path)} "
                         f"({len(messages) - 1} messages)"
+                    )
+                    print_replay_history(
+                        messages[1:], args.resume_history_turns, len(messages) - 1
                     )
                     if row.get("model") and row["model"] != client.model:
                         print(

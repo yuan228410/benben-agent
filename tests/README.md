@@ -117,6 +117,8 @@ python3 tests/test_tool_fixes.py
 | `test_session_repair.py` | 未完成 tool_call 修复、半行修复、修复幂等 |
 | `test_model_switch.py` | `/model list all`、跨连接切换、`--save` 持久化 |
 | `test_streaming.py` | OpenAI/Anthropic/Responses 流式组装、UTF-8、降级、重试、流式和非流式取消、CLI `/stream`、Web 事件 |
+| `test_resume_replay.py` | `-c` 恢复会话时的历史回显：只取最后 N 个用户回合、`0` 关闭、轮数超过实际回合数不报错、消息列表不被改写（纯显示）、tool_call 折成一行摘要且最多列三个工具名、compact 摘要与图片载体不计入轮数、助手多段文本全部保留、回显走 Markdown 渲染（表格对齐、粗体去标记）、配置默认值与边界校验、CLI 端到端（按配置回显指定轮数、`0` 时只剩消息数那一行） |
+| `test_markdown_render.py` | 终端 Markdown 渲染：GFM 表格规则（`\|` 转义不再崩、表头/分隔行单元格数不等不算表格、正文行增删、无竖线行仍属表格、遇块级结构结束）、表格按终端宽度收窄（装得下时逐字节不变、窄列不被折、多列与超宽单列都有界）、ANSI 折行不丢字不切断转义且样式跨行、反斜杠转义、图片/链接/自动链接；流式与非流式输出逐字节等价（20 个样本 × 9 种分片方式）、表格延后到结束才出现、中断不丢字、渲染过程不含光标移动；CLI 端到端（伪终端渲染、管道保持裸 Markdown） |
 | `test_workspace.py` | 工作空间校验、`/session new <path>`、`/workspace`、`-c` 恢复自动切换 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
