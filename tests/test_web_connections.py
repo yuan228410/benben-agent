@@ -236,7 +236,8 @@ try:
         "web html model info modal",
         'id="model-info-modal"' in html and 'id="model-info-edit"' in html,
     )
-    check("web html thinking toggle", 'id="thinking-toggle"' in html)
+    # 思考内容现在总是推给前端（由前端渲染成默认折叠的块），没有开关。
+    check("web html no thinking toggle", 'id="thinking-toggle"' not in html)
     check("web html reasoning select", 'id="reasoning"' in html)
     check("web html stop button", 'id="stop"' in html)
 
@@ -359,8 +360,8 @@ try:
         'id="stream-toggle"' in html and "/stream" in html,
     )
     check(
-        "web html stream first",
-        html.find('id="stream-toggle"') < html.find('id="thinking-toggle"'),
+        "web html stream toggle present",
+        'id="stream-toggle"' in html and 'id="plan-toggle"' in html,
     )
     check(
         "web html stream checked",
@@ -411,7 +412,8 @@ try:
 
     # Runtime toggles: show thinking and reasoning level.
     runtime = api_json("/api/runtime")
-    check("runtime thinking default", runtime["show_thinking"] is False, runtime)
+    # /api/runtime 的 show_thinking 现在恒为 True（前端不提供开关）。
+    check("runtime thinking always on", runtime["show_thinking"] is True, runtime)
     check("runtime reasoning initial", runtime["reasoning"]["label"] == "deepseek:low", runtime)
     check("runtime reasoning supported", runtime["reasoning"]["supported"] is True, runtime)
     thinking = api_json("/api/thinking", {"show": True})

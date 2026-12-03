@@ -483,7 +483,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.45.0"
+AGENT_VERSION = "0.46.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -22359,6 +22359,21 @@ def run_turn(
     stream_state = {"content": False, "thinking": False}
     reply_index = 0
 
+    def tool_payload(name: str, raw_arguments: Any) -> dict[str, Any] | None:
+        """Structured fields for a tool event, so the web UI does not have to
+        re-parse the display text to find the tool name and its arguments."""
+        if emit_data is None:
+            return None
+        args: Any = None
+        if isinstance(raw_arguments, str):
+            try:
+                args = json.loads(raw_arguments)
+            except (json.JSONDecodeError, ValueError):
+                args = None
+        elif isinstance(raw_arguments, dict):
+            args = raw_arguments
+        return {"name": name, "arguments": args if isinstance(args, dict) else None}
+
     def report(kind: str, text: str, data: dict[str, Any] | None = None) -> None:
         if kind == "thinking" and stream_state["thinking"]:
             stream_state["thinking"] = False
@@ -22756,10 +22771,10 @@ def run_turn(
                         # 请求会被网关拒绝。只看本回合，上一轮被拒绝的计划不影响。
                         results.append((name, call_id, "skipped: a plan was submitted in this turn", None))
                         continue
-                    if verbose_tools:
-                        report("tool", f"[{name}] {_clip_tool_text(raw_arguments)}")
-                    else:
-                        report("tool", f"[{name}] {_one_line(raw_arguments, 120)}")
+                    report("tool",
+                           f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
+                           else f"[{name}] {_one_line(raw_arguments, 120)}",
+                           tool_payload(name, raw_arguments))
                     key = (name, raw_arguments)
                     if name in PARALLEL_SAFE_TOOL_NAMES:
                         if key in seen_calls:
@@ -22786,10 +22801,10 @@ def run_turn(
                 for name, call_id, raw_arguments in calls:
                     key = (name, raw_arguments)
                     unique.setdefault(key, call_id)
-                    if verbose_tools:
-                        report("tool", f"[{name}] {_clip_tool_text(raw_arguments)}")
-                    else:
-                        report("tool", f"[{name}] {_one_line(raw_arguments, 120)}")
+                    report("tool",
+                           f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
+                           else f"[{name}] {_one_line(raw_arguments, 120)}",
+                           tool_payload(name, raw_arguments))
                 with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
                     future_map = {
                         pool.submit(execute_tool, key[0], key[1]): key
@@ -24472,49 +24487,54 @@ try {
 } catch (e) {}
 </script>
 <style>:root {
-  --bg: #f6f7f9;
-  --surface: #fff;
-  --surface-2: #fafbfc;
-  --surface-3: #f9fafb;
-  --surface-4: #fcfcfd;
-  --hover: #f1f3f6;
-  --hover-2: #f4f5f7;
-  --divider-soft: #eef0f3;
-  --badge-bg: #eef2f6;
-  --border: #e3e6ea;
-  --border-strong: #c9ced6;
-  --border-input: #d9dee6;
-  --border-mid: #d0d5dd;
-  --border-muted: #c4c9d0;
-  --text: #222;
-  --text-strong: #344054;
-  --text-body: #475467;
-  --text-muted: #667085;
-  --text-dim: #8a919c;
-  --text-faint: #b0b6c0;
-  --text-faint-2: #a0a6b0;
-  --accent: #4a6cf7;
-  --accent-strong: #2b5cd9;
-  --accent-strong-2: #3b5bdb;
-  --accent-soft-2: #a9b8f8;
-  --accent-bg: #eef4ff;
+  /* 中性灰配色：纯灰底（不带蓝调），文字四级、差距拉开，
+     强调色换成靛蓝。原来 6 级灰里相邻两级几乎看不出来，白底上
+     #b0b6c0 的对比度只有 2:1，状态图标和它撞在一起就糊了。 */
+  --bg: #f7f7f8;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-3: #ececee;
+  --surface-4: #fafafa;
+  --hover: #eeeff1;
+  --hover-2: #f1f1f3;
+  --divider-soft: #ebebed;
+  --badge-bg: #e9e9ec;
+  --border: #e4e4e7;
+  --border-strong: #d1d1d6;
+  --border-input: #d8d8dd;
+  --border-mid: #d1d1d6;
+  --border-muted: #c4c4ca;
+  --text: #18181b;
+  --text-strong: #27272a;
+  --text-body: #3f3f46;
+  --text-muted: #71717a;
+  --text-dim: #8b8b93;
+  --text-faint: #8b8b93;
+  --text-faint-2: #7d7d85;
+  --accent: #4f46e5;
+  --accent-strong: #4338ca;
+  --accent-strong-2: #4338ca;
+  --accent-soft-2: #c7d2fe;
+  --accent-bg: #eef2ff;
   --accent-bg-2: #eef2ff;
-  --accent-bg-3: #f5f8ff;
-  --accent-border: #b9d2ff;
-  --user-bubble: #dcebff;
-  --danger: #d92d20;
-  --danger-strong: #b42318;
-  --danger-border: #f04438;
-  --danger-bg: #fef3f2;
-  --danger-bg-2: #fff7f6;
-  --danger-border-2: #f5c2c0;
-  --danger-border-3: #e0b4b0;
-  --danger-text: #6b3f3c;
-  --warn: #b54708;
-  --warn-text: #93640b;
-  --warn-bg: #fff7e6;
-  --ok: #067647;
-  --ok-2: #0e9384;
+  --accent-bg-3: #f5f6ff;
+  --accent-border: #c7d2fe;
+  --user-bubble: #eef2ff;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fca5a5;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #ddd6fe;
 }
 
 
@@ -24606,7 +24626,13 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .session .title { display: block; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-#log { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; }
+#log { flex: 1; overflow-y: auto; padding: 18px 18px 18px 0; display: flex; flex-direction: column; }
+/* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
+#log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#log-wrap > #log { min-height: 0; }
+.scroll-bottom { position: absolute; right: 18px; bottom: 14px; z-index: 5; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); color: var(--text-body); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16); cursor: pointer; font: inherit; font-size: 12px; }
+.scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.scroll-bottom[hidden] { display: none; }
 .empty-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; color: var(--text-muted); }
 .empty-state[hidden] { display: none; }
 .empty-title { font-size: 17px; font-weight: 600; color: var(--text-strong); }
@@ -24619,9 +24645,27 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .msg.user { align-self: flex-end; background: var(--user-bubble); }
 .msg.assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); white-space: normal; }
 .tool { align-self: flex-start; max-width: 92%; color: var(--text-dim); font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
-.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -6px 0 10px; color: var(--text-muted); font-size: 12px; }
-.tool-detail summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 工具块：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。 */
+.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 10px; color: var(--text-muted); font-size: 12px; border-left: 2px solid var(--divider-soft); padding-left: 10px; }
+.tool-detail[data-state="error"] { border-left-color: var(--danger); }
+.tool-detail > summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; }
+.tool-detail > summary::-webkit-details-marker { display: none; }
+.tool-detail > summary::before { content: "▸"; color: var(--text-faint); flex: none; font-size: 10px; }
+.tool-detail[open] > summary::before { content: "▾"; }
+.tool-name { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text-body); font-weight: 600; }
+.tool-args { flex: 0 1 auto; min-width: 0; max-width: 90%; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool-status { flex: none; color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tool-detail[data-state="ok"] .tool-status { color: var(--ok); }
+.tool-detail[data-state="error"] .tool-status { color: var(--danger); }
 .tool-detail pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-3); border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 12px; }
+/* 思考块：和工具块共用一个折叠形状，但用虚线竖线 + 紫色 + ◇ 区分，
+   一眼能看出这是模型的推理过程而不是它做了什么。 */
+.thinking-block { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 10px; font-size: 12px; border-left: 2px dashed var(--thinking-line); padding-left: 10px; }
+.thinking-block > summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; color: var(--thinking); }
+.thinking-block > summary::-webkit-details-marker { display: none; }
+.thinking-block > summary::before { content: "◇"; flex: none; font-size: 10px; }
+.thinking-block[open] > summary::before { content: "◆"; }
+.thinking-body { margin-top: 6px; padding: 8px; border-radius: 6px; background: var(--surface-3); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font-style: italic; }
 .tool-detail pre.tool-result { background: var(--surface); }
 .tool-detail pre.tool-live { background: var(--surface-4); color: var(--text-muted); border-style: dashed; max-height: 200px; }
 .warning { align-self: flex-start; max-width: 92%; color: var(--danger); font-size: 12px; white-space: pre-wrap; margin: -6px 0 10px; }
@@ -24661,7 +24705,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 @media (max-width: 900px) { .ctx-meter .seg-inputs { display: none; } .ctx-meter .seg-inputs + .seg-sep { display: none; } }
 @media (max-width: 760px) {
   aside { width: 200px; padding: 10px; }
-  #log { padding: 12px; }
+  #log { padding: 12px 12px 12px 0; }
   .msg { max-width: 98%; }
   .empty-hints { gap: 6px; }
   .empty-hints button { padding: 6px 10px; font-size: 11px; }
@@ -24669,12 +24713,12 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 @media (max-width: 560px) {
   aside { width: 168px; padding: 8px; }
   .brand { font-size: 13px; }
-  #log { padding: 10px; }
+  #log { padding: 10px 10px 10px 0; }
   .row { gap: 6px; }
   .empty-title { font-size: 15px; }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px 12px 0; }
 #input { width: 100%; height: 72px; resize: vertical; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; font: inherit; }
 /* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
@@ -24807,95 +24851,99 @@ option { background: var(--surface); color: var(--text); }
 
 /* 手动切换：data-theme="dark" 强制深色，"light" 强制浅色，不设则跟随系统。 */
 :root[data-theme="dark"] {
-    --bg: #0f1115;
-    --surface: #181b21;
-    --surface-2: #1c2027;
-    --surface-3: #22262e;
-    --surface-4: #1e2229;
-    --hover: #262b34;
-    --hover-2: #2a2f39;
-    --divider-soft: #262b34;
-    --badge-bg: #262b34;
-    --border: #2c313a;
-    --border-strong: #3a404b;
-    --border-input: #343943;
-    --border-mid: #3a404b;
-    --border-muted: #454b57;
-    --text: #e6e9ee;
-    --text-strong: #d8dde5;
-    --text-body: #c2c8d2;
-    --text-muted: #9aa2af;
-    --text-dim: #858d9a;
-    --text-faint: #6b7380;
-    --text-faint-2: #6b7380;
-    --accent: #5b7cfa;
-    --accent-strong: #8aa4ff;
-    --accent-strong-2: #8aa4ff;
-    --accent-soft-2: #33406b;
-    --accent-bg: #1e2740;
-    --accent-bg-2: #1e2740;
-    --accent-bg-3: #1a2235;
-    --accent-border: #3a4a78;
-    --user-bubble: #243a5e;
-    --danger: #f97066;
-    --danger-strong: #ff8a80;
-    --danger-border: #7a2b25;
-    --danger-bg: #2d1a18;
-    --danger-bg-2: #2a1816;
-    --danger-border-2: #5c2b28;
-    --danger-border-3: #5c2b28;
-    --danger-text: #e8b4b0;
-    --warn: #dc9a2e;
-    --warn-text: #e8c07a;
-    --warn-bg: #2c2416;
-    --ok: #3ccb7f;
-    --ok-2: #35b8a8;
+    --bg: #0f0f11;
+    --surface: #18181b;
+    --surface-2: #212124;
+    --surface-3: #2a2a2e;
+    --surface-4: #1c1c1f;
+    --hover: #26262a;
+    --hover-2: #2c2c31;
+    --divider-soft: #26262a;
+    --badge-bg: #2a2a2e;
+    --border: #2e2e33;
+    --border-strong: #3f3f46;
+    --border-input: #38383e;
+    --border-mid: #3f3f46;
+    --border-muted: #52525b;
+    --text: #fafafa;
+    --text-strong: #e4e4e7;
+    --text-body: #d4d4d8;
+    --text-muted: #a1a1aa;
+    --text-dim: #71717a;
+    --text-faint: #71717a;
+    --text-faint-2: #63636b;
+    --accent: #818cf8;
+    --accent-strong: #a5b4fc;
+    --accent-strong-2: #a5b4fc;
+    --accent-soft-2: #3730a3;
+    --accent-bg: #1e1b4b;
+    --accent-bg-2: #1e1b4b;
+    --accent-bg-3: #1a1836;
+    --accent-border: #3730a3;
+    --user-bubble: #1e1b4b;
+    --danger: #f87171;
+    --danger-strong: #fca5a5;
+    --danger-border: #7f1d1d;
+    --danger-bg: #2a1414;
+    --danger-bg-2: #241111;
+    --danger-border-2: #5b2020;
+    --danger-border-3: #5b2020;
+    --danger-text: #fca5a5;
+    --warn: #facc15;
+    --warn-text: #fde047;
+    --warn-bg: #2a2410;
+    --ok: #4ade80;
+    --ok-2: #2dd4bf;
+    --thinking: #c4b5fd;
+    --thinking-line: #372f52;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]):not([data-theme="dark"]) {
-    --bg: #0f1115;
-    --surface: #181b21;
-    --surface-2: #1c2027;
-    --surface-3: #22262e;
-    --surface-4: #1e2229;
-    --hover: #262b34;
-    --hover-2: #2a2f39;
-    --divider-soft: #262b34;
-    --badge-bg: #262b34;
-    --border: #2c313a;
-    --border-strong: #3a404b;
-    --border-input: #343943;
-    --border-mid: #3a404b;
-    --border-muted: #454b57;
-    --text: #e6e9ee;
-    --text-strong: #d8dde5;
-    --text-body: #c2c8d2;
-    --text-muted: #9aa2af;
-    --text-dim: #858d9a;
-    --text-faint: #6b7380;
-    --text-faint-2: #6b7380;
-    --accent: #5b7cfa;
-    --accent-strong: #8aa4ff;
-    --accent-strong-2: #8aa4ff;
-    --accent-soft-2: #33406b;
-    --accent-bg: #1e2740;
-    --accent-bg-2: #1e2740;
-    --accent-bg-3: #1a2235;
-    --accent-border: #3a4a78;
-    --user-bubble: #243a5e;
-    --danger: #f97066;
-    --danger-strong: #ff8a80;
-    --danger-border: #7a2b25;
-    --danger-bg: #2d1a18;
-    --danger-bg-2: #2a1816;
-    --danger-border-2: #5c2b28;
-    --danger-border-3: #5c2b28;
-    --danger-text: #e8b4b0;
-    --warn: #dc9a2e;
-    --warn-text: #e8c07a;
-    --warn-bg: #2c2416;
-    --ok: #3ccb7f;
-    --ok-2: #35b8a8;
+    --bg: #0f0f11;
+    --surface: #18181b;
+    --surface-2: #212124;
+    --surface-3: #2a2a2e;
+    --surface-4: #1c1c1f;
+    --hover: #26262a;
+    --hover-2: #2c2c31;
+    --divider-soft: #26262a;
+    --badge-bg: #2a2a2e;
+    --border: #2e2e33;
+    --border-strong: #3f3f46;
+    --border-input: #38383e;
+    --border-mid: #3f3f46;
+    --border-muted: #52525b;
+    --text: #fafafa;
+    --text-strong: #e4e4e7;
+    --text-body: #d4d4d8;
+    --text-muted: #a1a1aa;
+    --text-dim: #71717a;
+    --text-faint: #71717a;
+    --text-faint-2: #63636b;
+    --accent: #818cf8;
+    --accent-strong: #a5b4fc;
+    --accent-strong-2: #a5b4fc;
+    --accent-soft-2: #3730a3;
+    --accent-bg: #1e1b4b;
+    --accent-bg-2: #1e1b4b;
+    --accent-bg-3: #1a1836;
+    --accent-border: #3730a3;
+    --user-bubble: #1e1b4b;
+    --danger: #f87171;
+    --danger-strong: #fca5a5;
+    --danger-border: #7f1d1d;
+    --danger-bg: #2a1414;
+    --danger-bg-2: #241111;
+    --danger-border-2: #5b2020;
+    --danger-border-3: #5b2020;
+    --danger-text: #fca5a5;
+    --warn: #facc15;
+    --warn-text: #fde047;
+    --warn-bg: #2a2410;
+    --ok: #4ade80;
+    --ok-2: #2dd4bf;
+    --thinking: #c4b5fd;
+    --thinking-line: #372f52;
   }
 }
 </style>
@@ -24927,7 +24975,10 @@ option { background: var(--surface); color: var(--text); }
     </div>
   </aside>
   <main>
+    <div id="log-wrap">
     <div id="log"></div>
+    <button id="scroll-bottom" class="scroll-bottom" type="button" hidden title="回到最新">↓ 最新</button>
+    </div>
     <div id="empty-state" class="empty-state">
       <div class="empty-title">笨笨 · 在终端里做事的 AI 助手</div>
       <div class="empty-sub">能读写文件、跑命令、查资料。直接说要做什么就行。</div>
@@ -24948,7 +24999,6 @@ option { background: var(--surface); color: var(--text); }
         <label class="file">选择图片<input id="files" type="file" accept="image/*" multiple hidden></label>
         <span id="files-label"></span>
         <label class="toggle"><input type="checkbox" id="stream-toggle" checked> 流式输出</label>
-        <label class="toggle"><input type="checkbox" id="thinking-toggle"> 显示思考</label>
         <label class="toggle"><input type="checkbox" id="plan-toggle"> 计划模式</label>
         <select id="plan-guard" title="计划模式守卫">
           <option value="off">守卫:关</option>
@@ -26002,6 +26052,7 @@ let streamLastRender = 0;
 // 一段周期内内容没变就不用重渲染（增量可能是纯空白）
 let streamRenderedText = null;
 let streamThinkingEl = null;
+let streamThinkingBody = null;
 let autoScroll = true;
 let modelInfoProvider = "";
 let modelInfoModel = "";
@@ -26059,12 +26110,32 @@ if (typeof MutationObserver === "function") {
   new MutationObserver(syncEmptyState).observe(logEl, { childList: true });
 }
 
+// 用户往上翻看历史时，新内容不该把页面拽回底部（scrollLog 已经尊重这一点）；
+// 但不能让他不知道下面还有新东西，所以在底部之外显示一个「回到最新」。
+// 这里现查 DOM 而不是引用外部常量，测试里只抽函数片段也能跑。
+function updateScrollButton() {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+  const button = document.getElementById("scroll-bottom");
+  if (!button) return;
+  button.hidden = atLogBottom();
+}
+
 function scrollLog(force) {
   if (force || autoScroll) logEl.scrollTop = logEl.scrollHeight;
+  updateScrollButton();
+}
+
+const scrollBottomEl = document.getElementById("scroll-bottom");
+if (scrollBottomEl) {
+  scrollBottomEl.onclick = () => {
+    autoScroll = true;
+    logEl.scrollTop = logEl.scrollHeight;
+  };
 }
 
 logEl.addEventListener("scroll", () => {
   autoScroll = atLogBottom();
+  updateScrollButton();
 });
 
 function restoreSideGroup(el, openByDefault) {
@@ -26095,7 +26166,6 @@ const inputEl = document.getElementById("input");
 const sendEl = document.getElementById("send");
 const stopEl = document.getElementById("stop");
 const compactEl = document.getElementById("compact");
-const thinkingToggleEl = document.getElementById("thinking-toggle");
 const streamToggleEl = document.getElementById("stream-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
 const planGuardEl = document.getElementById("plan-guard");
@@ -26337,6 +26407,29 @@ function openLightbox(src, objectUrl) {
   lightboxEl.hidden = false;
 }
 
+// 弹窗层级：所有 .modal 都用同一个 z-index，后打开的会被 DOM 顺序靠前的
+// 那个压住（从设置里打开连接设置时，设置反而盖在上面）。这里用一个计数器
+// 在显示时抬高当前弹窗，保证最后打开的总在最上面。
+let modalStackTop = 90;
+function raiseModal(el) {
+  if (!el) return;
+  modalStackTop += 1;
+  el.style.zIndex = String(modalStackTop);
+}
+if (typeof MutationObserver === "function") {
+  const modalObserver = new MutationObserver((records) => {
+    for (const record of records) {
+      const el = record.target;
+      if (el.classList && el.classList.contains("modal") && !el.hidden) {
+        raiseModal(el);
+      }
+    }
+  });
+  document.querySelectorAll(".modal").forEach((el) => {
+    modalObserver.observe(el, { attributes: true, attributeFilter: ["hidden"] });
+  });
+}
+
 function closeLightbox() {
   lightboxEl.hidden = true;
   lightboxImg.removeAttribute("src");
@@ -26414,7 +26507,8 @@ function addLine(cls, text) {
   div.className = cls;
   div.textContent = text;
   logEl.appendChild(div);
-  scrollLog(true);
+  // 尊重用户的滚动位置：翻看历史时新插入的行不应该把页面拽回底部。
+  scrollLog();
 }
 
 // 工具块的 <pre> 正文延迟到第一次展开时才建。回放大会话时几百个工具块几乎
@@ -26456,15 +26550,15 @@ function resetLiveOutput() {
   liveOut = { lines: [], pre: null, detail: null, summary: null, base: "" };
 }
 
-// 把运行状态写回折叠标题行：折叠时也能看出在跑、跑了多久、出了多少行。
+// 把运行状态写回折叠标题行的右侧：折叠时也能看出在跑、跑了多久、出了多少行。
 function updateLiveSummary() {
   if (!liveOut.summary) return;
   const n = liveOut.lines.length;
   const bits = [];
-  if (liveOut.elapsed) bits.push("运行中 " + liveOut.elapsed + "s");
+  if (liveOut.elapsed) bits.push(liveOut.elapsed + "s");
   if (n) bits.push(n + " 行");
-  liveOut.summary.textContent = liveOut.base +
-    (bits.length ? "  ·  " + bits.join(" · ") : "");
+  // 前面的状态符号（⋯ / ✓ / ✗）保持不变，只更新后面的运行信息。
+  liveOut.summary.textContent = "⋯" + (bits.length ? "  " + bits.join(" · ") : "");
 }
 
 function renderLiveOutput(text) {
@@ -26487,32 +26581,58 @@ function renderLiveOutput(text) {
   liveOut.pre.textContent = liveOut.lines.join("\n");
   liveOut.pre.scrollTop = liveOut.pre.scrollHeight;
   updateLiveSummary();
-  if (!historyFragment) scrollLog(true);
+  if (!historyFragment) scrollLog();
 }
 
-function addToolDetail(text, callId) {
+function addToolDetail(text, callId, toolName, toolArgs) {
   resetLiveOutput();
   const details = document.createElement("details");
   details.className = "tool-detail";
   if (callId) details.dataset.callId = callId;
   const summary = document.createElement("summary");
-  const firstLine = String(text || "(empty)").split("\n")[0];
-  // 只做 DOM 体量的兜底，真正的视觉截断交给 CSS 的 ellipsis，
-  // 这样宽屏能看到完整参数，窄屏自动省略。
-  const TITLE_MAX = 400;
-  const title = firstLine.length > TITLE_MAX
-    ? firstLine.slice(0, TITLE_MAX - 3) + "..."
-    : firstLine;
-  summary.textContent = title;
+  // 标题分三段：工具名（等宽+主色）、参数摘要（灰色单行省略）、
+  // 末尾的耗时/状态由 updateLiveStatus 追加。比原来把
+  // `[name] {json}` 挤成一行好扫读。
+  const nameEl = document.createElement("span");
+  nameEl.className = "tool-name";
+  nameEl.textContent = toolName || "tool";
+  summary.appendChild(nameEl);
+
+  let argText = "";
+  let parsedArgs = toolArgs;
+  if (typeof parsedArgs === "string") {
+    // 回放历史时 message.arguments 是原始 JSON 字符串。
+    try { parsedArgs = JSON.parse(parsedArgs); } catch (e) { parsedArgs = null; }
+  }
+  if (parsedArgs && typeof parsedArgs === "object") {
+    argText = toolArgSummary(toolName, parsedArgs);
+  }
+  if (!argText && typeof text === "string" && text) {
+    // 拿不到结构化参数时退回显示整行文本（去掉前面的 [name]）。
+    const m = text.match(/^\[[^\]]+\]\s*(.*)$/s);
+    argText = (m ? m[1] : text).replace(/\s+/g, " ").trim();
+  }
+  const argEl = document.createElement("span");
+  argEl.className = "tool-args";
+  argEl.textContent = argText;
+  argEl.title = argText;
+  summary.appendChild(argEl);
+
+  const statusEl = document.createElement("span");
+  statusEl.className = "tool-status";
+  statusEl.textContent = "⋯";
+  summary.appendChild(statusEl);
+  details.dataset.state = "running";
+
   details.appendChild(summary);
   watchToolExpand(details);
   queueToolPart(details, String(text || "(empty)"), "");
   (historyFragment || logEl).appendChild(details);
   if (callId) toolDetailIndex.set(callId, details);
-  if (!historyFragment) scrollLog(true);
-  // 记录基准标题，后续实时状态接在后面，不覆盖工具名和参数。
-  liveOut.base = title;
-  liveOut.summary = summary;
+  if (!historyFragment) scrollLog();
+  // 记录标题基准和状态节点，后续实时状态写进 tool-status，不动工具名和参数。
+  liveOut.base = "";
+  liveOut.summary = statusEl;
   lastToolDetail = details;
 }
 
@@ -26531,11 +26651,59 @@ function addToolResult(text, callId) {
   }
   if (callId) toolDetailIndex.set(callId, target);
   queueToolPart(target, "结果:\n" + String(text || "(empty)"), "tool-result");
-  if (!historyFragment) scrollLog(true);
+  // 结果一到就定状态：左侧色条和右侧文字都跟着变，不用展开就能看出成败。
+  const body = String(text || "");
+  const isError = /^error[:\s]/i.test(body.trim());
+  target.dataset.state = isError ? "error" : "ok";
+  const statusEl = target.querySelector(":scope > summary > .tool-status");
+  if (statusEl) statusEl.textContent = isError ? "✗ 失败" : "✓";
+  if (!historyFragment) scrollLog();
 }
 
 function formatToolCall(message) {
   return "[" + (message.name || "tool") + "] " + (message.arguments || "");
+}
+
+// 从工具参数里挑出最能说明"这次操作做了什么"的那一项，而不是把整串
+// JSON 摊在标题行上。挑不到就退回第一个字符串值。
+const TOOL_ARG_HINTS = {
+  run_command: ["command"],
+  read_file: ["path"], read_files: ["paths"], write_file: ["path"],
+  edit_file: ["path"], multi_edit: ["path"], read_file_outline: ["path"],
+  list_dir: ["path"], search: ["pattern"], glob: ["pattern"],
+  http_request: ["url"], job_output: ["id"], job_cancel: ["id"],
+  view_screen: ["note"], find_text: ["text"], click_text: ["text"],
+  type_text: ["text"], ssh_exec: ["command"], sftp: ["remote_path"],
+  load_skill: ["name"], run_skill_script: ["name"], submit_plan: ["plan"],
+};
+
+function toolArgSummary(name, args) {
+  if (!args || typeof args !== "object") return "";
+  const hints = TOOL_ARG_HINTS[name] || [];
+  let value = "";
+  for (const key of hints) {
+    const v = args[key];
+    if (typeof v === "string" && v.trim()) { value = v; break; }
+    if (Array.isArray(v) && v.length) { value = v.join(", "); break; }
+  }
+  if (!value) {
+    // 没有预设键：取第一个非空字符串参数，至少能看出点东西。
+    for (const v of Object.values(args)) {
+      if (typeof v === "string" && v.trim()) { value = v; break; }
+    }
+  }
+  if (!value) return "";
+  value = value.replace(/\s+/g, " ").trim();
+  // 命令行/http 这类长参数保留信息量，路径只留末两段，避免标题被吃掉。
+  if (name === "http_request") {
+    const method = (args.method || "GET").toString().toUpperCase();
+    return method + " " + value;
+  }
+  if (/^(read_file|write_file|edit_file|multi_edit|read_file_outline|list_dir|sftp)$/.test(name)) {
+    const parts = value.split("/").filter(Boolean);
+    if (parts.length > 2) return "…/" + parts.slice(-2).join("/");
+  }
+  return value;
 }
 
 function escapeHtml(text) {
@@ -26861,21 +27029,33 @@ function finishStreamBubble(fullText) {
 function beginStreamThinking() {
   if (streamThinkingEl) return;
   finishStreamBubble();
-  const div = document.createElement("div");
-  div.className = "tool";
-  div.textContent = "思考: ";
-  logEl.appendChild(div);
-  streamThinkingEl = div;
+  // 思考内容用可折叠块：默认收起来，不占用对话区，想看的点开即可。
+  const details = document.createElement("details");
+  details.className = "thinking-block";
+  const summary = document.createElement("summary");
+  summary.textContent = "思考";
+  details.appendChild(summary);
+  const body = document.createElement("div");
+  body.className = "thinking-body";
+  details.appendChild(body);
+  logEl.appendChild(details);
+  streamThinkingEl = details;
+  streamThinkingBody = body;
+  scrollLog();
 }
 
 function appendStreamThinking(text) {
   beginStreamThinking();
-  if (streamThinkingEl) streamThinkingEl.textContent += text;
+  if (streamThinkingBody) {
+    // 思考是逐段追加的纯文本，不做 Markdown 渲染（它本身也不是回答）。
+    streamThinkingBody.textContent += text;
+  }
   scrollLog();
 }
 
 function endStreamThinking() {
   streamThinkingEl = null;
+  streamThinkingBody = null;
 }
 
 function addMarkdown(text) {
@@ -26883,7 +27063,7 @@ function addMarkdown(text) {
   div.className = "msg assistant";
   div.innerHTML = renderMarkdown(text);
   (historyFragment || logEl).appendChild(div);
-  if (!historyFragment) scrollLog(true);
+  if (!historyFragment) scrollLog();
 }
 
 function addPlanBlock(text) {
@@ -26957,7 +27137,7 @@ function addUserMessage(text, images, lazy) {
     div.appendChild(element);
   }
   (historyFragment || logEl).appendChild(div);
-  if (!historyFragment) scrollLog(true);
+  if (!historyFragment) scrollLog();
 }
 
 function appendCompactBlock(message, parent) {
@@ -27002,7 +27182,7 @@ function renderHistory(messages, inplaceCompact = false) {
           notices.push(message);
         }
       } else if (message.role === "tool_call") {
-        addToolDetail(formatToolCall(message), message.call_id);
+        addToolDetail(formatToolCall(message), message.call_id, message.name, message.arguments);
       } else if (message.role === "tool_result") {
         addToolResult(message.text || "", message.tool_call_id);
       } else if (message.role === "assistant") {
@@ -28087,9 +28267,7 @@ async function saveSettings() {
     if (typeof runtime.stream === "boolean") {
       streamToggleEl.checked = runtime.stream;
     }
-    if (typeof runtime.show_thinking === "boolean") {
-      thinkingToggleEl.checked = runtime.show_thinking;
-    }
+    // show_thinking 不再由前端控制：web 端始终推送思考内容，前端渲染成默认折叠的块。
     if (typeof runtime.plan_mode === "boolean") {
       planToggleEl.checked = runtime.plan_mode;
     }
@@ -28214,9 +28392,7 @@ function runtimeSignature(data) {
 }
 
 function applyRuntimeSettings(data) {
-  if (typeof data.show_thinking === "boolean") {
-    thinkingToggleEl.checked = data.show_thinking;
-  }
+  // show_thinking 固定为 true（前端只负责折叠展示），不再同步到开关。
   if (typeof data.stream === "boolean") {
     streamToggleEl.checked = data.stream;
   }
@@ -28282,16 +28458,6 @@ async function checkRuntimeDrift() {
 
 setInterval(checkRuntimeDrift, 5000);
 
-thinkingToggleEl.onchange = async () => {
-  try {
-    const data = await api("/api/thinking", { show: thinkingToggleEl.checked });
-    thinkingToggleEl.checked = data.show_thinking;
-    statusEl.textContent = "显示思考: " + (data.show_thinking ? "on" : "off");
-  } catch (err) {
-    thinkingToggleEl.checked = !thinkingToggleEl.checked;
-    statusEl.textContent = String(err);
-  }
-};
 
 streamToggleEl.onchange = async () => {
   try {
@@ -28371,7 +28537,7 @@ reasoningEl.onchange = async () => {
   try {
     const data = await api("/api/reasoning", { value: reasoningEl.value });
     applyRuntimeSettings({
-      show_thinking: thinkingToggleEl.checked,
+      show_thinking: true,
       reasoning: data.reasoning,
     });
     let message = "思考等级: " + (data.reasoning.label || "默认");
@@ -30694,7 +30860,8 @@ async function send(explicitText) {
         else if (event.type === "tool") {
           finishStreamBubble();
           endStreamThinking();
-          addToolDetail(event.text);
+          const info = event.data || {};
+          addToolDetail(event.text, null, info.name, info.arguments);
         }
         else if (event.type === "command_output") {
           renderLiveOutput(event.text);
@@ -33136,19 +33303,35 @@ def run_web(
                 with config_lock:
                     active_client = runtime["client"]
                     active_client.model = model.strip()
+                    active_connection = runtime["connection"]
+                    active_connection.model = active_client.model
                     if scheduler is not None:
-                        scheduler.update_context(runtime["connection"], active_client.model)
+                        scheduler.update_context(active_connection, active_client.model)
                     if workspace.memory is not None:
                         workspace.memory.update_context(
-                            runtime["connection"], active_client.model
+                            active_connection, active_client.model
                         )
+                    # 切换模型是连接级设置，立即写回 config.json：只改内存的话
+                    # 重启会读回旧模型，界面上刚选的那个就白选了。
+                    saved_name = active_connection.name
+                    if saved_name:
+                        draft = copy.deepcopy(config_state["config"])
+                        profile = draft.get("connections", {}).get(saved_name)
+                        if isinstance(profile, dict):
+                            profile["model"] = active_client.model
+                            try:
+                                save_config(draft, config_path)
+                            except ConfigError as exc:
+                                self._error(500, str(exc))
+                                return
+                            config_state["config"] = draft
                     current = active_client.model
                     warning = reasoning_model_warning(active_client.reasoning, active_client.model)
                     info = model_registry.resolve(
-                        runtime["connection"].provider,
+                        active_connection.provider,
                         current,
-                        runtime["connection"].api_format,
-                        runtime["connection"].model_info,
+                        active_connection.api_format,
+                        active_connection.model_info,
                     )
                 self._json(200, {
                     "model": current,
@@ -34768,7 +34951,9 @@ def main(argv: list[str] | None = None) -> int:
             config,
             make_client,
             args.max_steps,
-            args.thinking,
+            # web 端始终把思考过程发过来（前端渲染成折叠块）：用户能展开
+            # 看推理，收起时不占地方。只影响要不要推事件，不影响上下文。
+            True,
             reasoning_state,
             scheduler,
             model_registry,

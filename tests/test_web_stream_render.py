@@ -44,6 +44,8 @@ wanted_funcs = [
     "renderQuoteBody",
     "renderMarkdown",
     "scrollLog",
+    "updateScrollButton",
+    "atLogBottom",
     "beginStreamBubble",
     "paintStreamBubble",
     "flushStreamRender",
