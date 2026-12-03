@@ -32343,9 +32343,22 @@ class SessionRegistry:
 
         A session the browser already created (via /api/new) has no transcript
         yet, so "not on disk" is normal there -- it must not read as an error.
-        Only a genuinely unknown id (no file, never created) is rejected.
+        A genuinely unknown id is rejected: opening it would otherwise invent
+        an empty conversation for any string the caller passed.
         """
         with self._lock:
+            found = self._sessions.get(uuid)
+        if found is not None:
+            found.ensure_loaded()
+            return found
+        try:
+            on_disk = _find_session_paths(uuid)
+        except SessionError:
+            raise SessionError(f"session not found: {uuid}")
+        if not on_disk:
+            raise SessionError(f"session not found: {uuid}")
+        with self._lock:
+            # Another thread may have created it while we looked on disk.
             found = self._sessions.get(uuid)
             if found is None:
                 found = self._make(uuid)

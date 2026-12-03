@@ -55,8 +55,11 @@ check("narrow-screen rule hides inputs group",
 check("no hover tooltip in code",
       'ctxMeterEl.removeAttribute("title")' in text)
 
+# 缩进不写死：这段代码被挪过位置，行首空格数会变。
+# 分支体用"下一个 else if (event.type" 作边界，避免非贪婪吃到内层 }。
 delta = re.search(
-    r'else if \(event\.type === "usage_live"\) \{(.*?)\n        \}', text, re.S
+    r'else if \(event\.type === "usage_live"\) \{(.*?)else if \(event\.type',
+    text, re.S,
 )
 check("usage_live event handled", delta is not None)
 if delta:
@@ -69,7 +72,8 @@ if delta:
           "addLine" not in body, body[:200])
 
 delta_full = re.search(
-    r'else if \(event\.type === "usage"\) \{(.*?)\n        \}', text, re.S
+    r'else if \(event\.type === "usage"\) \{(.*?)else if \(event\.type',
+    text, re.S,
 )
 check("final usage event still logged", delta_full is not None)
 if delta_full:
