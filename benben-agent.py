@@ -483,7 +483,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.44.0"
+AGENT_VERSION = "0.45.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1578,6 +1578,9 @@ class BaseChatClient:
         self.last_turn_usage: dict[str, int] = {}
         self.last_turn_truncated = False
         self.last_reasoning_ignored = False
+        # 上一次流式回复没收到 [DONE] 就结束了：内容可能被网关截断。
+        # 不当作错误（有些网关本来就不发 [DONE]），但要让上层提示用户。
+        self.last_stream_incomplete = False
         self.last_models_payload: Any = None
         # 上次模型调用时的真实 prompt token 数及其本地估算基线，
         # 用于在两次调用之间推算当前上下文占用（比纯估算准）。
@@ -2067,6 +2070,7 @@ class ChatClient(BaseChatClient):
         cancel_event: "threading.Event | None",
     ) -> dict[str, Any]:
         self.last_reasoning_ignored = False
+        self.last_stream_incomplete = False
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_slots: dict[int, dict[str, Any]] = {}
@@ -2145,12 +2149,15 @@ class ChatClient(BaseChatClient):
 
         if not saw_event and not content_parts and not tool_slots:
             raise ChatError("stream ended without any response data")
-        if (
-            (content_parts or reasoning_parts or tool_slots)
-            and finish_reason is None
-            and not saw_done
-        ):
+        if (content_parts or reasoning_parts or tool_slots) and finish_reason is None:
             raise ChatError("stream ended before finish_reason")
+        # OpenAI 的 chat completions 用 [DONE] 标记流正常结束。只拿到
+        # finish_reason 而没有 [DONE]，说明连接可能是被网关中途断开的
+        # （502/503 的典型表现），回答可能不完整。
+        # 不直接报错：有些网关本来就不发 [DONE]，强制要求会让它们完全不可用。
+        # 改成打个标记，由上层提示用户“这次回复可能不完整”。
+        if saw_event and not saw_done:
+            self.last_stream_incomplete = True
 
         message: dict[str, Any] = {
             "role": "assistant",
@@ -5146,7 +5153,7 @@ def build_client(
         else None
     )
     if connection.api_format == "anthropic-messages":
-        return AnthropicClient(
+        client = AnthropicClient(
             connection.base_url,
             connection.api_key,
             connection.model,
@@ -5158,8 +5165,8 @@ def build_client(
             anthropic_auth=connection.anthropic_auth,
             reasoning=effective_reasoning,
         )
-    if connection.api_format == "openai-responses":
-        return ResponsesClient(
+    elif connection.api_format == "openai-responses":
+        client = ResponsesClient(
             connection.base_url,
             connection.api_key,
             connection.model,
@@ -5169,16 +5176,18 @@ def build_client(
             max_tokens=max_tokens,
             reasoning=effective_reasoning,
         )
-    return ChatClient(
-        connection.base_url,
-        connection.api_key,
-        connection.model,
-        timeout=timeout,
-        max_retries=max_retries,
-        temperature=temperature,
-        reasoning=effective_reasoning,
-        max_tokens=max_tokens,
-    )
+    else:
+        client = ChatClient(
+            connection.base_url,
+            connection.api_key,
+            connection.model,
+            timeout=timeout,
+            max_retries=max_retries,
+            temperature=temperature,
+            reasoning=effective_reasoning,
+            max_tokens=max_tokens,
+        )
+    return client
 
 
 def fetch_model_ids(connection: Connection, timeout: float = 10.0) -> list[str]:
@@ -22635,6 +22644,14 @@ def run_turn(
                 report(
                     "warning",
                     f"网关忽略了关闭思考的请求（{label}）；响应仍包含 reasoning token",
+                )
+            # 流式回复没有以 [DONE] 收尾：多半是网关中途断了（502/503），
+            # 内容可能被截断。说清楚，免得用户把残缺的回答当成完整的。
+            if getattr(client, "last_stream_incomplete", False):
+                report(
+                    "warning",
+                    "流式回复没有正常结束（缺少 [DONE]），内容可能不完整；"
+                    "如果是网关抖动，重发一次通常就好",
                 )
             add_usage(client.last_usage)
             turn_usage = normalize_usage(client.last_usage)
