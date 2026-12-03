@@ -114,9 +114,21 @@ check("plan sessions web started", url is not None, open(log_path, encoding="utf
 
 token = url.rsplit("token=", 1)[1]
 base = url.split("?", 1)[0].rstrip("/")
+# 多会话：先开一个会话，后续请求都带上它。
+_session_req = urllib.request.Request(
+    base + "/api/new", data=b"{}",
+    headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
+)
+with urllib.request.urlopen(_session_req, timeout=30) as _resp:
+    SESSION = json.loads(_resp.read())["pending"]
 
 
-def api(path, body=None, expect_error=False):
+def api(path, body=None, expect_error=False, session=None):
+    if isinstance(body, dict) and "session" not in body:
+        body = {**body, "session": SESSION}
+    if body is None and path.startswith(("/api/runtime", "/api/state")):
+        sid = session or SESSION
+        path = path + ("&" if "?" in path else "?") + "session=" + sid
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         base + path,
@@ -134,8 +146,8 @@ def api(path, body=None, expect_error=False):
     return 200, text
 
 
-def api_json(path, body=None, expect_error=False):
-    code, text = api(path, body, expect_error)
+def api_json(path, body=None, expect_error=False, session=None):
+    code, text = api(path, body, expect_error, session)
     if expect_error:
         return code, text
     return json.loads(text)
@@ -144,7 +156,7 @@ def api_json(path, body=None, expect_error=False):
 def chat_stream(message):
     req = urllib.request.Request(
         base + "/api/chat/stream",
-        data=json.dumps({"message": message, "images": []}).encode(),
+        data=json.dumps({"message": message, "images": [], "session": SESSION}).encode(),
         headers={"Content-Type": "application/json", "X-Token": token},
         method="POST",
     )
@@ -208,7 +220,9 @@ try:
 
     code, text = api("/api/new", {})
     check("new session ok", code == 200, text)
-    runtime = api_json("/api/runtime")
+    new_id = json.loads(text)["pending"]
+    # 新会话是独立的一格，计划模式回到默认值；旧会话不受影响。
+    runtime = api_json("/api/runtime", session=new_id)
     check("new session plan mode reset", runtime["plan_mode"] is False, runtime)
     check("new session plan cleared", runtime["plan_pending"] is False, runtime)
 
@@ -235,15 +249,15 @@ try:
 
     code, text = api("/api/delete", {"session": session_a})
     check("delete session A ok", code == 200, text)
-    runtime = api_json("/api/runtime")
-    check("delete resets plan mode", runtime["plan_mode"] is False, runtime)
-    check("delete clears plan", runtime["plan_pending"] is False, runtime)
+    # 删除会把该会话从内存里摘掉，它的计划状态随之消失。
+    deleted = json.loads(text)
+    check("delete drops in-memory state", deleted["dropped"] is True, deleted)
 
     code, text = api("/api/session/restore", {"session": session_a})
     check("restore session A ok", code == 200, text)
     code, text = api("/api/open", {"session": session_a})
     check("reopen session A ok", code == 200, text)
-    runtime = api_json("/api/runtime")
+    runtime = api_json("/api/runtime", session=session_a)
     check("deleted plan not restored", runtime["plan_pending"] is False, runtime)
     check("deleted plan mode not restored", runtime["plan_mode"] is False, runtime)
 finally:

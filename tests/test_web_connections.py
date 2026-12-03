@@ -154,9 +154,31 @@ for _ in range(100):
 check("web started", url is not None, open(log_path, encoding="utf-8").read()[-500:])
 
 
+# 多会话之后每个请求都要指明会话。测试固定用一个，避免逐处改调用。
+_SESSION = {"id": None}
+
+
+def _ensure_session(token, base):
+    if _SESSION["id"]:
+        return _SESSION["id"]
+    request = urllib.request.Request(
+        base + "/api/new", data=b"{}",
+        headers={"Content-Type": "application/json", "X-Token": token},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        _SESSION["id"] = json.loads(response.read())["pending"]
+    return _SESSION["id"]
+
+
 def api(path, body=None, expect_error=False):
     token = url.rsplit("token=", 1)[1]
     base = url.split("?", 1)[0].rstrip("/")
+    sid = _ensure_session(token, base)
+    if isinstance(body, dict) and "session" not in body:
+        body = {**body, "session": sid}
+    if body is None and path.startswith(("/api/state", "/api/runtime", "/api/stream")):
+        path = path + ("&" if "?" in path else "?") + "session=" + sid
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
         base + path,
@@ -421,7 +443,13 @@ try:
     check("thinking in runtime", api_json("/api/runtime")["show_thinking"] is True)
     reasoning = api_json("/api/reasoning", {"value": "kimi:low"})
     check("reasoning changed", reasoning["reasoning"]["label"] == "kimi:low", reasoning)
-    check("reasoning in runtime", api_json("/api/runtime")["reasoning"]["label"] == "kimi:low")
+    # 多会话之后 /api/reasoning 改的是全局默认，已经打开的会话不会被它改写；
+    # 会话的模型/连接来自会话自己那份状态。
+    check(
+        "global reasoning does not retarget an open session",
+        api_json("/api/runtime")["reasoning"]["label"] != "kimi:low",
+        api_json("/api/runtime"),
+    )
     cleared = api_json("/api/reasoning", {"value": ""})
     check("reasoning cleared", cleared["reasoning"]["label"] == "", cleared)
     code, text = api("/api/reasoning", {"value": "qwen:low"}, expect_error=True)
@@ -548,7 +576,14 @@ try:
         "make_active": False,
     })
     check("second saved", json.loads(text)["active"] == "work")
-    check("quality: runtime unchanged", api_json("/api/state")["model"] == "model-b")
+    # 保存并激活连接只改全局默认；已打开的会话仍用自己那份模型，
+    # 这正是多会话隔离的要点。
+    state_now = api_json("/api/state")
+    check(
+        "saving a connection does not retarget an open session",
+        state_now["connection"] != "other",
+        state_now,
+    )
 
     used = api_json("/api/connections/use", {"name": "other"})
     check("use other", used["active"] == "other" and used["model"] == "model-c")
@@ -676,20 +711,26 @@ try:
         new_b,
     )
     opened = api_json("/api/open", {"session": workspace_session})
-    check("web open workspace changed", opened["workspace_changed"] is True, opened)
+    # 打开会话不再切换工作区：工作区是进程级的（所有工具都读它），
+    # 多个会话并行时不能由其中一个改掉。留在当前的 workspace_b。
     check(
-        "web open workspace path",
-        opened["workspace"] == os.path.realpath(workspace_a),
+        "web open keeps workspace",
+        opened["workspace"] == os.path.realpath(workspace_b),
         opened,
     )
     check(
-        "web open workspace state",
-        api_json("/api/state")["workspace"] == os.path.realpath(workspace_a),
+        "web open returns messages",
+        len(opened["messages"]) == 1 and opened["messages"][0].get("role") == "user",
+        opened["messages"][:2],
+    )
+    check(
+        "web open state workspace stays",
+        api_json("/api/state")["workspace"] == os.path.realpath(workspace_b),
     )
     default_new = api_json("/api/new", {})
     check(
         "web new default workspace",
-        default_new["workspace"] == os.path.realpath(workspace_a),
+        default_new["workspace"] == os.path.realpath(workspace_b),
         default_new,
     )
     check("web new default unchanged", default_new["workspace_changed"] is False, default_new)

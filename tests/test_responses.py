@@ -281,8 +281,16 @@ check("web started", url is not None, open(log_path, encoding="utf-8").read()[-3
 if url:
     base = url.split("?", 1)[0].rstrip("/")
     token = url.rsplit("token=", 1)[1]
+    # 多会话：先开一个新会话，之后的请求都带上它。
+    _new = urllib.request.Request(
+        base + "/api/new", data=b"{}",
+        headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
+    )
+    with urllib.request.urlopen(_new, timeout=30) as _resp:
+        _SESSION = json.loads(_resp.read())["pending"]
+
     req = urllib.request.Request(
-        base + "/api/chat", data=json.dumps({"message": "hi", "images": []}).encode(),
+        base + "/api/chat", data=json.dumps({"message": "hi", "images": [], "session": _SESSION}).encode(),
         headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as response:

@@ -1,20 +1,23 @@
-"""检查对话回合不持有全局会话锁。
+"""检查对话回合不持有全局锁，且锁的范围是"每个会话"而不是进程级。
 
-历史问题：`_handle_chat_inner` 的 `with lock` 覆盖了 149 行，把整个
-run_turn 和每一次 SSE 写入都锁在里面。一个回合可能持续几分钟，这期间
-/api/open、/api/runtime（前端每 5 秒轮询）、/api/compact 全部阻塞；
+历史问题（单会话时代）：`_handle_chat_inner` 的 `with lock` 覆盖了 149 行，
+把整个 run_turn 和每一次 SSE 写入都锁在里面。一个回合可能持续几分钟，这
+期间 /api/open、/api/runtime（前端每 5 秒轮询）、/api/compact 全部阻塞；
 _sse 往半开连接写入时还会阻塞到 socket 超时（30 秒），整个 Web 服务挂起。
 
-现在锁只包住状态准备（追加用户消息、跑自动压缩、取快照）和收尾，
-run_turn 与事件推送在锁外执行。并发安全靠 chat_state["active"]：同一时刻
-只有一个回合，准备完成后 messages 不会被别的请求替换。
+多会话之后结论不变，但锁的归属变了：每个会话有自己的锁
+（WebSession._lock），它只包住"准备回合"和"收尾"，run_turn 与事件推送在
+锁外执行。同一个会话靠 _active 保证同时只有一个回合；不同会话之间完全不
+互相阻塞。
 """
 from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shutil
+import socket as _socket
 import subprocess
 import sys
 import tempfile
@@ -38,85 +41,109 @@ source = AGENT.read_text(encoding="utf-8")
 tree = ast.parse(source)
 
 
-def find_func(name):
-    for node in ast.walk(tree):
+def find_func(name, container=None):
+    scope = container if container is not None else tree
+    for node in ast.walk(scope):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
     return None
 
 
-print("== 静态检查：锁的范围 ==")
+def find_class(name):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return node
+    return None
+
+
+print("== 静态检查：不存在进程级对话锁 ==")
+
+# 老的进程级单例必须已经消失，否则"多会话并行"只是表面功夫。
+for legacy in ("chat_state", "approval_state", "SessionRuntime"):
+    check(f"{legacy} is gone", legacy not in source, legacy)
+
+check("SessionRegistry exists", find_class("SessionRegistry") is not None)
+check("WebSession exists", find_class("WebSession") is not None)
+check(
+    "per-session run slot instead of a global one",
+    "_active" in source and "def begin_turn" in source,
+)
+
+print("\n== 静态检查：会话锁的范围 ==")
+
+web_session = find_class("WebSession")
+check("WebSession class found", web_session is not None)
 
 inner = find_func("_handle_chat_inner")
 check("_handle_chat_inner exists", inner is not None)
 
+# 在 _handle_chat_inner 里，run_turn 和 SSE 写入都不能发生在会话锁内。
 lock_blocks = []
 run_turn_line = None
 sse_lines = []
 if inner is not None:
     for node in ast.walk(inner):
-        if isinstance(node, ast.With):
+        if isinstance(node, ast.With) and node.items:
             for item in node.items:
-                if isinstance(item.context_expr, ast.Name) and item.context_expr.id == "lock":
+                expr = item.context_expr
+                name = getattr(expr, "attr", None) or getattr(expr, "id", None)
+                if name in ("lock", "_lock"):
                     lock_blocks.append((node.lineno, node.end_lineno))
         if (isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "run_turn"):
             run_turn_line = node.lineno
-        if (isinstance(node, ast.Attribute)
-                and node.attr == "_sse"):
+        if isinstance(node, ast.Attribute) and node.attr == "_sse":
             sse_lines.append(node.lineno)
 
 check("run_turn is called from _handle_chat_inner", run_turn_line is not None,
       run_turn_line)
+check("no lock is held inside _handle_chat_inner", not lock_blocks, lock_blocks)
 if run_turn_line and lock_blocks:
     inside = [b for b in lock_blocks if b[0] <= run_turn_line <= b[1]]
     check("run_turn runs outside the session lock", not inside,
           f"line {run_turn_line} inside {inside}")
-
 if sse_lines and lock_blocks:
     inside_sse = [ln for ln in sse_lines
                   if any(b[0] <= ln <= b[1] for b in lock_blocks)]
     check("SSE writes happen outside the session lock", not inside_sse,
           inside_sse)
 
-if lock_blocks:
-    spans = [b - a + 1 for a, b in lock_blocks]
-    check("session lock block is narrow", max(spans) < 90,
-          f"largest lock block spans {max(spans)} lines")
+# 会话锁只在 WebSession 自己的方法里使用，处理器不应直接抓它。
+handler = find_class("Handler")
+if handler is not None:
+    direct = [
+        node.lineno
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "lock"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in ("session", "runtime_state", "live_state")
+    ]
+    check("handler does not reach into a session's lock", not direct, direct)
 
-# 收尾阶段的 last_activity 仍在锁内（它是共享状态）
-if inner is not None:
-    seg = source.split("\n")
-    lock_spans = lock_blocks
-    found = False
-    for a, b in lock_spans:
-        block = "\n".join(seg[a - 1:b])
-        if 'state["last_activity"]' in block:
-            found = True
-    check("last_activity update stays under the lock", found)
+print("\n== 静态检查：准备回合在会话内部完成 ==")
+check("prepare_turn owns the append+compact", "def prepare_turn" in source)
+check(
+    "prepare_turn runs under the session lock",
+    web_session is not None and find_func("prepare_turn", web_session) is not None,
+)
+prep = find_func("prepare_turn", web_session) if web_session is not None else None
+if prep is not None:
+    has_lock = any(
+        isinstance(node, ast.With)
+        and any(getattr(item.context_expr, "attr", "") == "_lock"
+                for item in node.items)
+        for node in ast.walk(prep)
+    )
+    check("prepare_turn takes _lock", has_lock)
 
-print("\n== 静态检查：替换 state 的端点要有忙保护 ==")
-for path, fn_name in [
-    ("/api/new", "start a new session"),
-    ("/api/open", "open another session"),
-    ("/api/delete", "delete a session"),
-]:
-    idx = source.find(f'parsed.path == "{path}"')
-    check(f"{path} route exists", idx >= 0, idx)
-    if idx >= 0:
-        window = source[idx:idx + 400]
-        check(f"{path} refuses while a turn runs",
-              "require_idle(" in window, window[:160])
-
-check("require_idle helper exists", "def require_idle(" in source)
-
-print("\n== 运行时检查：对话进行中其他请求不被阻塞 ==")
+print("\n== 运行时检查：会话并行不互相阻塞 ==")
 
 home = tempfile.mkdtemp(prefix="benben-lock-")
 log_path = Path(home) / "server.log"
 log_handle = open(log_path, "w")
-env = dict(**__import__("os").environ)
+env = dict(os.environ)
 env["HOME"] = home
 env["BENBEN_AGENT_HOME"] = str(Path(home) / ".benben-agent")
 
@@ -128,8 +155,6 @@ def _free_port() -> int:
     the server failed to bind and every runtime check below failed for a reason
     that had nothing to do with the lock.
     """
-    import socket as _socket
-
     with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
@@ -170,6 +195,11 @@ def call(path, body=None, timeout=15):
         return -1, 0, repr(exc).encode()
 
 
+def new_session() -> str:
+    _, _, payload = call("/api/new", body={})
+    return json.loads(payload)["pending"]
+
+
 try:
     check("server started with a token", bool(token),
           (log_path.read_text(errors="replace")[-400:]
@@ -178,37 +208,67 @@ try:
     if token:
         print("      (busy 窗口由真实模型调用决定，可能极短；这里只验证")
         print("       端点可达且不发生锁死，不依赖抓到 busy 的瞬间)")
-        # 先确认空闲时各端点都正常
-        for path in ("/api/runtime", "/api/state", "/api/settings"):
+
+        a = new_session()
+        b = new_session()
+
+        # 空闲时三个端点都要正常，而且必须是"每个会话"各自可查。
+        for path in (
+            f"/api/runtime?session={a}",
+            f"/api/state?session={a}",
+            "/api/settings",
+        ):
             ms, status, _ = call(path)
-            check(f"{path} responds when idle",
+            check(f"{path.split('?')[0]} responds when idle",
                   status == 200 and 0 <= ms < 3000, f"{ms} ms status={status}")
 
-        # 打开一个不存在的会话：既验证路由可达，也验证 404 分支不会挂住
+        # 两个会话的 runtime 互不影响：一个 busy 不该让另一个也 busy。
+        _, _, payload_a = call(f"/api/runtime?session={a}")
+        _, _, payload_b = call(f"/api/runtime?session={b}")
+        check("each session reports its own busy flag",
+              b'"busy":false' in payload_a.replace(b" ", b"")
+              and b'"busy":false' in payload_b.replace(b" ", b""),
+              (payload_a[:80], payload_b[:80]))
+
+        # 打开一个不存在的会话：路由可达，404 不挂住。
         ms, status, _ = call("/api/open", body={"session": "deadbeef"})
         check("/api/open answers (does not hang)", status in (404, 409),
               f"{status} in {ms} ms")
 
-        # 发一个必然失败的回合（没有可用模型凭据），确认 worker 结束后
-        # 仍能正常响应 —— 也就是 finally 里一定把 active 清掉了。
-        started = time.monotonic()
-        try:
-            call("/api/chat/stream", body={"message": "hello"}, timeout=20)
-        except Exception:  # noqa: BLE001
-            pass
-        # 等 worker 收尾
+        # 同一会话的第二个回合会被拒绝。这里没有可用凭据，回合会立刻失败，
+        # 抓不到 busy 窗口，所以直接检查服务端的互斥入口存在且被调用：
+        #   begin_turn() 返回 False -> _error(409, "already has a running turn")
+        check(
+            "same-session guard is wired",
+            "already has a running turn" in source
+            and "if not session.begin_turn()" in source,
+        )
+
+        # 请求本身仍要能正常应答（失败也要是干净的失败，而不是挂住）。
+        ms, status, payload = call(
+            "/api/chat/stream", body={"message": "hello", "session": a}, timeout=25
+        )
+        check(
+            "a turn answers or fails cleanly",
+            status == 200 or 400 <= status < 600,
+            f"{status} {payload[:120]}",
+        )
+
+        # 回合结束后 active 一定被清掉（finally 分支有效）。
         for _ in range(60):
             time.sleep(0.2)
-            _, _, payload = call("/api/runtime")
+            _, _, payload = call(f"/api/runtime?session={a}")
             if payload and b'"busy":false' in payload.replace(b" ", b""):
                 break
-        _, _, payload = call("/api/runtime")
+        _, _, payload = call(f"/api/runtime?session={a}")
         busy_after = b'"busy":true' in (payload or b"").replace(b" ", b"")
         check("worker clears busy after a failed turn", not busy_after,
               payload[:120] if payload else "no response")
-        check("turn did not hang the server",
-              time.monotonic() - started < 25,
-              f"{time.monotonic() - started:.1f}s")
+
+        # 另一个会话始终可用：并行不会把服务卡住。
+        ms, status, _ = call(f"/api/runtime?session={b}")
+        check("other session stays responsive", status == 200 and ms < 3000,
+              f"{ms} ms status={status}")
 
     log_handle.flush()
     log = log_path.read_text(errors="replace")

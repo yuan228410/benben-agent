@@ -420,9 +420,26 @@ for _ in range(100):
 check("web started", url is not None, open(web_log_path, encoding="utf-8").read()[-500:])
 
 
+_PLAN_SESSION = None
+
+
 def web_api(path, body=None):
     token = url.rsplit("token=", 1)[1]
     base = url.split("?", 1)[0].rstrip("/")
+    # 多会话：先开一个会话，请求都带上它。
+    global _PLAN_SESSION
+    if _PLAN_SESSION is None:
+        req = urllib.request.Request(
+            base + "/api/new", data=b"{}",
+            headers={"Content-Type": "application/json", "X-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as response:
+            _PLAN_SESSION = json.loads(response.read())["pending"]
+    if isinstance(body, dict) and "session" not in body:
+        body = {**body, "session": _PLAN_SESSION}
+    if body is None and path.startswith(("/api/runtime", "/api/state")):
+        path = path + ("&" if "?" in path else "?") + "session=" + _PLAN_SESSION
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
         base + path,

@@ -90,17 +90,25 @@ check("web started", url is not None, open(log_path, encoding="utf-8").read()[-3
 if url:
     base = url.split("?", 1)[0].rstrip("/")
     token = url.rsplit("token=", 1)[1]
+    # 多会话：先开一个新会话，之后的请求都带上它。
+    _new = urllib.request.Request(
+        base + "/api/new", data=b"{}",
+        headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
+    )
+    with urllib.request.urlopen(_new, timeout=30) as _resp:
+        _SESSION = json.loads(_resp.read())["pending"]
+
     headers = {"Content-Type": "application/json", "X-Token": token}
 
     req = urllib.request.Request(
         base + "/api/chat",
-        data=json.dumps({"message": "看图", "images": [{"name": "red.png", "data_url": data_url}]}).encode(),
+        data=json.dumps({"message": "看图", "images": [{"name": "red.png", "data_url": data_url}], "session": _SESSION}).encode(),
         headers=headers, method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as response:
         chat = json.loads(response.read())
 
-    req = urllib.request.Request(base + "/api/state", headers={"X-Token": token})
+    req = urllib.request.Request(base + "/api/state?session=" + urllib.parse.quote(_SESSION), headers={"X-Token": token})
     with urllib.request.urlopen(req, timeout=30) as response:
         state_raw = response.read().decode("utf-8")
     state = json.loads(state_raw)
@@ -110,7 +118,7 @@ if url:
     image_id = user_message["images"][0]["id"] if user_message else ""
     check("image name", user_message["images"][0].get("name") == "red.png" if user_message else False, user_message)
 
-    req = urllib.request.Request(base + "/api/image?id=" + urllib.parse.quote(image_id),
+    req = urllib.request.Request(base + "/api/image?session=" + urllib.parse.quote(_SESSION) + "&id=" + urllib.parse.quote(image_id),
                                  headers={"X-Token": token})
     with urllib.request.urlopen(req, timeout=30) as response:
         image_bytes = response.read()
@@ -119,7 +127,7 @@ if url:
     check("image content type", content_type == "image/png", content_type)
 
     try:
-        req = urllib.request.Request(base + "/api/image?id=" + urllib.parse.quote(image_id),
+        req = urllib.request.Request(base + "/api/image?session=" + urllib.parse.quote(_SESSION) + "&id=" + urllib.parse.quote(image_id),
                                      headers={"X-Token": "wrong"})
         urllib.request.urlopen(req, timeout=30)
         check("wrong token rejected", False)
@@ -127,7 +135,7 @@ if url:
         check("wrong token rejected", exc.code == 403, exc.code)
 
     try:
-        req = urllib.request.Request(base + "/api/image?id=999:0", headers={"X-Token": token})
+        req = urllib.request.Request(base + "/api/image?session=" + urllib.parse.quote(_SESSION) + "&id=999:0", headers={"X-Token": token})
         urllib.request.urlopen(req, timeout=30)
         check("bad id rejected", False)
     except urllib.error.HTTPError as exc:

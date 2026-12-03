@@ -285,6 +285,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
+from contextvars import ContextVar
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
@@ -483,7 +484,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.46.0"
+AGENT_VERSION = "0.47.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -8425,6 +8426,72 @@ def _append_session_title(path: str, title: str) -> str:
     return value
 
 
+def _append_session_model(path: str, connection: str, model: str) -> None:
+    """Record the connection+model a session is using.
+
+    Appended rather than rewritten for the same reason as the title: the
+    transcript is append-only, and the last record wins. Sessions that never
+    switched model have no such record and fall back to the global default.
+    """
+    record = {
+        "_type": "model",
+        "connection": connection,
+        "model": model,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
+
+
+def _session_model_override(path: str) -> tuple[str, str] | None:
+    """Last (connection, model) recorded for a session, or None if never set.
+
+    Reads backwards from the end: the record is appended, so the last one
+    wins and is near the tail. Scanning the whole transcript forwards made
+    /api/sessions re-read every changed file in full, and it is polled every
+    few seconds while the sidebar shows running markers.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            chunk = 64 * 1024
+            pos = end
+            tail = b""
+            while pos > 0:
+                step = min(chunk, pos)
+                pos -= step
+                handle.seek(pos)
+                tail = handle.read(step) + tail
+                lines = tail.split(b"\n")
+                # 第一段可能被截断，除非已经读到文件开头。
+                candidates = lines if pos == 0 else lines[1:]
+                for raw in reversed(candidates):
+                    if b'"model"' not in raw or b'"_type"' not in raw:
+                        continue
+                    try:
+                        record = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(record, dict) or record.get("_type") != "model":
+                        continue
+                    model = record.get("model")
+                    if isinstance(model, str) and model.strip():
+                        connection = record.get("connection")
+                        return (
+                            connection.strip() if isinstance(connection, str) else "",
+                            model.strip(),
+                        )
+                # 只在内存里留最后一行（可能不完整），避免无限增长。
+                tail = lines[0] if lines else b""
+    except OSError:
+        return None
+    return None
+
+
 def _session_message_record(message: dict[str, Any]) -> dict[str, Any]:
     """Copy a message and add a local timestamp without changing memory state."""
     record = dict(message)
@@ -8441,6 +8508,9 @@ class Session:
         self.uuid = uuid
         self.sequence = sequence
         self.saved = 1  # the system prompt is never written to disk
+        # (connection, model) this session pinned, or None to follow the global
+        # default. Filled by load_session / set_model.
+        self.model_override: tuple[str, str] | None = None
 
     def _write(self, record: dict[str, Any]) -> None:
         with open(self.path, "a", encoding="utf-8") as handle:
@@ -8448,6 +8518,10 @@ class Session:
 
     def set_title(self, title: str) -> str:
         return _append_session_title(self.path, title)
+
+    def set_model(self, connection: str, model: str) -> None:
+        _append_session_model(self.path, connection, model)
+        self.model_override = (connection, model)
 
     def log(self, messages: list[dict[str, Any]]) -> None:
         pending = [message for message in messages[self.saved:] if message.get("role") != "system"]
@@ -8665,6 +8739,7 @@ def load_session(uuid: str, messages: list[dict[str, Any]]) -> Session:
 
     inserted, trailing = repair_session_messages(loaded)
     session = Session(path, uuid, sequence)
+    session.model_override = _session_model_override(path)
     if inserted:
         print(
             f"[session] repaired {inserted} missing tool result(s) in "
@@ -8690,6 +8765,25 @@ def load_session(uuid: str, messages: list[dict[str, Any]]) -> Session:
 def delete_session(uuid: str) -> str:
     """Move a session to trash. Permanent removal only happens via purge."""
     return trash_session(uuid)
+
+
+def destroy_session(uuid: str) -> str:
+    """Delete a session outright, without going through the trash.
+
+    Offered from the sidebar context menu for conversations the user knows
+    they will never need again; there is no recovery afterwards.
+    """
+    matches = _find_session_paths(uuid)
+    if not matches:
+        raise SessionError(f"session not found: {uuid}")
+    if len(matches) > 1:
+        raise SessionError(f"ambiguous session id: {uuid}")
+    path = matches[0]
+    try:
+        os.remove(path)
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
+    return path
 
 
 def set_session_title(uuid: str, title: str) -> str:
@@ -8842,12 +8936,14 @@ def session_summaries() -> list[dict[str, Any]]:
         sequence, date, uuid = int(match.group(1)), match.group(2), match.group(3)
         model, workspace = _session_meta(path)
         flags = _session_flags(path)
+        override = _session_model_override(path)
         row = {
             "uuid": uuid,
             "sequence": sequence,
             "date": date,
             "count": _session_count(path),
-            "model": model,
+            "model": override[1] if override else model,
+            "connection": override[0] if override else "",
             "workspace": workspace,
             "title": _session_title(path),
             "size": stat.st_size,
@@ -16598,9 +16694,9 @@ class Workspace:
         self.read_only = False
         self.memory_only = False
         self.scheduled_run = False
-        self.plan_mode = False
-        self.plan_guard = "off"
-        self.plan_result: dict[str, Any] | None = None
+        self._plan_mode_default = False
+        self._plan_guard_default = "off"
+        self._plan_result_default: dict[str, Any] | None = None
         self.plan_sessions: dict[str, dict[str, Any]] = {}
         self.scheduler: "SchedulerService | None" = None
         self.memory: "MemoryService | None" = None
@@ -16611,6 +16707,7 @@ class Workspace:
         # config.json. Kept as a callback because the Workspace does not own the
         # config file and the two entry points store it differently.
         self.ssh_host_saver: "Callable[[dict[str, Any]], str] | None" = None
+
         self.ssh_timeout = SSH_TIMEOUT_DEFAULT
         self.ssh_max_bytes = SSH_MAX_TRANSFER_DEFAULT
         self.ssh_allow_insecure = False
@@ -16623,6 +16720,54 @@ class Workspace:
         # 最多多算一次，不会给出过期的工具列表。
         self._schema_cache_key: tuple[Any, ...] | None = None
         self._schema_cache_value: list[dict[str, Any]] | None = None
+
+    # Plan mode is per conversation in the web server but per process in the
+    # CLI. These properties read whichever applies: when a request has bound a
+    # session (ContextVar), the session's own values win, so tools like
+    # submit_plan see the right mode even with several sessions in flight.
+    # With no session bound they fall back to the process-wide defaults.
+    @property
+    def _plan_owner(self) -> Any:
+        return _current_session.get()
+
+    @property
+    def plan_mode(self) -> bool:
+        owner = self._plan_owner
+        return owner.plan_state()["plan_mode"] if owner is not None else self._plan_mode_default
+
+    @plan_mode.setter
+    def plan_mode(self, value: bool) -> None:
+        owner = self._plan_owner
+        if owner is not None:
+            owner.set_plan(bool(value), None)
+        else:
+            self._plan_mode_default = bool(value)
+
+    @property
+    def plan_guard(self) -> str:
+        owner = self._plan_owner
+        return owner.plan_state()["plan_guard"] if owner is not None else self._plan_guard_default
+
+    @plan_guard.setter
+    def plan_guard(self, value: str) -> None:
+        owner = self._plan_owner
+        if owner is not None:
+            owner.set_plan(owner.plan_state()["plan_mode"], str(value))
+        else:
+            self._plan_guard_default = str(value)
+
+    @property
+    def plan_result(self) -> dict[str, Any] | None:
+        owner = self._plan_owner
+        return owner.plan_taken() if owner is not None else self._plan_result_default
+
+    @plan_result.setter
+    def plan_result(self, value: dict[str, Any] | None) -> None:
+        owner = self._plan_owner
+        if owner is not None:
+            owner.set_plan_result(value)
+        else:
+            self._plan_result_default = value
 
     def tool_schema_signature(self) -> "tuple[Any, ...]":
         """Everything tool_schemas() reads that can change after construction."""
@@ -16691,8 +16836,10 @@ class Workspace:
             require_confirm = self.confirm
         if not require_confirm:
             return True
-        if self.approval_handler is not None:
-            return bool(self.approval_handler(action, detail))
+        scoped = _current_approval_handler.get()
+        handler = scoped if scoped is not None else self.approval_handler
+        if handler is not None:
+            return bool(handler(action, detail))
         if not self.interactive:
             print(f"[denied] {action} needs approval: {detail}", file=sys.stderr)
             return False
@@ -16711,8 +16858,10 @@ class Workspace:
                 "Investigate and submit a plan first; the user can approve it "
                 "to continue."
             )
-        if self.approval_handler is not None:
-            return bool(self.approval_handler("plan: " + action, detail))
+        scoped = _current_approval_handler.get()
+        handler = scoped if scoped is not None else self.approval_handler
+        if handler is not None:
+            return bool(handler("plan: " + action, detail))
         # Headless clients without an approval channel must relay the request.
         if self.prompt_mode == "web" or not self.interactive:
             raise ToolError(
@@ -19113,10 +19262,15 @@ class PlanModeController:
         workspace: "Workspace",
         current_session_id: "Callable[[], str | None]",
         refresh_prompt: "Callable[[], None]",
+        target: "Callable[[], Any | None] | None" = None,
     ) -> None:
         self.workspace = workspace
         self._current_session_id = current_session_id
         self._refresh_prompt = refresh_prompt
+        # When set, plan state lives on the returned session object instead of
+        # the shared workspace. The web server passes its current request's
+        # session here so two tabs can be in different modes at once.
+        self._target = target
         # Defaults captured at startup; switching sessions with no saved state
         # falls back to these rather than to whatever the last session left.
         self.defaults = {
@@ -19126,10 +19280,14 @@ class PlanModeController:
 
     def apply(self, enabled: bool, guard: "str | None" = None) -> None:
         """Switch plan mode, clearing any pending plan, then refresh the prompt."""
-        self.workspace.plan_mode = enabled
-        self.workspace.plan_result = None
-        if guard is not None:
-            self.workspace.plan_guard = guard
+        target = self._target() if self._target is not None else None
+        if target is not None:
+            target.set_plan(enabled, guard)
+        else:
+            self.workspace.plan_mode = enabled
+            self.workspace.plan_result = None
+            if guard is not None:
+                self.workspace.plan_guard = guard
         self._refresh_prompt()
 
     def save_current(self) -> None:
@@ -24626,13 +24784,22 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .session .title { display: block; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-#log { flex: 1; overflow-y: auto; padding: 18px 18px 18px 0; display: flex; flex-direction: column; }
+/* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
+#log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 18px 18px 0; display: flex; flex-direction: column; }
+.session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #log-wrap > #log { min-height: 0; }
 .scroll-bottom { position: absolute; right: 18px; bottom: 14px; z-index: 5; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); color: var(--text-body); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16); cursor: pointer; font: inherit; font-size: 12px; }
 .scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .scroll-bottom[hidden] { display: none; }
+/* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
+.session-model { max-width: 150px; font-size: 12px; }
+.session-model:disabled { opacity: 0.55; }
+/* 侧栏里的"正在运行"小圆点。 */
+.running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: running-pulse 1.2s ease-in-out infinite; }
+@keyframes running-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 .empty-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; color: var(--text-muted); }
 .empty-state[hidden] { display: none; }
 .empty-title { font-size: 17px; font-weight: 600; color: var(--text-strong); }
@@ -24998,6 +25165,8 @@ option { background: var(--surface); color: var(--text); }
       <div class="row">
         <label class="file">选择图片<input id="files" type="file" accept="image/*" multiple hidden></label>
         <span id="files-label"></span>
+        <select id="session-connection" class="session-model" title="这个会话使用的连接"></select>
+        <select id="session-model" class="session-model" title="这个会话使用的模型"></select>
         <label class="toggle"><input type="checkbox" id="stream-toggle" checked> 流式输出</label>
         <label class="toggle"><input type="checkbox" id="plan-toggle"> 计划模式</label>
         <select id="plan-guard" title="计划模式守卫">
@@ -25106,6 +25275,7 @@ option { background: var(--surface); color: var(--text); }
   <button id="session-rename" type="button">修改名称</button>
   <button id="session-export" type="button">导出会话</button>
   <button id="session-delete" class="danger" type="button">移到回收站</button>
+  <button id="session-destroy" class="danger" type="button">删除会话</button>
 </div>
 <div id="new-session-modal" class="modal" hidden>
   <div class="modal-card" style="width: 520px;">
@@ -25381,7 +25551,7 @@ option { background: var(--surface); color: var(--text); }
       </nav>
       <div class="settings-panels">
         <section class="settings-panel" data-panel="model" hidden>
-          <div class="modal-note">切换连接和模型；改动立即生效。</div>
+          <div class="modal-note">这里设的是<b>新会话的默认</b>连接和模型。已经打开的会话各自保持自己的选择，想改某一个会话，用输入框上方的连接/模型下拉。</div>
           <div class="model-row">
             <label for="connection-select">连接</label>
             <select id="connection-select"></select>
@@ -26013,7 +26183,15 @@ option { background: var(--surface); color: var(--text); }
 </div>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
+// The session this tab is looking at. Each browser tab has its own value, so
+// two tabs are two independent conversations; the server keeps them apart by
+// this id. "pendingSession" is a freshly created id that has no transcript yet
+// (a message is sent before any file exists).
 let currentSession = null;
+let pendingSession = null;
+function activeSessionId() {
+  return currentSession || pendingSession || "";
+}
 let currentWorkspace = "";
 let globalWorkspace = "";
 let sessionsData = [];
@@ -26057,8 +26235,132 @@ let autoScroll = true;
 let modelInfoProvider = "";
 let modelInfoModel = "";
 
-const logEl = document.getElementById("log");
+// 每个会话一个独立的日志 DOM 子树，切换会话只是切显示。
+//
+// 之前只有一个 #log：两个会话并行时，后一个会话的输出会写进前一个会话的
+// 容器，"停止"按钮也只有一份，切过去看到的是别人的运行状态。现在按会话
+// uuid 各建一份 DOM，没打开过的会话不建节点（懒加载）。
+const logRootEl = document.getElementById("log");
 const emptyStateEl = document.getElementById("empty-state");
+const sessionPanes = new Map();   // key -> pane 状态快照
+
+// 这些渲染状态原本是进程级的一份，现在跟着会话走。切换时先把当前值存回
+// 旧会话，再把新会话的值装回来，所以所有渲染函数都不用改。
+let logEl = logRootEl;
+let curPaneKey = null;
+
+function newPane(el, key) {
+  return {
+    el,
+    key,
+    streamBubble: null,
+    streamText: "",
+    streamRenderedText: null,
+    streamRenderTimer: null,
+    streamThinkingEl: null,
+    streamThinkingBody: null,
+    toolDetailIndex: new Map(),
+    lastToolDetail: null,
+    // 实时命令输出窗口：它持有 DOM 引用，必须跟着会话走，
+    // 否则 A 在跑命令时切到 B，B 的输出会写进 A 的 <pre> 里。
+    liveOut: { lines: [], pre: null, detail: null, summary: null, base: "" },
+    autoScroll: true,
+    controller: null,
+    busy: false,
+  };
+}
+
+function paneKey() {
+  return currentSession || pendingSession || "__pending__";
+}
+
+function collectGlobals(pane) {
+  pane.streamBubble = streamBubble;
+  pane.streamText = streamText;
+  pane.streamRenderedText = streamRenderedText;
+  pane.streamRenderTimer = streamRenderTimer;
+  pane.streamThinkingEl = streamThinkingEl;
+  pane.streamThinkingBody = streamThinkingBody;
+  pane.toolDetailIndex = toolDetailIndex;
+  pane.lastToolDetail = lastToolDetail;
+  pane.liveOut = liveOut;
+  pane.autoScroll = autoScroll;
+  pane.controller = chatController;
+}
+
+function applyGlobals(pane) {
+  streamBubble = pane.streamBubble;
+  streamText = pane.streamText;
+  streamRenderedText = pane.streamRenderedText;
+  streamRenderTimer = pane.streamRenderTimer;
+  streamThinkingEl = pane.streamThinkingEl;
+  streamThinkingBody = pane.streamThinkingBody;
+  toolDetailIndex = pane.toolDetailIndex;
+  lastToolDetail = pane.lastToolDetail;
+  liveOut = pane.liveOut;
+  autoScroll = pane.autoScroll;
+  chatController = pane.controller;
+}
+
+function paneFor(key) {
+  let pane = sessionPanes.get(key);
+  if (!pane) {
+    const el = document.createElement("div");
+    el.className = "session-log";
+    el.dataset.session = key;
+    el.hidden = true;
+    logRootEl.appendChild(el);
+    pane = newPane(el, key);
+    sessionPanes.set(key, pane);
+  }
+  return pane;
+}
+
+// 切换当前显示的会话：存旧状态 → 换 DOM → 装新状态 → 同步按钮和空状态。
+function switchToPane(key, options) {
+  const settings = options || {};
+  if (curPaneKey && curPaneKey !== key) {
+    const old = sessionPanes.get(curPaneKey);
+    if (old) collectGlobals(old);
+  }
+  const pane = paneFor(key);
+  if (settings.reset) {
+    pane.el.textContent = "";
+    pane.streamBubble = null;
+    pane.streamText = "";
+    pane.streamRenderedText = null;
+    pane.streamThinkingEl = null;
+    pane.streamThinkingBody = null;
+    pane.toolDetailIndex = new Map();
+    pane.lastToolDetail = null;
+    pane.liveOut = { lines: [], pre: null, detail: null, summary: null, base: "" };
+    pane.autoScroll = true;
+    pane.controller = null;
+    pane.busy = false;
+  }
+  for (const [id, item] of sessionPanes) {
+    item.el.hidden = id !== key;
+  }
+  curPaneKey = key;
+  logEl = pane.el;
+  applyGlobals(pane);
+  syncSessionControls();
+  syncEmptyState();
+  if (settings.scrollToBottom) {
+    pane.el.scrollTop = pane.el.scrollHeight;
+  }
+}
+
+// 底部按钮和"处理中"只反映当前这一格会话。
+function syncSessionControls() {
+  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  const running = !!(pane && pane.busy);
+  if (stopEl) {
+    stopEl.hidden = !running;
+    stopEl.disabled = !running;
+  }
+  if (sendEl) sendEl.disabled = running;
+}
 
 // 主题：auto 跟随系统，light/dark 强制。存 localStorage，刷新后保留。
 // 在 <head> 里已有一小段同步脚本先把属性设好，避免首屏闪白。
@@ -26098,16 +26400,22 @@ function atLogBottom() {
 
 // 空状态只在会话完全没有消息时显示。往 logEl 里追加内容的路径不止
 // renderHistory 一条（发送消息、工具结果、流式气泡都直接 append），
-// 逐个改容易漏，这里统一盯着 logEl 的子节点变化来同步。
+// 逐个改容易漏，这里统一盯着容器的子节点变化来同步。
+// 空状态是全局的（"没有任何消息"），看的是当前会话那一格有没有内容。
 function syncEmptyState() {
   if (!emptyStateEl) return;
-  const hasContent = logEl.childElementCount > 0;
-  logEl.hidden = !hasContent;
+  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  const hasContent = !!(pane && pane.el.childElementCount > 0);
   emptyStateEl.hidden = hasContent;
+  if (logRootEl) logRootEl.hidden = !hasContent;
 }
 
-if (typeof MutationObserver === "function") {
-  new MutationObserver(syncEmptyState).observe(logEl, { childList: true });
+if (typeof MutationObserver === "function" && logRootEl) {
+  // 只管容器：每格的插入都会冒泡到这里，不需要逐格监听。
+  new MutationObserver(syncEmptyState).observe(logRootEl, {
+    childList: true,
+    subtree: true,
+  });
 }
 
 // 用户往上翻看历史时，新内容不该把页面拽回底部（scrollLog 已经尊重这一点）；
@@ -26133,10 +26441,19 @@ if (scrollBottomEl) {
   };
 }
 
-logEl.addEventListener("scroll", () => {
-  autoScroll = atLogBottom();
-  updateScrollButton();
-});
+// 滚动事件挂在容器上：每格会话的滚动都会冒泡上来，切换会话时不用重挂。
+if (logRootEl) {
+  logRootEl.addEventListener("scroll", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !target.classList.contains("session-log")) {
+      return;
+    }
+    // 只关心当前这一格的位置。
+    if (target !== logEl) return;
+    autoScroll = atLogBottom();
+    updateScrollButton();
+  }, true);
+}
 
 function restoreSideGroup(el, openByDefault) {
   if (!el) return;
@@ -26300,6 +26617,7 @@ const skillDetailSaveEl = document.getElementById("skill-detail-save");
 const skillDetailDeleteEl = document.getElementById("skill-detail-delete");
 const skillDetailBackEl = document.getElementById("skill-detail-back");
 const sessionDeleteEl = document.getElementById("session-delete");
+const sessionDestroyEl = document.getElementById("session-destroy");
 const exportModalEl = document.getElementById("export-modal");
 const exportTitleEl = document.getElementById("export-title");
 const exportCloseEl = document.getElementById("export-close");
@@ -26489,7 +26807,28 @@ previewsEl.addEventListener("dblclick", (event) => {
   if (event.target instanceof HTMLImageElement) openLightbox(event.target.src);
 });
 
+// 需要会话的接口：没有 session 字段时自动补上当前这一格。
+// 集中在这里处理，免得每个调用点都记得带，漏一个就会 400。
+const SESSION_SCOPED_PATHS = new Set([
+  "/api/chat", "/api/chat/stream", "/api/chat/stop",
+  "/api/model", "/api/stream", "/api/thinking", "/api/plan",
+  "/api/compact", "/api/approvals/respond",
+]);
+const SESSION_SCOPED_GET = [
+  "/api/state", "/api/runtime", "/api/stream", "/api/models", "/api/model/info",
+];
+
 async function api(path, body) {
+  const sid = activeSessionId();
+  const bare = path.split("?")[0];
+  if (body !== undefined && sid && SESSION_SCOPED_PATHS.has(bare)
+      && (body === null || typeof body !== "object" || !body.session)) {
+    body = { ...(body || {}), session: sid };
+  }
+  if (body === undefined && sid && SESSION_SCOPED_GET.includes(bare)
+      && !/[?&]session=/.test(path)) {
+    path += (path.includes("?") ? "&" : "?") + "session=" + encodeURIComponent(sid);
+  }
   const options = { headers: { "X-Token": token } };
   if (body !== undefined) {
     options.method = "POST";
@@ -26547,7 +26886,14 @@ function watchToolExpand(details) {
 }
 
 function resetLiveOutput() {
-  liveOut = { lines: [], pre: null, detail: null, summary: null, base: "" };
+  // 原地清空而不是替换对象：pane 里存的是同一个引用，
+  // 换成新对象会让"这一格会话的实时窗口"和 pane 脱节。
+  liveOut.lines = [];
+  liveOut.pre = null;
+  liveOut.detail = null;
+  liveOut.summary = null;
+  liveOut.base = "";
+  liveOut.elapsed = "";
 }
 
 // 把运行状态写回折叠标题行的右侧：折叠时也能看出在跑、跑了多久、出了多少行。
@@ -27231,6 +27577,8 @@ function openSessionMenu(event, session) {
   sessionPinEl.textContent = session.pinned ? "取消置顶" : "置顶";
   sessionArchiveEl.textContent = session.archived ? "取消归档" : "归档";
   sessionArchiveEl.disabled = session.uuid === currentSession;
+  // 正在跑的会话不能删：它还在往那个文件里写。
+  if (sessionDestroyEl) sessionDestroyEl.disabled = !!session.running;
   sessionMenuEl.hidden = false;
   const rect = sessionMenuEl.getBoundingClientRect();
   const pad = 8;
@@ -27499,7 +27847,14 @@ sessionDeleteEl.onclick = (event) => {
   event.stopPropagation();
   const session = menuSession;
   hideSessionMenu();
-  if (session) removeSession(session.uuid, session.title);
+  if (session) removeSession(session.uuid, session.title, false);
+};
+sessionDestroyEl.onclick = (event) => {
+  event.stopPropagation();
+  const session = menuSession;
+  hideSessionMenu();
+  // 不弹确认框：右键菜单里刻意点"删除会话"就是要彻底删掉。
+  if (session) removeSession(session.uuid, session.title, true);
 };
 mcpOpenEl.onclick = openMCPModal;
 sshOpenEl.onclick = openSSHModal;
@@ -27580,7 +27935,14 @@ function renderSessionRows() {
     if (s.workspace) button.title = "工作空间: " + s.workspace;
     const title = document.createElement("span");
     title.className = "title";
-    title.textContent = s.title;
+    if (s.running) {
+      // 这一格还在跑（可能就在另一个标签页里），用一个小圆点提示输出在继续。
+      const dot = document.createElement("span");
+      dot.className = "running-dot";
+      dot.title = "正在运行";
+      title.appendChild(dot);
+    }
+    title.appendChild(document.createTextNode(s.title));
     const meta = document.createElement("span");
     meta.className = "meta";
     const flags = (s.pinned ? " · 置顶" : "") + (s.archived ? " · 归档" : "");
@@ -28343,6 +28705,103 @@ async function loadModels() {
   }
 }
 
+// ---- 会话级连接/模型 -------------------------------------------------
+// 设置里的连接与模型只决定"新会话用什么"；这里改的是当前这一格会话。
+// 所以两个标签页可以各跑各的模型，互不影响，也不会写回 config.json 的
+// connections.<name>.model。
+const sessionConnectionEl = document.getElementById("session-connection");
+const sessionModelEl = document.getElementById("session-model");
+let sessionPickerBusy = false;
+
+function renderSessionConnections(connections, activeName) {
+  if (!sessionConnectionEl) return;
+  sessionConnectionEl.textContent = "";
+  for (const item of connections || []) {
+    const option = document.createElement("option");
+    option.value = item.name;
+    option.textContent = item.name + (item.has_key ? "" : "（无 key）");
+    sessionConnectionEl.appendChild(option);
+  }
+  const names = (connections || []).map(item => item.name);
+  sessionConnectionEl.value = names.includes(activeName) ? activeName : (names[0] || "");
+}
+
+function renderSessionModels(models, current) {
+  if (!sessionModelEl) return;
+  sessionModelEl.textContent = "";
+  const list = models && models.length ? models.slice() : (current ? [current] : []);
+  if (current && !list.includes(current)) list.unshift(current);
+  for (const name of list) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    sessionModelEl.appendChild(option);
+  }
+  if (current) sessionModelEl.value = current;
+}
+
+// 切模型后如果这个模型还没有能力信息（来源是 fallback/remote），
+// 直接把"模型能力"弹窗打开，让用户补上窗口大小等参数。
+async function applySessionModel(connection, model) {
+  if (!model) return;
+  const session = activeSessionId();
+  if (!session) {
+    // 还没开会话：先记住选择，等第一条消息发出去时再落到会话上。
+    pendingModelChoice = { connection: connection || "", model };
+    return;
+  }
+  sessionPickerBusy = true;
+  sessionConnectionEl.disabled = true;
+  sessionModelEl.disabled = true;
+  try {
+    const data = await api("/api/model", {
+      session,
+      model,
+      connection: connection || "",
+    });
+    if (data.needs_model_info) openCurrentModelInfo();
+  } catch (err) {
+    statusEl.textContent = String(err);
+  } finally {
+    sessionPickerBusy = false;
+    sessionConnectionEl.disabled = false;
+    sessionModelEl.disabled = false;
+  }
+}
+
+let pendingModelChoice = null;
+
+async function loadSessionPicker() {
+  if (!sessionConnectionEl || !sessionModelEl) return;
+  try {
+    const [connections, models, runtime] = await Promise.all([
+      api("/api/connections"),
+      api("/api/models" + (activeSessionId() ? "?session=" + encodeURIComponent(activeSessionId()) : "")),
+      api("/api/runtime" + (activeSessionId() ? "?session=" + encodeURIComponent(activeSessionId()) : "")),
+    ]);
+    const activeConnection = runtime.connection || "";
+    renderSessionConnections(connections.connections || [], activeConnection);
+    renderSessionModels(models.models || [], models.current || runtime.model || "");
+  } catch (err) {
+    statusEl.textContent = "会话模型加载失败: " + String(err);
+  }
+}
+
+function bindSessionPicker() {
+  if (!sessionConnectionEl || !sessionModelEl) return;
+  sessionConnectionEl.onchange = () => {
+    if (sessionPickerBusy) return;
+    // 换连接后模型列表会变，先按当前模型名试一次；服务端会校验连接是否存在。
+    applySessionModel(sessionConnectionEl.value, sessionModelEl.value);
+  };
+  sessionModelEl.onchange = () => {
+    if (sessionPickerBusy) return;
+    applySessionModel(sessionConnectionEl.value, sessionModelEl.value);
+  };
+}
+
+bindSessionPicker();
+
 function addReasoningOption(value, label) {
   const option = document.createElement("option");
   option.value = value;
@@ -28448,8 +28907,10 @@ async function checkRuntimeDrift() {
     }
     if (signature !== lastRuntimeSignature && signature !== runtimeDriftShown) {
       runtimeDriftShown = signature;
+      // 切换会话不再算"漂移"——每个标签页有自己的会话，这是正常的。
+      // 只有工作空间这类进程级设置变了才需要提示。
       statusEl.textContent =
-        "⚠ 另一个标签页切换了会话、工作空间或模型；刷新页面以同步";
+        "⚠ 工作空间或默认模型已在别处更改；刷新页面以同步";
     }
   } catch (err) {
     // Polling should stay quiet; explicit actions still surface errors.
@@ -28457,6 +28918,43 @@ async function checkRuntimeDrift() {
 }
 
 setInterval(checkRuntimeDrift, 5000);
+
+// 侧栏的"正在运行"小圆点：并行会话可能在别的标签页里跑，需要轮询才知道。
+async function refreshRunningFlags() {
+  if (document.hidden) return;
+  try {
+    const params = new URLSearchParams({
+      limit: String(Math.max(sessionRows.length, SESSION_PAGE_SIZE)),
+      offset: "0",
+    });
+    if (sessionArchivedEl.checked) params.set("archived", "1");
+    const data = await api("/api/sessions?" + params.toString());
+    const running = new Set(
+      (data.sessions || []).filter(row => row.running).map(row => row.uuid)
+    );
+    let changed = false;
+    for (const row of sessionRows) {
+      const flag = running.has(row.uuid);
+      if (!!row.running !== flag) {
+        row.running = flag;
+        changed = true;
+      }
+      // 本页这一格如果正在服务端跑（例如刷新后重连，或另一个标签页发起的），
+      // 停止按钮要如实反映出来。
+      const pane = sessionPanes.get(row.uuid);
+      if (pane && pane.busy !== flag && !pane.controller) {
+        pane.busy = flag;
+        if (row.uuid === curPaneKey) syncSessionControls();
+      }
+    }
+    if (changed) renderSessionRows();
+  } catch (err) {
+    // 轮询失败保持安静，下一次再试。
+  }
+}
+
+// 5 秒一次：/api/sessions 要 stat 所有会话文件，没必要更密。
+setInterval(refreshRunningFlags, 5000);
 
 
 streamToggleEl.onchange = async () => {
@@ -28913,13 +29411,28 @@ modelEl.onchange = async () => {
 
 async function openSession(uuid) {
   try {
+    // 打开是懒加载：服务端只在第一次访问时读盘，没点开过的会话不占内存。
     const data = await api("/api/open", { session: uuid });
-    currentSession = data.session;
+    currentSession = data.session || uuid;
+    pendingSession = null;
     if (data.workspace) currentWorkspace = data.workspace;
-    // 打开历史会话：压缩块回到它真实发生的位置。
-    renderHistory(data.messages, true);
+    // 切到这一格会话的 DOM：别的会话即使还在跑，输出也不会串到这里。
+    // 已经在跑或已有内容的会话不清空——它的输出还要继续往这里写。
+    const existing = sessionPanes.get(currentSession);
+    const keepLive = !!(existing && (existing.busy || existing.el.childElementCount > 0));
+    switchToPane(currentSession);
+    if (!keepLive) {
+      // 打开历史会话：压缩块回到它真实发生的位置。
+      renderHistory(data.messages, true);
+    }
     loadSessions();
     await loadRuntimeSettings();
+    // 这一格的模型/连接跟会话走，和别的标签页无关。
+    renderSessionModels([data.model], data.model);
+    if (data.connection && sessionConnectionEl) {
+      sessionConnectionEl.value = data.connection;
+    }
+    await loadSessionPicker();
     if (data.workspace_warning) {
       statusEl.textContent = "⚠ " + data.workspace_warning;
     } else if (data.workspace_changed) {
@@ -29065,7 +29578,7 @@ async function respondApproval(allow) {
   approvalDenyEl.disabled = true;
   approvalStatusEl.textContent = allow ? "正在允许…" : "正在拒绝…";
   try {
-    await api("/api/approvals/respond", { id: id, allow: allow });
+    await api("/api/approvals/respond", { id: id, allow: allow, session: activeSessionId() });
     closeApprovalModal();
     statusEl.textContent = allow ? "已允许，继续执行…" : "已拒绝";
   } catch (err) {
@@ -29075,17 +29588,38 @@ async function respondApproval(allow) {
   }
 }
 
-async function removeSession(uuid, title) {
+// purge=true 直接从磁盘删掉，不进回收站（右键"删除会话"）。
+async function removeSession(uuid, title, purge) {
   try {
     const wasCurrent = currentSession === uuid;
-    await api("/api/delete", { session: uuid });
+    await api("/api/delete", { session: uuid, purge: !!purge });
     if (wasCurrent) {
       currentSession = null;
+      pendingSession = null;
+      // 这一格的 DOM 也没用了，连状态一起丢掉。
+      const pane = sessionPanes.get(uuid);
+      if (pane) {
+        pane.el.remove();
+        sessionPanes.delete(uuid);
+      }
+      curPaneKey = null;
+      logEl = logRootEl;
       renderHistory([]);
     }
-    statusEl.textContent = "会话已移到回收站: " + uuid;
+    statusEl.textContent = purge
+      ? "会话已删除: " + uuid
+      : "会话已移到回收站: " + uuid;
     loadSessions();
-    if (wasCurrent) await loadRuntimeSettings();
+    if (wasCurrent) {
+      // 当前会话没了，开一个新的占位，页面继续可用。
+      try {
+        const fresh = await api("/api/new", {});
+        pendingSession = fresh.pending;
+        switchToPane(paneKey());
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    }
   } catch (err) {
     statusEl.textContent = String(err);
   }
@@ -29125,8 +29659,11 @@ async function newSession(workspace, fromDialog = false) {
   const body = value ? { workspace: value } : {};
   try {
     const data = await api("/api/new", body);
+    // 新会话只是会话表里新的一格：拿到占位 id，其它会话照常在跑。
     currentSession = null;
+    pendingSession = data.pending || null;
     currentWorkspace = data.workspace || currentWorkspace;
+    switchToPane(paneKey(), { reset: true });
     renderHistory([]);
     uploads = [];
     filesEl.value = "";
@@ -29135,6 +29672,16 @@ async function newSession(workspace, fromDialog = false) {
     closeNewSessionDialog();
     await loadSessions();
     await loadRuntimeSettings();
+    if (pendingSession) {
+      // 新会话继承全局默认连接/模型。
+      try {
+        const runtime = await api("/api/runtime?session=" + encodeURIComponent(pendingSession));
+        renderSessionModels([runtime.model], runtime.model);
+        await loadSessionPicker();
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    }
     statusEl.textContent = "新会话 · " + currentWorkspace;
     return data;
   } catch (err) {
@@ -29446,6 +29993,10 @@ async function handleSessionCommand(argument) {
       return;
     }
     if (action === "info") {
+      if (!activeSessionId()) {
+        addLine("tool", "no active session; the next message starts a new one");
+        return;
+      }
       const state = await api("/api/state");
       if (!state.session) {
         addLine("tool", "no active session; the next message starts a new one");
@@ -29499,6 +30050,10 @@ async function handleSessionCommand(argument) {
 }
 
 async function handleStatusCommand() {
+  if (!activeSessionId()) {
+    addLine("tool", "还没有会话；发出第一条消息后才有状态可查。");
+    return;
+  }
   try {
     const data = await api("/api/state");
     addLine("tool", formatStatus(data));
@@ -29587,6 +30142,10 @@ async function handleModelCommand(argument) {
   const value = (argument || "").trim();
   try {
     if (!value) {
+      if (!activeSessionId()) {
+        addLine("tool", "还没有会话；发出第一条消息后再查当前模型。");
+        return;
+      }
       const data = await api("/api/state");
       addLine("tool", "current model: " + data.model
         + "\nconnection: " + (data.connection || "(custom)")
@@ -30715,6 +31274,98 @@ async function handleStreamCommand(argument) {
   }
 }
 
+// 单个流式事件的渲染（done 由调用方处理，它要回填 doneEvent）。
+// 抽成函数是为了能把它放进"发送它的那一格会话"的上下文里执行：两条流
+// 可能交错到达（A 在跑，用户切到 B 又发一条），不能依赖"当前显示的是谁"。
+// 返回 true 表示这条事件代表失败。
+function dispatchStreamEvent(event) {
+  let failed = false;
+  if (event.type === "content_start") beginStreamBubble();
+  else if (event.type === "content_delta") appendStreamDelta(event.text);
+  else if (event.type === "thinking_delta") appendStreamThinking(event.text);
+  else if (event.type === "content") {
+    endStreamThinking();
+    finishStreamBubble(event.text);
+  }
+  else if (event.type === "tool") {
+    finishStreamBubble();
+    endStreamThinking();
+    const info = event.data || {};
+    addToolDetail(event.text, null, info.name, info.arguments);
+  }
+  else if (event.type === "command_output") {
+    renderLiveOutput(event.text);
+  }
+  else if (event.type === "command_tick") {
+    // 心跳只刷新标题的时间，不占实时窗口的行。
+    if (!liveOut.detail) liveOut.detail = lastToolDetail;
+    liveOut.elapsed = event.text;
+    updateLiveSummary();
+  }
+  else if (event.type === "tool_result") {
+    finishStreamBubble();
+    // 命令结束：把标题恢复成工具名和参数，不再显示运行中。
+    if (liveOut.summary) liveOut.summary.textContent = liveOut.base;
+    resetLiveOutput();
+    addToolResult(event.text);
+  }
+  else if (event.type === "plan") {
+    finishStreamBubble();
+    endStreamThinking();
+    addPlanBlock(event.text);
+  }
+  else if (event.type === "thinking") {
+    finishStreamBubble();
+    addLine("tool", "思考: " + event.text);
+  }
+  else if (event.type === "usage_live") {
+    // 每次模型调用后到达的精简用量。优先用事件里的结构化 data；
+    // 老服务端只给 text，此时回退到解文本。
+    if (event.data && typeof event.data.window === "number") {
+      renderContextMeter(event.data);
+    } else {
+      renderUsageMeter(event.text);
+    }
+  }
+  else if (event.type === "usage") {
+    finishStreamBubble();
+    endStreamThinking();
+    // 整轮结束时的完整用量（含 total）：状态条和对话流都更新。
+    if (event.data && typeof event.data.window === "number") {
+      renderContextMeter(event.data);
+    } else {
+      renderUsageMeter(event.text);
+    }
+    addLine("tool", event.text);
+  }
+  else if (event.type === "approval") {
+    finishStreamBubble();
+    endStreamThinking();
+    try {
+      showApproval(JSON.parse(event.text));
+    } catch (err) {
+      addLine("warning", "⚠ approval event parse failed: " + String(err));
+    }
+  }
+  else if (event.type === "warning") {
+    finishStreamBubble();
+    endStreamThinking();
+    addLine("warning", "⚠ " + event.text);
+    if (event.text && event.text.indexOf("审批") >= 0) {
+      closeApprovalModal();
+    }
+  }
+  else if (event.type === "error") {
+    finishStreamBubble();
+    endStreamThinking();
+    addLine("warning", "⚠ " + event.text);
+    failed = true;
+    statusEl.textContent = "请求失败";
+    closeApprovalModal();
+  }
+  return failed;
+}
+
 async function send(explicitText) {
   const auto = typeof explicitText === "string";
   const text = auto ? explicitText : inputEl.value.trim();
@@ -30799,6 +31450,66 @@ async function send(explicitText) {
   }
   const images = uploads.slice();
   const previousSession = currentSession;
+  // 这一轮归属哪个会话：已打开的用它，页面刚加载时的空会话用 pending id。
+  // 两者都没有就先向服务端要一个，避免消息落到"不属于任何会话"的地方。
+  let sendSession = activeSessionId();
+  if (!sendSession) {
+    try {
+      const fresh = await api("/api/new", {});
+      pendingSession = fresh.pending;
+      sendSession = pendingSession;
+      currentSession = null;
+      renderHistory([], false);
+    } catch (err) {
+      statusEl.textContent = String(err);
+      return;
+    }
+  }
+  // 会话还没落地模型选择时，先把用户选的那一份应用到这一格会话上。
+  if (pendingModelChoice) {
+    try {
+      const data = await api("/api/model", {
+        session: sendSession,
+        model: pendingModelChoice.model,
+        connection: pendingModelChoice.connection || "",
+      });
+      pendingModelChoice = null;
+      if (data.needs_model_info) openCurrentModelInfo();
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+  }
+  // 这一轮绑定到发送它的那一格会话：A 在跑的时候切到 B，A 的输出仍然
+  // 写进 A 的容器，停止按钮也只管当前显示的这一格。
+  const runKey = sendSession || paneKey();
+  const runPane = paneFor(runKey);
+  switchToPane(runKey);
+  // 每格会话从干净的一轮开始。
+  runPane.lastToolDetail = null;
+  runPane.streamBubble = null;
+  runPane.streamText = "";
+  runPane.streamRenderedText = null;
+  runPane.streamThinkingEl = null;
+  runPane.streamThinkingBody = null;
+  runPane.toolDetailIndex = new Map();
+  runPane.autoScroll = true;
+  const controller = new AbortController();
+  runPane.controller = controller;
+  runPane.busy = true;
+  if (runKey === curPaneKey) {
+    lastToolDetail = null;
+    toolDetailIndex = runPane.toolDetailIndex;
+    cancelStreamRender();
+    streamBubble = null;
+    streamText = "";
+    streamThinkingEl = null;
+    streamThinkingBody = null;
+    autoScroll = true;
+    chatController = controller;
+    scrollLog(true);
+    syncSessionControls();
+    statusEl.textContent = "处理中…";
+  }
   addUserMessage(text, images);
   if (!auto) {
     inputEl.value = "";
@@ -30807,26 +31518,37 @@ async function send(explicitText) {
     filesLabel.textContent = "";
     renderPreviews();
   }
-  sendEl.disabled = true;
-  lastToolDetail = null;
-  // 新一轮从空的索引开始：历史里的 callId 不该再被这一轮的 tool_result 命中。
-  toolDetailIndex = new Map();
-  cancelStreamRender();
-  streamBubble = null;
-  streamText = "";
-  streamThinkingEl = null;
-  autoScroll = true;
-  scrollLog(true);
-  const controller = new AbortController();
-  chatController = controller;
-  stopEl.hidden = false;
-  stopEl.disabled = false;
-  statusEl.textContent = "处理中…";
+  // 让这个会话的所有渲染/事件都写进它自己的容器。
+  // 把一次渲染放进"发起它的那一格会话"里执行，然后恢复用户正在看的那一格。
+  // 后台会话的输出因此不会串到前台，前台也不会因为后台的滚动而跳动。
+  const withPane = (fn) => {
+    if (runKey === curPaneKey) return fn();
+    const previous = curPaneKey;
+    if (previous) {
+      const old = sessionPanes.get(previous);
+      if (old) collectGlobals(old);
+    }
+    applyGlobals(runPane);
+    logEl = runPane.el;
+    let result;
+    try {
+      result = fn();
+      collectGlobals(runPane);
+    } finally {
+      if (previous) {
+        const back = sessionPanes.get(previous);
+        if (back) applyGlobals(back);
+        logEl = back ? back.el : logRootEl;
+        curPaneKey = previous;
+      }
+    }
+    return result;
+  };
   try {
     const response = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "X-Token": token, "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, images: images }),
+      body: JSON.stringify({ message: text, images: images, session: sendSession }),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -30850,131 +31572,63 @@ async function send(explicitText) {
         const line = block.split("\n").find((item) => item.startsWith("data: "));
         if (!line) continue;
         const event = JSON.parse(line.slice(6));
-        if (event.type === "content_start") beginStreamBubble();
-        else if (event.type === "content_delta") appendStreamDelta(event.text);
-        else if (event.type === "thinking_delta") appendStreamThinking(event.text);
-        else if (event.type === "content") {
-          endStreamThinking();
-          finishStreamBubble(event.text);
-        }
-        else if (event.type === "tool") {
-          finishStreamBubble();
-          endStreamThinking();
-          const info = event.data || {};
-          addToolDetail(event.text, null, info.name, info.arguments);
-        }
-        else if (event.type === "command_output") {
-          renderLiveOutput(event.text);
-        }
-        else if (event.type === "command_tick") {
-          // 心跳只刷新标题的时间，不占实时窗口的行。
-          if (!liveOut.detail) liveOut.detail = lastToolDetail;
-          liveOut.elapsed = event.text;
-          updateLiveSummary();
-        }
-        else if (event.type === "tool_result") {
-          finishStreamBubble();
-          // 命令结束：把标题恢复成工具名和参数，不再显示运行中。
-          if (liveOut.summary) liveOut.summary.textContent = liveOut.base;
-          resetLiveOutput();
-          addToolResult(event.text);
-        }
-        else if (event.type === "plan") {
-          finishStreamBubble();
-          endStreamThinking();
-          addPlanBlock(event.text);
-        }
-        else if (event.type === "thinking") {
-          finishStreamBubble();
-          addLine("tool", "思考: " + event.text);
-        }
-        else if (event.type === "usage_live") {
-          // 每次模型调用后到达的精简用量。优先用事件里的结构化 data；
-          // 老服务端只给 text，此时回退到解文本。
-          if (event.data && typeof event.data.window === "number") {
-            renderContextMeter(event.data);
-          } else {
-            renderUsageMeter(event.text);
-          }
-        }
-        else if (event.type === "usage") {
-          finishStreamBubble();
-          endStreamThinking();
-          // 整轮结束时的完整用量（含 total）：状态条和对话流都更新。
-          if (event.data && typeof event.data.window === "number") {
-            renderContextMeter(event.data);
-          } else {
-            renderUsageMeter(event.text);
-          }
-          addLine("tool", event.text);
-        }
-        else if (event.type === "approval") {
-          finishStreamBubble();
-          endStreamThinking();
-          try {
-            showApproval(JSON.parse(event.text));
-          } catch (err) {
-            addLine("warning", "⚠ approval event parse failed: " + String(err));
-          }
-        }
-        else if (event.type === "warning") {
-          finishStreamBubble();
-          endStreamThinking();
-          addLine("warning", "⚠ " + event.text);
-          if (event.text && event.text.indexOf("审批") >= 0) {
+        if (event.type === "done") {
+          // done 要回填外层的 doneEvent，所以留在循环里处理，不进 dispatch。
+          withPane(() => {
+            finishStreamBubble();
+            endStreamThinking();
             closeApprovalModal();
-          }
-        }
-        else if (event.type === "error") {
-          finishStreamBubble();
-          endStreamThinking();
-          addLine("warning", "⚠ " + event.text);
-          failed = true;
-          statusEl.textContent = "请求失败";
-          closeApprovalModal();
-        } else if (event.type === "done") {
-          finishStreamBubble();
-          endStreamThinking();
-          closeApprovalModal();
+          });
           doneEvent = event;
+          continue;
         }
+        if (withPane(() => dispatchStreamEvent(event))) failed = true;
       }
     }
     if (doneEvent) {
+      // 第一条消息之后才有真实会话 uuid：把占位 id 落成正式会话。
       currentSession = doneEvent.session;
+      pendingSession = null;
       if (!failed) statusEl.textContent = doneEvent.stopped
         ? "已停止"
         : (doneEvent.ok ? "" : "达到最大步数，任务未完成");
       if (doneEvent.session !== previousSession) loadSessions();
       loadRuntimeSettings();
+      loadSessionPicker();
     } else if (!failed) {
       statusEl.textContent = "连接中断，未收到完成事件";
     }
   } catch (err) {
-    statusEl.textContent = err && err.name === "AbortError" ? "已停止" : String(err);
-  } finally {
-    finishStreamBubble();
-    endStreamThinking();
-    const aborted = controller.signal.aborted;
-    stopEl.hidden = true;
-    stopEl.disabled = false;
-    if (chatController === controller) chatController = null;
-    if (aborted) {
-      sendEl.disabled = true;
-      const deadline = Date.now() + 15000;
-      while (Date.now() < deadline) {
-        try {
-          const data = await api("/api/runtime");
-          if (!data.busy) break;
-        } catch (err) {
-          // Keep polling until the deadline; the request may still be active.
-        }
-        await new Promise(resolve => setTimeout(resolve, 300));
-      }
-      statusEl.textContent = "已停止";
+    if (runKey === curPaneKey) {
+      statusEl.textContent = err && err.name === "AbortError" ? "已停止" : String(err);
     }
-    sendEl.disabled = false;
-    inputEl.focus();
+  } finally {
+    withPane(() => {
+      finishStreamBubble();
+      endStreamThinking();
+    });
+    const aborted = controller.signal.aborted;
+    runPane.busy = false;
+    if (runPane.controller === controller) runPane.controller = null;
+    // 只更新"当前这一格"的按钮：别的会话可能还在跑，不能把它一起复位。
+    if (runKey === curPaneKey) {
+      chatController = null;
+      syncSessionControls();
+      if (aborted) {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+          try {
+            const data = await api("/api/runtime");
+            if (!data.busy) break;
+          } catch (err) {
+            // Keep polling until the deadline; the request may still be active.
+          }
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        statusEl.textContent = "已停止";
+      }
+      inputEl.focus();
+    }
   }
 }
 
@@ -31006,7 +31660,7 @@ stopEl.onclick = async () => {
   stopEl.disabled = true;
   statusEl.textContent = "正在停止…";
   try {
-    const result = await api("/api/chat/stop", {});
+    const result = await api("/api/chat/stop", { session: activeSessionId() });
     if (result.stopping) {
       chatController.abort();
     } else {
@@ -31025,24 +31679,47 @@ inputEl.addEventListener("keydown", (event) => {
 });
 
 (async () => {
+  // 页面刚打开时还没有会话：先要一个占位 id，再按它读状态。
+  // 反过来先读 /api/state 会拿不到会话（404），那个错误不该显示给用户。
   // token 为空表示服务端没开校验，直接用即可。
   try {
-    const state = await api("/api/state");
-    currentSession = state.session;
-    currentModel = state.model || "";
-    currentWorkspace = state.workspace || currentWorkspace;
-    globalWorkspace = state.default_workspace || globalWorkspace;
-    if (currentModel) setModelOptions([currentModel], currentModel);
-    // 刷新页面等同重新加载历史：压缩块按真实位置渲染。
-    renderHistory(state.messages, true);
-    renderModelInfo(state.model_info, state.context);
-    applyRuntimeSettings(state);
+    const fresh = await api("/api/new", {});
+    pendingSession = fresh.pending;
   } catch (err) {
     statusEl.textContent = String(err);
+  }
+  if (activeSessionId()) {
+    try {
+      const state = await api("/api/state");
+      currentSession = state.session;
+      currentModel = state.model || "";
+      currentWorkspace = state.workspace || currentWorkspace;
+      globalWorkspace = state.default_workspace || globalWorkspace;
+      if (currentModel) setModelOptions([currentModel], currentModel);
+      // 刷新页面等同重新加载历史：压缩块按真实位置渲染。
+      renderHistory(state.messages, true);
+      renderModelInfo(state.model_info, state.context);
+      applyRuntimeSettings(state);
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
   }
   loadSessions();
   await refreshConnections().catch(() => {});
   loadModels();
+  // 选择器用这一格会话的模型/连接填充（新会话继承全局默认）。
+  if (activeSessionId()) {
+    try {
+      const runtime = await api("/api/runtime");
+      renderSessionModels([runtime.model], runtime.model);
+      await loadSessionPicker();
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+  }
+  // 起手就把 DOM 指到这一格会话；否则所有渲染都会写到容器上而不是某一格。
+  switchToPane(paneKey());
+  syncSessionControls();
   refreshMCPStatus();
   refreshSkillStatus();
   loadSSH();
@@ -31053,6 +31730,661 @@ inputEl.addEventListener("keydown", (event) => {
 </body>
 </html>
 """
+
+
+_current_session: "ContextVar[Any | None]" = ContextVar(
+    "benben_current_session", default=None
+)
+# 当前回合的审批回调。放在上下文变量里而不是 workspace 上：两个会话并行时
+# workspace.approval_handler 会被后启动的那个覆盖，先启动的审批请求就会
+# 串到另一个会话的浏览器流里。
+_current_approval_handler: "ContextVar[Any | None]" = ContextVar(
+    "benben_approval_handler", default=None
+)
+
+
+class _SessionScope:
+    """Bind the request's session for the duration of a ``with`` block.
+
+    ``ThreadingHTTPServer`` gives each request its own thread, so a context
+    variable keeps concurrent requests on different sessions from seeing each
+    other's. The plan-mode controller reads the current session through this.
+    """
+
+    __slots__ = ("session", "handler", "token", "handler_token")
+
+    def __init__(
+        self,
+        session: "WebSession",
+        handler: "Callable[[str, str], bool] | None" = None,
+    ) -> None:
+        self.session = session
+        self.handler = handler
+        self.token: Any = None
+        self.handler_token: Any = None
+
+    def __enter__(self) -> "WebSession":
+        self.token = _current_session.set(self.session)
+        self.handler_token = _current_approval_handler.set(self.handler)
+        return self.session
+
+    def __exit__(self, *exc: Any) -> None:
+        _current_approval_handler.reset(self.handler_token)
+        _current_session.reset(self.token)
+
+
+class _Approval:
+    """One pending write confirmation.
+
+    The browser answers with the id; the waiting thread blocks on ``event``.
+    There is one of these per session at most, which is what lets two sessions
+    ask for permission at the same time instead of one rejecting the other.
+    """
+
+    __slots__ = ("id", "event", "action", "detail", "decision", "responded")
+
+    def __init__(self, action: str, detail: str) -> None:
+        self.id = secrets.token_hex(8)
+        self.event = threading.Event()
+        self.action = action
+        self.detail = detail
+        self.decision = False
+        self.responded = False
+
+    def payload(self) -> str:
+        return json.dumps(
+            {
+                "id": self.id,
+                "action": self.action,
+                "detail": self.detail,
+                "timeout": int(WEB_APPROVAL_TIMEOUT),
+            },
+            ensure_ascii=False,
+        )
+
+
+class WebSession:
+    """One web conversation and every piece of state it owns.
+
+    This is the unit of isolation. Before it existed, the message list, the
+    current uuid, the cancel event and the approval slot were process-wide
+    singletons: two tabs shared one conversation and could not run at the same
+    time. All of that now lives here and is reached only through methods, so a
+    request handling one session can never accidentally touch another.
+
+    The lock guards mutation of this session's fields. It is deliberately
+    never held while a turn runs or while SSE bytes are written: a turn can
+    take minutes, and a write to a dead socket can block for the socket
+    timeout. ``_active`` already guarantees at most one turn per session, and
+    the endpoints that replace ``messages``/``session`` check it first.
+    """
+
+    __slots__ = (
+        "uuid",
+        "_messages",
+        "_disk_session",
+        "_show_thinking",
+        "_stream_enabled",
+        "_last_activity",
+        "_cancel",
+        "_active",
+        "_approval",
+        "_connection_name",
+        "_model",
+        "_client",
+        "_token_counter",
+        "_lock",
+        "_loaded",
+        "_system_message",
+        "_plan_mode",
+        "_plan_guard",
+        "_plan_result",
+        "_conn_factory",
+        "_conn_resolver",
+        "_timeout_applier",
+    )
+
+    def __init__(
+        self,
+        uuid: str,
+        system_message: dict[str, Any],
+        *,
+        conn_resolver: "Callable[[str], Connection]",
+        client_factory: "Callable[[Connection], BaseChatClient]",
+        timeout_applier: "Callable[[Any], None]",
+        show_thinking: bool = True,
+        stream_enabled: bool = True,
+        plan_mode: bool = False,
+        plan_guard: str = "off",
+    ) -> None:
+        self.uuid = uuid
+        self._messages: list[dict[str, Any]] = [system_message]
+        self._disk_session: Session | None = None  # type: ignore[assignment]
+        self._show_thinking = show_thinking
+        self._stream_enabled = stream_enabled
+        self._last_activity = time.monotonic()
+        self._cancel = threading.Event()
+        self._active = False
+        self._approval: _Approval | None = None
+        # Empty connection name means "follow the global default", which is
+        # what a brand new session does.
+        self._connection_name = ""
+        self._model = ""
+        self._client: BaseChatClient | None = None
+        self._token_counter = IncrementalTokenCounter()
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._system_message = system_message
+        # Plan mode is per conversation: one session can be planning while
+        # another executes, so these cannot live on the shared workspace.
+        self._plan_mode = bool(plan_mode)
+        self._plan_guard = str(plan_guard)
+        self._plan_result: dict[str, Any] | None = None
+        self._conn_resolver = conn_resolver
+        self._conn_factory = client_factory
+        self._timeout_applier = timeout_applier
+
+    # ---- read-only views -------------------------------------------------
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def cancel(self) -> threading.Event:
+        return self._cancel
+
+    @property
+    def session_uuid(self) -> str | None:
+        return self._disk_session.uuid if self._disk_session is not None else None
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def connection_name(self) -> str:
+        return self._connection_name
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    def snapshot(self) -> dict[str, Any]:
+        """Plain values the UI needs, taken under the lock."""
+        with self._lock:
+            disk = self._disk_session
+            return {
+                "session": disk.uuid if disk is not None else None,
+                "model": self._model,
+                "connection": self._connection_name,
+                "show_thinking": self._show_thinking,
+                "stream": self._stream_enabled,
+                "active": self._active,
+                "plan_mode": self._plan_mode,
+                "plan_guard": self._plan_guard,
+                "plan_pending": self._plan_result is not None,
+            }
+
+    def message_list(self) -> list[dict[str, Any]]:
+        """The live message list. Callers must not resize or replace it; the
+        turn in flight holds this same object."""
+        return self._messages
+
+    def history(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return history_view(self._messages, lazy_images=True, include_tools=True)
+
+    def context_state(self, info: "ModelInfo", client: "BaseChatClient") -> dict[str, Any]:
+        with self._lock:
+            return context_usage(
+                self._messages, info, client, counter=self._token_counter
+            )
+
+    # ---- loading ---------------------------------------------------------
+
+    def ensure_loaded(self) -> None:
+        """Read this session's transcript once, on first use.
+
+        A conversation the browser never opened is never constructed, so it
+        costs nothing: no file read, no memory.
+
+        A slot created by /api/new has no file yet; that is a brand new
+        conversation, not a missing one, so it simply stays empty.
+        """
+        with self._lock:
+            if self._loaded:
+                return
+            messages: list[dict[str, Any]] = [self._system_message]
+            try:
+                on_disk = _find_session_paths(self.uuid)
+            except SessionError:
+                on_disk = []
+            if not on_disk:
+                self._messages = messages
+                self._loaded = True
+                return
+            disk = load_session(self.uuid, messages)
+            self._messages = messages
+            self._disk_session = disk
+            self._last_activity = time.monotonic()
+            override = disk.model_override
+            if override is not None:
+                self._connection_name, self._model = override
+                self._client = None
+            self._loaded = True
+
+    def prepare_turn(
+        self,
+        user_message: dict[str, Any],
+        client: "BaseChatClient",
+        workspace: "Workspace",
+        info: "ModelInfo",
+        compact: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], Session, list[str]]:
+        """Append the user message and run compaction, all under one lock.
+
+        Returns the message list the turn will use, the transcript handle, and
+        any notes to show. The list object itself is returned because
+        compaction rewrote it in place and the turn must see that exact state.
+        """
+        notes: list[str] = []
+        # 只把"改字段"这一小段放进锁里。压缩要发模型请求，可能跑几十秒，
+        # 持锁期间 /api/runtime 轮询和侧栏的 running 查询都会卡在这上面。
+        # 独占性由 _active 保证（同一会话同时只有一个回合），锁不承担这个职责。
+        with self._lock:
+            if self._disk_session is None:
+                self._disk_session = create_session(client.model, workspace.root)
+            disk = self._disk_session
+            if disk.model_override is None:
+                # Record the model a fresh transcript started with, so opening
+                # it later keeps that model instead of the global default.
+                disk.set_model(self._connection_name, client.model)
+            messages = self._messages
+            last_activity = self._last_activity
+        idle_stats = maybe_idle_compact(
+            client,
+            messages,
+            disk,
+            info,
+            compact["idle"],
+            last_activity,
+        )
+        if idle_stats is not None:
+            if idle_stats.get("error"):
+                notes.append(f"[idle compact] skipped: {idle_stats['error']}")
+            else:
+                notes.append(
+                    f"[idle compact] ~{idle_stats['before_tokens']} -> "
+                    f"~{idle_stats['after_tokens']} tokens "
+                    f"(kept {idle_stats['kept_messages']} messages)"
+                )
+        messages.append(user_message)
+        if idle_stats is None:
+            auto_stats = maybe_auto_compact(
+                client,
+                messages,
+                disk,
+                info,
+                compact["auto"],
+            )
+            self._token_counter.invalidate()
+            if auto_stats is not None:
+                if auto_stats.get("error"):
+                    notes.append(f"[auto compact] skipped: {auto_stats['error']}")
+                else:
+                    notes.append(
+                        f"[auto compact] ~{auto_stats['before_tokens']} -> "
+                        f"~{auto_stats['after_tokens']} tokens "
+                        f"(kept {auto_stats['kept_messages']} messages)"
+                    )
+        with self._lock:
+            self._last_activity = time.monotonic()
+        return messages, disk, notes
+
+    def compact(self, client: "BaseChatClient", keep: int, window: int) -> list[dict[str, Any]]:
+        """Summarise older history in place and return the fresh view.
+
+        Summarising calls the model, so it runs outside the lock: holding it
+        would block /api/runtime polling for the whole request. The caller
+        already checked that no turn is running on this session.
+        """
+        with self._lock:
+            if self._disk_session is None:
+                raise CompactError("nothing to compact (start a conversation first)")
+            messages = self._messages
+            disk = self._disk_session
+        compact_history(
+            client,
+            messages,
+            disk,
+            keep,
+            context_window=int(window),
+        )
+        self._token_counter.invalidate()
+        with self._lock:
+            self._last_activity = time.monotonic()
+            return history_view(messages, lazy_images=True, include_tools=True)
+
+    def reset(self) -> None:
+        """Turn this slot back into an empty, not-yet-saved conversation."""
+        with self._lock:
+            self._messages = [self._system_message]
+            self._disk_session = None
+            self._loaded = True
+            self._last_activity = time.monotonic()
+
+    def replace_system_message(self, message: dict[str, Any]) -> None:
+        self._system_message = message
+        with self._lock:
+            if self._messages:
+                self._messages[0] = message
+
+    # ---- model / connection ---------------------------------------------
+
+    def use_model(self, connection_name: str, model: str) -> tuple["Connection", "BaseChatClient"]:
+        """Point this session at a connection+model and rebuild its client."""
+        with self._lock:
+            probe = self._conn_resolver(connection_name)
+            self._connection_name = connection_name
+            self._model = model
+            self._client = None
+        client = self.client()
+        with self._lock:
+            if self._disk_session is not None:
+                self._disk_session.set_model(connection_name, client.model)
+        return probe, client
+
+    def client(self) -> "BaseChatClient":
+        """The client for this session, rebuilt when its model changes.
+
+        Every session needs its own client object because the model lives on
+        the client. One shared client was exactly why switching model in one
+        tab silently changed it in the others.
+        """
+        with self._lock:
+            wanted_conn = self._connection_name
+            wanted_model = self._model
+            cached = self._client
+            if cached is not None:
+                return cached
+            connection = self._conn_resolver(wanted_conn)
+            if wanted_model:
+                connection = copy.copy(connection)
+                connection.model = wanted_model
+            fresh = self._conn_factory(connection)
+            self._timeout_applier(fresh)
+            self._client = fresh
+            return fresh
+
+    def model_info(self, registry: "ModelRegistry") -> tuple["ModelInfo", "Connection", "BaseChatClient"]:
+        client = self.client()
+        with self._lock:
+            connection = self._conn_resolver(self._connection_name)
+        info = registry.resolve(
+            connection.provider,
+            client.model,
+            connection.api_format,
+            connection.model_info,
+        )
+        return info, connection, client
+
+    # ---- run lifecycle ---------------------------------------------------
+
+    def begin_turn(self) -> bool:
+        """Claim the run slot. False when a turn is already in flight."""
+        with self._lock:
+            if self._active:
+                return False
+            self._active = True
+            self._cancel.clear()
+            return True
+
+    def end_turn(self) -> None:
+        with self._lock:
+            self._active = False
+            self._cancel.clear()
+            self._approval = None
+
+    def request_stop(self) -> bool:
+        """Ask this session's turn to stop. False when nothing is running."""
+        with self._lock:
+            if not self._active:
+                return False
+            self._cancel.set()
+            return True
+
+    # ---- plan mode -------------------------------------------------------
+
+    def plan_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "plan_mode": self._plan_mode,
+                "plan_guard": self._plan_guard,
+                "plan_pending": self._plan_result is not None,
+            }
+
+    def set_plan(self, enabled: bool, guard: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._plan_mode = bool(enabled)
+            # Switching modes always drops a pending plan: it was produced for
+            # the old mode and approving it later would be surprising.
+            self._plan_result = None
+            if guard is not None:
+                self._plan_guard = str(guard)
+            return self.plan_state()
+
+    def plan_taken(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._plan_result
+
+    def plan_pending(self) -> bool:
+        with self._lock:
+            return self._plan_result is not None
+
+    def set_plan_result(self, result: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._plan_result = result
+
+    def plan_blocks_writes(self) -> bool:
+        """True when this session's plan guard should ask before writing."""
+        with self._lock:
+            return self._plan_mode and self._plan_guard == "approve"
+
+    def plan_guard_mode(self) -> str:
+        with self._lock:
+            return self._plan_guard
+
+    def set_title(self, title: str) -> str:
+        with self._lock:
+            assert self._disk_session is not None
+            return self._disk_session.set_title(title)
+
+    def touch(self) -> None:
+        with self._lock:
+            self._last_activity = time.monotonic()
+
+    # ---- approval --------------------------------------------------------
+
+    def request_approval(
+        self,
+        action: str,
+        detail: str,
+        emit: "Callable[[str, str], None]",
+    ) -> bool:
+        pending = _Approval(action, detail)
+        with self._lock:
+            if self._approval is not None:
+                busy = True
+            else:
+                busy = False
+                self._approval = pending
+        if busy:
+            emit("warning", "已有审批在进行中，已拒绝新的操作")
+            return False
+        emit("approval", pending.payload())
+        allowed = False
+        try:
+            deadline = time.monotonic() + WEB_APPROVAL_TIMEOUT
+            while not pending.event.wait(0.25):
+                if self._cancel.is_set():
+                    emit("warning", "审批已取消")
+                    break
+                if time.monotonic() >= deadline:
+                    emit("warning", "审批超时，已拒绝")
+                    break
+            allowed = bool(pending.decision)
+        finally:
+            with self._lock:
+                if self._approval is pending:
+                    self._approval = None
+        return allowed
+
+    def resolve_approval(self, approval_id: str, allow: bool) -> bool:
+        """Answer a pending confirmation. False if it is gone or answered."""
+        with self._lock:
+            pending = self._approval
+            if (
+                pending is None
+                or pending.id != approval_id
+                or pending.responded
+                or not self._active
+            ):
+                return False
+            pending.decision = allow
+            pending.responded = True
+        pending.event.set()
+        return True
+
+    def cancel_approval(self) -> None:
+        with self._lock:
+            pending = self._approval
+            self._approval = None
+        if pending is not None:
+            pending.responded = True
+            pending.event.set()
+
+    # ---- settings toggles ------------------------------------------------
+
+    def turn_flags(self) -> tuple[bool, bool]:
+        """(show_thinking, stream_enabled) snapshotted for one turn."""
+        with self._lock:
+            return self._show_thinking, bool(self._stream_enabled)
+
+    def set_show_thinking(self, value: bool) -> None:
+        with self._lock:
+            self._show_thinking = value
+
+    def set_stream(self, value: bool) -> None:
+        with self._lock:
+            self._stream_enabled = value
+
+    def refresh_timeouts(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._timeout_applier(self._client)
+
+    def invalidate_tokens(self) -> None:
+        with self._lock:
+            self._token_counter.invalidate()
+
+
+class SessionRegistry:
+    """Owns every live session and is the only way to reach one.
+
+    Handlers ask for a session by id and get the object; they never index a
+    dict themselves, so "forgot to lock" and "touched another session's
+    fields" stop being possible mistakes.
+    """
+
+    __slots__ = ("_sessions", "_lock", "_make")
+
+    def __init__(self, factory: "Callable[[str], WebSession]") -> None:
+        self._sessions: dict[str, WebSession] = {}
+        self._lock = threading.Lock()
+        self._make = factory
+
+    def get(self, uuid: str) -> WebSession | None:
+        """The session if it is live, else None.
+
+        Only the in-memory table is consulted; callers that can accept a
+        transcript straight off disk (the ones that just need to read or set
+        per-session state) should use ``ensure`` instead. Returning None here
+        is what made those endpoints 404 when a request arrived before the tab
+        had issued /api/open.
+        """
+        with self._lock:
+            return self._sessions.get(uuid)
+
+    def ensure(self, uuid: str) -> WebSession | None:
+        """The session, loading it from disk on first use.
+
+        Returns None only when no such transcript exists, so a request that
+        arrives before /api/open still works instead of failing with
+        "session is not open". An empty or malformed id is simply "not a
+        session" -- callers use that to fall back to the global defaults.
+        """
+        if not uuid:
+            return None
+        found = self.get(uuid)
+        if found is not None:
+            return found
+        try:
+            paths = _find_session_paths(uuid)
+        except SessionError:
+            # Malformed id (not 8 lowercase hex): no such session exists.
+            return None
+        if not paths:
+            return None
+        return self.open(uuid)
+
+    def open(self, uuid: str) -> WebSession:
+        """Get or create, then load from disk on first use.
+
+        A session the browser already created (via /api/new) has no transcript
+        yet, so "not on disk" is normal there -- it must not read as an error.
+        Only a genuinely unknown id (no file, never created) is rejected.
+        """
+        with self._lock:
+            found = self._sessions.get(uuid)
+            if found is None:
+                found = self._make(uuid)
+                self._sessions[uuid] = found
+        found.ensure_loaded()
+        return found
+
+    def create(self, uuid: str) -> WebSession:
+        """Create an empty slot for a conversation that has no file yet."""
+        with self._lock:
+            found = self._make(uuid)
+            self._sessions[uuid] = found
+        found.reset()
+        return found
+
+    def drop(self, uuid: str) -> bool:
+        with self._lock:
+            return self._sessions.pop(uuid, None) is not None
+
+    def all(self) -> list[WebSession]:
+        with self._lock:
+            return list(self._sessions.values())
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._sessions)
+
+    def ids_in_use(self) -> set[str]:
+        with self._lock:
+            return {
+                entry.uuid
+                for entry in self._sessions.values()
+                if entry.session_uuid is not None
+            }
+
+    def any_using_connection(self, name: str) -> bool:
+        with self._lock:
+            values = list(self._sessions.values())
+        return any(entry.connection_name == name for entry in values)
 
 
 def run_web(
@@ -31096,71 +32428,37 @@ def run_web(
     token_bytes = token.encode("utf-8")
     lock = threading.Lock()
     config_lock = threading.Lock()
-    chat_lock = threading.Lock()
-    # /api/runtime 每 5 秒一次，在 lock 内算上下文大小；用增量计数器
-    # 避免每次都全量扫描历史。
-    runtime_token_counter = IncrementalTokenCounter()
-    chat_state: dict[str, Any] = {
-        "active": False,
-        "cancel": threading.Event(),
-    }
-    approval_lock = threading.Lock()
-    approval_state: dict[str, Any] = {
-        "id": None,
-        "event": None,
-        "decision": False,
-        "responded": False,
-        "action": "",
-        "detail": "",
-    }
-    system_message = {
-        "role": "system",
-        "content": build_system_prompt(
-            workspace.root,
-            workspace.skills,
-            workspace.shell_state,
-            workspace.prompt_mode,
-            scheduler_enabled=scheduler is not None,
-            memory_enabled=workspace.memory is not None,
-            memory_digest=(
-                workspace.memory.prompt_digest()
-                if workspace.memory is not None
-                else ""
-            ),
-            plan_mode=workspace.plan_mode,
-            skills_enabled=workspace.skills_enabled,
-            gui_enabled=bool(workspace.allow_gui),
-            ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
-        ),
-    }
-    state: dict[str, Any] = {
-        "messages": [system_message],
-        "session": None,
+    default_workspace = workspace.root
+    # Tool schemas follow workspace/plan changes, so they live in one slot
+    # that refresh_web_system_message rebinds.
+    toolset: dict[str, Any] = {"current": tool_schemas(workspace)}
+
+    # Global defaults: what a new session inherits. A session that picked its
+    # own connection/model keeps it, which is why this is separate from the
+    # per-session values below.
+    defaults: dict[str, Any] = {
+        "connection": connection,
+        "client": client,
         "show_thinking": show_thinking,
         "stream_enabled": True,
-        "last_activity": time.monotonic(),
     }
-    default_workspace = workspace.root
-    runtime: dict[str, Any] = {"client": client, "connection": connection}
-    # 流式超时挂在 client 上，而换模型会换 client。这两个值单独记一份，
-    # 换 client 时重新套上去，网页改设置也能立刻生效。
+    # Stream timeouts live on the client, and every session builds its own
+    # client, so these values get re-applied whenever one is created.
     stream_timeouts: dict[str, int] = {
         "idle": int(getattr(client, "stream_idle_timeout", 60)),
         "connect": int(getattr(client, "stream_connect_timeout", 30)),
     }
     config_state: dict[str, Any] = {"config": config}
-    tools = tool_schemas(workspace)
 
     def apply_stream_timeouts(target: Any) -> None:
-        """把已保存的流式超时套到（可能刚换过的）client 上。"""
+        """套用已保存的流式超时到（可能刚建好的）client 上。"""
         if target is None:
             return
         target.stream_idle_timeout = float(stream_timeouts["idle"])
         target.stream_connect_timeout = float(stream_timeouts["connect"])
 
-    def refresh_web_system_message() -> None:
-        nonlocal system_message, tools
-        system_message = {
+    def build_system_message() -> dict[str, Any]:
+        return {
             "role": "system",
             "content": build_system_prompt(
                 workspace.root,
@@ -31180,20 +32478,64 @@ def run_web(
                 ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
             ),
         }
-        tools = tool_schemas(workspace)
-        with lock:
-            if state["messages"]:
-                state["messages"][0] = system_message
+
+    def resolve_connection(name: str) -> Connection:
+        """Connection by name; empty means the global default."""
+        target = (name or "").strip()
+        if not target or target == defaults["connection"].name:
+            return defaults["connection"]
+        with config_lock:
+            profile = (config_state["config"].get("connections") or {}).get(target)
+        if not isinstance(profile, dict):
+            raise ConfigError(f"unknown connection: {target}")
+        return connection_from_profile(target, profile)
+
+    # 每个会话一个 WebSession 实例，互不干扰，内部字段不向处理函数暴露。
+    # 以前 messages / session / cancel / 审批槽位全是进程级单例，所以第二个
+    # 标签页发消息必然 409，两个页面还会看到同一段对话。
+    # 会话只在第一次被访问时创建并读盘，没打开过的会话零开销。
+    registry = SessionRegistry(lambda uuid: WebSession(
+        uuid,
+        build_system_message(),
+        conn_resolver=resolve_connection,
+        client_factory=client_factory,
+        timeout_applier=apply_stream_timeouts,
+        show_thinking=bool(defaults["show_thinking"]),
+        stream_enabled=bool(defaults["stream_enabled"]),
+        plan_mode=bool(workspace._plan_mode_default),
+        plan_guard=str(workspace._plan_guard_default),
+    ))
+
+    def refresh_web_system_message() -> None:
+        """Rebuild the system prompt and hand every live session a fresh copy.
+
+        The prompt embeds workspace, plan mode and skill flags, so it is shared
+        by all sessions; each session keeps its own copy so a rewrite cannot
+        race with another session's turn.
+        """
+        toolset["current"] = tool_schemas(workspace)
+        fresh = build_system_message()
+        for entry in registry.all():
+            entry.replace_system_message(fresh)
 
     def current_session_id() -> str | None:
-        with lock:
-            current = state["session"]
-        return current.uuid if current is not None else None
+        """Session id for the request being handled.
+
+        The plan-mode controller needs one, so the current request's session
+        is tracked per thread: two concurrent requests on different sessions
+        must not see each other's id.
+        """
+        return _current_session.get()
+
+    def session_target() -> WebSession | None:
+        """The session handling this request, for plan-mode state."""
+        return _current_session.get()
 
     plan = PlanModeController(
         workspace,
         current_session_id,
         refresh_web_system_message,
+        target=session_target,
     )
 
     def apply_plan_mode(enabled: bool, guard: str | None = None) -> None:
@@ -31203,34 +32545,27 @@ def run_web(
     def save_current_plan_state() -> None:
         plan.save_current()
 
-    def restore_session_plan(uuid: str | None) -> None:
-        plan.restore(uuid)
-
     def settings_snapshot() -> dict[str, Any]:
         with config_lock:
             saved = copy.deepcopy(
                 config_state["config"].get("defaults") or {}
             )
         normalized = _normalize_defaults(saved)
-        with lock:
-            show = bool(state.get("show_thinking", show_thinking))
-            stream_enabled = bool(state.get("stream_enabled", True))
         return {
             "ok": True,
             "defaults": normalized,
             "builtin": default_settings(),
             "runtime": {
                 "confirm": bool(workspace.confirm),
-                "plan_mode": bool(workspace.plan_mode),
-                "plan_guard": str(workspace.plan_guard),
-                "stream": stream_enabled,
-                "show_thinking": show,
+                "plan_mode": bool(plan.defaults["mode"]),
+                "plan_guard": str(plan.defaults["guard"]),
+                "stream": bool(defaults["stream_enabled"]),
+                "show_thinking": bool(defaults["show_thinking"]),
                 "workspace": workspace.root,
                 "shell": workspace.shell_state.current.path,
             },
             "live_keys": sorted(LIVE_DEFAULT_KEYS),
             "restart_keys": sorted(set(normalized) - LIVE_DEFAULT_KEYS),
-            "busy": bool(chat_state["active"]),
         }
 
     def apply_live_settings(values: dict[str, Any]) -> list[str]:
@@ -31248,31 +32583,24 @@ def run_web(
                 )
                 applied.append("confirm_skip_paths")
         if "thinking" in values:
-            with lock:
-                state["show_thinking"] = bool(values["thinking"])
+            # Settings only carry defaults now; a session keeps whatever it
+            # already chose, so flipping this cannot retarget a running turn.
+            defaults["show_thinking"] = bool(values["thinking"])
             applied.append("thinking")
         if "stream" in values:
-            with lock:
-                state["stream_enabled"] = bool(values["stream"])
+            defaults["stream_enabled"] = bool(values["stream"])
             applied.append("stream")
         if "plan_mode" in values or "plan_guard" in values:
+            # Plan mode is per session; settings only move the default that
+            # new conversations start from.
             plan.update_defaults(
-                bool(values.get("plan_mode", workspace.plan_mode)),
-                str(values.get("plan_guard", workspace.plan_guard)),
+                bool(values.get("plan_mode", plan.defaults["mode"])),
+                str(values.get("plan_guard", plan.defaults["guard"])),
             )
         if "plan_mode" in values:
             applied.append("plan_mode")
         if "plan_guard" in values:
             applied.append("plan_guard")
-        if "plan_mode" in values or "plan_guard" in values:
-            apply_plan_mode(
-                bool(values.get("plan_mode", workspace.plan_mode)),
-                (
-                    str(values["plan_guard"])
-                    if "plan_guard" in values
-                    else None
-                ),
-            )
         if "command_timeout" in values:
             workspace.command_timeout = max(
                 1, int(values["command_timeout"])
@@ -31299,17 +32627,17 @@ def run_web(
             # The two stream timeouts live on the client, which a model switch
             # replaces, so update whichever client is current and remember the
             # values for the next one.
-            target = runtime.get("client")
+            # Every session owns a client, so re-apply to the default one and
+            # to whatever clients already exist.
             if "stream_idle_timeout" in values:
                 stream_timeouts["idle"] = max(10, int(values["stream_idle_timeout"]))
-                if target is not None:
-                    target.stream_idle_timeout = float(stream_timeouts["idle"])
                 applied.append("stream_idle_timeout")
             if "stream_connect_timeout" in values:
                 stream_timeouts["connect"] = max(5, int(values["stream_connect_timeout"]))
-                if target is not None:
-                    target.stream_connect_timeout = float(stream_timeouts["connect"])
                 applied.append("stream_connect_timeout")
+            apply_stream_timeouts(defaults["client"])
+            for entry in registry.all():
+                entry.refresh_timeouts()
         if "shell_enabled" in values:
             workspace.allow_shell = bool(values["shell_enabled"])
             applied.append("shell_enabled")
@@ -31379,84 +32707,6 @@ def run_web(
         if changed:
             refresh_web_system_message()
         return changed, None
-
-    def current_model_info() -> ModelInfo:
-        with config_lock:
-            active_client = runtime["client"]
-            active_connection = runtime["connection"]
-        return model_registry.resolve(
-            active_connection.provider,
-            active_client.model,
-            active_connection.api_format,
-            active_connection.model_info,
-        )
-
-    def cancel_pending_approval() -> None:
-        with approval_lock:
-            event = approval_state.get("event")
-            approval_state.update({
-                "id": None,
-                "event": None,
-                "decision": False,
-                "responded": True,
-                "action": "",
-                "detail": "",
-            })
-        if event is not None:
-            event.set()
-
-    def request_web_approval(
-        action: str,
-        detail: str,
-        emit: Callable[[str, str], None],
-    ) -> bool:
-        approval_id = secrets.token_hex(8)
-        event = threading.Event()
-        busy = False
-        with approval_lock:
-            if approval_state["id"] is not None:
-                busy = True
-            else:
-                approval_state.update({
-                    "id": approval_id,
-                    "event": event,
-                    "decision": False,
-                    "responded": False,
-                    "action": action,
-                    "detail": detail,
-                })
-        if busy:
-            emit("warning", "已有审批在进行中，已拒绝新的操作")
-            return False
-        emit("approval", json.dumps({
-            "id": approval_id,
-            "action": action,
-            "detail": detail,
-            "timeout": int(WEB_APPROVAL_TIMEOUT),
-        }, ensure_ascii=False))
-        allowed = False
-        try:
-            deadline = time.monotonic() + WEB_APPROVAL_TIMEOUT
-            while not event.wait(0.25):
-                if chat_state["cancel"].is_set():
-                    emit("warning", "审批已取消")
-                    break
-                if time.monotonic() >= deadline:
-                    emit("warning", "审批超时，已拒绝")
-                    break
-            with approval_lock:
-                allowed = bool(approval_state["decision"])
-        finally:
-            with approval_lock:
-                approval_state.update({
-                    "id": None,
-                    "event": None,
-                    "decision": False,
-                    "responded": False,
-                    "action": "",
-                    "detail": "",
-                })
-        return allowed
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "benben-agent"
@@ -31631,47 +32881,52 @@ def run_web(
                 return None
             return raw
 
-        def require_idle(self, action: str) -> bool:
-            """Return True when no chat turn is running; otherwise answer 409.
+        def require_idle(self, session: WebSession, action: str) -> bool:
+            """Refuse when *this* session has a turn running.
 
-            Replacing ``state["messages"]`` or ``state["session"]`` mid-turn
-            would corrupt the conversation the worker is writing into, so the
-            endpoints that do it refuse while a turn is active. The caller must
-            still hold ``lock`` when it performs the replacement: ``chat_lock``
-            here only rules out a turn that is already running, it does not
-            reserve the state for the caller.
+            Other sessions running no longer blocks anything: that check used
+            to be global, which is why a second tab could not even open a
+            different conversation while the first one was busy.
             """
-            with chat_lock:
-                if chat_state["active"]:
-                    self._error(
-                        409,
-                        f"cannot {action} while a request is running; stop it first",
-                    )
-                    return False
-                return True
+            if session.active:
+                self._error(
+                    409,
+                    f"cannot {action} while this session is running; stop it first",
+                )
+                return False
+            return True
 
         def _handle_chat(self, payload: dict[str, Any], stream: bool) -> None:
-            with chat_lock:
-                if chat_state["active"]:
-                    self._error(409, "another request is still running; stop it first")
-                    return
-                chat_state["active"] = True
-                chat_state["cancel"].clear()
+            uuid = payload.get("session")
+            if not isinstance(uuid, str) or not uuid.strip():
+                self._error(400, "session is required")
+                return
             try:
-                self._handle_chat_inner(payload, stream)
+                session = registry.open(uuid.strip())
+            except SessionError as exc:
+                self._error(404, str(exc))
+                return
+            # Claim the run slot. Two tabs on the same conversation would
+            # otherwise interleave their writes into one transcript.
+            if not session.begin_turn():
+                self._error(409, "this session already has a running turn")
+                return
+            try:
+                with _SessionScope(session):
+                    self._handle_chat_inner(payload, stream, session)
             finally:
-                state["last_activity"] = time.monotonic()
-                cancel_pending_approval()
-                with chat_lock:
-                    chat_state["active"] = False
-                    chat_state["cancel"].clear()
+                session.cancel_approval()
+                session.end_turn()
 
-        def _handle_chat_inner(self, payload: dict[str, Any], stream: bool) -> None:
+        def _handle_chat_inner(
+            self,
+            payload: dict[str, Any],
+            stream: bool,
+            session: WebSession,
+        ) -> None:
             def release_turn() -> None:
-                cancel_pending_approval()
-                with chat_lock:
-                    chat_state["active"] = False
-                    chat_state["cancel"].clear()
+                session.cancel_approval()
+                session.end_turn()
 
             message = payload.get("message")
             images = payload.get("images") or []
@@ -31690,7 +32945,13 @@ def run_web(
             except ImageError as exc:
                 self._error(400, str(exc))
                 return
-            request_model_info = current_model_info()
+            # This turn's client: the session's own connection+model, not the
+            # global one. Two sessions on different models no longer collide.
+            try:
+                request_model_info, active_connection, active_client = session.model_info(model_registry)
+            except ConfigError as exc:
+                self._error(400, str(exc))
+                return
             if loaded and model_supports_images(request_model_info) is False:
                 self._error(
                     400,
@@ -31698,13 +32959,7 @@ def run_web(
                     "images are not supported",
                 )
                 return
-            if not stream and (
-                workspace.confirm
-                or (
-                    workspace.plan_mode
-                    and workspace.plan_guard == "approve"
-                )
-            ):
+            if not stream and (workspace.confirm or session.plan_blocks_writes()):
                 self._error(
                     409,
                     "approval requires streaming; use /api/chat/stream",
@@ -31712,86 +32967,29 @@ def run_web(
                 return
 
             events: list[dict[str, str]] = []
-            # 锁只保护 state 的读写，不覆盖 run_turn 和 SSE 写入。
-            #
-            # 原来整段（包括 run_turn 和每一次 _sse）都在 with lock 里，
-            # 一个对话回合可能持续几分钟，这期间 /api/open、/api/runtime
-            # （前端每 5 秒轮询）、/api/compact 全部阻塞。更糟的是 _sse 往
-            # 半开连接写入时会一直阻塞到 socket 超时（30 秒），持锁期间整
-            # 个 Web 服务挂起。
-            #
-            # 现在：锁内只准备本轮的状态（追加用户消息、跑压缩、取快照），
-            # 锁外执行 run_turn 和事件推送，最后再用锁收尾。并发安全由
-            # chat_state["active"] 保证——同一时刻只有一个对话回合，准备阶段
-            # 完成后 messages 不会再被别的请求替换（/api/open、/api/new、
-            # /api/delete 在忙时会被拒，见 require_idle）。
-            with lock:
-                active_client = runtime["client"]
-                if not message.strip() and not loaded:
-                    self._error(400, "empty message")
-                    return
-                try:
-                    user_message = build_user_message(message, loaded)
-                except ImageError as exc:
-                    self._error(400, str(exc))
-                    return
-                if state["session"] is None:
-                    try:
-                        state["session"] = create_session(active_client.model, workspace.root)
-                    except SessionError as exc:
-                        self._error(500, str(exc))
-                        return
-                auto_notes: list[str] = []
-                idle_stats = maybe_idle_compact(
+            if not message.strip() and not loaded:
+                self._error(400, "empty message")
+                return
+            try:
+                user_message = build_user_message(message, loaded)
+            except ImageError as exc:
+                self._error(400, str(exc))
+                return
+            # Compaction and the user-message append happen inside the session,
+            # so no other request can see a half-prepared transcript.
+            try:
+                turn_messages, turn_session, auto_notes = session.prepare_turn(
+                    user_message,
                     active_client,
-                    state["messages"],
-                    state["session"],
+                    workspace,
                     request_model_info,
-                    resolved_compact()["idle"],
-                    state.get("last_activity"),
+                    resolved_compact(),
                 )
-                idle_ran = idle_stats is not None
-                if idle_stats is not None:
-                    if idle_stats.get("error"):
-                        auto_notes.append(
-                            f"[idle compact] skipped: {idle_stats['error']}"
-                        )
-                    else:
-                        auto_notes.append(
-                            f"[idle compact] ~{idle_stats['before_tokens']} -> "
-                            f"~{idle_stats['after_tokens']} tokens "
-                            f"(kept {idle_stats['kept_messages']} messages)"
-                        )
-                state["messages"].append(user_message)
-                if not idle_ran:
-                    auto_stats = maybe_auto_compact(
-                        active_client,
-                        state["messages"],
-                        state["session"],
-                        request_model_info,
-                        resolved_compact()["auto"],
-                    )
-                    # compact_history 原地改写 messages[:]，/api/runtime 的增量计数器
-                    # 需要显式作废（它自己也能靠 tail 身份兜底，这里再保险一道）。
-                    runtime_token_counter.invalidate()
-                    if auto_stats is not None:
-                        if auto_stats.get("error"):
-                            auto_notes.append(
-                                f"[auto compact] skipped: {auto_stats['error']}"
-                            )
-                        else:
-                            auto_notes.append(
-                                f"[auto compact] ~{auto_stats['before_tokens']} -> "
-                                f"~{auto_stats['after_tokens']} tokens "
-                                f"(kept {auto_stats['kept_messages']} messages)"
-                            )
-                # 快照：锁外只用这一个列表对象。压缩会原地改写它，
-                # 但每轮只有本线程在动，不存在并发写。
-                turn_messages = state["messages"]
-                turn_session = state["session"]
-                turn_show_thinking = state.get("show_thinking", show_thinking)
-                turn_stream_enabled = bool(state.get("stream_enabled", True))
-            # 以下到收尾之前都不持锁。
+            except SessionError as exc:
+                self._error(500, str(exc))
+                return
+            turn_show_thinking, turn_stream_enabled = session.turn_flags()
+            # Nothing below holds the session lock until the final bookkeeping.
             if stream and not self._sse_start():
                 return
 
@@ -31807,11 +33005,11 @@ def run_web(
                 网页端靠事件里的字段渲染状态条，不用再从 text 里反解数字；
                 非流式（同步）路径也带上，重放事件时行为一致。
                 """
-                payload = {"type": kind, "text": text, "data": data}
+                payload_out = {"type": kind, "text": text, "data": data}
                 if stream:
-                    self._sse(payload)
+                    self._sse(payload_out)
                 else:
-                    events.append(payload)
+                    events.append(payload_out)
 
             for note in auto_notes:
                 emit("warning", note)
@@ -31826,15 +33024,14 @@ def run_web(
                     f"({request_context['percent']}%); 建议 /compact",
                 )
 
-            previous_approval_handler = workspace.approval_handler
-            if stream:
-                workspace.approval_handler = (
-                    lambda action, detail: request_web_approval(
-                        action, detail, emit
-                    )
-                )
-            else:
-                workspace.approval_handler = None
+            # 审批回调绑在上下文变量上，不写 workspace：并行会话写同一个
+            # workspace 字段会互相覆盖，A 的审批请求会跑到 B 的流里。
+            scoped_handler = (
+                (lambda action, detail: session.request_approval(action, detail, emit))
+                if stream
+                else None
+            )
+            handler_token = _current_approval_handler.set(scoped_handler)
             try:
                 try:
                     ok = run_turn(
@@ -31847,8 +33044,8 @@ def run_web(
                         session=turn_session,
                         emit=emit,
                         emit_data=emit_data,
-                        tools=tools,
-                        cancel_event=chat_state["cancel"],
+                        tools=toolset["current"],
+                        cancel_event=session.cancel,
                         verbose_tools=True,
                         context_window=request_model_info.context_window,
                         stream=(stream and turn_stream_enabled),
@@ -31874,18 +33071,17 @@ def run_web(
                         self._error(502, detail)
                     return
             finally:
-                workspace.approval_handler = previous_approval_handler
-                cancel_pending_approval()
+                _current_approval_handler.reset(handler_token)
+                session.cancel_approval()
 
             result = {
                 "session": turn_session.uuid,
                 "ok": ok,
-                "stopped": chat_state["cancel"].is_set(),
+                "stopped": session.cancel.is_set(),
                 "usage": active_client.last_turn_usage,
                 "truncated": active_client.last_turn_truncated,
             }
-            with lock:
-                state["last_activity"] = time.monotonic()
+            session.touch()
             release_turn()
             if stream:
                 self._sse({"type": "done", **result})
@@ -31921,9 +33117,9 @@ def run_web(
                     "version": AGENT_VERSION,
                     "uptime": int(max(0, time.time() - started_at)),
                     "workspace": workspace.root,
-                    "busy": bool(chat_state["active"]),
                     "scheduler": scheduler is not None,
-                    "stream": bool(state.get("stream_enabled", True)),
+                    "stream": bool(defaults["stream_enabled"]),
+                    "sessions": registry.count(),
                 })
                 return
             if parsed.path == "/api/skills":
@@ -32103,9 +33299,15 @@ def run_web(
                     return
                 message_index, image_index = int(match.group(1)), int(match.group(2))
                 data_url = None
-                with lock:
-                    if message_index < len(state["messages"]):
-                        message = state["messages"][message_index]
+                image_session = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                image_state = registry.ensure(image_session)
+                if image_state is None:
+                    self._error(404, "session is not open")
+                    return
+                if True:
+                    messages = image_state.message_list()
+                    if message_index < len(messages):
+                        message = messages[message_index]
                         content = message.get("content")
                         if isinstance(content, list):
                             urls = [
@@ -32168,6 +33370,11 @@ def run_web(
                 except ValueError:
                     offset = 0
                 page = rows[offset:] if limit <= 0 else rows[offset:offset + limit]
+                # 标记正在跑的会话，侧栏据此显示小圆点：多会话并行时用户要
+                # 知道哪一格的输出还在继续。
+                for row in page:
+                    live = registry.get(row["uuid"])
+                    row["running"] = bool(live is not None and live.active)
                 self._json(200, {
                     "sessions": page,
                     "total": total,
@@ -32209,8 +33416,21 @@ def run_web(
                 })
                 return
             if parsed.path == "/api/models":
-                with config_lock:
-                    active_client = runtime["client"]
+                # Model discovery is a connection-level question, so it uses
+                # whichever session was asked for (or the global default).
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                probe_state = registry.ensure(uuid)
+                if probe_state is not None:
+                    probe_info, active_connection, active_client = probe_state.model_info(model_registry)
+                else:
+                    active_client = defaults["client"]
+                    active_connection = defaults["connection"]
+                    probe_info = model_registry.resolve(
+                        active_connection.provider,
+                        active_client.model,
+                        active_connection.api_format,
+                        active_connection.model_info,
+                    )
                 try:
                     models = active_client.list_models()
                 except ChatError as exc:
@@ -32220,14 +33440,21 @@ def run_web(
                 self._json(200, {
                     "models": models,
                     "current": active_client.model,
-                    "info": current_model_info().to_dict(),
+                    "connection": active_connection.name,
+                    "info": probe_info.to_dict(),
                 })
                 return
             if parsed.path == "/api/model/info":
-                requested = (parse_qs(parsed.query).get("model") or [""])[0]
-                with config_lock:
-                    active_client = runtime["client"]
-                    active_connection = runtime["connection"]
+                params = parse_qs(parsed.query)
+                requested = (params.get("model") or [""])[0]
+                uuid = (params.get("session") or [""])[0].strip()
+                info_state = registry.ensure(uuid)
+                if info_state is not None:
+                    active_connection = resolve_connection(info_state.connection_name)
+                    active_client = info_state.client()
+                else:
+                    active_client = defaults["client"]
+                    active_connection = defaults["connection"]
                 target = requested.strip() or active_client.model
                 override = (
                     active_connection.model_info
@@ -32254,7 +33481,7 @@ def run_web(
                         public_connections(
                             config_state["config"],
                             config_path,
-                            runtime["connection"].name,
+                            defaults["connection"].name,
                         ),
                     )
                 return
@@ -32266,18 +33493,18 @@ def run_web(
                 self._json(200, settings_snapshot())
                 return
             if parsed.path == "/api/state":
-                current_info = current_model_info()
-                with config_lock:
-                    active_client = runtime["client"]
-                    active_connection = runtime["connection"]
-                with lock:
-                    current = state["session"]
-                    active_reasoning = active_client.reasoning
-                    context_state = context_usage(
-                        state["messages"], current_info, active_client
-                    )
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                session = registry.ensure(uuid)
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                current_info, active_connection, active_client = session.model_info(model_registry)
+                active_reasoning = active_client.reasoning
+                if True:
+                    snapshot = session.snapshot()
+                    context_state = session.context_state(current_info, active_client)
                     self._json(200, {
-                        "session": current.uuid if current else None,
+                        "session": snapshot["session"],
                         "model": active_client.model,
                         "connection": active_connection.name,
                         "base_url": active_connection.base_url,
@@ -32286,13 +33513,11 @@ def run_web(
                         "workspace": workspace.root,
                         "default_workspace": default_workspace,
                         "shell": workspace.shell_state.to_dict(),
-                        "busy": bool(chat_state["active"]),
+                        "busy": snapshot["active"],
                         "confirm": bool(workspace.confirm),
-                        "plan_pending": workspace.plan_result is not None,
-                        "show_thinking": bool(
-                            state.get("show_thinking", show_thinking)
-                        ),
-                        "stream": bool(state.get("stream_enabled", True)),
+                        "plan_pending": snapshot["plan_pending"],
+                        "show_thinking": snapshot["show_thinking"],
+                        "stream": snapshot["stream"],
                         "reasoning": {
                             "label": active_reasoning.label if active_reasoning else "",
                             "provider": active_reasoning.provider if active_reasoning else "",
@@ -32307,56 +33532,91 @@ def run_web(
                             "auto": dict(compact_raw["auto"]),
                             "idle": dict(compact_raw["idle"]),
                         },
-                        "messages": history_view(state["messages"], lazy_images=True, include_tools=True),
+                        "messages": session.history(),
                     })
                 return
             if parsed.path == "/api/stream":
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                session = registry.ensure(uuid)
+                if session is None:
+                    self._json(200, {
+                        "stream": bool(defaults["stream_enabled"]),
+                        "default": True,
+                    })
+                    return
                 self._json(200, {
-                    "stream": bool(state.get("stream_enabled", True)),
+                    "stream": session.snapshot()["stream"],
                     "default": True,
                 })
                 return
             if parsed.path == "/api/runtime":
-                current_info = current_model_info()
-                with config_lock:
-                    active_client = runtime["client"]
-                    active_connection = runtime["connection"]
-                show = bool(state.get("show_thinking", show_thinking))
-                active_reasoning = active_client.reasoning
-                with lock:
-                    context_state = context_usage(
-                        state["messages"], current_info, active_client,
-                        counter=runtime_token_counter,
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                session = registry.ensure(uuid)
+                if session is None:
+                    # Polled before a session exists (fresh page): answer from
+                    # the global defaults rather than 404, so the UI can render.
+                    current_info = model_registry.resolve(
+                        defaults["connection"].provider,
+                        defaults["client"].model,
+                        defaults["connection"].api_format,
+                        defaults["connection"].model_info,
                     )
-                self._json(200, {
-                    "busy": bool(chat_state["active"]),
-                    "api_format": active_connection.api_format,
-                    "show_thinking": show,
-                    "stream": bool(state.get("stream_enabled", True)),
-                    "stream_timeouts": dict(stream_timeouts),
-                    "workspace": workspace.root,
-                    "default_workspace": default_workspace,
-                    "session": (
-                        state["session"].uuid
-                        if state["session"] is not None
-                        else None
-                    ),
-                    "model": active_client.model,
-                    "connection": active_connection.name,
-                    "reasoning": {
-                        "label": active_reasoning.label if active_reasoning else "",
-                        "provider": active_reasoning.provider if active_reasoning else "",
-                        "level": active_reasoning.level if active_reasoning else "",
-                        "supported": bool(active_client.supports_reasoning_config),
-                    },
-                    "model_info": current_info.to_dict(),
-                    "context": context_state,
-                    "plan_mode": bool(workspace.plan_mode),
-                    "plan_guard": str(workspace.plan_guard),
-                    "plan_pending": workspace.plan_result is not None,
-                    "confirm": bool(workspace.confirm),
-                    "live_max_lines": int(workspace.live_max_lines),
-                })
+                    self._json(200, {
+                        "busy": False,
+                        "api_format": defaults["connection"].api_format,
+                        "show_thinking": bool(defaults["show_thinking"]),
+                        "stream": bool(defaults["stream_enabled"]),
+                        "stream_timeouts": dict(stream_timeouts),
+                        "workspace": workspace.root,
+                        "default_workspace": default_workspace,
+                        "session": None,
+                        "model": defaults["client"].model,
+                        "connection": defaults["connection"].name,
+                        "reasoning": {
+                            "label": defaults["client"].reasoning.label if defaults["client"].reasoning else "",
+                            "provider": defaults["client"].reasoning.provider if defaults["client"].reasoning else "",
+                            "level": defaults["client"].reasoning.level if defaults["client"].reasoning else "",
+                            "supported": bool(defaults["client"].supports_reasoning_config),
+                        },
+                        "model_info": current_info.to_dict(),
+                        "context": {"tokens": 0, "window": current_info.context_window, "percent": 0},
+                        "plan_mode": bool(workspace._plan_mode_default),
+                        "plan_guard": str(workspace._plan_guard_default),
+                        "plan_pending": False,
+                        "confirm": bool(workspace.confirm),
+                        "live_max_lines": int(workspace.live_max_lines),
+                    })
+                    return
+                current_info, active_connection, active_client = session.model_info(model_registry)
+                active_reasoning = active_client.reasoning
+                if True:
+                    snapshot = session.snapshot()
+                    context_state = session.context_state(current_info, active_client)
+                    self._json(200, {
+                        "busy": snapshot["active"],
+                        "api_format": active_connection.api_format,
+                        "show_thinking": snapshot["show_thinking"],
+                        "stream": snapshot["stream"],
+                        "stream_timeouts": dict(stream_timeouts),
+                        "workspace": workspace.root,
+                        "default_workspace": default_workspace,
+                        "session": snapshot["session"],
+                        "model": active_client.model,
+                        "connection": active_connection.name,
+                        "reasoning": {
+                            "label": active_reasoning.label if active_reasoning else "",
+                            "provider": active_reasoning.provider if active_reasoning else "",
+                            "level": active_reasoning.level if active_reasoning else "",
+                            "supported": bool(active_client.supports_reasoning_config),
+                        },
+                        "model_info": current_info.to_dict(),
+                        "context": context_state,
+                        "plan_mode": snapshot["plan_mode"],
+                        "plan_guard": snapshot["plan_guard"],
+                        "plan_pending": snapshot["plan_pending"],
+                        "confirm": bool(workspace.confirm),
+                        "live_max_lines": int(workspace.live_max_lines),
+                    })
                 return
             if parsed.path == "/api/compact/config":
                 resolved = resolved_compact()
@@ -32398,28 +33658,20 @@ def run_web(
             if parsed.path == "/api/approvals/respond":
                 approval_id = payload.get("id")
                 allow = payload.get("allow")
+                uuid = payload.get("session")
                 if not isinstance(approval_id, str) or not approval_id:
                     self._error(400, "id must be a non-empty string")
                     return
                 if not isinstance(allow, bool):
                     self._error(400, "allow must be a boolean")
                     return
-                with approval_lock:
-                    if (
-                        not chat_state["active"]
-                        or approval_state["id"] != approval_id
-                        or approval_state.get("responded")
-                    ):
-                        self._error(
-                            404,
-                            "approval request not found or expired",
-                        )
-                        return
-                    approval_state["decision"] = allow
-                    approval_state["responded"] = True
-                    event = approval_state.get("event")
-                if event is not None:
-                    event.set()
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.get(uuid.strip())
+                if session is None or not session.resolve_approval(approval_id, allow):
+                    self._error(404, "approval request not found or expired")
+                    return
                 self._json(200, {
                     "ok": True,
                     "id": approval_id,
@@ -32428,12 +33680,9 @@ def run_web(
                 return
 
             if parsed.path == "/api/settings":
-                if chat_state["active"]:
-                    self._error(
-                        409,
-                        "stop the current turn before saving settings",
-                    )
-                    return
+                # These are defaults for new sessions only; changing them while
+                # a turn runs no longer has to be blocked, because no running
+                # session reads them once its turn has started.
                 patch = payload.get("defaults")
                 if not isinstance(patch, dict):
                     self._error(400, "defaults must be an object")
@@ -32490,8 +33739,6 @@ def run_web(
                 return
 
             if parsed.path == "/api/new":
-                if not self.require_idle("start a new session"):
-                    return
                 requested = payload.get("workspace")
                 changed = False
                 if requested is not None:
@@ -32502,14 +33749,18 @@ def run_web(
                     if error:
                         self._error(400, error)
                         return
-                save_current_plan_state()
-                with lock:
-                    state["messages"] = [system_message]
-                    state["session"] = None
-                    state["last_activity"] = time.monotonic()
-                restore_session_plan(None)
+                # A new conversation is just a fresh entry in the session
+                # table. Nothing global has to be reset, and it does not
+                # disturb any session that is currently running.
+                fresh_uuid = os.urandom(4).hex()
+                fresh = registry.create(fresh_uuid)
+                fresh.set_plan(
+                    bool(workspace._plan_mode_default),
+                    str(workspace._plan_guard_default),
+                )
                 self._json(200, {
                     "session": None,
+                    "pending": fresh_uuid,
                     "messages": [],
                     "workspace": workspace.root,
                     "workspace_changed": changed,
@@ -32792,10 +34043,10 @@ def run_web(
                     enabled = parsed.path.endswith("/on")
                     manager.set_enabled(enabled)
                     with config_lock:
-                        defaults = config_state["config"].setdefault(
+                        cfg_defaults = config_state["config"].setdefault(
                             "defaults", default_settings()
                         )
-                        defaults["mcp"] = enabled
+                        cfg_defaults["mcp"] = enabled
                     if not persist():
                         return
                     self._json(200, {"ok": True, "enabled": enabled})
@@ -32917,9 +34168,12 @@ def run_web(
                 if archived is not None and not isinstance(archived, bool):
                     self._error(400, "archived must be a boolean")
                     return
-                if archived is True and state["session"] is not None and state["session"].uuid == session_id:
-                    self._error(400, "cannot archive the active session")
-                    return
+                if archived is True:
+                    # Hide a conversation only when nothing is writing to it.
+                    live_state = registry.get(session_id)
+                    if live_state is not None and live_state.active:
+                        self._error(400, "cannot archive a session that is running")
+                        return
                 try:
                     flags = set_session_flags(
                         session_id, pinned=pinned, archived=archived
@@ -32939,25 +34193,20 @@ def run_web(
                 if session_id is not None and not isinstance(session_id, str):
                     self._error(400, "session must be a string")
                     return
-                with lock:
-                    target = session_id or (
-                        state["session"].uuid if state["session"] is not None else None
-                    )
-                    if not target:
-                        self._error(400, "no active session")
-                        return
-                    try:
-                        if (
-                            state["session"] is not None
-                            and state["session"].uuid == target
-                        ):
-                            normalized = state["session"].set_title(title)
-                        else:
-                            normalized = set_session_title(target, title)
-                    except SessionError as exc:
-                        self._error(400, str(exc))
-                        return
-                    self._json(200, {"session": target, "title": normalized})
+                target = session_id.strip() if isinstance(session_id, str) else ""
+                if not target:
+                    self._error(400, "session is required")
+                    return
+                live_state = registry.get(target)
+                try:
+                    if live_state is not None and live_state.session is not None:
+                        normalized = live_state.set_title(title)
+                    else:
+                        normalized = set_session_title(target, title)
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"session": target, "title": normalized})
                 return
 
             if parsed.path == "/api/session/export":
@@ -33058,29 +34307,32 @@ def run_web(
                 if not isinstance(uuid, str):
                     self._error(400, "session must be a string")
                     return
-                if not self.require_idle("delete a session"):
-                    return
-                was_current = False
-                with lock:
-                    try:
-                        delete_session(uuid)
-                    except SessionError as exc:
-                        self._error(404, str(exc))
+                # purge=True 直接从磁盘删掉，不进回收站（侧栏右键的"删除会话"）。
+                purge = payload.get("purge") is True
+                target_state = registry.get(uuid)
+                if target_state is not None:
+                    if not self.require_idle(target_state, "delete a session"):
                         return
-                    if state["session"] is not None and state["session"].uuid == uuid:
-                        state["messages"] = [system_message]
-                        state["session"] = None
-                        was_current = True
-                    current = state["session"]
-                    response = {
-                        "deleted": uuid,
-                        "trashed": True,
-                        "session": current.uuid if current else None,
-                    }
+                try:
+                    if purge:
+                        destroy_session(uuid)
+                    else:
+                        delete_session(uuid)
+                except SessionError as exc:
+                    self._error(404, str(exc))
+                    return
+                # Drop the in-memory copy too, otherwise a later request would
+                # keep the deleted transcript alive in that session slot.
+                dropped = registry.drop(uuid)
                 workspace.drop_plan_state(uuid)
-                if was_current:
-                    restore_session_plan(None)
-                self._json(200, response)
+                remaining = registry.count()
+                self._json(200, {
+                    "deleted": uuid,
+                    "trashed": not purge,
+                    "purged": purge,
+                    "dropped": dropped is not None,
+                    "open_sessions": remaining,
+                })
                 return
 
             if parsed.path == "/api/session/restore":
@@ -33154,11 +34406,8 @@ def run_web(
                 if keep_count is None and keep_days is None and max_bytes is None:
                     self._error(400, "provide keep_count, keep_days or max_bytes")
                     return
-                protect = (
-                    {state["session"].uuid}
-                    if state["session"] is not None
-                    else set()
-                )
+                # Never prune a conversation some tab currently has open.
+                protect = registry.ids_in_use()
                 try:
                     rows = prune_sessions(
                         keep_count=keep_count,
@@ -33183,44 +34432,36 @@ def run_web(
 
             if parsed.path == "/api/open":
                 uuid = payload.get("session")
-                if not isinstance(uuid, str):
-                    self._error(400, "session must be a string")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session must be a non-empty string")
                     return
-                if not self.require_idle("open another session"):
+                uuid = uuid.strip()
+                # Opening is a per-session operation now: it loads this
+                # conversation into memory on first touch and returns its
+                # messages, without touching any other session.
+                #
+                # The workspace is deliberately NOT switched here. It is
+                # process-wide (tools read workspace.root), so two sessions
+                # running at once cannot each own a different one; it stays
+                # whatever the server was started with.
+                try:
+                    session = registry.open(uuid)
+                except SessionError as exc:
+                    self._error(404, str(exc))
                     return
-                changed = False
-                workspace_warning: str | None = None
-                saved_ws = session_workspace(uuid)
-                if saved_ws:
-                    try:
-                        target_root = normalize_workspace(saved_ws, workspace.root)
-                    except WorkspaceError as exc:
-                        workspace_warning = str(exc)
-                    else:
-                        if target_root != workspace.root:
-                            changed, error = switch_web_workspace(target_root)
-                            if error:
-                                workspace_warning = error
-                save_current_plan_state()
-                with lock:
-                    messages = [system_message]
-                    try:
-                        session = load_session(uuid, messages)
-                    except SessionError as exc:
-                        self._error(404, str(exc))
-                        return
-                    state["messages"] = messages
-                    state["session"] = session
-                    state["last_activity"] = time.monotonic()
-                    response = {
-                        "session": session.uuid,
-                        "messages": history_view(messages, lazy_images=True, include_tools=True),
-                        "workspace": workspace.root,
-                        "workspace_changed": changed,
-                        "workspace_warning": workspace_warning,
-                    }
-                restore_session_plan(session.uuid)
-                self._json(200, response)
+                session.touch()
+                snapshot = session.snapshot()
+                # 返回请求里的 id，而不是磁盘上的 uuid：新建但还没发过消息的
+                # 会话没有磁盘 uuid，前端只有一个占位 id，必须能对得上。
+                self._json(200, {
+                    "session": snapshot["session"] or uuid,
+                    "uuid": uuid,
+                    "messages": session.history(),
+                    "workspace": workspace.root,
+                    "model": snapshot["model"] or defaults["client"].model,
+                    "connection": snapshot["connection"] or defaults["connection"].name,
+                    "running": snapshot["active"],
+                })
                 return
 
             if parsed.path == "/api/model/info":
@@ -33268,7 +34509,7 @@ def run_web(
                         return
                     fields["notes"] = value
                 with config_lock:
-                    active_connection = runtime["connection"]
+                    active_connection = defaults["connection"]
                     if active_connection.model_info:
                         self._error(
                             400,
@@ -33300,41 +34541,50 @@ def run_web(
                 if not isinstance(model, str) or not model.strip():
                     self._error(400, "model must be a non-empty string")
                     return
-                with config_lock:
-                    active_client = runtime["client"]
-                    active_client.model = model.strip()
-                    active_connection = runtime["connection"]
-                    active_connection.model = active_client.model
-                    if scheduler is not None:
-                        scheduler.update_context(active_connection, active_client.model)
-                    if workspace.memory is not None:
-                        workspace.memory.update_context(
-                            active_connection, active_client.model
-                        )
-                    # 切换模型是连接级设置，立即写回 config.json：只改内存的话
-                    # 重启会读回旧模型，界面上刚选的那个就白选了。
-                    saved_name = active_connection.name
-                    if saved_name:
-                        draft = copy.deepcopy(config_state["config"])
-                        profile = draft.get("connections", {}).get(saved_name)
-                        if isinstance(profile, dict):
-                            profile["model"] = active_client.model
-                            try:
-                                save_config(draft, config_path)
-                            except ConfigError as exc:
-                                self._error(500, str(exc))
-                                return
-                            config_state["config"] = draft
-                    current = active_client.model
-                    warning = reasoning_model_warning(active_client.reasoning, active_client.model)
-                    info = model_registry.resolve(
-                        active_connection.provider,
-                        current,
-                        active_connection.api_format,
-                        active_connection.model_info,
+                connection = payload.get("connection")
+                if connection is not None and not isinstance(connection, str):
+                    self._error(400, "connection must be a string")
+                    return
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                requested_connection = (connection or "").strip()
+                requested_model = model.strip()
+                # Switching mid-turn would leave run_turn holding the old
+                # client while the session hands out a new one, so refuse it.
+                if not self.require_idle(session, "change the model"):
+                    return
+                # Validate before committing, then let the session own the
+                # switch: it rebuilds its client and records the pair on its
+                # own transcript. The global default is left untouched, which
+                # is what keeps two sessions on different models.
+                try:
+                    probe, active_client = session.use_model(
+                        requested_connection, requested_model
                     )
+                except ConfigError as exc:
+                    self._error(400, str(exc))
+                    return
+                except SessionError as exc:
+                    self._error(500, str(exc))
+                    return
+                warning = reasoning_model_warning(
+                    active_client.reasoning, active_client.model
+                )
+                info = model_registry.resolve(
+                    probe.provider,
+                    active_client.model,
+                    probe.api_format,
+                    probe.model_info,
+                )
                 self._json(200, {
-                    "model": current,
+                    "model": active_client.model,
+                    "connection": probe.name,
                     "reasoning_warning": warning,
                     "info": info.to_dict(),
                     "needs_model_info": info.source in ("fallback", "remote"),
@@ -33346,7 +34596,15 @@ def run_web(
                 if not isinstance(enabled, bool):
                     self._error(400, "enabled must be a boolean")
                     return
-                state["stream_enabled"] = enabled
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                session.set_stream(enabled)
                 self._json(200, {"stream": enabled})
                 return
 
@@ -33355,9 +34613,15 @@ def run_web(
                 if not isinstance(show, bool):
                     self._error(400, "show must be a boolean")
                     return
-                # A single bool assignment is atomic; do not block behind a
-                # long-running chat that holds the main lock.
-                state["show_thinking"] = show
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                session.set_show_thinking(show)
                 self._json(200, {"show_thinking": show})
                 return
 
@@ -33373,10 +34637,21 @@ def run_web(
                         "guard must be one of: " + ", ".join(PLAN_GUARD_MODES),
                     )
                     return
-                apply_plan_mode(enabled, guard)
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                # Plan mode belongs to this conversation only; another session
+                # can stay in execute mode.
+                state_now = session.set_plan(enabled, guard)
+                refresh_web_system_message()
                 self._json(200, {
-                    "plan_mode": workspace.plan_mode,
-                    "plan_guard": workspace.plan_guard,
+                    "plan_mode": state_now["plan_mode"],
+                    "plan_guard": state_now["plan_guard"],
                 })
                 return
 
@@ -33386,8 +34661,8 @@ def run_web(
                     self._error(400, "value must be a string")
                     return
                 with config_lock:
-                    active_client = runtime["client"]
-                    active_connection = runtime["connection"]
+                    active_client = defaults["client"]
+                    active_connection = defaults["connection"]
                     if not active_client.supports_reasoning_config:
                         self._error(
                             400,
@@ -33562,16 +34837,18 @@ def run_web(
                         saved_connection.model_info,
                     )
                     if make_active:
-                        runtime["client"] = client_factory(saved_connection)
-                        runtime["connection"] = saved_connection
-                        apply_stream_timeouts(runtime["client"])
+                        # "Make active" sets the global default only. Sessions
+                        # that already picked a connection keep it.
+                        defaults["client"] = client_factory(saved_connection)
+                        defaults["connection"] = saved_connection
+                        apply_stream_timeouts(defaults["client"])
                         if scheduler is not None:
                             scheduler.update_context(
-                                saved_connection, runtime["client"].model
+                                saved_connection, defaults["client"].model
                             )
                         if workspace.memory is not None:
                             workspace.memory.update_context(
-                                saved_connection, runtime["client"].model
+                                saved_connection, defaults["client"].model
                             )
                         if (
                             saved_connection.api_format != "openai-chat-completions"
@@ -33626,14 +34903,14 @@ def run_web(
                         self._error(500, str(exc))
                         return
                     config_state["config"] = draft
-                    runtime["client"] = client_factory(selected)
-                    runtime["connection"] = selected
-                    apply_stream_timeouts(runtime["client"])
+                    defaults["client"] = client_factory(selected)
+                    defaults["connection"] = selected
+                    apply_stream_timeouts(defaults["client"])
                     if scheduler is not None:
-                        scheduler.update_context(selected, runtime["client"].model)
+                        scheduler.update_context(selected, defaults["client"].model)
                     if workspace.memory is not None:
                         workspace.memory.update_context(
-                            selected, runtime["client"].model
+                            selected, defaults["client"].model
                         )
                     warning = None
                     if (
@@ -33671,8 +34948,14 @@ def run_web(
                     if name not in connections:
                         self._error(404, f"unknown connection: {name}")
                         return
-                    if cfg.get("active") == name or runtime["connection"].name == name:
+                    if cfg.get("active") == name or defaults["connection"].name == name:
                         self._error(400, "cannot delete the active connection")
+                        return
+                    if registry.any_using_connection(name):
+                        self._error(
+                            400,
+                            "a live session is using this connection; switch it first",
+                        )
                         return
                     draft = copy.deepcopy(cfg)
                     del draft["connections"][name]
@@ -33690,34 +34973,35 @@ def run_web(
                 if isinstance(keep, bool) or not isinstance(keep, int) or not 0 <= keep <= 100:
                     self._error(400, "keep must be an integer between 0 and 100")
                     return
-                with lock:
-                    if state["session"] is None:
-                        self._error(400, "nothing to compact (start a conversation first)")
-                        return
-                    try:
-                        stats = compact_history(
-                            runtime["client"],
-                            state["messages"],
-                            state["session"],
-                            keep,
-                            context_window=int(current_model_info().context_window),
-                        )
-                        runtime_token_counter.invalidate()
-                    except CompactError as exc:
-                        self._error(400, str(exc))
-                        return
-                    except ChatError as exc:
-                        self._error(502, f"summarization failed: {exc}")
-                        return
-                    except SessionError as exc:
-                        self._error(500, str(exc))
-                        return
-                    state["last_activity"] = time.monotonic()
-                    self._json(200, {
-                        "session": state["session"].uuid,
-                        "messages": history_view(state["messages"], lazy_images=True, include_tools=True),
-                        **stats,
-                    })
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._error(404, "session is not open")
+                    return
+                # Compaction rewrites the message list of exactly this session.
+                if not self.require_idle(session, "compact"):
+                    return
+                current_info, _conn, active_client = session.model_info(model_registry)
+                try:
+                    messages = session.compact(
+                        active_client, keep, int(current_info.context_window)
+                    )
+                except CompactError as exc:
+                    self._error(400, str(exc))
+                    return
+                except ChatError as exc:
+                    self._error(502, f"summarization failed: {exc}")
+                    return
+                except SessionError as exc:
+                    self._error(500, str(exc))
+                    return
+                self._json(200, {
+                    "session": session.snapshot()["session"],
+                    "messages": messages,
+                })
                 return
 
             if parsed.path == "/api/compact/config":
@@ -33751,15 +35035,15 @@ def run_web(
                 if persist:
                     with config_lock:
                         draft = copy.deepcopy(config_state["config"])
-                        defaults = draft.setdefault("defaults", {})
-                        defaults["auto_compact"] = {
+                        cfg_defaults = draft.setdefault("defaults", {})
+                        cfg_defaults["auto_compact"] = {
                             "enabled": bool(new_auto.get("enabled", False)),
                             "level": new_auto.get("level") or AUTO_COMPACT_DEFAULT_LEVEL,
                             "threshold": new_auto.get("threshold"),
                             "target_ratio": new_auto.get("target_ratio"),
                             "keep": new_auto.get("keep"),
                         }
-                        defaults["idle_compact"] = {
+                        cfg_defaults["idle_compact"] = {
                             "enabled": bool(new_idle.get("enabled", False)),
                             "minutes": int(new_idle.get("minutes", 10)),
                             "level": new_idle.get("level"),
@@ -33769,7 +35053,7 @@ def run_web(
                             "min_messages": int(new_idle.get("min_messages", 6)),
                         }
                         if new_compress is not None:
-                            defaults["compress"] = {
+                            cfg_defaults["compress"] = {
                                 "enabled": bool(new_compress["enabled"]),
                                 "limit": new_compress["limit"],
                             }
@@ -33797,10 +35081,18 @@ def run_web(
                 return
 
             if parsed.path == "/api/chat/stop":
-                with chat_lock:
-                    stopping = bool(chat_state["active"])
-                    if stopping:
-                        chat_state["cancel"].set()
+                uuid = payload.get("session")
+                if not isinstance(uuid, str) or not uuid.strip():
+                    self._error(400, "session is required")
+                    return
+                session = registry.ensure(uuid.strip())
+                if session is None:
+                    self._json(200, {"stopping": False})
+                    return
+                # Stop only this session's turn. This used to set one global
+                # event, so stopping in one tab killed whatever was running
+                # in the other as well.
+                stopping = session.request_stop()
                 self._json(200, {"stopping": stopping})
                 return
 
@@ -33826,8 +35118,8 @@ def run_web(
             "can run commands as you. add --web-token to require one.",
             file=sys.stderr,
         )
-    active_client = runtime["client"]
-    active_connection = runtime["connection"]
+    active_client = defaults["client"]
+    active_connection = defaults["connection"]
     print(
         f"[web] connection: {active_connection.name or 'custom'} | "
         f"model: {active_client.model} | api: {active_connection.api_format}",

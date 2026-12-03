@@ -249,10 +249,20 @@ try:
     base = url.split("?", 1)[0].rstrip("/")
     chat_error = []
 
+    # 多会话之后每个请求都要 working session。
+    new_req = urllib.request.Request(
+        base + "/api/new", data=b"{}",
+        headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
+    )
+    with urllib.request.urlopen(new_req, timeout=30) as new_resp:
+        busy_session = json.loads(new_resp.read())["pending"]
+
     def run_chat():
         req = urllib.request.Request(
             base + "/api/chat/stream",
-            data=json.dumps({"message": "hello", "images": []}).encode(),
+            data=json.dumps(
+                {"message": "hello", "images": [], "session": busy_session}
+            ).encode(),
             headers={"Content-Type": "application/json", "X-Token": token},
             method="POST",
         )
@@ -265,13 +275,15 @@ try:
     thread = threading.Thread(target=run_chat, daemon=True)
     thread.start()
     time.sleep(0.4)
+    # 设置现在只保存新会话的默认值，不再改动任何已开始的回合，
+    # 所以对话进行中保存设置是允许的（以前会 409）。
     code, _text = request(
         "/api/settings",
         {"defaults": {"confirm": False}},
         expect_error=True,
     )
-    check("settings busy rejected", code == 409, code)
-    thread.join(timeout=10)
+    check("settings accepted while a turn runs", code == 200, code)
+    thread.join(timeout=15)
     ModelHandler.delay = 0.0
 finally:
     process.terminate()

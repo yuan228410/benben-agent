@@ -138,7 +138,23 @@ def make_api(url):
     token = url.rsplit("token=", 1)[1]
     base = url.split("?", 1)[0].rstrip("/")
 
+    def request_raw(path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            base + path,
+            data=data,
+            headers={"Content-Type": "application/json", "X-Token": token},
+            method="POST" if body is not None else "GET",
+        )
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return 200, response.read().decode("utf-8")
+
+    # 多会话之后每个请求都要指明会话；测试里固定用同一个。
+    session_id = json.loads(request_raw("/api/new", {})[1])["pending"]
+
     def request(path, body=None, expect_error=False):
+        if isinstance(body, dict) and "session" not in body:
+            body = {**body, "session": session_id}
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(
             base + path,
@@ -168,7 +184,7 @@ def make_api(url):
     def chat_stream(message):
         req = urllib.request.Request(
             base + "/api/chat/stream",
-            data=json.dumps({"message": message, "images": []}).encode(),
+            data=json.dumps({"message": message, "images": [], "session": session_id}).encode(),
             headers={"Content-Type": "application/json", "X-Token": token},
             method="POST",
         )
