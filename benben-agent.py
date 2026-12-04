@@ -485,7 +485,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.48.0"
+AGENT_VERSION = "0.48.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -12458,12 +12458,25 @@ SWITCH_SHELL_SCHEMA: dict[str, Any] = {
 
 
 def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
+    """Tool list for the workspace as the *current* session sees it.
+
+    The signature includes plan_mode, which is per-session now. Caching on the
+    shared workspace meant two sessions with different plan modes kept evicting
+    each other's entry -- and worse, a session could read back the other
+    session's list, so a conversation in plan mode saw no submit_plan. The
+    cache therefore lives on the session when one is bound, and on the
+    workspace only for the CLI, which has a single implicit session.
+    """
+    owner = _current_session.get()
+    cache = owner if owner is not None else workspace
     key = workspace.tool_schema_signature()
-    if workspace._schema_cache_key == key and workspace._schema_cache_value is not None:
-        return workspace._schema_cache_value
+    cached_key = getattr(cache, "_tools_cache_key", None)
+    cached_val = getattr(cache, "_tools_cache_value", None)
+    if cached_key == key and cached_val is not None:
+        return cached_val
     tools = _build_tool_schemas(workspace)
-    workspace._schema_cache_key = key
-    workspace._schema_cache_value = tools
+    cache._tools_cache_key = key
+    cache._tools_cache_value = tools
     return tools
 
 
@@ -16808,8 +16821,10 @@ class Workspace:
         # run_command 的 schema 并探测 GUI 能力（多次 shutil.which）。
         # 配置项散落在几十处直接赋值，按签名比对而不是逐处失效，漏掉一处
         # 最多多算一次，不会给出过期的工具列表。
-        self._schema_cache_key: tuple[Any, ...] | None = None
-        self._schema_cache_value: list[dict[str, Any]] | None = None
+        # 工具列表缓存。有会话绑定时实际读写发生在 WebSession 上（签名含
+        # 会话级的 plan_mode），这里是 CLI 无会话时的归属。
+        self._tools_cache_key: tuple[Any, ...] | None = None
+        self._tools_cache_value: list[dict[str, Any]] | None = None
 
     # Plan mode is per conversation in the web server but per process in the
     # CLI. These properties read whichever applies: when a request has bound a
@@ -16922,8 +16937,8 @@ class Workspace:
         )
 
     def invalidate_tool_schemas(self) -> None:
-        self._schema_cache_key = None
-        self._schema_cache_value = None
+        self._tools_cache_key = None
+        self._tools_cache_value = None
 
     @property
     def shell(self) -> ShellInfo:
@@ -33027,6 +33042,9 @@ class WebSession:
         "_conn_factory",
         "_conn_resolver",
         "_timeout_applier",
+        # 工具列表缓存：签名含 plan_mode（会话级），所以每个会话各存一份。
+        "_tools_cache_key",
+        "_tools_cache_value",
     )
 
     def __init__(
@@ -33068,6 +33086,8 @@ class WebSession:
         self._conn_resolver = conn_resolver
         self._conn_factory = client_factory
         self._timeout_applier = timeout_applier
+        self._tools_cache_key: Any = None
+        self._tools_cache_value: list[dict[str, Any]] | None = None
 
     # ---- read-only views -------------------------------------------------
 
@@ -33469,6 +33489,12 @@ class WebSession:
             if self._client is not None:
                 self._timeout_applier(self._client)
 
+    def invalidate_tool_cache(self) -> None:
+        """Drop this session's cached tool list (plan mode, skills, MCP changed)."""
+        with self._lock:
+            self._tools_cache_key = None
+            self._tools_cache_value = None
+
     def invalidate_tokens(self) -> None:
         with self._lock:
             self._token_counter.invalidate()
@@ -33671,10 +33697,6 @@ def run_web(
     lock = threading.Lock()
     config_lock = threading.Lock()
     default_workspace = workspace.root
-    # Tool schemas follow workspace/plan changes, so they live in one slot
-    # that refresh_web_system_message rebinds.
-    toolset: dict[str, Any] = {"current": tool_schemas(workspace)}
-
     # Global defaults: what a new session inherits. A session that picked its
     # own connection/model keeps it, which is why this is separate from the
     # per-session values below.
@@ -33755,7 +33777,11 @@ def run_web(
         by all sessions; each session keeps its own copy so a rewrite cannot
         race with another session's turn.
         """
-        toolset["current"] = tool_schemas(workspace)
+        # 工具列表的签名里含 plan_mode 等会话级状态，每个会话各有一份缓存。
+        # 这里只需让所有缓存失效，下次各自按自己的状态重建。
+        workspace.invalidate_tool_schemas()
+        for entry in registry.all():
+            entry.invalidate_tool_cache()
         fresh = build_system_message()
         for entry in registry.all():
             entry.replace_system_message(fresh)
@@ -34320,7 +34346,7 @@ def run_web(
                         session=turn_session,
                         emit=emit,
                         emit_data=emit_data,
-                        tools=toolset["current"],
+                        tools=tool_schemas(workspace),
                         cancel_event=session.cancel,
                         verbose_tools=True,
                         context_window=request_model_info.context_window,
