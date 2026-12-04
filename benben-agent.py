@@ -466,7 +466,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.49.0"
+AGENT_VERSION = "0.49.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -8661,12 +8661,23 @@ def _iter_session_records(handle: Any) -> Any:
             yield record
 
 
-def _replay_session_records(records: Any) -> list[dict[str, Any]]:
-    """Rebuild messages, resetting at every compact marker (the last one wins)."""
+def _replay_session_records(
+    records: Any, expand_compact: bool = False
+) -> list[dict[str, Any]]:
+    """Rebuild messages, resetting at every compact marker (the last one wins).
+
+    With ``expand_compact`` the marker is kept as an in-place summary message
+    instead of resetting the list, so the full transcript survives. That is
+    what exporting wants; resuming a conversation into a model must not do it,
+    otherwise compaction would stop shrinking the context.
+    """
     loaded: list[dict[str, Any]] = []
     for record in records:
         if record.get("_type") == "compact":
-            loaded = [_summary_message(record)]
+            if expand_compact:
+                loaded.append(_summary_message(record))
+            else:
+                loaded = [_summary_message(record)]
             continue
         if record.get("role"):
             loaded.append(record)
@@ -8761,7 +8772,18 @@ def repair_session_messages(
     return inserted_total, trailing
 
 
-def load_session(uuid: str, messages: list[dict[str, Any]]) -> Session:
+def load_session(
+    uuid: str, messages: list[dict[str, Any]], full: bool = False
+) -> Session:
+    """Load a transcript into ``messages``.
+
+    ``full`` keeps everything written to the file. The default reads only from
+    the last compact marker onward and collapses it, which is what a resumed
+    conversation needs: the model must see the summary, not the history it
+    summarises. Exporting is the opposite -- the user is reading their own
+    transcript, so truncating there silently loses everything before the last
+    compaction.
+    """
     matches = _find_session_paths(uuid)
     if not matches:
         raise SessionError(f"session not found: {uuid} (use --list to see saved sessions)")
@@ -8772,11 +8794,13 @@ def load_session(uuid: str, messages: list[dict[str, Any]]) -> Session:
     sequence = int(match.group(1)) if match else 0
     newline_fixed = _ensure_session_file_newline(path)
     try:
-        offset = _last_compact_offset(path)
+        offset = None if full else _last_compact_offset(path)
         with open(path, "rb") as handle:
             if offset:
                 handle.seek(offset)
-            loaded = _replay_session_records(_iter_session_records(handle))
+            loaded = _replay_session_records(
+                _iter_session_records(handle), expand_compact=full
+            )
     except OSError as exc:
         raise SessionError(str(exc)) from exc
 
@@ -8792,7 +8816,12 @@ def load_session(uuid: str, messages: list[dict[str, Any]]) -> Session:
     if trailing:
         session.saved = len(loaded) - len(trailing)
         try:
-            session.log(loaded)
+            # In full mode ``loaded`` is the whole file, not the file minus a
+            # compaction prefix. Writing that tail back would re-append
+            # messages that are already on disk, duplicating a long history
+            # every time someone exports it.
+            if not full:
+                session.log(loaded)
         except SessionError as exc:
             print(f"[session] {exc}", file=sys.stderr)
     if newline_fixed:
@@ -27037,6 +27066,7 @@ option { background: var(--surface); color: var(--text); }
     <div class="form-row">
       <label><input id="export-tools" type="checkbox" checked> 包含工具调用和结果</label>
     </div>
+    <div class="help-note">导出包含完整历史，压缩前的对话也在其中，压缩处会标出「上下文摘要」。</div>
     <div id="export-status" class="modal-status"></div>
     <div class="modal-actions">
       <button id="export-start" class="primary" type="button">导出 Markdown</button>
@@ -35739,7 +35769,10 @@ def run_web(
                     return
                 messages: list[dict[str, Any]] = []
                 try:
-                    load_session(session_id, messages)
+                    # full=True: exporting is about the user's transcript, not
+                    # the model's context. Without it everything before the
+                    # last compaction is dropped from the exported Markdown.
+                    load_session(session_id, messages, full=True)
                 except SessionError as exc:
                     self._error(400, str(exc))
                     return
@@ -38572,7 +38605,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     messages_to_export: list[dict[str, Any]] = []
                     try:
-                        load_session(row["uuid"], messages_to_export)
+                        load_session(row["uuid"], messages_to_export, full=True)
                     except SessionError as exc:
                         print(f"error: {exc}", file=sys.stderr)
                         continue
