@@ -466,7 +466,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.49.1"
+AGENT_VERSION = "0.49.2"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -27636,16 +27636,20 @@ function atLogBottom() {
 // 空状态只在会话完全没有消息时显示。往 logEl 里追加内容的路径不止
 // renderHistory 一条（发送消息、工具结果、流式气泡都直接 append），
 // 逐个改容易漏，这里统一盯着容器的子节点变化来同步。
-// 空状态是全局的（"没有任何消息"），看的是当前会话那一格有没有内容。
+// 空状态是全局的（"没有任何会话"），不是"当前这一格还没有内容"。
 function syncEmptyState() {
   if (!emptyStateEl) return;
-  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
-  const hasContent = !!(pane && pane.el.childElementCount > 0);
-  emptyStateEl.hidden = hasContent;
+  // 空状态只在「没有任何会话」时出现。不能按「当前这一格有没有子元素」判断：
+  // 切到一个还没渲染过的会话时 pane 天然是空的，那不是空状态，只是内容还没
+  // 填进来。按空 pane 判断会把 #log-wrap 藏掉，而 renderHistory 又被
+  // MutationObserver 放回来——绝大多数时候只闪一下看不出来，可一旦调用方
+  // 因为「这一格正在跑」跳过 renderHistory，日志区就永久空白，刷新才恢复。
+  const hasSession = !!(curPaneKey && curPaneKey !== "__pending__");
+  emptyStateEl.hidden = hasSession;
   // 藏的是外层的 #log-wrap（它和空状态都占 flex:1，同时可见会各占一半），
   // 绝不能藏 #log 本身：#log 装着所有会话格子，藏了就是每一格都看不见，
   // 表现成"切回来内容没了，刷新才出来"。
-  if (logWrapEl) logWrapEl.hidden = !hasContent;
+  if (logWrapEl) logWrapEl.hidden = !hasSession;
 }
 
 if (typeof MutationObserver === "function" && logRootEl) {

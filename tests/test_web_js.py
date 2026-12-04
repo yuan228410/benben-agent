@@ -142,15 +142,45 @@ if DOT_TEST.exists():
 else:
     check("dot state test harness present", False, str(DOT_TEST))
 
+# 切会话时整块日志区消失的回归：syncEmptyState 不能拿「当前这一格还没渲染」
+# 当成空状态，把 #log-wrap 藏掉。那种情况下 renderHistory 一旦被跳过（这一格
+# 正在跑），日志区就永久空白，只有刷新才回来。
+BLANK_TEST = Path(__file__).resolve().with_name("web_js_blank_pane_test.js")
+if BLANK_TEST.exists():
+    blank_result = subprocess.run(
+        [node, str(BLANK_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    blank_output = blank_result.stdout + blank_result.stderr
+    check(
+        "switching to an unrendered pane keeps the log area visible",
+        blank_result.returncode == 0
+        and "JS_RUNTIME_OK" in blank_result.stdout,
+        blank_output[-2000:],
+    )
+else:
+    check("blank pane test harness present", False, str(BLANK_TEST))
+
 # 切换会话时，历史必须重新渲染。以前拿"这一格是否已有内容"当条件，有就
 # 跳过；残留的空壳或过期内容于是永远留在那儿，切过去看着是空的，刷新才好。
 # 只有正在跑的会话才该跳过——它还在往这一格里写。
 # #log 是所有会话格子的容器。空状态曾经把它整个藏起来，结果一切换会话
 # 每一格都看不见（"切回来内容没了，刷新才出来"）。藏的必须是外层 wrap。
+# 空状态的判据也必须是"有没有会话"，不能是"这一格有没有子元素"：切到还没
+# 渲染的会话时 pane 本来就是空的，按它判断会把整块日志区藏掉。
 check(
     "empty state hides the wrapper, never the pane container",
-    "logWrapEl.hidden = !hasContent" in text
+    "logWrapEl.hidden = !hasSession" in text
     and "logRootEl.hidden" not in text,
+)
+check(
+    "empty state keys off having a session, not a non-empty pane",
+    "const hasSession = !!(curPaneKey && curPaneKey !== \"__pending__\");" in text
+    and "childElementCount > 0" not in text,
 )
 
 print()
