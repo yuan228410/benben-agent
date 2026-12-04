@@ -8681,47 +8681,6 @@ def print_prune_candidates(rows: list[dict[str, Any]], dry_run: bool) -> None:
         print(f"moved {len(rows)} session(s) to trash")
 
 
-def migrate_legacy_sessions() -> int:
-    """Move loose session files into their per-workspace subdirectories.
-
-    Two old layouts are handled the same way: transcripts left in
-    ``~/.benben-agent/`` and transcripts left directly in ``sessions/``.
-    Each file carries its workspace in the opening meta record, so it can
-    be filed under the right directory.
-    """
-    try:
-        _ensure_sessions_dir()
-    except OSError:
-        return 0
-    candidates = sorted(glob_mod.glob(os.path.join(SESSION_DIR, "*.jsonl")))
-    candidates.extend(sorted(glob_mod.glob(os.path.join(SESSIONS_DIR, "*.jsonl"))))
-    moved = 0
-    for path in candidates:
-        if not _SESSION_FILE_RE.search(os.path.basename(path)):
-            continue
-        if not os.path.isfile(path):
-            continue
-        _model, workspace = _session_meta(path)
-        target_dir = _session_workspace_dir(workspace if workspace != "?" else "")
-        try:
-            os.makedirs(target_dir, mode=0o700, exist_ok=True)
-        except OSError:
-            continue
-        target = os.path.join(target_dir, os.path.basename(path))
-        if os.path.exists(target):
-            continue
-        try:
-            os.replace(path, target)
-            moved += 1
-        except OSError:
-            continue
-    if moved:
-        print(
-            f"[sessions] moved {moved} session file(s) into workspace folders",
-            file=sys.stderr,
-        )
-    return moved
-
 
 def _fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
@@ -38576,7 +38535,6 @@ def main(argv: list[str] | None = None) -> int:
         args.prompt.insert(0, args.resume)
         args.resume = ""
 
-    migrate_legacy_sessions()
     if args.list_sessions:
         return list_sessions()
 

@@ -78,22 +78,14 @@ new_session = agent.create_session("m", "/tmp/ws")
 check("new session in workspace dir",
       os.path.dirname(new_session.path) == agent._session_workspace_dir("/tmp/ws"),
       new_session.path)
-os.remove(new_session.path)
-
-legacy_name = "002-20261111-b2c3d4e5.jsonl"
-legacy_path = os.path.join(agent.SESSION_DIR, legacy_name)
-with open(legacy_path, "w", encoding="utf-8") as handle:
+# 留一个第二会话，后面的列表/解析断言需要两条记录。
+second_path = os.path.join(agent._session_workspace_dir("/tmp/ws"), "002-20261111-b2c3d4e5.jsonl")
+with open(second_path, "w", encoding="utf-8") as handle:
     handle.write(json.dumps({
         "_type": "meta", "version": 1, "uuid": "b2c3d4e5", "sequence": 2,
         "created": "2026-11-11T10:00:00", "model": "m", "workspace": "/tmp/ws",
     }, ensure_ascii=False) + "\n")
-moved = agent.migrate_legacy_sessions()
-check("legacy session moved", moved == 1, moved)
-check("legacy source removed", not os.path.exists(legacy_path))
-# 迁移按 meta 里的 workspace 归档到对应工作区目录，不再堆在 sessions/ 根下。
-check("legacy target exists",
-      os.path.exists(os.path.join(agent._session_workspace_dir("/tmp/ws"), legacy_name)),
-      os.listdir(agent.SESSIONS_DIR))
+os.remove(new_session.path)
 
 # ---------- command helpers ----------
 rows = agent.session_summaries()
@@ -168,9 +160,7 @@ if os.path.exists(export_path):
     check("cli export markdown", "# 会话记录" in exported_text and "## 用户" in exported_text, exported_text[:300])
 check("cli session delete", "deleted session" in result.stdout, result.stdout[-800:])
 check("cli delete removed file", not os.path.exists(path))
-check("cli kept other file",
-      os.path.exists(os.path.join(agent._session_workspace_dir("/tmp/ws"), legacy_name)),
-      os.listdir(agent.SESSIONS_DIR))
+check("cli kept other file", os.path.exists(second_path), os.listdir(agent.SESSIONS_DIR))
 
 shutil.rmtree(HOME, ignore_errors=True)
 print()

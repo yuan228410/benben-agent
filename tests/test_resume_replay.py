@@ -161,7 +161,13 @@ print("== CLI ==")
 
 home = tempfile.mkdtemp(prefix="replay-cli-")
 env = dict(os.environ, HOME=home, BENBEN_CONFIG=os.path.join(home, "config.json"))
-sessions = os.path.join(home, ".benben-agent", "sessions")
+# 会话按工作区分目录存放：这个文件的 meta 声明 workspace=home，
+# 所以必须落在 home 对应的子目录里，否则启动时根本扫不到。
+# 目录名用和运行期一致的规则算，但根目录是这次测试的临时 HOME。
+_ws_dir = os.path.join(
+    home, ".benben-agent", "sessions", agent._workspace_dir_name(os.path.realpath(home))
+)
+sessions = _ws_dir
 os.makedirs(sessions, exist_ok=True)
 
 # Build a session file directly: 4 turns, so a limit of 2 must hide the first.
