@@ -485,7 +485,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.47.0"
+AGENT_VERSION = "0.48.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -4231,20 +4231,40 @@ def upsert_model_info(
 
 
 class ModelRegistry:
+    """Model capability lookup, shared by every session.
+
+    Concurrent sessions call resolve() while another one merges a freshly
+    fetched remote list, so the table needs a lock: resolve() falls back to
+    iterating it when the exact key misses, and a dict that grows during that
+    iteration raises RuntimeError.
+    """
+
     def __init__(self, path: str | None = None, *, use_file: bool = True) -> None:
         config = load_models_config(path, use_file=use_file)
         self.path = path or MODELS_FILE
         self.fallback = config["fallback"]
         self.models = config["models"]
+        self._lock = threading.RLock()
 
     def set_info(self, info: ModelInfo) -> None:
-        self.models[info.key.lower()] = info
+        with self._lock:
+            self.models[info.key.lower()] = info
 
     def merge_remote(self, payload: Any) -> None:
-        for model_name, raw in extract_remote_model_info(payload).items():
-            self.models[model_name] = _normalize_model_info(
-                raw, model_name, self.fallback, "remote"
-            )
+        # 先在锁外整理好，锁内只做一次 update，减少持锁时间。
+        incoming = {
+            model_name: _normalize_model_info(raw, model_name, self.fallback, "remote")
+            for model_name, raw in extract_remote_model_info(payload).items()
+        }
+        if not incoming:
+            return
+        with self._lock:
+            self.models.update(incoming)
+
+    def snapshot(self) -> dict[str, "ModelInfo"]:
+        """Point-in-time copy, safe to iterate outside the lock."""
+        with self._lock:
+            return dict(self.models)
 
     def resolve(
         self,
@@ -4256,14 +4276,18 @@ class ModelRegistry:
         model_name = (model or "").strip()
         provider_name = (provider or "custom").strip()
         key = f"{provider_name}/{model_name}".lower()
-        info = self.models.get(key)
-        if info is None:
-            info = self.models.get(model_name.lower())
-        if info is None and model_name:
-            for stored_key, stored_info in self.models.items():
-                if stored_key.rsplit("/", 1)[-1] == model_name.lower():
-                    info = stored_info
-                    break
+        with self._lock:
+            info = self.models.get(key)
+            if info is None:
+                info = self.models.get(model_name.lower())
+            if info is None and model_name:
+                # 兜底遍历必须用快照：另一个会话可能正在 merge_remote，
+                # 边迭代边扩容会抛 "dictionary changed size during iteration"。
+                wanted = model_name.lower()
+                for stored_key, stored_info in self.snapshot().items():
+                    if stored_key.rsplit("/", 1)[-1] == wanted:
+                        info = stored_info
+                        break
         base = info or self.fallback
         if isinstance(override, dict) and override:
             base = _normalize_model_info(
@@ -24733,7 +24757,8 @@ WEB_HTML = r"""<!doctype html>
 // 在样式生效前把主题属性写好，否则强制深色的用户会先看到一帧白屏。
 try {
   var savedTheme = localStorage.getItem("benben-theme");
-  if (savedTheme === "light" || savedTheme === "dark") {
+  // 只要是个已知主题名就直接套上；auto 交给媒体查询处理。
+  if (savedTheme && savedTheme !== "auto") {
     document.documentElement.dataset.theme = savedTheme;
   }
 } catch (e) {}
@@ -24856,8 +24881,37 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .settings-tab.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
 .settings-panels { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; }
 .settings-panel[hidden] { display: none; }
-.theme-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--text-dim); font-size: 12px; }
-.theme-row select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; }
+/* 主题色卡：每个格子用它自己的配色渲染，点一下切换。 */
+.theme-group { margin-top: 14px; }
+.theme-group-title { margin: 0 0 8px; color: var(--text-muted); font-size: 12px; font-weight: 600; }
+.theme-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.theme-card {
+  display: flex; flex-direction: column; gap: 0; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: 10px;
+  background: none; cursor: pointer; text-align: left;
+  transition: border-color .12s ease, box-shadow .12s ease, transform .12s ease;
+}
+.theme-card:hover { border-color: var(--accent-border); transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.10); }
+.theme-card[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg-2), 0 4px 12px rgba(0,0,0,.10); }
+/* 预览区用色卡自己的变量着色：内联 style 里带 --pv-*，不改全局主题。 */
+.theme-card .preview { padding: 10px 10px 8px; background: var(--pv-bg); border-bottom: 1px solid var(--pv-border); }
+.theme-card .pv-line { height: 6px; border-radius: 3px; margin-bottom: 5px; }
+.theme-card .pv-line:nth-child(1) { width: 55%; background: var(--pv-text); opacity: .85; }
+.theme-card .pv-line:nth-child(2) { width: 90%; background: var(--pv-dim); }
+.theme-card .pv-line:nth-child(3) { width: 72%; background: var(--pv-dim); }
+.theme-card .pv-dots { display: flex; gap: 4px; margin-top: 7px; }
+.theme-card .pv-dot { width: 10px; height: 10px; border-radius: 50%; }
+.theme-card .pv-dot.a { background: var(--pv-accent); }
+.theme-card .pv-dot.b { background: var(--pv-ok); }
+.theme-card .pv-dot.c { background: var(--pv-warn); }
+.theme-card .pv-dot.d { background: var(--pv-danger); }
+.theme-card .caption {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 7px 10px; background: var(--surface-2); font-size: 12px; color: var(--text-body);
+}
+.theme-card .caption .check { color: var(--accent); font-weight: 600; }
+.theme-card[aria-pressed="true"] .caption { color: var(--text-strong); font-weight: 600; }
+@media (max-width: 700px) { .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .model-row { margin-bottom: 10px; }
 .model-row label { display: block; color: var(--text-dim); font-size: 12px; margin-bottom: 4px; }
 #model { width: 100%; padding: 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); }
@@ -25064,6 +25118,9 @@ option { background: var(--surface); color: var(--text); }
 .modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .modal-actions button.danger { color: var(--danger); }
 .modal-actions button:disabled { color: var(--text-faint); cursor: default; }
+/* 设置弹窗底部：破坏性操作靠左，确认动作靠右，中间留白。 */
+.settings-actions { align-items: center; }
+.settings-actions .spacer { flex: 1; }
 .modal-warning { margin-bottom: 10px; padding: 7px 9px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-text); font-size: 12px; }
 .modal-note { margin: 6px 0 10px; color: var(--text-dim); font-size: 12px; }
 .modal-status { min-height: 18px; color: var(--text-muted); font-size: 12px; white-space: pre-wrap; }
@@ -25206,6 +25263,770 @@ option { background: var(--surface); color: var(--text); }
     --thinking: #c4b5fd;
     --thinking-line: #372f52;
   }
+}
+
+/* 浅色：明度与色相都拉开，#ffffff / 暖黄 / 冷蓝 / 粉 / 浅绿 / 蓝灰 / 米黄。 */
+:root[data-theme="light"] {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-3: #e9e9ec;
+  --surface-4: #ffffff;
+  --hover: #eeeef0;
+  --hover-2: #e9e9ec;
+  --divider-soft: #f0f0f1;
+  --badge-bg: #e9e9ec;
+  --border: #d2d2d4;
+  --border-strong: #bababd;
+  --border-input: #c4c4c6;
+  --border-mid: #bababd;
+  --border-muted: #9e9ea0;
+  --text: #18181b;
+  --text-strong: #424244;
+  --text-body: #676769;
+  --text-muted: #909092;
+  --text-dim: #78787f;
+  --text-faint: #78787f;
+  --text-faint-2: #86868c;
+  --accent: #4f46e5;
+  --accent-strong: #766feb;
+  --accent-strong-2: #766feb;
+  --accent-soft-2: #b0acf3;
+  --accent-bg: #edecfc;
+  --accent-bg-2: #edecfc;
+  --accent-bg-3: #f4f4fd;
+  --accent-border: #d8d6f9;
+  --user-bubble: #edecfc;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="sand"] {
+  --bg: #faf4e8;
+  --surface: #fffdf8;
+  --surface-2: #f4ebd9;
+  --surface-3: #e8dcc4;
+  --surface-4: #fcf8f0;
+  --hover: #eee4ce;
+  --hover-2: #e8dcc4;
+  --divider-soft: #efe5d1;
+  --badge-bg: #e8dcc4;
+  --border: #d1c6b0;
+  --border-strong: #bab09d;
+  --border-input: #c3b9a5;
+  --border-mid: #bab09d;
+  --border-muted: #9e9685;
+  --text: #221a10;
+  --text-strong: #494137;
+  --text-body: #6b6459;
+  --text-muted: #928b80;
+  --text-dim: #7d6e56;
+  --text-faint: #7d6e56;
+  --text-faint-2: #8a7b65;
+  --accent: #b45309;
+  --accent-strong: #c4793f;
+  --accent-strong-2: #c4793f;
+  --accent-soft-2: #daac84;
+  --accent-bg: #f8eee6;
+  --accent-bg-2: #f8eee6;
+  --accent-bg-3: #f9f0e7;
+  --accent-border: #eed9c9;
+  --user-bubble: #f8eee6;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="ocean"] {
+  --bg: #eaf3fb;
+  --surface: #f8fcff;
+  --surface-2: #dcebf7;
+  --surface-3: #c7ddf0;
+  --surface-4: #f1f8fd;
+  --hover: #d2e4f4;
+  --hover-2: #c7ddf0;
+  --divider-soft: #d4e5f4;
+  --badge-bg: #c7ddf0;
+  --border: #b3c7d8;
+  --border-strong: #9fb1c0;
+  --border-input: #a7baca;
+  --border-mid: #9fb1c0;
+  --border-muted: #8796a3;
+  --text: #0a1f2e;
+  --text-strong: #324553;
+  --text-body: #566774;
+  --text-muted: #7e8d99;
+  --text-dim: #5b7a91;
+  --text-faint: #5b7a91;
+  --text-faint-2: #69869c;
+  --accent: #0369a1;
+  --accent-strong: #3a8ab6;
+  --accent-strong-2: #3a8ab6;
+  --accent-soft-2: #82b5d2;
+  --accent-bg: #e6f0f6;
+  --accent-bg-2: #e6f0f6;
+  --accent-bg-3: #e8f1f8;
+  --accent-border: #c8deea;
+  --user-bubble: #e6f0f6;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="rose"] {
+  --bg: #fdf0f3;
+  --surface: #fffafb;
+  --surface-2: #fbe3e9;
+  --surface-3: #f4ccd6;
+  --surface-4: #fef5f7;
+  --hover: #f8d8e0;
+  --hover-2: #f4ccd6;
+  --divider-soft: #f8dae1;
+  --badge-bg: #f4ccd6;
+  --border: #dcb8c1;
+  --border-strong: #c3a3ab;
+  --border-input: #cdabb4;
+  --border-mid: #c3a3ab;
+  --border-muted: #a68b92;
+  --text: #2b0f16;
+  --text-strong: #51383e;
+  --text-body: #725c61;
+  --text-muted: #988489;
+  --text-dim: #8a5d68;
+  --text-faint: #8a5d68;
+  --text-faint-2: #966c76;
+  --accent: #be123c;
+  --accent-strong: #cc4667;
+  --accent-strong-2: #cc4667;
+  --accent-soft-2: #e18ca1;
+  --accent-bg: #f8e7ec;
+  --accent-bg-2: #f8e7ec;
+  --accent-bg-3: #faebef;
+  --accent-border: #f1cbd4;
+  --user-bubble: #f8e7ec;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="forest"] {
+  --bg: #eef6ee;
+  --surface: #f9fdf9;
+  --surface-2: #e0efe0;
+  --surface-3: #cbe3cb;
+  --surface-4: #f4faf4;
+  --hover: #d6e9d6;
+  --hover-2: #cbe3cb;
+  --divider-soft: #d8ead8;
+  --badge-bg: #cbe3cb;
+  --border: #b7ccb7;
+  --border-strong: #a2b6a2;
+  --border-input: #abbfab;
+  --border-mid: #a2b6a2;
+  --border-muted: #8a9a8a;
+  --text: #0d1f12;
+  --text-strong: #36463a;
+  --text-body: #5a685d;
+  --text-muted: #828f84;
+  --text-dim: #5f7a64;
+  --text-faint: #5f7a64;
+  --text-faint-2: #6d8672;
+  --accent: #15803d;
+  --accent-strong: #489c68;
+  --accent-strong-2: #489c68;
+  --accent-soft-2: #8cc19e;
+  --accent-bg: #e8f2ec;
+  --accent-bg-2: #e8f2ec;
+  --accent-bg-3: #eaf4ed;
+  --accent-border: #cce3d4;
+  --user-bubble: #e8f2ec;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="slate"] {
+  --bg: #eceef4;
+  --surface: #fafbfd;
+  --surface-2: #dfe2eb;
+  --surface-3: #cbd0de;
+  --surface-4: #f3f4f8;
+  --hover: #d5d9e4;
+  --hover-2: #cbd0de;
+  --divider-soft: #d7dbe6;
+  --badge-bg: #cbd0de;
+  --border: #b7bbc8;
+  --border-strong: #a2a6b2;
+  --border-input: #abafba;
+  --border-mid: #a2a6b2;
+  --border-muted: #8a8d97;
+  --text: #0f1424;
+  --text-strong: #373b49;
+  --text-body: #5a5e6b;
+  --text-muted: #828590;
+  --text-dim: #5f6879;
+  --text-faint: #5f6879;
+  --text-faint-2: #6d7585;
+  --accent: #4338ca;
+  --accent-strong: #6c64d6;
+  --accent-strong-2: #6c64d6;
+  --accent-soft-2: #a09ce1;
+  --accent-bg: #ecebfa;
+  --accent-bg-2: #ecebfa;
+  --accent-bg-3: #ececf8;
+  --accent-border: #d6d3f3;
+  --user-bubble: #ecebfa;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="paper"] {
+  --bg: #f7f5ee;
+  --surface: #fffefb;
+  --surface-2: #efece1;
+  --surface-3: #e0dbcb;
+  --surface-4: #fbfaf4;
+  --hover: #e8e4d6;
+  --hover-2: #e0dbcb;
+  --divider-soft: #e9e5d8;
+  --badge-bg: #e0dbcb;
+  --border: #cac5b7;
+  --border-strong: #b3afa2;
+  --border-input: #bcb8ab;
+  --border-mid: #b3afa2;
+  --border-muted: #98958a;
+  --text: #1a1a17;
+  --text-strong: #42413e;
+  --text-body: #656460;
+  --text-muted: #8d8c87;
+  --text-dim: #78766b;
+  --text-faint: #78766b;
+  --text-faint-2: #858378;
+  --accent: #3f3f46;
+  --accent-strong: #69696f;
+  --accent-strong-2: #69696f;
+  --accent-soft-2: #a4a3a2;
+  --accent-bg: #ececec;
+  --accent-bg-2: #ececec;
+  --accent-bg-3: #f0f0ed;
+  --accent-border: #d5d5d6;
+  --user-bubble: #ececec;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+:root[data-theme="lilac"] {
+  --bg: #f4f1fb;
+  --surface: #fdfcff;
+  --surface-2: #ebe5f8;
+  --surface-3: #ded4f0;
+  --surface-4: #f8f6fd;
+  --hover: #e4dcf4;
+  --hover-2: #ded4f0;
+  --divider-soft: #e6def5;
+  --badge-bg: #ded4f0;
+  --border: #c8bfd8;
+  --border-strong: #b2aac0;
+  --border-input: #bab2ca;
+  --border-mid: #b2aac0;
+  --border-muted: #9790a3;
+  --text: #1c1330;
+  --text-strong: #433b55;
+  --text-body: #655e75;
+  --text-muted: #8c869a;
+  --text-dim: #6f6288;
+  --text-faint: #6f6288;
+  --text-faint-2: #7c7094;
+  --accent: #7c3aed;
+  --accent-strong: #9965f1;
+  --accent-strong-2: #9965f1;
+  --accent-soft-2: #be9ff5;
+  --accent-bg: #f2ebfd;
+  --accent-bg-2: #f2ebfd;
+  --accent-bg-3: #f3edfc;
+  --accent-border: #e2d4fb;
+  --user-bubble: #f2ebfd;
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-border: #fca5a5;
+  --danger-bg: #fef2f2;
+  --danger-bg-2: #fff5f5;
+  --danger-border-2: #fecaca;
+  --danger-border-3: #fecaca;
+  --danger-text: #7f1d1d;
+  --warn: #a16207;
+  --warn-text: #a16207;
+  --warn-bg: #fefce8;
+  --ok: #15803d;
+  --ok-2: #0d9488;
+  --thinking: #7c3aed;
+  --thinking-line: #e5d8fb;
+}
+
+/* 深色：蓝黑 / 绿黑 / 紫黑 / 褐黑 / 纯黑 / 靛蓝，色相区分明显。 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101014;
+  --surface: #191a1f;
+  --surface-2: #23242b;
+  --surface-3: #2e2f38;
+  --surface-4: #14151a;
+  --hover: #282a32;
+  --hover-2: #2e2f38;
+  --divider-soft: #272830;
+  --badge-bg: #2e2f38;
+  --border: #43444c;
+  --border-strong: #585960;
+  --border-input: #4f5058;
+  --border-mid: #585960;
+  --border-muted: #717278;
+  --text: #f4f4f6;
+  --text-strong: #cbcbcd;
+  --text-body: #a6a6a9;
+  --text-muted: #7d7d80;
+  --text-dim: #7f7f8c;
+  --text-faint: #7f7f8c;
+  --text-faint-2: #747480;
+  --accent: #818cf8;
+  --accent-strong: #656dc1;
+  --accent-strong-2: #656dc1;
+  --accent-soft-2: #43487b;
+  --accent-bg: #3a3f70;
+  --accent-bg-2: #3a3f70;
+  --accent-bg-3: #292c4b;
+  --accent-border: #3a3f70;
+  --user-bubble: #3a3f70;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #2d1317;
+  --danger-bg-2: #201215;
+  --danger-border-2: #6c1a1c;
+  --danger-border-3: #6c1a1c;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #2f2712;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #6e77d3;
+  --thinking-line: #2c2f4d;
+}
+:root[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg: #0a1020;
+  --surface: #111a30;
+  --surface-2: #18243f;
+  --surface-3: #22314f;
+  --surface-4: #0e1528;
+  --hover: #1d2a47;
+  --hover-2: #22314f;
+  --divider-soft: #1c2945;
+  --badge-bg: #22314f;
+  --border: #384661;
+  --border-strong: #4e5a72;
+  --border-input: #45526b;
+  --border-mid: #4e5a72;
+  --border-muted: #697387;
+  --text: #e3ecfa;
+  --text-strong: #bcc4d3;
+  --text-body: #99a1b0;
+  --text-muted: #727a89;
+  --text-dim: #6a86a8;
+  --text-faint: #6a86a8;
+  --text-faint-2: #607a9a;
+  --accent: #3b82f6;
+  --accent-strong: #2e65c0;
+  --accent-strong-2: #2e65c0;
+  --accent-soft-2: #204380;
+  --accent-bg: #1b3a6f;
+  --accent-bg-2: #1b3a6f;
+  --accent-bg-3: #14294f;
+  --accent-border: #1b3a6f;
+  --user-bubble: #1b3a6f;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #271321;
+  --danger-bg-2: #1b1220;
+  --danger-border-2: #681a23;
+  --danger-border-3: #681a23;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #29271d;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #326ed1;
+  --thinking-line: #162c56;
+}
+:root[data-theme="everglade"] {
+  color-scheme: dark;
+  --bg: #08120d;
+  --surface: #0f1f16;
+  --surface-2: #152b1f;
+  --surface-3: #1d3a2b;
+  --surface-4: #0c1812;
+  --hover: #193225;
+  --hover-2: #1d3a2b;
+  --divider-soft: #183124;
+  --badge-bg: #1d3a2b;
+  --border: #344e40;
+  --border-strong: #4a6155;
+  --border-input: #415a4d;
+  --border-mid: #4a6155;
+  --border-muted: #65796f;
+  --text: #dff2e8;
+  --text-strong: #b8cac1;
+  --text-body: #96a69e;
+  --text-muted: #6f7e76;
+  --text-dim: #5f8a74;
+  --text-faint: #5f8a74;
+  --text-faint-2: #567e6a;
+  --accent: #10b981;
+  --accent-strong: #0c9065;
+  --accent-strong-2: #0c9065;
+  --accent-soft-2: #0c5d41;
+  --accent-bg: #07533a;
+  --accent-bg-2: #07533a;
+  --accent-bg-3: #073928;
+  --accent-border: #07533a;
+  --user-bubble: #07533a;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #261510;
+  --danger-bg-2: #19140f;
+  --danger-border-2: #671b18;
+  --danger-border-3: #671b18;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #28290c;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #0e9d6e;
+  --thinking-line: #0a3c2a;
+}
+:root[data-theme="plum"] {
+  color-scheme: dark;
+  --bg: #140c1c;
+  --surface: #1e1329;
+  --surface-2: #291a38;
+  --surface-3: #37234b;
+  --surface-4: #191022;
+  --hover: #301e42;
+  --hover-2: #37234b;
+  --divider-soft: #2f1e40;
+  --badge-bg: #37234b;
+  --border: #4b395d;
+  --border-strong: #5f4f6f;
+  --border-input: #574668;
+  --border-mid: #5f4f6f;
+  --border-muted: #776985;
+  --text: #f0e6fa;
+  --text-strong: #c8bfd2;
+  --text-body: #a59caf;
+  --text-muted: #7e7587;
+  --text-dim: #8a6ba8;
+  --text-faint: #8a6ba8;
+  --text-faint-2: #7e629a;
+  --accent: #a855f7;
+  --accent-strong: #8342c1;
+  --accent-strong-2: #8342c1;
+  --accent-soft-2: #572d7f;
+  --accent-bg: #4c266f;
+  --accent-bg-2: #4c266f;
+  --accent-bg-3: #361c4e;
+  --accent-border: #4c266f;
+  --user-bubble: #4c266f;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #30101d;
+  --danger-bg-2: #240e1d;
+  --danger-border-2: #6e1820;
+  --danger-border-3: #6e1820;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #322319;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #8f48d2;
+  --thinking-line: #391e53;
+}
+:root[data-theme="ember"] {
+  color-scheme: dark;
+  --bg: #160f08;
+  --surface: #22170d;
+  --surface-2: #2f1f11;
+  --surface-3: #412b18;
+  --surface-4: #1c130a;
+  --hover: #382514;
+  --hover-2: #412b18;
+  --divider-soft: #362414;
+  --badge-bg: #412b18;
+  --border: #54402f;
+  --border-strong: #675546;
+  --border-input: #5f4d3d;
+  --border-mid: #675546;
+  --border-muted: #7e6f62;
+  --text: #faeee1;
+  --text-strong: #d1c6ba;
+  --text-body: #aca297;
+  --text-muted: #837a70;
+  --text-dim: #a08060;
+  --text-faint: #a08060;
+  --text-faint-2: #927557;
+  --accent: #f97316;
+  --accent-strong: #c25a11;
+  --accent-strong-2: #c25a11;
+  --accent-soft-2: #7c3c0e;
+  --accent-bg: #70340a;
+  --accent-bg-2: #70340a;
+  --accent-bg-3: #4c2509;
+  --accent-border: #70340a;
+  --user-bubble: #70340a;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #32120c;
+  --danger-bg-2: #26110a;
+  --danger-border-2: #6f1916;
+  --danger-border-3: #6f1916;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #342608;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #d46213;
+  --thinking-line: #4f280c;
+}
+:root[data-theme="graphite"] {
+  color-scheme: dark;
+  --bg: #050506;
+  --surface: #101012;
+  --surface-2: #191a1d;
+  --surface-3: #242427;
+  --surface-4: #0a0a0c;
+  --hover: #1e1f22;
+  --hover-2: #242427;
+  --divider-soft: #1d1e21;
+  --badge-bg: #242427;
+  --border: #3a3a3d;
+  --border-strong: #505052;
+  --border-input: #47474a;
+  --border-mid: #505052;
+  --border-muted: #6a6a6c;
+  --text: #fafafa;
+  --text-strong: #cecece;
+  --text-body: #a7a7a7;
+  --text-muted: #7b7b7b;
+  --text-dim: #7a7a80;
+  --text-faint: #7a7a80;
+  --text-faint-2: #6e6e74;
+  --accent: #d4d4d8;
+  --accent-strong: #a5a5a8;
+  --accent-strong-2: #a5a5a8;
+  --accent-soft-2: #626264;
+  --accent-bg: #5f5f61;
+  --accent-bg-2: #5f5f61;
+  --accent-bg-3: #3b3b3d;
+  --accent-border: #5f5f61;
+  --user-bubble: #5f5f61;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #230a0a;
+  --danger-bg-2: #160809;
+  --danger-border-2: #661414;
+  --danger-border-3: #661414;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #251d06;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #b4b4b8;
+  --thinking-line: #39393a;
+}
+:root[data-theme="tokyo"] {
+  color-scheme: dark;
+  --bg: #0f1526;
+  --surface: #161f36;
+  --surface-2: #1e2b4a;
+  --surface-3: #283a63;
+  --surface-4: #121a2e;
+  --hover: #233256;
+  --hover-2: #283a63;
+  --divider-soft: #223154;
+  --badge-bg: #283a63;
+  --border: #3e4e73;
+  --border-strong: #536182;
+  --border-input: #4a5a7c;
+  --border-mid: #536182;
+  --border-muted: #6d7995;
+  --text: #dbe7f5;
+  --text-strong: #b6c1d0;
+  --text-body: #96a0af;
+  --text-muted: #717a89;
+  --text-dim: #6b87a8;
+  --text-faint: #6b87a8;
+  --text-faint-2: #627c9b;
+  --accent: #7dd3fc;
+  --accent-strong: #62a5c5;
+  --accent-strong-2: #62a5c5;
+  --accent-soft-2: #406a86;
+  --accent-bg: #385f71;
+  --accent-bg-2: #385f71;
+  --accent-bg-3: #284153;
+  --accent-border: #385f71;
+  --user-bubble: #385f71;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #2c1726;
+  --danger-bg-2: #1f1626;
+  --danger-border-2: #6b1d26;
+  --danger-border-3: #6b1d26;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #2e2b22;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #6ab3d6;
+  --thinking-line: #2a445c;
+}
+:root[data-theme="wine"] {
+  color-scheme: dark;
+  --bg: #150a0e;
+  --surface: #211017;
+  --surface-2: #2d1720;
+  --surface-3: #3d1f2c;
+  --surface-4: #1b0d12;
+  --hover: #351b26;
+  --hover-2: #3d1f2c;
+  --divider-soft: #331a25;
+  --badge-bg: #3d1f2c;
+  --border: #503541;
+  --border-strong: #644c56;
+  --border-input: #5c434e;
+  --border-mid: #644c56;
+  --border-muted: #7b6770;
+  --text: #f7e9ee;
+  --text-strong: #cec1c6;
+  --text-body: #aa9da2;
+  --text-muted: #81757a;
+  --text-dim: #a67d8b;
+  --text-faint: #a67d8b;
+  --text-faint-2: #98727e;
+  --accent: #fb7185;
+  --accent-strong: #c45868;
+  --accent-strong-2: #c45868;
+  --accent-soft-2: #7c3844;
+  --accent-bg: #71333c;
+  --accent-bg-2: #71333c;
+  --accent-bg-3: #4c232a;
+  --accent-border: #71333c;
+  --user-bubble: #71333c;
+  --danger: #f87171;
+  --danger-strong: #fca5a5;
+  --danger-border: #7f1d1d;
+  --danger-bg: #310e11;
+  --danger-bg-2: #250c10;
+  --danger-border-2: #6f1719;
+  --danger-border-3: #6f1719;
+  --danger-text: #fca5a5;
+  --warn: #facc15;
+  --warn-text: #fde047;
+  --warn-bg: #33220d;
+  --ok: #4ade80;
+  --ok-2: #2dd4bf;
+  --thinking: #d56071;
+  --thinking-line: #4e242c;
 }
 </style>
 </head>
@@ -25980,15 +26801,8 @@ option { background: var(--surface); color: var(--text); }
     </div>
         </section>
         <section class="settings-panel" data-panel="theme" hidden>
-          <div class="modal-note">深色模式；手动选择会记住，默认跟随系统。</div>
-          <div class="theme-row">
-            <label for="theme-select">主题</label>
-            <select id="theme-select" title="深色模式；手动选择会记住">
-              <option value="auto">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </div>
+          <div class="modal-note">点一张色卡即可切换，选择会记住。跟随系统会按系统的深色偏好自动选深色或浅色。</div>
+          <div class="theme-grid" id="theme-grid"></div>
         </section>
         <section class="settings-panel" data-panel="help" hidden>
           <div class="modal-note">快捷键、斜杠指令和界面说明。</div>
@@ -26147,10 +26961,11 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </div>
     <div id="settings-status" class="modal-status"></div>
-    <div class="modal-actions">
+    <div class="modal-actions settings-actions">
       <button id="settings-reset" type="button">恢复内置默认值</button>
-      <button id="settings-save" class="primary" type="button">保存默认值</button>
+      <span class="spacer"></span>
       <button id="settings-close-bottom" type="button">关闭</button>
+      <button id="settings-save" class="primary" type="button">保存默认值</button>
     </div>
   </div>
 </div>
@@ -26478,21 +27293,133 @@ function syncSessionControls() {
 const THEME_KEY = "benben-theme";
 function applyTheme(mode) {
   const root = document.documentElement;
-  if (mode === "light" || mode === "dark") root.dataset.theme = mode;
+  // auto 交给 prefers-color-scheme；其余主题名直接写进 data-theme。
+  if (mode && mode !== "auto") root.dataset.theme = mode;
   else delete root.dataset.theme;
 }
-const themeSelectEl = document.getElementById("theme-select");
-if (themeSelectEl) {
-  let saved = "auto";
-  try { saved = localStorage.getItem(THEME_KEY) || "auto"; } catch (e) { saved = "auto"; }
-  themeSelectEl.value = saved;
-  applyTheme(saved);
-  themeSelectEl.addEventListener("change", () => {
-    const mode = themeSelectEl.value;
-    applyTheme(mode);
-    try { localStorage.setItem(THEME_KEY, mode); } catch (e) { /* 隐私模式忽略 */ }
-  });
+// 主题目录：色卡用它自己的配色渲染预览，所以这里带上一小撮关键色。
+const THEME_CATALOG = [
+  { group: "自动", items: [
+    { id: "auto", label: "跟随系统", auto: true },
+  ]},
+  { group: "浅色", items: [
+    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#78787f", accent: "#4f46e5", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "sand", label: "沙丘", bg: "#faf4e8", border: "#d1c6b0", text: "#221a10", dim: "#7d6e56", accent: "#b45309", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "ocean", label: "海雾", bg: "#eaf3fb", border: "#b3c7d8", text: "#0a1f2e", dim: "#5b7a91", accent: "#0369a1", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#8a5d68", accent: "#be123c", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "forest", label: "林间", bg: "#eef6ee", border: "#b7ccb7", text: "#0d1f12", dim: "#5f7a64", accent: "#15803d", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#5f6879", accent: "#4338ca", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "paper", label: "米黄", bg: "#f7f5ee", border: "#cac5b7", text: "#1a1a17", dim: "#78766b", accent: "#3f3f46", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "lilac", label: "薰衣草", bg: "#f4f1fb", border: "#c8bfd8", text: "#1c1330", dim: "#6f6288", accent: "#7c3aed", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+  ]},
+  { group: "深色", items: [
+    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#7f7f8c", accent: "#818cf8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#6a86a8", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#5f8a74", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "plum", label: "梅紫", bg: "#140c1c", border: "#4b395d", text: "#f0e6fa", dim: "#8a6ba8", accent: "#a855f7", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#a08060", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#7a7a80", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#6b87a8", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "wine", label: "酒红", bg: "#150a0e", border: "#503541", text: "#f7e9ee", dim: "#a67d8b", accent: "#fb7185", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+  ]},
+];
+
+const themeGridEl = document.getElementById("theme-grid");
+let currentTheme = "auto";
+try { currentTheme = localStorage.getItem(THEME_KEY) || "auto"; } catch (e) { currentTheme = "auto"; }
+applyTheme(currentTheme);
+
+function themeCard(item) {
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = "theme-card";
+  card.dataset.themeId = item.id;
+  card.setAttribute("aria-pressed", String(item.id === currentTheme));
+  card.title = item.label;
+
+  const preview = document.createElement("div");
+  preview.className = "preview";
+  if (item.auto) {
+    // 跟随系统：左半深、右半浅，一眼看出是"两套都跟系统"。
+    preview.style.background = "linear-gradient(90deg, #0f0f11 0 50%, #f7f7f8 50% 100%)";
+    preview.style.borderBottomColor = "var(--border)";
+    for (const cls of ["pv-line", "pv-line", "pv-line"]) {
+      const line = document.createElement("div");
+      line.className = cls;
+      line.style.background = "linear-gradient(90deg, #fafafa 0 50%, #18181b 50% 100%)";
+      line.style.opacity = "0.55";
+      preview.appendChild(line);
+    }
+  } else {
+    preview.style.setProperty("--pv-bg", item.bg);
+    preview.style.setProperty("--pv-border", item.border);
+    preview.style.setProperty("--pv-text", item.text);
+    preview.style.setProperty("--pv-dim", item.dim);
+    preview.style.setProperty("--pv-accent", item.accent);
+    preview.style.setProperty("--pv-ok", item.ok);
+    preview.style.setProperty("--pv-warn", item.warn);
+    preview.style.setProperty("--pv-danger", item.danger);
+    for (let i = 0; i < 3; i += 1) {
+      const line = document.createElement("div");
+      line.className = "pv-line";
+      preview.appendChild(line);
+    }
+    const dots = document.createElement("div");
+    dots.className = "pv-dots";
+    for (const cls of ["a", "b", "c", "d"]) {
+      const dot = document.createElement("span");
+      dot.className = "pv-dot " + cls;
+      dots.appendChild(dot);
+    }
+    preview.appendChild(dots);
+  }
+  card.appendChild(preview);
+
+  const caption = document.createElement("span");
+  caption.className = "caption";
+  const name = document.createElement("span");
+  name.textContent = item.label;
+  caption.appendChild(name);
+  if (item.id === currentTheme) {
+    const check = document.createElement("span");
+    check.className = "check";
+    check.textContent = "✓";
+    caption.appendChild(check);
+  }
+  card.appendChild(caption);
+
+  card.onclick = () => selectTheme(item.id);
+  return card;
 }
+
+function renderThemeGrid() {
+  if (!themeGridEl) return;
+  themeGridEl.textContent = "";
+  for (const group of THEME_CATALOG) {
+    const wrap = document.createElement("div");
+    wrap.className = "theme-group";
+    const title = document.createElement("div");
+    title.className = "theme-group-title";
+    title.textContent = group.group;
+    wrap.appendChild(title);
+    const grid = document.createElement("div");
+    grid.className = "theme-grid";
+    for (const item of group.items) grid.appendChild(themeCard(item));
+    // 自动那组只有一个，单独一行，不必撑满四列。
+    if (group.items.length === 1) grid.style.gridTemplateColumns = "repeat(2, minmax(0, 1fr))";
+    wrap.appendChild(grid);
+    themeGridEl.appendChild(wrap);
+  }
+}
+
+function selectTheme(id) {
+  currentTheme = id;
+  applyTheme(id);
+  try { localStorage.setItem(THEME_KEY, id); } catch (e) { /* 隐私模式忽略 */ }
+  renderThemeGrid();
+}
+
+renderThemeGrid();
 // 空状态里的示例按钮只把提示词填进输入框，不直接发送：用户可能想改一改再发。
 if (emptyStateEl) {
   emptyStateEl.addEventListener("click", (event) => {
@@ -27074,7 +28001,6 @@ function addToolDetail(text, callId, toolName, toolArgs) {
   const argEl = document.createElement("span");
   argEl.className = "tool-args";
   argEl.textContent = argText;
-  argEl.title = argText;
   summary.appendChild(argEl);
 
   const statusEl = document.createElement("span");
@@ -33031,6 +33957,17 @@ def run_web(
         # Set once a write fails because the browser hung up; _sse checks it so
         # the rest of the turn does not keep trying to write to a dead socket.
         _client_gone = False
+        # A running command feeds its stdout and stderr from two threads, and
+        # both reach _sse through the live-output callback. Without this lock a
+        # write and a flush from different threads can interleave and hand the
+        # browser half an event.
+        #
+        # It is acquired with a timeout on purpose: writing to a browser that
+        # has stopped reading blocks until the socket timeout (30s). A plain
+        # acquire would hold every other writer for that long, which turned a
+        # stalled reader into a stalled command thread. Command output is only
+        # a progress preview, so dropping a chunk under contention is fine.
+        _sse_lock = threading.Lock()
 
         def log_message(self, *args: Any) -> None:
             pass
@@ -33142,8 +34079,20 @@ def run_web(
             if self._client_gone:
                 return
             data = "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+            encoded = data.encode("utf-8")
+            # 命令的 stdout/stderr 两个线程会同时往这个流里写，所以要串行。
+            # 但写是可能阻塞的（浏览器不读时最长等到 socket 超时），因此
+            # 只有"进度类"事件允许在抢不到锁时放弃；done/error 这类事件
+            # 必须发出去，宁可等。
+            kind = payload.get("type")
+            droppable = kind in ("command_output", "command_tick")
+            if droppable:
+                if not self._sse_lock.acquire(timeout=1.0):
+                    return
+            else:
+                self._sse_lock.acquire()
             try:
-                self.wfile.write(data.encode("utf-8"))
+                self.wfile.write(encoded)
                 self.wfile.flush()
             except (ConnectionError, OSError):
                 # socket.timeout (raised when the peer stops reading and the
@@ -33152,6 +34101,8 @@ def run_web(
                 # into the chat worker, which is what left the web UI stuck on
                 # "stopped" with the send button greyed out until a restart.
                 self._client_gone = True
+            finally:
+                self._sse_lock.release()
 
         def _authorized(self, value: str | None) -> bool:
             # 不开 token 时一切放行；开了就照旧只认完全一致的值。
@@ -35427,8 +36378,14 @@ def run_web(
 
             self._error(404, "not found")
 
+    # 标准库的监听队列只有 5。每个 SSE 流占一个线程，页面空闲时还有 3 个
+    # 定时轮询，多开几个标签页再刷新，突发的连接就会被内核直接拒掉。
+    # 队列长度改成 128 是纯收益：不增加线程，只是让内核多缓冲几个待接入连接。
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
     try:
-        server = ThreadingHTTPServer((host, port), Handler)
+        server = Server((host, port), Handler)
     except OSError as exc:
         print(f"error: cannot bind {host}:{port}: {exc}", file=sys.stderr)
         return 1

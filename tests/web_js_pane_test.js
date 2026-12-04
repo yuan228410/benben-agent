@@ -35,7 +35,14 @@ function fakeEl(id) {
     children: [],
     childNodes: [],
     dataset: {},
-    style: {},
+    // 真实浏览器里 style 是 CSSStyleDeclaration，既有属性赋值也有
+    // setProperty()。主题色卡走的就是 setProperty，桩里得跟上。
+    style: {
+      _v: {},
+      setProperty(k, v) { this._v[k] = v; },
+      getPropertyValue(k) { return this._v[k] || ""; },
+      removeProperty(k) { delete this._v[k]; },
+    },
     classList: {
       add() {},
       remove() {},
