@@ -72,14 +72,36 @@ sys.exit(int(os.environ.get("SFTP_EXIT", "0")))
 '''
 
 FAKE_SSHPASS = r'''#!/usr/bin/env python3
-import os, sys
+import os, sys, subprocess
 with open(os.environ["SSHPASS_LOG"], "w", encoding="utf-8") as f:
     f.write(os.environ.get("SSHPASS", ""))
+if os.name == "nt":
+    # Windows 没有 execvp：直接起子进程，等它结束再退出。
+    subprocess.run(sys.argv[2:], check=False)
+    sys.exit(0)
 os.execvp(sys.argv[2], sys.argv[2:])
 '''
 
 
 def write_exe(name, text):
+    """Put a fake `ssh`/`sftp` on PATH.
+
+    On POSIX the script is executable and the shebang picks the interpreter.
+    Windows has neither: a .py file is not runnable on its own, and the
+    extensionless name is not on PATHEXT. So the script goes next to a .bat
+    wrapper that calls it with the real interpreter.
+    """
+    if os.name == "nt":
+        script = os.path.join(bindir, name + ".py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        path = os.path.join(bindir, name + ".bat")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "@echo off\r\n"
+                f'"{sys.executable}" "{script}" %*\r\n'
+            )
+        return path
     path = os.path.join(bindir, name)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
@@ -172,14 +194,21 @@ check("ssh port", has_opt(args, "-p", "2222"), args)
 check("ssh identity", "-i" in args and mgr.hosts["prod"]["identity_file"] in args, args)
 check("ssh command preserved", "echo hello" in args, args)
 check("ssh password absent from argv", "hunter2" not in "\n".join(args), args)
-check("ssh multiplex enabled", has_opt(args, "-o", "ControlMaster=auto"), args)
-check("ssh multiplex path", any(item.startswith("ControlPath=") for item in args), args)
-check("ssh multiplex persist", has_opt(args, "-o", "ControlPersist=60"), args)
-first_control = next((item for item in args if item.startswith("ControlPath=")), "")
-mgr.exec("prod", "echo again")
-args2 = read(os.environ["SSH_ARGS_LOG"]).splitlines()
-second_control = next((item for item in args2 if item.startswith("ControlPath=")), "")
-check("ssh reuses same control path", first_control == second_control and first_control, (first_control, second_control))
+# ControlMaster 是 POSIX OpenSSH 的功能。Windows 自带的 OpenSSH 客户端不支持
+# 连接复用，产品代码因此在 Windows 上主动关掉它（SshManager.__init__ 里
+# `multiplex and os.name != "nt"`），所以这组断言只对 POSIX 有意义。
+if os.name == "nt":
+    check("multiplex is off on this platform",
+          not any("ControlMaster" in item for item in args), args)
+else:
+    check("ssh multiplex enabled", has_opt(args, "-o", "ControlMaster=auto"), args)
+    check("ssh multiplex path", any(item.startswith("ControlPath=") for item in args), args)
+    check("ssh multiplex persist", has_opt(args, "-o", "ControlPersist=60"), args)
+    first_control = next((item for item in args if item.startswith("ControlPath=")), "")
+    mgr.exec("prod", "echo again")
+    args2 = read(os.environ["SSH_ARGS_LOG"]).splitlines()
+    second_control = next((item for item in args2 if item.startswith("ControlPath=")), "")
+    check("ssh reuses same control path", first_control == second_control and first_control, (first_control, second_control))
 
 # password auth goes through sshpass and SSHPASS, not argv
 mgr.hosts["prod"]["password_env"] = "PROD_PW"

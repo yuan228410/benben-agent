@@ -7,16 +7,23 @@ renderer with any chunk boundaries must produce exactly the text that
 """
 import importlib.util
 import os
-import pty
 import random
 import re
-import select
 import subprocess
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# 伪终端只在 POSIX 上有：Windows 没有 pty/select，导入会直接失败。
+# 下面用到它的那一段在 Windows 上跳过，其余渲染检查照跑。
+if os.name == "nt":
+    pty = None
+    select = None
+else:
+    import pty
+    import select
 
 AGENT = str(Path(__file__).resolve().parents[1] / "benben-agent.py")
 spec = importlib.util.spec_from_file_location("agent", AGENT)
@@ -323,44 +330,48 @@ piped = subprocess.run(base_args, text=True, encoding="utf-8", errors="replace",
 check("piped stream keeps raw Markdown", "**粗体**" in piped.stdout and "`代码`" in piped.stdout, piped.stdout[-500:])
 check("piped stream emits no ANSI", "\x1b[" not in piped.stdout, piped.stdout[-300:])
 
-# Real pseudo-terminal: rendered.
-master, slave = pty.openpty()
-proc = subprocess.Popen(
-    base_args,
-    stdin=slave, stdout=slave, stderr=slave,
-    env=dict(env, TERM="xterm-256color", COLUMNS="100", LINES="40"),
-    close_fds=True,
-)
-os.close(slave)
-collected = b""
-while True:
-    ready, _, _ = select.select([master], [], [], 30)
-    if not ready:
-        break
-    try:
-        piece = os.read(master, 65536)
-    except OSError:
-        break
-    if not piece:
-        break
-    collected += piece
-proc.wait(timeout=30)
-os.close(master)
-terminal = collected.decode("utf-8", "replace")
-visible = plain(terminal)
+# Real pseudo-terminal: rendered. Windows has no pty, so this part is skipped
+# there and only the piped checks above apply.
+if pty is not None:
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        base_args,
+        stdin=slave, stdout=slave, stderr=slave,
+        env=dict(env, TERM="xterm-256color", COLUMNS="100", LINES="40"),
+        close_fds=True,
+    )
+    os.close(slave)
+    collected = b""
+    while True:
+        ready, _, _ = select.select([master], [], [], 30)
+        if not ready:
+            break
+        try:
+            piece = os.read(master, 65536)
+        except OSError:
+            break
+        if not piece:
+            break
+        collected += piece
+    proc.wait(timeout=30)
+    os.close(master)
+    terminal = collected.decode("utf-8", "replace")
+    visible = plain(terminal)
 
-check("terminal stream renders bold", "**" not in terminal, terminal[-400:])
-check("terminal stream renders inline code", "`" not in terminal, terminal[-400:])
-check("terminal stream styles the heading", "\x1b[1m" in terminal, terminal[-400:])
-check("terminal stream draws the table", "│" in visible, visible[-400:])
-check("terminal stream uses bullets", "•" in visible, visible[-400:])
-check("terminal stream indents code", "    print(1)" in visible, visible[-400:])
-check("terminal stream keeps the prefix", "agent> " in visible, visible[-400:])
-check(
-    "table renders aligned after the stream ends",
-    "列 │ 值" in visible and "a  │ 1" in visible,
-    visible[-400:],
-)
+    check("terminal stream renders bold", "**" not in terminal, terminal[-400:])
+    check("terminal stream renders inline code", "`" not in terminal, terminal[-400:])
+    check("terminal stream styles the heading", "\x1b[1m" in terminal, terminal[-400:])
+    check("terminal stream draws the table", "│" in visible, visible[-400:])
+    check("terminal stream uses bullets", "•" in visible, visible[-400:])
+    check("terminal stream indents code", "    print(1)" in visible, visible[-400:])
+    check("terminal stream keeps the prefix", "agent> " in visible, visible[-400:])
+    check(
+        "table renders aligned after the stream ends",
+        "列 │ 值" in visible and "a  │ 1" in visible,
+        visible[-400:],
+    )
+else:
+    print("skip  terminal rendering checks (no pty on this platform)")
 
 server.shutdown()
 

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -26,6 +27,10 @@ agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
 
 failures = []
+
+# Windows 后端的 GUI 输入走 _powershell(WinAPI)，Linux/X11 走 _xdotool。
+# 两个都要挡住，否则测试会真的移动鼠标/点击，误关用户正在用的窗口。
+original_powershell = agent._powershell
 
 
 def check(name, cond, detail=""):
@@ -45,26 +50,31 @@ PNG_1PX = (
 )
 
 # ---------- capability detection ----------
-
-real_display = os.environ.get("DISPLAY")
-try:
-    os.environ.pop("DISPLAY", None)
-    os.environ.pop("WAYLAND_DISPLAY", None)
-    check("no display means no capture", not agent.gui_capture_available())
-    check("no display means no input", not agent.gui_input_available())
+# "没有显示环境就没有 GUI 能力"是 X11/Wayland 的前提。Windows 上桌面一直
+# 在，GUI 后端可用，这几条断言在那边不成立。
+if os.name == "nt":
+    check("windows backend is detected", agent.detect_gui_backend_name() == "windows",
+          agent.detect_gui_backend_name())
+else:
+    real_display = os.environ.get("DISPLAY")
     try:
-        agent._gui_unavailable_reason(need_input=False)
-        reason = ""
-    except Exception as exc:  # pragma: no cover - defensive
-        reason = str(exc)
-    check(
-        "missing display explains itself",
-        "display" in agent._gui_unavailable_reason(need_input=False).lower(),
-        reason,
-    )
-finally:
-    if real_display is not None:
-        os.environ["DISPLAY"] = real_display
+        os.environ.pop("DISPLAY", None)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        check("no display means no capture", not agent.gui_capture_available())
+        check("no display means no input", not agent.gui_input_available())
+        try:
+            agent._gui_unavailable_reason(need_input=False)
+            reason = ""
+        except Exception as exc:  # pragma: no cover - defensive
+            reason = str(exc)
+        check(
+            "missing display explains itself",
+            "display" in agent._gui_unavailable_reason(need_input=False).lower(),
+            reason,
+        )
+    finally:
+        if real_display is not None:
+            os.environ["DISPLAY"] = real_display
 
 # ---------- ToolImage result plumbing ----------
 
@@ -76,10 +86,16 @@ with open(fake_png, "wb") as handle:
     handle.write(PNG_1PX)
 
 original_capture = agent.capture_screen_png
+original_capture_gui = agent.capture_gui
 original_capture_available = agent.gui_capture_available
 try:
     agent.gui_capture_available = lambda: True
     agent.capture_screen_png = lambda path, timeout=20.0: (
+        open(path, "wb").write(PNG_1PX) or None
+    )
+    # view_screen 走的是 capture_gui；只 mock capture_screen_png 的话，
+    # Windows 上会真的截一张屏幕，尺寸断言就永远对不上。
+    agent.capture_gui = lambda path, **kwargs: (
         open(path, "wb").write(PNG_1PX) or None
     )
     result = ws.view_screen(save_path=fake_png, note="unit")
@@ -90,6 +106,7 @@ try:
     check("ToolImage keeps the note", "unit" in result.text, result.text)
 finally:
     agent.capture_screen_png = original_capture
+    agent.capture_gui = original_capture_gui
     agent.gui_capture_available = original_capture_available
 
 # ---------- schemas are gated on what the machine can do ----------
@@ -194,11 +211,32 @@ try:
     agent.gui_input_available = lambda: True
     movements = []
     agent._xdotool = lambda *args, **kwargs: movements.append(args) or ""
+    ps_scripts = []
+
+    def fake_powershell(script, **kwargs):
+        ps_scripts.append(script)
+        # Windows 截图脚本会把 PNG 写到某个路径，假执行要生成文件，
+        # 否则 _windows_capture 会因文件不存在而报错。
+        m = re.search(r"Save\('([^']+)'", script)
+        if m and PNG_1PX:
+            try:
+                with open(m.group(1), "wb") as handle:
+                    handle.write(PNG_1PX)
+            except OSError:
+                pass
+        return subprocess.CompletedProcess(script, 0, b"", b"")
+
+    agent._powershell = fake_powershell
 
     ws_free = make_ws(confirm=False)
     check("click allowed when confirm is off", "click" in ws_free.click(10, 20), )
     check("no approval asked when confirm is off", approvals == [], approvals)
-    check("click moves then clicks", any(item[0] == "mousemove" for item in movements), movements)
+    check(
+        "click moves then clicks",
+        any(item[0] == "mousemove" for item in movements)
+        or any("SetCursorPos" in script for script in ps_scripts),
+        (movements, ps_scripts),
+    )
 
     approvals.clear()
     movements.clear()
@@ -224,12 +262,20 @@ try:
     check("read-only capture asked nothing", approvals == [], approvals)
 finally:
     agent._xdotool = original_xdotool if "original_xdotool" in globals() else agent._xdotool
+    agent._powershell = original_powershell
 
 # ---------- argument validation ----------
 
 try:
     agent.gui_input_available = lambda: True
     agent._xdotool = lambda *args, **kwargs: ""
+    def fake_powershell_args(script, **kwargs):
+        # 屏幕边界查询要给个合理值，否则 _check_point 无法拒绝越界坐标。
+        if "AllScreens" in script:
+            return subprocess.CompletedProcess(script, 0, b'["0,0,1920,1080"]', b"")
+        return subprocess.CompletedProcess(script, 0, b"", b"")
+
+    agent._powershell = fake_powershell_args
     ws_free = make_ws(confirm=False)
     bad_calls = [
         (ws_free.click, {"x": 10**6, "y": 5}, "outside"),
@@ -247,6 +293,7 @@ try:
             check(f"rejects {func.__name__} {kwargs}", needle in str(exc), str(exc))
 finally:
     agent._xdotool = original_xdotool if "original_xdotool" in globals() else agent._xdotool
+    agent._powershell = original_powershell
 
 # ---------- image dimensions parser ----------
 

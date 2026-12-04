@@ -268,6 +268,7 @@ import platform
 import queue
 import re
 import secrets
+import select
 import sre_parse
 import shlex
 import shutil
@@ -1931,6 +1932,15 @@ class BaseChatClient:
                     _abort_response(response)
                     return
 
+        # Windows cannot interrupt a blocked recv from another thread: the
+        # socket shutdown the watcher performs does not wake the reader, so a
+        # stop request only lands once the socket timeout expires. Instead of
+        # waiting on the socket, the loop waits for it to become readable and
+        # only then reads. A cancel is noticed within one poll interval, the
+        # idle timeout keeps its meaning (the socket timeout is untouched),
+        # and a read that has data available returns immediately.
+        sock = _response_socket(response)
+
         if cancel_event is not None:
             watcher = threading.Thread(target=watch, daemon=True)
             watcher.start()
@@ -1938,6 +1948,13 @@ class BaseChatClient:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ChatCancelled()
+                if sock is not None:
+                    try:
+                        ready = select.select([sock], [], [], STREAM_POLL_INTERVAL)[0]
+                    except (OSError, ValueError):
+                        ready = [sock]
+                    if not ready:
+                        continue
                 try:
                     raw_line = response.readline()
                 except (TimeoutError, OSError, ValueError, HTTPException) as exc:
@@ -6012,6 +6029,10 @@ class ToolImage(NamedTuple):
 
 SCREENSHOT_DIR = os.path.join(SESSION_DIR, "screens")
 SCREENSHOT_MAX_EDGE = 0
+# 流式读取时的 socket 轮询间隔。Windows 上没法从别的线程打断阻塞中的
+# recv，只能靠 socket 自己超时把读线程叫醒，所以这个值决定了"停止"
+# 最快要多久才生效。
+STREAM_POLL_INTERVAL = 0.5
 GUI_IMAGE_FORMATS = ("png", "jpeg")
 GUI_SENSITIVE_PATTERNS = (
     "1password", "bitwarden", "keepass", "lastpass", "dashlane",
@@ -6784,6 +6805,15 @@ def capture_gui(
 
 
 def _image_converter() -> list[str] | None:
+    """The image tool to use, or None.
+
+    On Windows "convert.exe" is the built-in FAT->NTFS converter, not
+    ImageMagick: picking it up breaks every screenshot resize, mask and OCR
+    step with a confusing error. Only magick counts there.
+    """
+    if os.name == "nt":
+        exe = shutil.which("magick")
+        return [exe] if exe else None
     for name in ("magick", "convert"):
         exe = shutil.which(name)
         if exe:
@@ -8562,7 +8592,11 @@ def create_session(model: str, workspace: str) -> Session:
     except OSError as exc:
         raise SessionError(str(exc)) from exc
     sequence = 1
-    for path in _session_files():
+    # 连回收站里的编号也算上：删掉最高编号的会话后，下一次新建若只看活跃
+    # 文件会重用同一个序号，造成同日会话编号重复、排序不稳。
+    numbered = _session_files()
+    numbered.extend(glob_mod.glob(os.path.join(TRASH_DIR, "*.jsonl")))
+    for path in numbered:
         match = re.match(r"(\d+)-", os.path.basename(path))
         if match:
             sequence = max(sequence, int(match.group(1)) + 1)
@@ -14036,6 +14070,8 @@ PS_DANGEROUS_VERBS = frozenset({
 # Dangerous verb, harmless cmdlet.
 PS_SAFE_CMDLET_EXCEPTIONS = frozenset({
     "set-location", "clear-host", "start-sleep", "import-csv", "import-clixml",
+    # 目录栈（bash 的 pushd/popd 对应物）只改变当前目录，不动文件。
+    "push-location", "pop-location",
 })
 # Safe verb, dangerous cmdlet.
 PS_DANGEROUS_CMDLETS = frozenset({
@@ -14080,6 +14116,10 @@ PS_WEB_UNSAFE_LONG = (
 PS_SCRIPT_SUFFIXES = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".wsf")
 
 _PS_OPERATORS = (";", "|")
+# PowerShell 7 的管道链运算符：&& / || 的含义和 ; 一样是分段执行，
+# 只是前一段失败时后面的不跑。它们是只读判定里最常见的连接符
+# （"cd X && ls"），不认识的话整条命令都会被当成危险构造。
+_PS_CHAIN_OPERATORS = ("&&", "||")
 # Characters that let a command escape the name-based checks below.
 _PS_UNSAFE_CHARS = frozenset("&<>()[]")
 _PS_WORD_BREAK = frozenset(";&<>()[]'\"{}")
@@ -14154,6 +14194,15 @@ def _tokenize_powershell(command: str) -> list[str] | None:
             tokens.append(char)
             index += 1
             continue
+        if char == "&" or char == "|":
+            # && / || 是分段执行，和 ; 一样；单独的 & 是调用运算符，
+            # 仍然当作危险构造拒绝。
+            pair = command[index:index + 2]
+            if pair in _PS_CHAIN_OPERATORS:
+                tokens.append(pair)
+                index += 2
+                continue
+            return None
         if char in _PS_UNSAFE_CHARS:
             return None
         if char == "#":
@@ -14236,7 +14285,7 @@ def _powershell_read_only(command: str) -> bool:
     segments: list[list[str]] = []
     current: list[str] = []
     for token in tokens:
-        if token in _PS_OPERATORS:
+        if token in _PS_OPERATORS or token in _PS_CHAIN_OPERATORS:
             segments.append(current)
             current = []
         else:
@@ -16408,6 +16457,22 @@ class SshManager:
             raise ToolError("remote path must be a single-line string")
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
+    @staticmethod
+    def _sftp_local_quote(path: str) -> str:
+        """Quote a path on the local side of an sftp transfer.
+
+        The batch file is read by the local sftp client, not by a remote
+        shell, so the POSIX escaping used for remote paths is wrong here: on
+        Windows a backslash is a path separator, and escaping it would aim
+        the transfer at a file literally named "C:\\Users\\...".
+        """
+        text = str(path or "")
+        if not text or any(ch in text for ch in "\r\n\0"):
+            raise ToolError("local path must be a single-line string")
+        if os.name == "nt":
+            return '"' + text.replace('"', '\\"') + '"'
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
     def _sftp_batch_file(self, lines: list[str]) -> str:
         directory = tempfile.mkdtemp(prefix="benben-sftp-")
         path = os.path.join(directory, "batch.txt")
@@ -16470,10 +16535,10 @@ class SshManager:
             if os.path.isfile(source) and os.path.getsize(source) > self.max_bytes:
                 raise ToolError("local file exceeds ssh_max_bytes")
             if recursive:
-                lines.append("put -r " + self._sftp_quote(source) + " " + self._sftp_quote(remote))
+                lines.append("put -r " + self._sftp_local_quote(source) + " " + self._sftp_quote(remote))
             else:
                 temp_remote = remote + ".benben-" + secrets.token_hex(4) + ".tmp"
-                lines.append("put " + self._sftp_quote(source) + " " + self._sftp_quote(temp_remote))
+                lines.append("put " + self._sftp_local_quote(source) + " " + self._sftp_quote(temp_remote))
                 lines.append("rename " + self._sftp_quote(temp_remote) + " " + self._sftp_quote(remote))
         elif action == "download":
             if not local_path:
@@ -16482,11 +16547,11 @@ class SshManager:
             parent = os.path.dirname(final) or "."
             os.makedirs(parent, exist_ok=True)
             if recursive:
-                lines.append("get -r " + self._sftp_quote(remote) + " " + self._sftp_quote(final))
+                lines.append("get -r " + self._sftp_quote(remote) + " " + self._sftp_local_quote(final))
             else:
                 post_local = final + ".benben-" + secrets.token_hex(4) + ".tmp"
                 final_local = final
-                lines.append("get " + self._sftp_quote(remote) + " " + self._sftp_quote(post_local))
+                lines.append("get " + self._sftp_quote(remote) + " " + self._sftp_local_quote(post_local))
         elif action == "mkdir":
             parts = [part for part in remote.strip("/").split("/") if part]
             prefix = "/" if remote.startswith("/") else ""
@@ -16681,9 +16746,10 @@ class Workspace:
         self.max_command_timeout = max(
             self.command_timeout, int(max_command_timeout)
         )
-        self.cancel_event: threading.Event | None = None
-        self.command_output: "Callable[[str], None] | None" = None
-        self.command_tick: "Callable[[float], None] | None" = None
+        # cancel_event / command_output / command_tick 是"当前回合"的作用域值，
+        # 不再是实例字段：并行 Web 会话共享同一个 workspace，实例字段会被
+        # 后启动的回合覆盖，导致先启动的命令被取消、输出串流。实际值放在
+        # ContextVar 里，由 _SessionScope 设置，这里只做透传。
         self.background_jobs = BackgroundJobManager()
         self.live_flush_ms = max(0, int(live_flush_ms))
         self.live_max_lines = max(1, int(live_max_lines))
@@ -16729,6 +16795,34 @@ class Workspace:
     @property
     def _plan_owner(self) -> Any:
         return _current_session.get()
+
+    # 当前回合的命令取消/输出回调。写在 ContextVar 而非实例字段上，否则
+    # 并行 Web 会话共享的一个 workspace 会被后启动的回合覆盖：先启动的命令
+    # 既取消不了，输出还会串进另一个会话的 SSE 流。setter 供 CLI/run_turn
+    # 设置，getter 供 run_command 等工具读取。
+    @property
+    def cancel_event(self) -> "threading.Event | None":
+        return _current_cancel_event.get()
+
+    @cancel_event.setter
+    def cancel_event(self, value: "threading.Event | None") -> None:
+        _current_cancel_event.set(value)
+
+    @property
+    def command_output(self) -> "Callable[[str], None] | None":
+        return _current_command_output.get()
+
+    @command_output.setter
+    def command_output(self, value: "Callable[[str], None] | None") -> None:
+        _current_command_output.set(value)
+
+    @property
+    def command_tick(self) -> "Callable[[float], None] | None":
+        return _current_command_tick.get()
+
+    @command_tick.setter
+    def command_tick(self, value: "Callable[[float], None] | None") -> None:
+        _current_command_tick.set(value)
 
     @property
     def plan_mode(self) -> bool:
@@ -26316,6 +26410,23 @@ function paneFor(key) {
   return pane;
 }
 
+// 会话从占位 id 变成真实 id 时，把这一格 DOM 一起搬过去。
+// 否则下一条消息会按真实 id 另开一格空的，把还带着内容的旧格藏起来，
+// 界面上看起来就是"第一条消息和回复不见了"，刷新才能恢复。
+function migratePane(oldKey, newKey) {
+  if (!oldKey || !newKey || oldKey === newKey) return;
+  const pane = sessionPanes.get(oldKey);
+  if (!pane) return;
+  sessionPanes.delete(oldKey);
+  pane.key = newKey;
+  pane.el.dataset.session = newKey;
+  sessionPanes.set(newKey, pane);
+  if (curPaneKey === oldKey) {
+    curPaneKey = newKey;
+    logEl = pane.el;
+  }
+}
+
 // 切换当前显示的会话：存旧状态 → 换 DOM → 装新状态 → 同步按钮和空状态。
 function switchToPane(key, options) {
   const settings = options || {};
@@ -28842,8 +28953,11 @@ function setReasoningOptions(apiFormat, label) {
 }
 
 function runtimeSignature(data) {
+  // 会话 id 不算漂移：每个标签页有自己的会话，切换会话、删除当前会话都是
+  // 正常的。之前这里带了 session，而漂移检查读的是不带 session 的
+  // /api/runtime（session 为空、模型是全局默认），两边签名永远对不上，
+  // 于是每次会话变化都误报"已在别处更改"。
   return [
-    data.session || "",
     data.workspace || "",
     data.model || "",
     data.connection || "",
@@ -28899,7 +29013,10 @@ async function loadRuntimeSettings() {
 async function checkRuntimeDrift() {
   if (document.hidden || chatController) return;
   try {
-    const data = await api("/api/runtime");
+    // 用和 applyRuntimeSettings 同一个来源（带 session 的 runtime），否则
+    // 拿全局默认的模型去和会话的模型比，永远算得出"变了"。
+    const sid = activeSessionId();
+    const data = await api("/api/runtime" + (sid ? "?session=" + encodeURIComponent(sid) : ""));
     const signature = runtimeSignature(data);
     if (!lastRuntimeSignature) {
       lastRuntimeSignature = signature;
@@ -31481,7 +31598,8 @@ async function send(explicitText) {
   }
   // 这一轮绑定到发送它的那一格会话：A 在跑的时候切到 B，A 的输出仍然
   // 写进 A 的容器，停止按钮也只管当前显示的这一格。
-  const runKey = sendSession || paneKey();
+  // 第一轮结束后这一格会改用真实会话 id，所以这里要用 let。
+  let runKey = sendSession || paneKey();
   const runPane = paneFor(runKey);
   switchToPane(runKey);
   // 每格会话从干净的一轮开始。
@@ -31587,11 +31705,21 @@ async function send(explicitText) {
     }
     if (doneEvent) {
       // 第一条消息之后才有真实会话 uuid：把占位 id 落成正式会话。
-      currentSession = doneEvent.session;
-      pendingSession = null;
-      if (!failed) statusEl.textContent = doneEvent.stopped
-        ? "已停止"
-        : (doneEvent.ok ? "" : "达到最大步数，任务未完成");
+      // 这一格 DOM 也得跟着搬过去，否则下一条消息会按真实 id 另开一格空的，
+      // 把还带着内容和回复的旧格藏起来，界面上就成了"消息丢了"。
+      if (doneEvent.session && doneEvent.session !== runKey) {
+        migratePane(runKey, doneEvent.session);
+        runKey = doneEvent.session;
+      }
+      if (runKey === curPaneKey) {
+        // 只在前台会话真正完成时更新全局 id；后台会话完成不能抢走当前视图、
+        // 也不能清空别人的 pending id。
+        currentSession = doneEvent.session;
+        pendingSession = null;
+        if (!failed) statusEl.textContent = doneEvent.stopped
+          ? "已停止"
+          : (doneEvent.ok ? "" : "达到最大步数，任务未完成");
+      }
       if (doneEvent.session !== previousSession) loadSessions();
       loadRuntimeSettings();
       loadSessionPicker();
@@ -31741,6 +31869,18 @@ _current_session: "ContextVar[Any | None]" = ContextVar(
 _current_approval_handler: "ContextVar[Any | None]" = ContextVar(
     "benben_approval_handler", default=None
 )
+# 当前回合的命令取消/输出回调。和 approval 同理：它们原先挂在共享的
+# workspace 上，被每个回合无条件覆盖/清空，并行会话会互相杀掉对方的命令、
+# 让输出串进别人的 SSE 流。放进 ContextVar 后每个请求线程各看各的。
+_current_cancel_event: "ContextVar[Any | None]" = ContextVar(
+    "benben_cancel_event", default=None
+)
+_current_command_output: "ContextVar[Any | None]" = ContextVar(
+    "benben_command_output", default=None
+)
+_current_command_tick: "ContextVar[Any | None]" = ContextVar(
+    "benben_command_tick", default=None
+)
 
 
 class _SessionScope:
@@ -31751,7 +31891,10 @@ class _SessionScope:
     other's. The plan-mode controller reads the current session through this.
     """
 
-    __slots__ = ("session", "handler", "token", "handler_token")
+    __slots__ = (
+        "session", "handler", "token", "handler_token",
+        "cancel_token", "output_token", "tick_token",
+    )
 
     def __init__(
         self,
@@ -31762,13 +31905,22 @@ class _SessionScope:
         self.handler = handler
         self.token: Any = None
         self.handler_token: Any = None
+        self.cancel_token: Any = None
+        self.output_token: Any = None
+        self.tick_token: Any = None
 
     def __enter__(self) -> "WebSession":
         self.token = _current_session.set(self.session)
         self.handler_token = _current_approval_handler.set(self.handler)
+        self.cancel_token = _current_cancel_event.set(self.session.cancel)
+        self.output_token = _current_command_output.set(None)
+        self.tick_token = _current_command_tick.set(None)
         return self.session
 
     def __exit__(self, *exc: Any) -> None:
+        _current_command_tick.reset(self.tick_token)
+        _current_command_output.reset(self.output_token)
+        _current_cancel_event.reset(self.cancel_token)
         _current_approval_handler.reset(self.handler_token)
         _current_session.reset(self.token)
 
@@ -32297,12 +32449,24 @@ class SessionRegistry:
     fields" stop being possible mistakes.
     """
 
-    __slots__ = ("_sessions", "_lock", "_make")
+    __slots__ = ("_sessions", "_lock", "_make", "_aliases")
 
     def __init__(self, factory: "Callable[[str], WebSession]") -> None:
         self._sessions: dict[str, WebSession] = {}
         self._lock = threading.Lock()
         self._make = factory
+        # placeholder id -> real id. A placeholder stays valid for the whole
+        # first turn: the browser may still be using it when the done event
+        # arrives, and any request in between must reach the same session.
+        self._aliases: dict[str, str] = {}
+
+    def _resolve(self, uuid: str) -> str:
+        """Follow placeholder aliases to the live session's current id."""
+        seen: set[str] = set()
+        while uuid in self._aliases and uuid not in seen:
+            seen.add(uuid)
+            uuid = self._aliases[uuid]
+        return uuid
 
     def get(self, uuid: str) -> WebSession | None:
         """The session if it is live, else None.
@@ -32314,7 +32478,7 @@ class SessionRegistry:
         had issued /api/open.
         """
         with self._lock:
-            return self._sessions.get(uuid)
+            return self._sessions.get(self._resolve(uuid))
 
     def ensure(self, uuid: str) -> WebSession | None:
         """The session, loading it from disk on first use.
@@ -32329,14 +32493,15 @@ class SessionRegistry:
         found = self.get(uuid)
         if found is not None:
             return found
+        target = self._resolve(uuid)
         try:
-            paths = _find_session_paths(uuid)
+            paths = _find_session_paths(target)
         except SessionError:
             # Malformed id (not 8 lowercase hex): no such session exists.
             return None
         if not paths:
             return None
-        return self.open(uuid)
+        return self.open(target)
 
     def open(self, uuid: str) -> WebSession:
         """Get or create, then load from disk on first use.
@@ -32347,36 +32512,67 @@ class SessionRegistry:
         an empty conversation for any string the caller passed.
         """
         with self._lock:
-            found = self._sessions.get(uuid)
+            found = self._sessions.get(self._resolve(uuid))
         if found is not None:
             found.ensure_loaded()
             return found
+        target = self._resolve(uuid)
         try:
-            on_disk = _find_session_paths(uuid)
+            on_disk = _find_session_paths(target)
         except SessionError:
             raise SessionError(f"session not found: {uuid}")
         if not on_disk:
             raise SessionError(f"session not found: {uuid}")
         with self._lock:
             # Another thread may have created it while we looked on disk.
-            found = self._sessions.get(uuid)
+            found = self._sessions.get(self._resolve(target))
             if found is None:
-                found = self._make(uuid)
-                self._sessions[uuid] = found
+                found = self._make(target)
+                self._sessions[target] = found
         found.ensure_loaded()
         return found
 
     def create(self, uuid: str) -> WebSession:
         """Create an empty slot for a conversation that has no file yet."""
         with self._lock:
-            found = self._make(uuid)
-            self._sessions[uuid] = found
+            target = self._resolve(uuid)
+            found = self._sessions.get(target)
+            if found is not None:
+                # 已经在跑/已经开着的会话不能被重新创建覆盖，否则它正在写的
+                # 回合会丢消息。
+                return found
+            found = self._make(target)
+            self._sessions[target] = found
         found.reset()
         return found
 
     def drop(self, uuid: str) -> bool:
         with self._lock:
-            return self._sessions.pop(uuid, None) is not None
+            target = self._resolve(uuid)
+            dropped = self._sessions.pop(target, None) is not None
+            if dropped:
+                for alias, value in list(self._aliases.items()):
+                    if value == target:
+                        self._aliases.pop(alias, None)
+            return dropped
+
+    def rekey(self, old: str, new: str) -> bool:
+        """Change a live slot's key when a placeholder session lands on disk.
+
+        /api/new creates a slot under a random placeholder id. The first
+        prepare_turn creates the real transcript with a different uuid. Without
+        re-keying, the UI (which learns the real uuid from the done event) would
+        look it up here and miss, build a fresh WebSession whose ``uuid`` is the
+        placeholder (no file on disk), and show an empty history for the second
+        message. Re-key keeps one object serving both ids' lifetime.
+        """
+        with self._lock:
+            slot = self._sessions.pop(old, None)
+            if slot is None:
+                return False
+            self._sessions[new] = slot
+            self._aliases[old] = new
+            return True
 
     def all(self) -> list[WebSession]:
         with self._lock:
@@ -32538,7 +32734,8 @@ def run_web(
         is tracked per thread: two concurrent requests on different sessions
         must not see each other's id.
         """
-        return _current_session.get()
+        current = _current_session.get()
+        return current.uuid if current is not None else None
 
     def session_target() -> WebSession | None:
         """The session handling this request, for plan-mode state."""
@@ -33001,6 +33198,14 @@ def run_web(
             except SessionError as exc:
                 self._error(500, str(exc))
                 return
+            # 第一轮消息把 /api/new 的占位会话落成了磁盘上的真实会话。
+            # registry 还用占位 id 做键、WebSession.uuid 也还是占位 id，
+            # 必须一起换成真实 uuid，否则前端拿 done 里的真实 id 来查时会
+            # 新建一个空的 WebSession，第二条消息的历史就"消失"了。
+            if session.uuid != turn_session.uuid:
+                old_uuid = session.uuid
+                session.uuid = turn_session.uuid
+                registry.rekey(old_uuid, turn_session.uuid)
             turn_show_thinking, turn_stream_enabled = session.turn_flags()
             # Nothing below holds the session lock until the final bookkeeping.
             if stream and not self._sse_start():
@@ -34212,7 +34417,7 @@ def run_web(
                     return
                 live_state = registry.get(target)
                 try:
-                    if live_state is not None and live_state.session is not None:
+                    if live_state is not None and live_state.loaded:
                         normalized = live_state.set_title(title)
                     else:
                         normalized = set_session_title(target, title)

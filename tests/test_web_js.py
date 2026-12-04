@@ -75,6 +75,29 @@ check(
     broken_output[-1000:],
 )
 
+# The session bookkeeping in the browser: a new conversation starts under a
+# placeholder id and the first turn replaces it with the real one. The pane
+# holding the rendered message must move with it, or the next message opens
+# an empty pane and hides the content.
+PANE_TEST = Path(__file__).resolve().with_name("web_js_pane_test.js")
+if PANE_TEST.exists():
+    pane_result = subprocess.run(
+        [node, str(PANE_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    pane_output = pane_result.stdout + pane_result.stderr
+    check(
+        "session pane follows the id change",
+        pane_result.returncode == 0 and "all pane checks passed" in pane_result.stdout,
+        pane_output[-2000:],
+    )
+else:
+    check("pane test harness present", False, str(PANE_TEST))
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))

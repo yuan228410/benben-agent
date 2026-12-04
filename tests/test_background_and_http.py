@@ -46,40 +46,62 @@ try:
           bg is not None and "background" in bg["function"]["parameters"]["properties"])
 
     print("\n== 后台任务：起、读、停 ==")
+    # 命令要跨平台：Windows 的 shell 没有 sleep/seq，POSIX 的那些写法会
+    # 直接报错，测的就不是后台任务本身了。
+    if mod.os.name == "nt":
+        emit_cmd = "1..3 | ForEach-Object { Write-Output \"line$_\"; Start-Sleep -Milliseconds 200 }"
+        slow_cmd = "Start-Sleep -Seconds 30"
+        many_cmd = "1..500 | ForEach-Object { Write-Output $_ }"
+    else:
+        emit_cmd = "for i in 1 2 3; do echo line$i; sleep 0.2; done"
+        slow_cmd = "sleep 30"
+        many_cmd = "seq 1 500"
     started = ws.run_command(
-        "for i in 1 2 3; do echo line$i; sleep 0.2; done",
+        emit_cmd,
         timeout_seconds=5,
         background=True,
     )
     check("start returns a job id", "started job-" in started, started[:80])
     job_id = started.split()[1]
     check("job_list shows it running", "running" in ws.job_list(), ws.job_list())
-    time.sleep(1.2)
-    out = ws.job_output(id=job_id)
+    # PowerShell 启动比 sh 慢，等它真的跑完再断言输出。
+    deadline = time.time() + 15
+    out = ""
+    while time.time() < deadline:
+        time.sleep(0.5)
+        out = ws.job_output(id=job_id)
+        if "exited" in out:
+            break
     check("job_output has the output", "line1" in out and "line3" in out, out[:160])
     check("job_output reports status", "exited" in out, out[:120])
     time.sleep(0.3)
-    constrained = ws.run_command("sleep 30", timeout_seconds=5, background=True)
+    constrained = ws.run_command(slow_cmd, timeout_seconds=5, background=True)
     slow_id = constrained.split()[1]
     cancelled = ws.job_cancel(id=slow_id)
     check("job_cancel kills it", "killed" in cancelled, cancelled)
 
     print("\n== tail 截断 ==")
     tail_job = ws.run_command(
-        "seq 1 500", timeout_seconds=5, background=True
+        many_cmd, timeout_seconds=5, background=True
     ).split()[1]
     time.sleep(0.8)
-    short = ws.job_output(id=tail_job, tail_chars=100)
+    short = ""
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        short = ws.job_output(id=tail_job, tail_chars=100)
+        if "500" in short:
+            break
+        time.sleep(0.5)
     check("tail_chars limits output", len(short) < 400, len(short))
     check("tail keeps the end", "500" in short, short[-80:])
 
     print("\n== 防泄漏：数量上限 ==")
     held = []
     for _ in range(mod.MAX_BACKGROUND_JOBS):
-        result = ws.run_command("sleep 60", timeout_seconds=5, background=True)
+        result = ws.run_command(slow_cmd, timeout_seconds=5, background=True)
         held.append(result.split()[1])
     try:
-        ws.run_command("sleep 60", timeout_seconds=5, background=True)
+        ws.run_command(slow_cmd, timeout_seconds=5, background=True)
         check("exceeding the job limit is refused", False, "no error raised")
     except mod.ToolError as exc:
         check("exceeding the job limit is refused",

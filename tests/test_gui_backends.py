@@ -39,28 +39,34 @@ def caps(**overrides):
 
 
 # ---------- backend detection ----------
-saved_display = os.environ.get("DISPLAY")
-saved_wayland = os.environ.get("WAYLAND_DISPLAY")
-saved_which = agent._has_command
-try:
-    os.environ.pop("DISPLAY", None)
-    os.environ.pop("WAYLAND_DISPLAY", None)
-    check("no display means no backend", agent.detect_gui_backend_name() is None)
-    os.environ["WAYLAND_DISPLAY"] = "wayland-0"
-    agent._has_command = lambda name: name == "grim"
-    check("wayland only backend", agent.detect_gui_backend_name() == "wayland")
-    os.environ["DISPLAY"] = ":1"
-    check("x11 wins when DISPLAY exists", agent.detect_gui_backend_name() == "x11")
-finally:
-    agent._has_command = saved_which
-    if saved_display is None:
+# 这些断言讲的是 X11/Wayland 的后端选择，Windows 上永远走 "windows" 分支，
+# 与 DISPLAY 无关，在那儿没有意义。
+if os.name == "nt":
+    check("windows backend is detected", agent.detect_gui_backend_name() == "windows",
+          agent.detect_gui_backend_name())
+else:
+    saved_display = os.environ.get("DISPLAY")
+    saved_wayland = os.environ.get("WAYLAND_DISPLAY")
+    saved_which = agent._has_command
+    try:
         os.environ.pop("DISPLAY", None)
-    else:
-        os.environ["DISPLAY"] = saved_display
-    if saved_wayland is None:
         os.environ.pop("WAYLAND_DISPLAY", None)
-    else:
-        os.environ["WAYLAND_DISPLAY"] = saved_wayland
+        check("no display means no backend", agent.detect_gui_backend_name() is None)
+        os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+        agent._has_command = lambda name: name == "grim"
+        check("wayland only backend", agent.detect_gui_backend_name() == "wayland")
+        os.environ["DISPLAY"] = ":1"
+        check("x11 wins when DISPLAY exists", agent.detect_gui_backend_name() == "x11")
+    finally:
+        agent._has_command = saved_which
+        if saved_display is None:
+            os.environ.pop("DISPLAY", None)
+        else:
+            os.environ["DISPLAY"] = saved_display
+        if saved_wayland is None:
+            os.environ.pop("WAYLAND_DISPLAY", None)
+        else:
+            os.environ["WAYLAND_DISPLAY"] = saved_wayland
 
 # ---------- schema exposure ----------
 base = tempfile.mkdtemp(prefix="gui-backends-")
@@ -315,112 +321,119 @@ def _fake_capture(path, window=None, region=None):
         size = f"{region[2]}x{region[3]}"
     elif window:
         size = "800x600"
-    _subprocess.run([agent._image_converter()[0], "-size", size, "xc:white", path],
+    converter = agent._image_converter()
+    if converter is None:
+        # 没有可用的图像工具：这些像素级断言在当前平台上无法验证。
+        return
+    _subprocess.run([converter[0], "-size", size, "xc:white", path],
                     capture_output=True)
 
 
-saved_capture_available = agent.gui_capture_available
-saved_list = agent.gui_list_windows
-saved_capture_gui = agent.capture_gui
-try:
-    agent.gui_capture_available = lambda: True
-    agent.gui_input_available = lambda: True
-    agent.gui_list_windows = lambda: []
-    agent.capture_gui = _fake_capture
-    coord_ws = agent.Workspace(root=base, confirm=False, allow_gui=True)
-
-    plain = coord_ws.view_screen(save_path=os.path.join(base, "c1.png"))
-    check(
-        "unscaled full screen needs no conversion",
-        "coordinates:" not in plain.text,
-        plain.text,
-    )
-
-    scaled = coord_ws.view_screen(save_path=os.path.join(base, "c2.png"), max_edge=768)
-    check(
-        "scaled capture prints a scale factor",
-        "screen_x = round(image_x * 2) + 0" in scaled.text,
-        scaled.text,
-    )
-    check(
-        "scaled capture names both sizes",
-        "this image is 768x480" in scaled.text and "1536x960" in scaled.text,
-        scaled.text,
-    )
-    check(
-        "scaled capture explains how to click",
-        "pass screen_x/screen_y to click" in scaled.text,
-        scaled.text,
-    )
-
-    agent.gui_list_windows = lambda: [
-        agent.WindowInfo("123", "1", "Editor", 200, 150, 800, 600, True, "code", False)
-    ]
-    win_target = agent.WindowInfo("123", "1", "Editor", 200, 150, 800, 600, True, "code", False)
-    saved_find = agent.gui_find_window
-    agent.gui_find_window = lambda target: win_target
+if agent._image_converter() is None:
+    print("skip  coordinate conversion checks (no image tool)")
+else:
+    saved_capture_available = agent.gui_capture_available
+    saved_list = agent.gui_list_windows
+    saved_capture_gui = agent.capture_gui
     try:
-        win = coord_ws.view_screen(window="123")
+        agent.gui_capture_available = lambda: True
+        agent.gui_input_available = lambda: True
+        agent.gui_list_windows = lambda: []
+        agent.capture_gui = _fake_capture
+        coord_ws = agent.Workspace(root=base, confirm=False, allow_gui=True)
+
+        plain = coord_ws.view_screen(save_path=os.path.join(base, "c1.png"))
+        check(
+            "unscaled full screen needs no conversion",
+            "coordinates:" not in plain.text,
+            plain.text,
+        )
+
+        scaled = coord_ws.view_screen(save_path=os.path.join(base, "c2.png"), max_edge=768)
+        check(
+            "scaled capture prints a scale factor",
+            "screen_x = round(image_x * 2) + 0" in scaled.text,
+            scaled.text,
+        )
+        check(
+            "scaled capture names both sizes",
+            "this image is 768x480" in scaled.text and "1536x960" in scaled.text,
+            scaled.text,
+        )
+        check(
+            "scaled capture explains how to click",
+            "pass screen_x/screen_y to click" in scaled.text,
+            scaled.text,
+        )
+
+        agent.gui_list_windows = lambda: [
+            agent.WindowInfo("123", "1", "Editor", 200, 150, 800, 600, True, "code", False)
+        ]
+        win_target = agent.WindowInfo("123", "1", "Editor", 200, 150, 800, 600, True, "code", False)
+        saved_find = agent.gui_find_window
+        agent.gui_find_window = lambda target: win_target
+        try:
+            win = coord_ws.view_screen(window="123")
+        finally:
+            agent.gui_find_window = saved_find
+        check(
+            "window capture prints the window offset",
+            "at +200+150" in win.text and "image_x + 200" in win.text,
+            win.text,
+        )
+
+        reg = coord_ws.view_screen(region=[100, 80, 400, 300])
+        check(
+            "region capture prints the region offset",
+            "image_x + 100" in reg.text and "image_y + 80" in reg.text,
+            reg.text,
+        )
+
+        if _PILImage is not None and conv_available:
+            grid_path = os.path.join(base, "c3.png")
+            coord_ws.view_screen(save_path=grid_path, grid=100)
+            image = _PILImage.open(grid_path).convert("RGB")
+
+            def is_red(px):
+                return px[0] > 80 and px[1] < 80 and px[2] < 80
+
+            check(
+                "grid draws an edge tick at the step",
+                is_red(image.getpixel((100, 3))),
+                image.getpixel((100, 3)),
+            )
+            check(
+                "grid draws a left-edge tick",
+                is_red(image.getpixel((3, 500))),
+                image.getpixel((3, 500)),
+            )
+            check(
+                "grid keeps the middle of the shot clear",
+                image.getpixel((500, 500)) == (255, 255, 255),
+                image.getpixel((500, 500)),
+            )
+            check(
+                "grid labels the ticks",
+                any(is_red(image.getpixel((x, y))) for x in range(103, 125) for y in range(5, 14)),
+                "no red pixels near the first top label",
+            )
+
+            # grid=0 must not draw anything over the capture.
+            plain_grid_path = os.path.join(base, "c4.png")
+            coord_ws.view_screen(save_path=plain_grid_path, grid=0)
+            plain_image = _PILImage.open(plain_grid_path).convert("RGB")
+            check(
+                "grid=0 draws no grid",
+                not is_red(plain_image.getpixel((100, 3)))
+                and plain_image.getpixel((500, 500)) == (255, 255, 255),
+                plain_image.getpixel((100, 3)),
+            )
+        else:
+            print("skip  no PIL/ImageMagick for the grid pixel checks")
     finally:
-        agent.gui_find_window = saved_find
-    check(
-        "window capture prints the window offset",
-        "at +200+150" in win.text and "image_x + 200" in win.text,
-        win.text,
-    )
-
-    reg = coord_ws.view_screen(region=[100, 80, 400, 300])
-    check(
-        "region capture prints the region offset",
-        "image_x + 100" in reg.text and "image_y + 80" in reg.text,
-        reg.text,
-    )
-
-    if _PILImage is not None and conv_available:
-        grid_path = os.path.join(base, "c3.png")
-        coord_ws.view_screen(save_path=grid_path, grid=100)
-        image = _PILImage.open(grid_path).convert("RGB")
-
-        def is_red(px):
-            return px[0] > 80 and px[1] < 80 and px[2] < 80
-
-        check(
-            "grid draws an edge tick at the step",
-            is_red(image.getpixel((100, 3))),
-            image.getpixel((100, 3)),
-        )
-        check(
-            "grid draws a left-edge tick",
-            is_red(image.getpixel((3, 500))),
-            image.getpixel((3, 500)),
-        )
-        check(
-            "grid keeps the middle of the shot clear",
-            image.getpixel((500, 500)) == (255, 255, 255),
-            image.getpixel((500, 500)),
-        )
-        check(
-            "grid labels the ticks",
-            any(is_red(image.getpixel((x, y))) for x in range(103, 125) for y in range(5, 14)),
-            "no red pixels near the first top label",
-        )
-
-        # grid=0 must not draw anything over the capture.
-        plain_grid_path = os.path.join(base, "c4.png")
-        coord_ws.view_screen(save_path=plain_grid_path, grid=0)
-        plain_image = _PILImage.open(plain_grid_path).convert("RGB")
-        check(
-            "grid=0 draws no grid",
-            not is_red(plain_image.getpixel((100, 3)))
-            and plain_image.getpixel((500, 500)) == (255, 255, 255),
-            plain_image.getpixel((100, 3)),
-        )
-    else:
-        print("skip  no PIL/ImageMagick for the grid pixel checks")
-finally:
-    agent.gui_capture_available = saved_capture_available
-    agent.gui_list_windows = saved_list
-    agent.capture_gui = saved_capture_gui
+        agent.gui_capture_available = saved_capture_available
+        agent.gui_list_windows = saved_list
+        agent.capture_gui = saved_capture_gui
 
 
 # ---------- click accepts the coordinates of the capture ----------

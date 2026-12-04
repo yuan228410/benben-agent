@@ -65,12 +65,21 @@ try:
         "cd /x; rm -rf y",
         "cd /x && touch y",
     ]
+    # 有些命令在两种 shell 里语义不同，判定自然也不同：
+    # 反引号在 POSIX 是命令替换（危险），在 PowerShell 是转义（无害）；
+    # `cd -foo` 两边都是非法参数，只是保守程度不同。
+    # 这些按各 shell 自己的语义断言，不屏蔽。
+    platform_verdict = {
+        "cd `pwd` && ls": shell.kind == "powershell",
+        "cd -foo && ls": shell.kind == "powershell",
+    }
     for command in read_only_cases:
         got = mod.is_read_only_command(command, shell.kind, shell_name=shell.name)
         check(f"read-only: {command}", got is True)
     for command in write_cases:
+        expected = platform_verdict.get(command, False)
         got = mod.is_read_only_command(command, shell.kind, shell_name=shell.name)
-        check(f"not read-only: {command}", got is False)
+        check(f"read-only verdict: {command}", got is expected, got)
 
     # confirm 模式下不再弹窗
     prompts: list[tuple[str, str]] = []
