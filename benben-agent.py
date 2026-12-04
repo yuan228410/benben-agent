@@ -26825,6 +26825,8 @@ let connectionsData = null;
 let editingConnection = "";
 let loadingConnectionForm = false;
 let fetchedConnModels = [];
+// 模型列表请求的序号：连续换服务商时，先发出、后返回的响应不能覆盖新列表。
+let connModelFetchSeq = 0;
 
 function openLightbox(src, objectUrl) {
   if (lightboxObjectUrl) {
@@ -28823,6 +28825,8 @@ async function loadModels() {
 const sessionConnectionEl = document.getElementById("session-connection");
 const sessionModelEl = document.getElementById("session-model");
 let sessionPickerBusy = false;
+// 连续切连接时，先发出、后返回的模型列表不往新的选择上盖。
+let sessionPickerSeq = 0;
 
 function renderSessionConnections(connections, activeName) {
   if (!sessionConnectionEl) return;
@@ -28898,12 +28902,75 @@ async function loadSessionPicker() {
   }
 }
 
+async function fetchModelsForConnection(name) {
+  // 只读：服务端用这个连接已保存的配置去列模型，不改 config.json。
+  try {
+    const data = await api("/api/connections/models", { name });
+    return data.models || [];
+  } catch (err) {
+    return null;
+  }
+}
+
+async function switchSessionConnection(name) {
+  if (!name || sessionPickerBusy) return;
+  const item = ((connectionsData && connectionsData.connections) || [])
+    .find(entry => entry.name === name);
+  const targetModel = (item && item.model) || "";
+  if (!targetModel) {
+    statusEl.textContent = "连接 " + name + " 还没有保存模型，请先在设置里补上";
+    await loadSessionPicker();
+    return;
+  }
+  sessionPickerBusy = true;
+  sessionConnectionEl.disabled = true;
+  sessionModelEl.disabled = true;
+  const seq = ++sessionPickerSeq;
+  try {
+    // 连接自己的 model 一定属于它自己，先用它把模型下拉切过去。继续沿用
+    // 旧连接的模型名，就会出现“下拉显示 A 的模型、实际走 B 的连接”。
+    renderSessionModels([targetModel], targetModel);
+    const session = activeSessionId();
+    if (!session) {
+      // 还没开会话：先记住这一对，等第一条消息发出去时再落到会话上。
+      pendingModelChoice = { connection: name, model: targetModel };
+    } else {
+      const data = await api("/api/model", {
+        session,
+        model: targetModel,
+        connection: name,
+      });
+      if (data.needs_model_info) openCurrentModelInfo();
+    }
+    const models = await fetchModelsForConnection(name);
+    if (seq !== sessionPickerSeq) return;
+    if (models && models.length) {
+      renderSessionModels(models, targetModel);
+    } else {
+      renderSessionModels([targetModel], targetModel);
+      statusEl.textContent = "连接已切换到 " + name + "，但没能拉到模型列表，先按保存的模型显示";
+    }
+    sessionConnectionEl.value = name;
+    await loadRuntimeSettings();
+  } catch (err) {
+    statusEl.textContent = String(err);
+    await loadSessionPicker();
+  } finally {
+    if (seq === sessionPickerSeq) {
+      sessionPickerBusy = false;
+      sessionConnectionEl.disabled = false;
+      sessionModelEl.disabled = false;
+    }
+  }
+}
+
 function bindSessionPicker() {
   if (!sessionConnectionEl || !sessionModelEl) return;
   sessionConnectionEl.onchange = () => {
     if (sessionPickerBusy) return;
-    // 换连接后模型列表会变，先按当前模型名试一次；服务端会校验连接是否存在。
-    applySessionModel(sessionConnectionEl.value, sessionModelEl.value);
+    // 换连接得连模型一起换：连接自己的 model 才是属于它的，旧的模型名多半
+    // 不属于新连接，两个下拉必须同时切，否则显示和实际用的对不上。
+    switchSessionConnection(sessionConnectionEl.value);
   };
   sessionModelEl.onchange = () => {
     if (sessionPickerBusy) return;
@@ -29213,21 +29280,21 @@ function resetFetchedModels() {
   connModelCountEl.textContent = "";
 }
 
-function renderFetchedModels(models, current) {
+// label 用来区分列表来源：在线拉到的模型，还是内置候选模型。
+function renderFetchedModels(models, current, label) {
   fetchedConnModels = Array.isArray(models) ? models.slice() : [];
   if (!fetchedConnModels.length) {
     resetFetchedModels();
     return;
   }
-  const options = [{
-    value: "",
-    label: "选择已获取的模型（共 " + fetchedConnModels.length + " 个）",
-  }];
+  const head = "选择" + (label ? label : "已获取的") + "模型（共 " + fetchedConnModels.length + " 个）";
+  const options = [{ value: "", label: head }];
   for (const name of fetchedConnModels) options.push({ value: name, label: name });
   const selected = fetchedConnModels.includes(current) ? current : "";
   setSelectOptions(connModelSelectEl, options, selected);
   connModelPickerEl.hidden = false;
-  connModelCountEl.textContent = "共 " + fetchedConnModels.length + " 个模型；也可直接在上方输入自定义模型名。";
+  connModelCountEl.textContent = "共 " + fetchedConnModels.length + " 个模型；"
+    + "也可直接在上方输入自定义模型名。";
 }
 
 function loadConnectionForm(name) {
@@ -29352,7 +29419,12 @@ function closeConnectModal() {
   connectModalEl.hidden = true;
 }
 
-async function fetchConnectionModels() {
+// 返回拉到的模型列表；失败（或已被更新的请求顶掉）时返回 null。
+// adopt=true 时把当前模型换成列表里的第一个——换服务商/协议后必须这么做，
+// 否则会把上一家的模型名存进这一家的连接里。
+async function fetchConnectionModels(options) {
+  const adopt = Boolean(options && options.adopt);
+  const seq = ++connModelFetchSeq;
   const payload = {
     provider: connProviderEl.value,
     base_url: connBaseEl.value.trim(),
@@ -29366,14 +29438,45 @@ async function fetchConnectionModels() {
   connectStatusEl.textContent = "正在获取模型列表…";
   try {
     const data = await api("/api/connections/models", payload);
+    if (seq !== connModelFetchSeq) return null;
     const models = data.models || [];
-    if (!connModelEl.value.trim() && models.length) connModelEl.value = models[0];
+    if (models.length && (adopt || !connModelEl.value.trim())) {
+      connModelEl.value = models[0];
+    }
     renderFetchedModels(models, connModelEl.value.trim());
     connectStatusEl.textContent = "找到 " + models.length + " 个模型";
+    return models;
   } catch (err) {
+    if (seq !== connModelFetchSeq) return null;
     connectStatusEl.textContent = "获取失败: " + String(err);
+    return null;
   } finally {
-    connFetchEl.disabled = false;
+    if (seq === connModelFetchSeq) connFetchEl.disabled = false;
+  }
+}
+
+// 服务商或协议一换，上一套接口的模型名和模型列表就都作废了。这里先按新
+// 服务商的内置候选把模型填好，再去在线拉一次真实列表；在线失败就保留候选，
+// 免得留下 provider=minimax、model=deepseek-chat 这种自相矛盾的组合。
+async function applyConnectionEndpointChange() {
+  const preset = connectionPreset(connProviderEl.value);
+  const candidates = (preset && preset.fallback_models) || [];
+  const seqBefore = connModelFetchSeq;
+  connModelEl.value = candidates.length ? candidates[0] : "";
+  resetFetchedModels();
+  if (candidates.length) {
+    renderFetchedModels(candidates.slice(), connModelEl.value, "内置候选");
+  }
+  connectStatusEl.textContent = candidates.length
+    ? "服务商/协议已切换，模型先按内置候选填好"
+    : "服务商/协议已切换，请填写模型";
+  if (!connBaseEl.value.trim()) return;
+  const models = await fetchConnectionModels({ adopt: true });
+  // 只有在这期间没有更新的请求时，失败才算这次切换的失败。
+  if (models === null && connModelFetchSeq === seqBefore + 1) {
+    connectStatusEl.textContent = candidates.length
+      ? "服务商/协议已切换，在线获取模型失败；模型暂用内置候选"
+      : "服务商/协议已切换，在线获取模型失败；请手动填写模型";
   }
 }
 
@@ -29463,6 +29566,8 @@ connProviderEl.onchange = () => {
   if (loadingConnectionForm) return;
   const preset = connectionPreset(connProviderEl.value);
   applyConnectionPreset(connProviderEl.value, preset ? preset.default_format : connFormatEl.value);
+  // 换服务商必须连模型一起换，否则显示的模型属于上一家。
+  applyConnectionEndpointChange();
 };
 connFormatEl.onchange = () => {
   if (loadingConnectionForm) return;
@@ -29472,8 +29577,10 @@ connFormatEl.onchange = () => {
   }
   if (preset && preset.anthropic_auth) connAuthEl.value = preset.anthropic_auth;
   connAuthRowEl.hidden = connFormatEl.value !== "anthropic-messages";
+  // 同一家服务的不同协议也可能挂在不同的模型上，一并重置。
+  applyConnectionEndpointChange();
 };
-connFetchEl.onclick = fetchConnectionModels;
+connFetchEl.onclick = () => fetchConnectionModels();
 connModelSelectEl.onchange = () => {
   if (connModelSelectEl.value) connModelEl.value = connModelSelectEl.value;
 };
