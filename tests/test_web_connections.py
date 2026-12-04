@@ -358,9 +358,17 @@ try:
         and 'id="sessions"' in html
         and 'class="side-toolbar"' in html
         and 'id="mcp-open"' in html
-        and 'id="ssh-open"' in html
         and 'id="skill-open"' in html
         and 'id="settings-open"' in html,
+    )
+    # SSH 主机管理不常用，入口放在设置的独立「SSH」标签页里，
+    # 工具栏上不再单独占一格。
+    check(
+        "ssh host manager lives in a settings tab, not the toolbar",
+        'id="ssh-open"' in html
+        and 'data-tab="ssh"' in html
+        and 'data-panel="ssh"' in html
+        and 'id="ssh-open"' not in html.split('class="side-toolbar"')[1].split("</div>")[0],
     )
     check(
         "web html settings tabs",
@@ -509,9 +517,12 @@ try:
     check("stream api on", stream_on["stream"] is True, stream_on)
 
     # Export a synthetic session with thinking and tools.
+    # 会话按工作区分目录存放：写进该工作区的子目录才扫描得到。
     sessions_dir = os.path.join(home, ".benben-agent", "sessions")
     os.makedirs(sessions_dir, exist_ok=True)
-    export_path = os.path.join(sessions_dir, "099-20261112-deadbeef.jsonl")
+    ws_dir = os.path.join(sessions_dir, "ws-000000")
+    os.makedirs(ws_dir, exist_ok=True)
+    export_path = os.path.join(ws_dir, "099-20261112-deadbeef.jsonl")
     export_records = [
         {"_type": "meta", "version": 1, "uuid": "deadbeef", "sequence": 99,
          "created": "2026-11-12T10:00:00", "model": "m", "workspace": "/tmp/ws"},
@@ -686,11 +697,12 @@ try:
         expect_error=True,
     )
     check("web bad workspace rejected", code == 400, code)
-    sessions_dir = os.path.join(home, ".benben-agent", "sessions")
-    os.makedirs(sessions_dir, exist_ok=True)
+    # 会话按工作区分目录存放：这些合成会话也要落进子目录才扫描得到。
+    ws_dir = os.path.join(sessions_dir, "ws-000000")
+    os.makedirs(ws_dir, exist_ok=True)
     workspace_session = "aa11bb22"
     with open(
-        os.path.join(sessions_dir, f"999-20261123-{workspace_session}.jsonl"),
+        os.path.join(ws_dir, f"999-20261123-{workspace_session}.jsonl"),
         "w",
         encoding="utf-8",
     ) as handle:
@@ -747,7 +759,7 @@ try:
     # Session trash, restore and prune API.
     trash_uuid = "bb22cc33"
     with open(
-        os.path.join(sessions_dir, f"998-20261123-{trash_uuid}.jsonl"),
+        os.path.join(ws_dir, f"998-20261123-{trash_uuid}.jsonl"),
         "w",
         encoding="utf-8",
     ) as handle:
@@ -778,7 +790,7 @@ try:
     )
     permanent_uuid = "dd44ee55"
     with open(
-        os.path.join(sessions_dir, f"996-20261123-{permanent_uuid}.jsonl"),
+        os.path.join(ws_dir, f"996-20261123-{permanent_uuid}.jsonl"),
         "w",
         encoding="utf-8",
     ) as handle:
@@ -815,7 +827,7 @@ try:
     check("web empty trash", emptied["removed"] >= 1, emptied)
     prune_uuid = "cc33dd44"
     with open(
-        os.path.join(sessions_dir, f"997-20261123-{prune_uuid}.jsonl"),
+        os.path.join(ws_dir, f"997-20261123-{prune_uuid}.jsonl"),
         "w",
         encoding="utf-8",
     ) as handle:
@@ -857,7 +869,7 @@ try:
 
     flag_uuid = "dd44ee55"
     with open(
-        os.path.join(sessions_dir, f"996-20261123-{flag_uuid}.jsonl"),
+        os.path.join(ws_dir, f"996-20261123-{flag_uuid}.jsonl"),
         "w",
         encoding="utf-8",
     ) as handle:

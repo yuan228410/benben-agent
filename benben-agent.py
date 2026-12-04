@@ -466,10 +466,13 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.49.2"
+AGENT_VERSION = "0.50.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
+# 工作区显示名的覆盖表。工作区的真实路径才是标识，这里只存「路径 -> 想显示成
+# 什么名字」，纯展示用，丢了不影响任何数据。
+WORKSPACES_FILE = os.path.join(SESSION_DIR, "workspaces.json")
 MODEL_INFO_VERSION = 1
 MODEL_FALLBACK_CONTEXT = 256_000
 MODEL_FALLBACK_MAX_OUTPUT = 8192
@@ -554,6 +557,9 @@ SKILL_PENDING_TTL = 24 * 60 * 60
 SKILL_MAX_FILES = 2000
 SKILL_MAX_TOTAL_BYTES = 20 * 1024 * 1024
 SKILL_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+# 浏览器上传走 JSON + base64（省掉一套 multipart 解析，也不用引依赖），
+# base64 会膨胀 4/3，这个上限保证编码后的请求体留在 WEB_MAX_BODY 以内。
+SKILL_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
 SKILL_SOURCE_TIMEOUT = 120
 SKILL_SCRIPT_SUFFIXES = {
     ".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts",
@@ -8007,6 +8013,13 @@ def build_user_message(text: str, images: list[tuple[str, str]] | None = None) -
 
 
 _SESSION_FILE_RE = re.compile(r"(\d+)-(\d{8})-([0-9a-f]{8})\.jsonl$")
+# 工作区分组目录名。允许的字符集要宽到能留住中文工作区名：
+# 以前只留 [A-Za-z0-9._-]，'我的项目' 会被整个替换成 'workspace'，
+# 目录名看不出是哪个工作区。这里保留字母（含 CJK）、数字和少量安全符号，
+# 其余（路径分隔符、控制字符、空白之外的标点）一律换成连字符。
+_WORKSPACE_DIR_SAFE_RE = re.compile(r"[^\w.\-]+", re.UNICODE)
+# 目录名里绝不能出现的字符另做一道检查：. 和 .. 会被当作相对路径。
+_WORKSPACE_DIR_UNSAFE_NAMES = frozenset({".", "..", ""})
 
 
 def _ensure_sessions_dir() -> None:
@@ -8022,18 +8035,400 @@ def _ensure_sessions_dir() -> None:
         pass
 
 
+def _workspace_display_default(workspace: str) -> str:
+    """What a workspace is called before the user renames it."""
+    root = str(workspace or "").strip()
+    if not root:
+        return "未指定工作区"
+    normalised = os.path.normpath(_expand_user(root))
+    return os.path.basename(normalised.rstrip(os.sep)) or normalised
+
+
+_WORKSPACES_LOCK = threading.Lock()
+# 分配会话序号时用：扫最大序号 + O_EXCL 占位必须是原子的，否则并发新建会撞号。
+_SESSION_SEQ_LOCK = threading.Lock()
+
+
+def _load_workspaces_file() -> dict[str, Any]:
+    """Whole workspaces.json, or {} when missing/unreadable."""
+    try:
+        with open(WORKSPACES_FILE, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_workspaces() -> dict[str, Any]:
+    """Read the path -> {name, dir, pinned} table, tolerating a missing file."""
+    raw = _load_workspaces_file()
+    rows = raw.get("workspaces")
+    return rows if isinstance(rows, dict) else {}
+
+
+def _save_workspaces(rows: dict[str, Any]) -> None:
+    # 保留顶层 initialised 标记：它记录"这个 profile 已经初始化过"，
+    # 覆盖写时丢掉的话，下次启动会以为还没初始化，把启动目录又加回来。
+    payload = {"version": 1, "initialised": True, "workspaces": rows}
+    try:
+        os.makedirs(os.path.dirname(WORKSPACES_FILE), mode=0o700, exist_ok=True)
+        # 临时文件名必须唯一：多个请求同时写时共用一个 .tmp 会互相踩，
+        # 一个线程刚 rename 走，另一个线程的 rename 就找不到源文件了。
+        tmp = WORKSPACES_FILE + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, WORKSPACES_FILE)
+    except OSError as exc:
+        raise SessionError(f"cannot save workspaces: {exc}") from exc
+
+
+def _update_workspaces(mutator: Any) -> Any:
+    """Read-modify-write the table under a lock.
+
+    Every caller used to do load/save on its own, so two concurrent requests
+    (two browser tabs renaming or pinning at once) each wrote back the table
+    they had read, and the second write silently dropped the first one's
+    entry. The whole cycle has to be atomic.
+    """
+    with _WORKSPACES_LOCK:
+        rows = _load_workspaces()
+        result = mutator(rows)
+        _save_workspaces(rows)
+        return result
+
+
+def _workspace_entry(workspace: str) -> dict[str, Any] | None:
+    key = _workspace_key(workspace)
+    rows = _load_workspaces()
+    entry = rows.get(key)
+    if isinstance(entry, dict):
+        return {
+            "name": str(entry.get("name") or ""),
+            "dir": str(entry.get("dir") or ""),
+            "pinned": bool(entry.get("pinned")),
+        }
+    return None
+
+
+def _workspace_pinned(workspace: str) -> bool:
+    entry = _workspace_entry(workspace)
+    return bool(entry and entry["pinned"])
+
+
+def _workspace_session_uuids(workspace: str) -> list[str]:
+    """Every session uuid whose meta records this workspace."""
+    key = _workspace_key(workspace)
+    if not key:
+        return []
+    uuids: list[str] = []
+    for row in session_summaries():
+        if _workspace_key(row.get("workspace") or "") != key:
+            continue
+        uuids.append(str(row["uuid"]))
+    return uuids
+
+
+def bulk_workspace_sessions(
+    workspace: str,
+    action: str,
+    live_sessions: Any = None,
+) -> dict[str, Any]:
+    """Apply an action to every session in a workspace.
+
+    ``archive`` flips the archived flag, ``trash`` moves them to the
+    recycle bin and ``purge`` deletes them outright. Sessions with a turn
+    in flight are skipped rather than killed: a running turn holds the
+    transcript open and its output would be written into a file that just
+    moved.
+
+    ``live_sessions`` is the web session registry (None from the CLI, which
+    has no browser tabs). ``skipped`` lists the uuids left alone so the UI
+    can say so instead of silently doing less than asked.
+    """
+    if action not in ("archive", "unarchive", "trash", "purge"):
+        raise SessionError("unknown workspace action")
+    uuids = _workspace_session_uuids(workspace)
+    done: list[str] = []
+    skipped: list[str] = []
+    failures: list[str] = []
+    for uuid in uuids:
+        live = live_sessions.get(uuid) if live_sessions is not None else None
+        if live is not None and live.snapshot()["active"]:
+            skipped.append(uuid)
+            continue
+        try:
+            if action == "archive":
+                set_session_flags(uuid, archived=True)
+            elif action == "unarchive":
+                set_session_flags(uuid, archived=False)
+            elif action == "trash":
+                delete_session(uuid)
+            else:
+                destroy_session(uuid)
+            if live is not None and live_sessions is not None:
+                live_sessions.drop(uuid)
+            done.append(uuid)
+        except SessionError as exc:
+            failures.append(f"{uuid}: {exc}")
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return {
+        "workspace": _workspace_key(workspace),
+        "action": action,
+        "done": done,
+        "skipped": skipped,
+        "failures": failures,
+    }
+
+
+def _set_workspace_pinned(workspace: str, pinned: bool) -> dict[str, Any]:
+    """Pin or unpin a workspace group in the sidebar.
+
+    Purely a display preference, like the name: it lives in the same table
+    so a workspace keeps its label and its order together.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        raise SessionError("workspace must not be empty")
+
+    def mutate(rows: dict[str, Any]) -> dict[str, Any]:
+        entry = rows.get(key)
+        if not isinstance(entry, dict):
+            # 目录名要算，但必须复用同一份 rows，否则会多写一次盘、
+            # 而且那一次写进去的还是不带 pinned 的旧内容。
+            display = _workspace_display_default(workspace)
+            dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+            entry = {"name": display, "dir": dir_name}
+        entry["pinned"] = bool(pinned)
+        rows[key] = entry
+        return {"workspace": key, "pinned": bool(pinned)}
+
+    result = _update_workspaces(mutate)
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return result
+
+
+def ensure_startup_workspace(workspace: str) -> dict[str, Any] | None:
+    """Register the startup workspace the first time the app ever runs.
+
+    Session folders are grouped per workspace, so a profile with no
+    workspaces at all leaves the sidebar with no group to put a new
+    conversation in. Record whatever the server was started in.
+
+    Guarded by a one-shot flag in the file: once ``initialised`` is set,
+    an empty table means the user removed their workspaces on purpose, and
+    silently re-adding the startup directory on every launch would undo that.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        return None
+    with _WORKSPACES_LOCK:
+        raw = _load_workspaces_file()
+        if raw.get("initialised"):
+            return None
+        rows = raw.get("workspaces")
+        if not isinstance(rows, dict):
+            rows = {}
+        created = None
+        if not rows:
+            display = _workspace_display_default(workspace)
+            dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+            rows[key] = {"name": display, "dir": dir_name}
+            created = {"workspace": key, "name": display, "dir": dir_name}
+        payload = {"version": 1, "initialised": True, "workspaces": rows}
+        try:
+            os.makedirs(os.path.dirname(WORKSPACES_FILE), mode=0o700, exist_ok=True)
+            tmp = WORKSPACES_FILE + f".{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, WORKSPACES_FILE)
+        except OSError as exc:
+            raise SessionError(f"cannot save workspaces: {exc}") from exc
+    return created
+
+
+def _workspace_names_snapshot() -> dict[str, dict[str, Any]]:
+    """One read of the table for a whole listing pass.
+
+    session_summaries used to call _workspace_display_name and
+    _workspace_pinned per row, and each of those re-read and re-parsed
+    workspaces.json -- two reads per session. Take a snapshot instead.
+    """
+    rows = _load_workspaces()
+    snapshot: dict[str, dict[str, Any]] = {}
+    for key, entry in rows.items():
+        if not isinstance(entry, dict):
+            continue
+        snapshot[_workspace_key(key)] = {
+            "name": str(entry.get("name") or ""),
+            "pinned": bool(entry.get("pinned")),
+        }
+    return snapshot
+
+
+def _workspace_key(workspace: str) -> str:
+    root = str(workspace or "").strip()
+    if not root:
+        return ""
+    return os.path.normpath(_expand_user(root))
+
+
+def _workspace_display_name(workspace: str) -> str:
+    entry = _workspace_entry(workspace)
+    if entry and entry["name"]:
+        return entry["name"]
+    return _workspace_display_default(workspace)
+
+
+def _sanitize_dir_name(text: str) -> str:
+    """Turn a display name into a single safe path component.
+
+    Keeps CJK and word characters so a Chinese workspace name stays readable
+    on disk. Length is capped by *bytes*, not characters -- ext4 and friends
+    limit a component to 255 bytes and one CJK character is three, so a long
+    Chinese name would otherwise fail with ENAMETOOLONG.
+    """
+    safe = _WORKSPACE_DIR_SAFE_RE.sub("-", str(text or "")).strip("-.")
+    if safe in _WORKSPACE_DIR_UNSAFE_NAMES:
+        return "workspace"
+    encoded = safe.encode("utf-8")
+    if len(encoded) > 120:
+        # 留出余量给后面可能追加的 "-<hash>" 后缀。
+        safe = encoded[:120].decode("utf-8", "ignore").strip("-.")
+        if safe in _WORKSPACE_DIR_UNSAFE_NAMES:
+            return "workspace"
+    return safe
+
+
+def _unique_workspace_dir(name: str, workspace: str, rows: dict[str, Any]) -> tuple[str, bool]:
+    """Pick the directory name for a workspace.
+
+    Returns (dir_name, had_conflict). A readable name is tried first; only
+    when another workspace already owns that directory do we append a short
+    path hash, so the common case stays clean.
+    """
+    key = _workspace_key(workspace)
+    base = _sanitize_dir_name(name)
+    try:
+        os.makedirs(SESSIONS_DIR, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    taken = {
+        str(entry.get("dir") or "")
+        for other, entry in rows.items()
+        if other != key and isinstance(entry, dict)
+    }
+    if base not in taken and not os.path.isdir(os.path.join(SESSIONS_DIR, base)):
+        return base, False
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:6]
+    candidate = f"{base}-{digest}"
+    suffix = 1
+    while candidate in taken or os.path.isdir(os.path.join(SESSIONS_DIR, candidate)):
+        suffix += 1
+        candidate = f"{base}-{digest}-{suffix}"
+    return candidate, True
+
+
+def _workspace_dir_name(workspace: str) -> str:
+    """Directory name for a workspace inside ``sessions/``.
+
+    Readable first: the display name, kept stable once assigned so renaming
+    the display name later does not scatter transcripts across directories.
+    A short path hash is appended only when the preferred name is already
+    taken by a different workspace.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        return "_unknown"
+    need: dict[str, Any] = {}
+
+    def mutate(rows: dict[str, Any]) -> str:
+        entry = rows.get(key)
+        if isinstance(entry, dict) and entry.get("dir"):
+            return str(entry["dir"])
+        name = str(entry.get("name") or "") if isinstance(entry, dict) else ""
+        display = name or _workspace_display_default(workspace)
+        dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+        rows[key] = {**(entry if isinstance(entry, dict) else {}), "name": display, "dir": dir_name}
+        need["dir"] = dir_name
+        return dir_name
+
+    try:
+        return _update_workspaces(mutate)
+    except SessionError:
+        # 列表不该因为映射写不进去就失败：算出来的名字这一次照样能用。
+        return need.get("dir") or _sanitize_dir_name(_workspace_display_default(workspace))
+
+
+def _rename_workspace(workspace: str, name: str) -> dict[str, Any]:
+    """Rename a workspace for display, keeping its directory as-is."""
+    key = _workspace_key(workspace)
+    if not key:
+        raise SessionError("workspace must not be empty")
+    clean = str(name or "").strip()
+    if not clean:
+        raise SessionError("workspace name must not be empty")
+    if len(clean) > 80:
+        raise SessionError("workspace name is too long (max 80)")
+
+    def mutate(rows: dict[str, Any]) -> dict[str, Any]:
+        # 显示名重复会让侧栏出现两个一模一样的组，用户分不清哪个是哪个。
+        # 目录名不同、数据也不会串，但界面上没法用，所以直接拒绝。
+        for other, other_entry in rows.items():
+            if other == key or not isinstance(other_entry, dict):
+                continue
+            if str(other_entry.get("name") or "") == clean:
+                raise SessionError(
+                    f"another workspace is already named {clean!r}"
+                )
+        entry = rows.get(key)
+        if not isinstance(entry, dict):
+            entry = {"name": _workspace_display_default(workspace), "dir": ""}
+        if not entry.get("dir"):
+            dir_name, _conflict = _unique_workspace_dir(clean, workspace, rows)
+            entry["dir"] = dir_name
+        entry["name"] = clean
+        rows[key] = entry
+        return {"workspace": key, "name": clean, "dir": str(entry["dir"])}
+
+    result = _update_workspaces(mutate)
+    # 摘要表按文件 mtime 缓存，改显示名不动文件，得手动让缓存失效，
+    # 否则侧栏要等下一次会话写入才换名字。
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return result
+
+
+def _session_workspace_dir(workspace: str) -> str:
+    return os.path.join(SESSIONS_DIR, _workspace_dir_name(workspace))
+
+
 def _session_files() -> list[str]:
-    files = glob_mod.glob(os.path.join(SESSIONS_DIR, "*.jsonl"))
-    files.extend(glob_mod.glob(os.path.join(SESSION_DIR, "*.jsonl")))
-    return sorted(set(files))
+    """Every transcript, walked per workspace directory.
+
+    Files sitting directly in ``sessions/`` are no longer created; they are
+    deliberately ignored so a stale layout cannot resurrect old sessions.
+    """
+    files: list[str] = []
+    try:
+        entries = os.listdir(SESSIONS_DIR)
+    except OSError:
+        return files
+    for entry in entries:
+        sub = os.path.join(SESSIONS_DIR, entry)
+        if entry == "trash" or not os.path.isdir(sub):
+            continue
+        files.extend(glob_mod.glob(os.path.join(sub, "*.jsonl")))
+    return sorted(files)
 
 
 def _find_session_paths(uuid: str) -> list[str]:
     if not re.fullmatch(r"[0-9a-f]{8}", uuid):
         raise SessionError("session id must be 8 lowercase hex characters")
-    files = glob_mod.glob(os.path.join(SESSIONS_DIR, f"*-{uuid}.jsonl"))
-    files.extend(glob_mod.glob(os.path.join(SESSION_DIR, f"*-{uuid}.jsonl")))
-    return sorted(set(files))
+    return sorted(set(glob_mod.glob(
+        os.path.join(SESSIONS_DIR, "*", f"*-{uuid}.jsonl")
+    )))
 
 
 def _ensure_trash_dir() -> None:
@@ -8065,6 +8460,7 @@ def _session_row_from_path(path: str, *, trashed: bool = False) -> dict[str, Any
         "count": _session_count(path),
         "model": model,
         "workspace": workspace,
+        "workspace_name": _workspace_display_name(workspace),
         "title": _session_title(path),
         "size": stat.st_size,
         "mtime": stat.st_mtime,
@@ -8116,7 +8512,14 @@ def restore_session(uuid: str) -> str:
         raise SessionError(f"ambiguous session id: {uuid}")
     _ensure_sessions_dir()
     source = matches[0]
-    target = os.path.join(SESSIONS_DIR, os.path.basename(source))
+    # 回收站不记工作区，从文件自己的 meta 里读回来，放回原来的目录。
+    _model, workspace = _session_meta(source)
+    target_dir = _session_workspace_dir(workspace if workspace != "?" else "")
+    try:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
+    target = os.path.join(target_dir, os.path.basename(source))
     if os.path.exists(target):
         raise SessionError(f"session already exists: {uuid}")
     try:
@@ -8279,16 +8682,32 @@ def print_prune_candidates(rows: list[dict[str, Any]], dry_run: bool) -> None:
 
 
 def migrate_legacy_sessions() -> int:
-    """Move old ~/.benben-agent/*.jsonl sessions into the sessions/ subdir."""
+    """Move loose session files into their per-workspace subdirectories.
+
+    Two old layouts are handled the same way: transcripts left in
+    ``~/.benben-agent/`` and transcripts left directly in ``sessions/``.
+    Each file carries its workspace in the opening meta record, so it can
+    be filed under the right directory.
+    """
     try:
         _ensure_sessions_dir()
     except OSError:
         return 0
+    candidates = sorted(glob_mod.glob(os.path.join(SESSION_DIR, "*.jsonl")))
+    candidates.extend(sorted(glob_mod.glob(os.path.join(SESSIONS_DIR, "*.jsonl"))))
     moved = 0
-    for path in sorted(glob_mod.glob(os.path.join(SESSION_DIR, "*.jsonl"))):
+    for path in candidates:
         if not _SESSION_FILE_RE.search(os.path.basename(path)):
             continue
-        target = os.path.join(SESSIONS_DIR, os.path.basename(path))
+        if not os.path.isfile(path):
+            continue
+        _model, workspace = _session_meta(path)
+        target_dir = _session_workspace_dir(workspace if workspace != "?" else "")
+        try:
+            os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            continue
+        target = os.path.join(target_dir, os.path.basename(path))
         if os.path.exists(target):
             continue
         try:
@@ -8298,7 +8717,7 @@ def migrate_legacy_sessions() -> int:
             continue
     if moved:
         print(
-            f"[sessions] moved {moved} session file(s) to {SESSIONS_DIR}",
+            f"[sessions] moved {moved} session file(s) into workspace folders",
             file=sys.stderr,
         )
     return moved
@@ -8596,45 +9015,57 @@ def create_session(
         _ensure_sessions_dir()
     except OSError as exc:
         raise SessionError(str(exc)) from exc
+    # 会话按工作区分目录存放，序号在每个目录内独立递增。
+    target_dir = _session_workspace_dir(workspace)
+    try:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
     sequence = 1
-    # 连回收站里的编号也算上：删掉最高编号的会话后，下一次新建若只看活跃
-    # 文件会重用同一个序号，造成同日会话编号重复、排序不稳。
-    numbered = _session_files()
-    numbered.extend(glob_mod.glob(os.path.join(TRASH_DIR, "*.jsonl")))
-    for path in numbered:
-        match = re.match(r"(\d+)-", os.path.basename(path))
-        if match:
-            sequence = max(sequence, int(match.group(1)) + 1)
     # 调用方给定了 id 就一直用它；文件名冲突只挪序号，不换 id。
     fixed_uuid = (uuid or "").strip() or None
     if fixed_uuid is not None and not re.fullmatch(r"[0-9a-f]{8}", fixed_uuid):
         raise SessionError(f"invalid session id: {fixed_uuid}")
-    while True:
-        uuid = fixed_uuid or os.urandom(4).hex()
-        name = f"{sequence:03d}-{time.strftime('%Y%m%d')}-{uuid}.jsonl"
-        path = os.path.join(SESSIONS_DIR, name)
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            sequence += 1
-            continue
-        except OSError as exc:
-            raise SessionError(str(exc)) from exc
-        os.close(descriptor)
-        session = Session(path, uuid, sequence)
-        try:
-            session._write({
-                "_type": "meta",
-                "version": SESSION_VERSION,
-                "uuid": uuid,
-                "sequence": sequence,
-                "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "model": model,
-                "workspace": workspace,
-            })
-        except OSError as exc:
-            raise SessionError(str(exc)) from exc
-        return session
+    # 扫序号和占文件名必须是一个原子动作：两个请求同时建会话时，各自扫到
+    # 同一个最大序号，就会分发到相同的编号（O_EXCL 保证文件不丢，但序号重复、
+    # 排序变乱）。锁只覆盖这一段，后面的写盘不占锁。
+    with _SESSION_SEQ_LOCK:
+        # 同一工作区里连回收站里的编号也算上：删掉最高编号的会话后，下一次新建
+        # 若只看活跃文件会重用同一个序号，造成同日会话编号重复、排序不稳。
+        numbered = glob_mod.glob(os.path.join(target_dir, "*.jsonl"))
+        numbered.extend(glob_mod.glob(os.path.join(TRASH_DIR, "*.jsonl")))
+        for path in numbered:
+            match = re.match(r"(\d+)-", os.path.basename(path))
+            if match:
+                sequence = max(sequence, int(match.group(1)) + 1)
+        while True:
+            uuid = fixed_uuid or os.urandom(4).hex()
+            name = f"{sequence:03d}-{time.strftime('%Y%m%d')}-{uuid}.jsonl"
+            path = os.path.join(target_dir, name)
+            try:
+                descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                sequence += 1
+                continue
+            except OSError as exc:
+                raise SessionError(str(exc)) from exc
+            os.close(descriptor)
+            break
+    session = Session(path, uuid, sequence)
+    try:
+        session._write({
+            "_type": "meta",
+            "version": SESSION_VERSION,
+            "uuid": uuid,
+            "sequence": sequence,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "model": model,
+            "workspace": workspace,
+        })
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
+    return session
 
 
 def _summary_message(record: dict[str, Any]) -> dict[str, Any]:
@@ -9036,6 +9467,9 @@ def _session_count(path: str) -> int:
 
 def session_summaries() -> list[dict[str, Any]]:
     rows = []
+    # 一次读出工作区表，循环里只查快照。原来每行调 _workspace_display_name
+    # 和 _workspace_pinned，各自重读一遍 workspaces.json，N 个会话就是 2N 次解析。
+    ws_snapshot = _workspace_names_snapshot()
     for path in _session_files():
         match = re.match(r"(\d+)-(\d{8})-([0-9a-f]{8})\.jsonl$", os.path.basename(path))
         if not match:
@@ -9062,6 +9496,13 @@ def session_summaries() -> list[dict[str, Any]]:
             "model": override[1] if override else model,
             "connection": override[0] if override else "",
             "workspace": workspace,
+            "workspace_name": (
+                ws_snapshot.get(_workspace_key(workspace), {}).get("name")
+                or _workspace_display_default(workspace)
+            ),
+            "workspace_pinned": bool(
+                ws_snapshot.get(_workspace_key(workspace), {}).get("pinned")
+            ),
             "title": _session_title(path),
             "size": stat.st_size,
             "pinned": flags["pinned"],
@@ -24885,6 +25326,29 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 #sessions { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
 .session-archived { display: flex; align-items: center; gap: 4px; margin: 0 0 6px; color: var(--text-dim); font-size: 11px; }
 .session-group { margin: 6px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600; }
+/* 工作区分组：可折叠，标题比日期分组更粗一档，形成两层视觉。 */
+.session-workspace { margin: 2px 0 6px; }
+.session-workspace-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0 2px;
+  padding: 3px 4px;
+  border-radius: 5px;
+  color: var(--text-body);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-workspace-head:hover { background: var(--hover-2); }
+.session-workspace-head::marker { color: var(--text-faint); }
+/* 置顶的工作区组：组头加个小标记，和"置顶"会话区呼应。 */
+.session-workspace-pin { margin-left: auto; font-size: 9px; opacity: 0.85; }
+.session-date { margin: 4px 0 2px 8px; font-weight: 500; font-size: 10px; }
 .mcp-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .mcp-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-item .name { font-weight: 600; }
@@ -24918,6 +25382,19 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .toolbar-button { flex: 1 1 0; min-width: 0; padding: 6px 4px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .toolbar-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .toolbar-button[hidden] { display: none; }
+/* 设置面板里的行内按钮（比如 SSH 的「管理主机」）：和旁边的复选框、
+   输入框一样高，不用工具栏那套等宽伸展的规则。 */
+.settings-inline-button {
+  padding: 6px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-body);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.settings-inline-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .head-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .archived-toggle { display: inline-flex; align-items: center; gap: 3px; color: var(--text-dim); font-size: 11px; font-weight: 400; cursor: pointer; white-space: nowrap; }
 .archived-toggle input { margin: 0; }
@@ -25002,7 +25479,13 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .scroll-bottom[hidden] { display: none; }
 /* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
-.session-model { max-width: 150px; font-size: 12px; }
+/* 连接名和模型名长度差别很大：连接通常短（gwm），模型名可能很长
+   （Deepseek-V4.1-Flash-1017-N）。共用一个 150px 上限会让连接名被截断、
+   模型名也挤在一起。这里给两者各自定宽，并且都禁止 flex 压缩——
+   select 在 flex 容器里默认 flex-shrink:1，空间一紧就被压到看不清字。 */
+.session-model { font-size: 12px; flex: 0 0 auto; text-overflow: ellipsis; }
+#session-connection { width: 96px; }
+#session-model { width: 190px; }
 .session-model:disabled { opacity: 0.55; }
 /* 侧栏的状态圆点：跑着=强调色，等确认=琥珀，出错=红。 */
 .running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
@@ -25092,12 +25575,146 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   aside { width: 168px; padding: 8px; }
   .brand { font-size: 13px; }
   #log { padding: 10px 10px 10px 0; }
-  .row { gap: 6px; }
+  .composer-bar, .composer-left, .composer-right { gap: 6px; }
+  #files-label { max-width: 90px; }
   .empty-title { font-size: 15px; }
   .empty-sub, .empty-tip { display: none; }
 }
 #composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px 12px 0; }
-#input { width: 100%; height: 72px; resize: vertical; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; font: inherit; }
+/* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
+   而不是只亮 textarea 自己那圈。 */
+.composer-box {
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 4px 4px 2px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.composer-box:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-bg-2);
+}
+#input {
+  width: 100%;
+  min-height: 46px;
+  max-height: 40vh;
+  resize: none;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: 1.5;
+  overflow-y: auto;
+}
+#input:focus-visible { outline: none; }
+/* 下方一行：左边是低频配置，右边是主操作。中间留白把两组分开，
+   发送按钮因此不会和"守卫""思考等级"挤成一片。 */
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.composer-left { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.composer-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+/* 图片入口用描边图标，不写字：一行里已经有模型/连接两个下拉，
+   再摆一句"选择图片"会把左侧撑得很长。 */
+.file {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.file:hover { background: var(--hover-2); color: var(--accent); }
+.file .clip {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* "高级"折叠：把流式/计划/守卫/思考这些低频项收起来，避免一行挤十一个控件。
+   展开是浮层，不占正文高度，输入框不会因为展开而跳动。 */
+.composer-more { position: relative; }
+.composer-more > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.composer-more > summary::-webkit-details-marker { display: none; }
+.composer-more > summary:hover { background: var(--hover-2); color: var(--text-body); }
+.composer-more[open] > summary { background: var(--hover-2); color: var(--text-strong); }
+.composer-more-body {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  min-width: 230px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.28), 0 2px 6px -2px rgba(0, 0, 0, 0.16);
+}
+/* 计划模式放在工具条上，不塞进"高级"：这是每轮对话都会用到的流程开关，
+   藏起来就没人想得起来。守卫是它下面的细节，仍旧留在"高级"里。 */
+.plan-inline { font-size: 12px; height: 30px; padding: 0 8px; border-radius: 7px; }
+.plan-inline:hover { background: var(--hover-2); }
+.toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--text-body); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.toggle input { margin: 0; }
+/* 带下拉的行：文字贴左，下拉贴右，两行对齐得整齐。 */
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text-body); font-size: 12px; }
+.toggle-row select { padding: 4px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); font: inherit; font-size: 12px; max-width: 130px; }
+#reasoning:disabled { color: var(--text-faint); background: var(--surface-3); }
+#files-label { color: var(--text-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+#send {
+  padding: 7px 20px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--surface);
+  font-size: 13px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+#send:hover:not(:disabled) { filter: brightness(1.08); }
+#send:disabled { background: var(--accent-soft-2); cursor: default; }
+#stop { padding: 7px 16px; border: 1px solid var(--danger-border); border-radius: 7px; background: var(--surface); color: var(--danger); font-size: 13px; cursor: pointer; }
+#stop:hover { background: var(--danger-bg); }
+#stop:disabled { color: var(--text-faint); border-color: var(--border-strong); cursor: default; }
+#stop[hidden] { display: none; }
+/* 压缩是次要操作：无边框、灰字，hover 才显出底色，让发送保持唯一的实心按钮。 */
+#compact {
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+#compact:hover:not(:disabled) { background: var(--hover-2); color: var(--text-body); }
+#compact:disabled { color: var(--text-faint); cursor: default; }
 /* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
 :root { color-scheme: light; }
@@ -25116,21 +25733,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline-offset: 1px;
 }
 option { background: var(--surface); color: var(--text); }
-.row { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
-.toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--text-body); font-size: 12px; white-space: nowrap; }
-.toggle input { margin: 0; }
-#reasoning { max-width: 150px; padding: 5px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); font: inherit; }
-#reasoning:disabled { color: var(--text-faint); background: var(--surface-3); }
-.file { color: var(--accent); cursor: pointer; }
-#files-label { color: var(--text-dim); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#send { padding: 6px 18px; border: 0; border-radius: 6px; background: var(--accent); color: var(--surface); cursor: pointer; }
-#send:disabled { background: var(--accent-soft-2); cursor: default; }
-#stop { padding: 6px 14px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--surface); color: var(--danger); cursor: pointer; }
-#stop:hover { background: var(--danger-bg); }
-#stop:disabled { color: var(--text-faint); border-color: var(--border-strong); cursor: default; }
-#stop[hidden] { display: none; }
-#compact { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-body); cursor: pointer; }
-#compact:disabled { color: var(--text-faint); cursor: default; }
 .msg.assistant > :first-child { margin-top: 0; }
 .msg.assistant > :last-child { margin-bottom: 0; }
 .msg.assistant p { margin: 6px 0; }
@@ -25212,7 +25814,84 @@ option { background: var(--surface); color: var(--text); }
 .skill-pending ul { margin: 6px 0 0; padding-left: 18px; color: var(--danger-text); font-size: 12px; }
 .skill-pending .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .skill-pending .actions button { padding: 4px 8px; border: 1px solid var(--danger-border-3); border-radius: 5px; background: var(--surface); cursor: pointer; font-size: 12px; }
+/* 技能面板：左边按来源分组列出名字，右边常驻显示选中的那个。
+   modal-card 默认 520px 放不下两栏，这里单独放宽到 900px。 */
+.skill-card { width: 900px; }
+.skill-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.skill-toolbar input[type="search"] { flex: 1; min-width: 140px; }
+.skill-toolbar-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+.skill-toolbar-actions button, .skill-toolbar button { padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.skill-toolbar-actions button.primary { border-color: var(--accent); background: var(--accent); color: var(--surface); }
+.skill-toolbar-actions button:hover { filter: brightness(0.97); }
+.skill-split { display: flex; gap: 12px; align-items: stretch; min-height: 380px; max-height: 60vh; }
+.skill-side {
+  flex: 0 0 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 6px;
+}
+.skill-main-pane {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface);
+}
+.skill-placeholder { color: var(--text-faint); font-size: 13px; text-align: center; padding: 40px 0; }
+/* 分组标题是"来源"，也就是技能的 scope。 */
+.skill-group-title {
+  margin: 8px 4px 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+.skill-group-title:first-child { margin-top: 2px; }
+.skill-entry {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-body);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-entry:hover { background: var(--hover-2); }
+.skill-entry.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+.skill-entry .flag { margin-left: 6px; font-size: 11px; color: var(--text-faint); }
+.skill-entry.active .flag { color: var(--accent); }
+/* 上传 zip 的控件：原生 file input 样式不可控，藏在 label 后面。 */
+.skill-upload-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.skill-upload-pick {
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-body);
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.skill-upload-pick:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.skill-upload-name { color: var(--text-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .skill-detail-files { color: var(--text-muted); font-size: 12px; max-height: 140px; overflow: auto; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 820px) {
+  .skill-card { width: 100%; }
+  .skill-split { flex-direction: column; max-height: none; }
+  .skill-side { flex: none; max-height: 200px; }
+}
 .approval-detail { margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); white-space: pre-wrap; word-break: break-word; max-height: 45vh; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .settings-section { border-top: 1px solid var(--divider-soft); padding: 8px 0; }
 .settings-section summary { cursor: pointer; color: var(--text-strong); font-weight: 600; margin-bottom: 6px; }
@@ -26115,7 +26794,6 @@ option { background: var(--surface); color: var(--text); }
     <div class="side-toolbar">
       <button id="settings-open" class="toolbar-button" type="button" title="连接、模型、默认值、压缩、主题、帮助">设置</button>
       <button id="mcp-open" class="toolbar-button" type="button" title="管理 MCP 服务">MCP</button>
-      <button id="ssh-open" class="toolbar-button" type="button" title="管理 SSH 主机">SSH</button>
       <button id="skill-open" class="toolbar-button" type="button" title="管理技能">技能</button>
     </div>
   </aside>
@@ -26138,49 +26816,73 @@ option { background: var(--surface); color: var(--text); }
     <div id="status"></div>
     <div id="composer">
       <span id="ctx-meter" class="ctx-meter" hidden></span>
-      <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-      <div id="previews" class="previews"></div>
-      <div class="row">
-        <label class="file">选择图片<input id="files" type="file" accept="image/*" multiple hidden></label>
-        <span id="files-label"></span>
-        <select id="session-connection" class="session-model" title="这个会话使用的连接"></select>
-        <select id="session-model" class="session-model" title="这个会话使用的模型"></select>
-        <label class="toggle"><input type="checkbox" id="stream-toggle" checked> 流式输出</label>
-        <label class="toggle"><input type="checkbox" id="plan-toggle"> 计划模式</label>
-        <select id="plan-guard" title="计划模式守卫">
-          <option value="off">守卫:关</option>
-          <option value="approve">守卫:确认</option>
-          <option value="deny">守卫:拒绝</option>
-        </select>
-        <select id="reasoning" title="思考等级">
-          <option value="">默认</option>
-          <optgroup label="DeepSeek">
-            <option value="deepseek:off">关闭</option>
-            <option value="deepseek:minimal">最小</option>
-            <option value="deepseek:low">低</option>
-            <option value="deepseek:medium">中</option>
-            <option value="deepseek:high">高</option>
-            <option value="deepseek:max">最大</option>
-          </optgroup>
-          <optgroup label="Kimi">
-            <option value="kimi:off">关闭</option>
-            <option value="kimi:minimal">最小</option>
-            <option value="kimi:low">低</option>
-            <option value="kimi:medium">中</option>
-            <option value="kimi:high">高</option>
-            <option value="kimi:max">最大</option>
-          </optgroup>
-          <optgroup label="MiniMax">
-            <option value="minimax:minimal">最小</option>
-            <option value="minimax:low">低</option>
-            <option value="minimax:medium">中</option>
-            <option value="minimax:high">高</option>
-            <option value="minimax:max">最大</option>
-          </optgroup>
-        </select>
-        <button id="compact" title="把较早的对话总结成摘要，减少上下文">压缩</button>
-        <button id="send">发送</button>
-        <button id="stop" type="button" hidden>停止</button>
+      <div class="composer-box">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <div id="previews" class="previews"></div>
+      </div>
+      <div class="composer-bar">
+        <div class="composer-left">
+          <label class="file" title="选择图片">
+            <input id="files" type="file" accept="image/*" multiple hidden>
+            <svg class="clip" viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M13.4 6.6l-4.9 4.9a1.6 1.6 0 1 0 2.3 2.3l5.4-5.4a3.4 3.4 0 0 0-4.8-4.8L5.6 9.4a5.2 5.2 0 0 0 7.4 7.4l4.4-4.4"/>
+            </svg>
+          </label>
+          <span id="files-label"></span>
+          <select id="session-connection" class="session-model" title="这个会话使用的连接"></select>
+          <select id="session-model" class="session-model" title="这个会话使用的模型"></select>
+          <label class="toggle plan-inline" title="计划模式：先出方案，确认后再动手">
+            <input type="checkbox" id="plan-toggle"> 计划模式
+          </label>
+          <details class="composer-more" id="composer-more">
+            <summary title="流式输出、思考等级、计划模式守卫等低频选项">⚙ 高级</summary>
+            <div class="composer-more-body">
+              <label class="toggle"><input type="checkbox" id="stream-toggle" checked> 流式输出</label>
+              <div class="toggle-row">
+                <span>计划模式守卫</span>
+                <select id="plan-guard">
+                  <option value="off">关</option>
+                  <option value="approve">确认</option>
+                  <option value="deny">拒绝</option>
+                </select>
+              </div>
+              <div class="toggle-row">
+                <span>思考等级</span>
+                <select id="reasoning">
+                  <option value="">默认</option>
+                  <optgroup label="DeepSeek">
+                    <option value="deepseek:off">关闭</option>
+                    <option value="deepseek:minimal">最小</option>
+                    <option value="deepseek:low">低</option>
+                    <option value="deepseek:medium">中</option>
+                    <option value="deepseek:high">高</option>
+                    <option value="deepseek:max">最大</option>
+                  </optgroup>
+                  <optgroup label="Kimi">
+                    <option value="kimi:off">关闭</option>
+                    <option value="kimi:minimal">最小</option>
+                    <option value="kimi:low">低</option>
+                    <option value="kimi:medium">中</option>
+                    <option value="kimi:high">高</option>
+                    <option value="kimi:max">最大</option>
+                  </optgroup>
+                  <optgroup label="MiniMax">
+                    <option value="minimax:minimal">最小</option>
+                    <option value="minimax:low">低</option>
+                    <option value="minimax:medium">中</option>
+                    <option value="minimax:high">高</option>
+                    <option value="minimax:max">最大</option>
+                  </optgroup>
+                </select>
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="composer-right">
+          <button id="compact" type="button" title="把较早的对话总结成摘要，减少上下文">压缩</button>
+          <button id="send">发送</button>
+          <button id="stop" type="button" hidden>停止</button>
+        </div>
       </div>
     </div>
   </main>
@@ -26247,11 +26949,25 @@ option { background: var(--surface); color: var(--text); }
     </div>
   </div>
 </div>
+<div id="workspace-menu" class="session-menu" hidden>
+  <button id="workspace-pin" type="button">置顶工作区</button>
+  <button id="workspace-rename" type="button">重命名工作区</button>
+  <hr class="menu-sep">
+  <button id="workspace-new-session" type="button">在此工作区新建会话</button>
+  <hr class="menu-sep">
+  <button id="workspace-archive" type="button">归档全部会话</button>
+  <button id="workspace-trash" class="danger" type="button">会话移到回收站</button>
+  <button id="workspace-purge" class="danger" type="button">删除全部会话</button>
+</div>
 <div id="session-menu" class="session-menu" hidden>
   <button id="session-pin" type="button">置顶</button>
   <button id="session-archive" type="button">归档</button>
   <button id="session-rename" type="button">修改名称</button>
   <button id="session-export" type="button">导出会话</button>
+  <hr class="menu-sep">
+  <button id="session-new-in-workspace" type="button">在此工作区新建会话</button>
+  <button id="session-rename-workspace" type="button">重命名工作区</button>
+  <hr class="menu-sep">
   <button id="session-delete" class="danger" type="button">移到回收站</button>
   <button id="session-destroy" class="danger" type="button">删除会话</button>
 </div>
@@ -26412,7 +27128,7 @@ option { background: var(--surface); color: var(--text); }
   </div>
 </div>
 <div id="skill-modal" class="modal" hidden>
-  <div class="modal-card" style="width: 800px;">
+  <div class="modal-card skill-card">
     <div class="modal-head">
       <strong>技能管理</strong>
       <button id="skill-close" class="close" type="button" title="关闭">×</button>
@@ -26422,19 +27138,53 @@ option { background: var(--surface); color: var(--text); }
       <div class="skill-toolbar">
         <input id="skill-search" type="search" placeholder="搜索名称、描述、作用域">
         <select id="skill-scope-filter">
-          <option value="">全部作用域</option>
+          <option value="">全部来源</option>
           <option value="user">全局</option>
           <option value="workspace">工作区</option>
           <option value="external">只读</option>
         </select>
         <button id="skill-refresh" type="button">刷新</button>
-      </div>
-      <div class="modal-actions" style="justify-content: flex-start;">
-        <button id="skill-create-open" class="primary" type="button">+ 创建技能</button>
-        <button id="skill-install-open" type="button">安装技能</button>
+        <span class="skill-toolbar-actions">
+          <button id="skill-create-open" class="primary" type="button">+ 创建</button>
+          <button id="skill-install-open" type="button">安装</button>
+        </span>
       </div>
       <div id="skill-pending"></div>
-      <div id="skill-list"></div>
+      <!-- 左列按来源分组列出技能名，右列常驻显示选中的那个。
+           以前是"列表/表单/详情"整块互相替换，看一眼技能再返回要来回切换。 -->
+      <div class="skill-split">
+        <div class="skill-side">
+          <div id="skill-list"></div>
+        </div>
+        <div class="skill-main-pane">
+          <div id="skill-placeholder" class="skill-placeholder">从左边选一个技能查看详情</div>
+          <div id="skill-detail" hidden>
+            <div id="skill-detail-meta" class="modal-note"></div>
+            <div class="form-row">
+              <label for="skill-detail-name">名称</label>
+              <input id="skill-detail-name" readonly>
+            </div>
+            <div class="form-row">
+              <label for="skill-detail-scope">来源</label>
+              <input id="skill-detail-scope" readonly>
+            </div>
+            <div class="form-row">
+              <label for="skill-detail-description">描述</label>
+              <textarea id="skill-detail-description" rows="2"></textarea>
+            </div>
+            <div class="form-row">
+              <label for="skill-detail-instructions">指令正文</label>
+              <textarea id="skill-detail-instructions" rows="12"></textarea>
+            </div>
+            <div id="skill-detail-files" class="skill-detail-files"></div>
+            <div id="skill-detail-status" class="modal-status"></div>
+            <div class="modal-actions">
+              <button id="skill-detail-save" class="primary" type="button">保存修改</button>
+              <button id="skill-detail-delete" class="danger" type="button">删除技能</button>
+            </div>
+          </div>
+        </div>
+      </div>
       <div id="skill-status" class="modal-status"></div>
     </div>
     <div id="skill-create-form" class="mcp-form" hidden>
@@ -26469,6 +27219,15 @@ option { background: var(--surface); color: var(--text); }
         <input id="skill-install-source" autocomplete="off" placeholder="本地目录、.zip 或 git URL">
       </div>
       <div class="form-row">
+        <label>或上传 zip</label>
+        <div class="skill-upload-row">
+          <label class="skill-upload-pick" for="skill-install-file">选择文件…</label>
+          <input id="skill-install-file" type="file" accept=".zip,application/zip" hidden>
+          <span id="skill-install-file-label" class="skill-upload-name">未选择</span>
+          <button id="skill-install-file-clear" class="link-button" type="button" hidden>清除</button>
+        </div>
+      </div>
+      <div class="form-row">
         <label for="skill-install-scope">作用域</label>
         <select id="skill-install-scope">
           <option value="user">全局（用户级）</option>
@@ -26479,36 +27238,11 @@ option { background: var(--surface); color: var(--text); }
         <label for="skill-install-name">名称（可选）</label>
         <input id="skill-install-name" autocomplete="off" placeholder="默认从 SKILL.md 读取">
       </div>
+      <div class="help-note">填来源和选 zip 二者取一：选了 zip 就忽略上面的来源。</div>
       <div id="skill-install-status" class="modal-status"></div>
       <div class="modal-actions">
         <button id="skill-install-save" class="primary" type="button">安装</button>
         <button id="skill-install-cancel" type="button">取消</button>
-      </div>
-    </div>
-    <div id="skill-detail" class="mcp-form" hidden>
-      <div id="skill-detail-meta" class="modal-note"></div>
-      <div class="form-row">
-        <label for="skill-detail-name">名称</label>
-        <input id="skill-detail-name" readonly>
-      </div>
-      <div class="form-row">
-        <label for="skill-detail-scope">作用域</label>
-        <input id="skill-detail-scope" readonly>
-      </div>
-      <div class="form-row">
-        <label for="skill-detail-description">描述</label>
-        <textarea id="skill-detail-description" rows="2"></textarea>
-      </div>
-      <div class="form-row">
-        <label for="skill-detail-instructions">指令正文</label>
-        <textarea id="skill-detail-instructions" rows="12"></textarea>
-      </div>
-      <div id="skill-detail-files" class="skill-detail-files"></div>
-      <div id="skill-detail-status" class="modal-status"></div>
-      <div class="modal-actions">
-        <button id="skill-detail-save" class="primary" type="button">保存修改</button>
-        <button id="skill-detail-delete" class="danger" type="button">删除技能</button>
-        <button id="skill-detail-back" type="button">返回列表</button>
       </div>
     </div>
   </div>
@@ -26524,6 +27258,7 @@ option { background: var(--surface); color: var(--text); }
         <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
         <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH</button>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
         <button class="settings-tab" type="button" role="tab" data-tab="help">帮助</button>
       </nav>
@@ -26736,34 +27471,6 @@ option { background: var(--surface); color: var(--text); }
     </details>
 
     <details class="settings-section">
-      <summary>SSH / SFTP</summary>
-      <div class="settings-hint">默认关闭；启用后模型才能使用 ssh_hosts / ssh_exec / sftp。主机在「SSH 主机」里管理。</div>
-      <div class="settings-grid">
-        <div class="form-row">
-          <label class="toggle"><input id="set-ssh" type="checkbox"> 启用 SSH/SFTP 工具</label>
-        </div>
-        <div class="form-row">
-          <label class="toggle"><input id="set-ssh-allow-insecure" type="checkbox"> 允许跳过 host key 校验</label>
-        </div>
-        <div class="form-row">
-          <label for="set-ssh-timeout">SSH 默认超时（秒）</label>
-          <input id="set-ssh-timeout" type="number" min="1" max="3600">
-        </div>
-        <div class="form-row">
-          <label for="set-ssh-max-bytes">单次传输上限（字节）</label>
-          <input id="set-ssh-max-bytes" type="number" min="1">
-        </div>
-        <div class="form-row">
-          <label class="toggle"><input id="set-ssh-multiplex" type="checkbox"> 复用 SSH 连接（ControlMaster）</label>
-        </div>
-        <div class="form-row">
-          <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
-          <input id="set-ssh-control-persist" type="number" min="0" max="3600">
-        </div>
-      </div>
-    </details>
-
-    <details class="settings-section">
       <summary>CLI 行为</summary>
       <div class="settings-hint">保存后下次启动生效；plain / verbose_tools / debug_stream 只影响 CLI。</div>
       <div class="settings-grid">
@@ -26803,6 +27510,36 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
+        </section>
+        <section class="settings-panel" data-panel="ssh" hidden>
+          <div class="modal-note">SSH / SFTP 默认关闭；启用后模型才能使用 ssh_hosts / ssh_exec / sftp。
+            上面的开关只决定“能不能用”，具体主机在这里增删改。</div>
+          <div class="form-row">
+            <button id="ssh-open" class="settings-inline-button" type="button" title="管理 SSH 主机">管理主机列表…</button>
+          </div>
+          <div class="settings-grid">
+            <div class="form-row">
+              <label class="toggle"><input id="set-ssh" type="checkbox"> 启用 SSH/SFTP 工具</label>
+            </div>
+            <div class="form-row">
+              <label class="toggle"><input id="set-ssh-allow-insecure" type="checkbox"> 允许跳过 host key 校验</label>
+            </div>
+            <div class="form-row">
+              <label for="set-ssh-timeout">SSH 默认超时（秒）</label>
+              <input id="set-ssh-timeout" type="number" min="1" max="3600">
+            </div>
+            <div class="form-row">
+              <label for="set-ssh-max-bytes">单次传输上限（字节）</label>
+              <input id="set-ssh-max-bytes" type="number" min="1">
+            </div>
+            <div class="form-row">
+              <label class="toggle"><input id="set-ssh-multiplex" type="checkbox"> 复用 SSH 连接（ControlMaster）</label>
+            </div>
+            <div class="form-row">
+              <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
+              <input id="set-ssh-control-persist" type="number" min="0" max="3600">
+            </div>
+          </div>
         </section>
         <section class="settings-panel" data-panel="compact" hidden>
           <div class="modal-note">自动压缩、空闲压缩和工具输出压缩；改完点保存立即生效。</div>
@@ -27626,6 +28363,8 @@ if (emptyStateEl) {
     inputEl.value = button.dataset.prompt;
     inputEl.focus();
     inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+    // 程序改 value 不触发 input 事件，高度要手动跟一下。
+    if (typeof autoGrowInput === "function") autoGrowInput();
   });
 }
 
@@ -27725,6 +28464,38 @@ const inputEl = document.getElementById("input");
 const sendEl = document.getElementById("send");
 const stopEl = document.getElementById("stop");
 const compactEl = document.getElementById("compact");
+// 输入框随内容增高：固定高度配手动拖拽很难对齐，改成撑到 40vh 封顶再滚动。
+// 每次先归零再读 scrollHeight，否则删掉几行之后高度只会留在最大值。
+function autoGrowInput() {
+  if (!inputEl) return;
+  inputEl.style.height = "auto";
+  inputEl.style.height = inputEl.scrollHeight + "px";
+}
+// 清空输入框。命令分支有十几处要清空，程序改 value 不会触发 input 事件，
+// 所以高度得在这里手动复位，否则发完一条长消息输入框会留着一大片空白。
+function clearInput() {
+  if (!inputEl) return;
+  inputEl.value = "";
+  autoGrowInput();
+}
+if (inputEl) {
+  inputEl.addEventListener("input", autoGrowInput);
+  autoGrowInput();
+}
+// "高级"浮层：点外面或按 Esc 收起。details 自己只认 summary 的点击，
+// 展开之后浮层会一直挂着挡住消息区。
+const composerMoreEl = document.getElementById("composer-more");
+if (composerMoreEl) {
+  document.addEventListener("click", (event) => {
+    if (!composerMoreEl.open) return;
+    if (composerMoreEl.contains(event.target)) return;
+    composerMoreEl.open = false;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !composerMoreEl.open) return;
+    composerMoreEl.open = false;
+  });
+}
 const streamToggleEl = document.getElementById("stream-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
 const planGuardEl = document.getElementById("plan-guard");
@@ -27745,6 +28516,8 @@ const newSessionCloseEl = document.getElementById("new-session-close");
 const sessionMenuEl = document.getElementById("session-menu");
 const sessionRenameEl = document.getElementById("session-rename");
 const sessionPinEl = document.getElementById("session-pin");
+const sessionNewInWorkspaceEl = document.getElementById("session-new-in-workspace");
+const sessionRenameWorkspaceEl = document.getElementById("session-rename-workspace");
 const sessionArchiveEl = document.getElementById("session-archive");
 const sessionExportEl = document.getElementById("session-export");
 const trashOpenEl = document.getElementById("trash-open");
@@ -27842,6 +28615,9 @@ const skillCreateSaveEl = document.getElementById("skill-create-save");
 const skillCreateCancelEl = document.getElementById("skill-create-cancel");
 const skillInstallFormEl = document.getElementById("skill-install-form");
 const skillInstallSourceEl = document.getElementById("skill-install-source");
+const skillInstallFileEl = document.getElementById("skill-install-file");
+const skillInstallFileLabelEl = document.getElementById("skill-install-file-label");
+const skillInstallFileClearEl = document.getElementById("skill-install-file-clear");
 const skillInstallScopeEl = document.getElementById("skill-install-scope");
 const skillInstallNameEl = document.getElementById("skill-install-name");
 const skillInstallStatusEl = document.getElementById("skill-install-status");
@@ -27855,9 +28631,9 @@ const skillDetailDescriptionEl = document.getElementById("skill-detail-descripti
 const skillDetailInstructionsEl = document.getElementById("skill-detail-instructions");
 const skillDetailFilesEl = document.getElementById("skill-detail-files");
 const skillDetailStatusEl = document.getElementById("skill-detail-status");
+const skillPlaceholderEl = document.getElementById("skill-placeholder");
 const skillDetailSaveEl = document.getElementById("skill-detail-save");
 const skillDetailDeleteEl = document.getElementById("skill-detail-delete");
-const skillDetailBackEl = document.getElementById("skill-detail-back");
 const sessionDeleteEl = document.getElementById("session-delete");
 const sessionDestroyEl = document.getElementById("session-destroy");
 const exportModalEl = document.getElementById("export-modal");
@@ -28815,7 +29591,197 @@ function hideSessionMenu() {
   menuSession = null;
 }
 
+// ---- 工作区组菜单 ------------------------------------------------------
+// 工作区组头自己有一份菜单：置顶整组、改显示名、在这个工作区里新建会话。
+// 和会话菜单分开是因为两者操作对象不同，塞进一张菜单会让"置顶"含义含混。
+const workspaceMenuEl = document.getElementById("workspace-menu");
+const workspacePinEl = document.getElementById("workspace-pin");
+const workspaceRenameEl = document.getElementById("workspace-rename");
+const workspaceNewSessionEl = document.getElementById("workspace-new-session");
+const workspaceArchiveEl = document.getElementById("workspace-archive");
+const workspaceTrashEl = document.getElementById("workspace-trash");
+const workspacePurgeEl = document.getElementById("workspace-purge");
+let menuWorkspace = null;
+// 打开菜单时该工作区的归档会话数：>0 时菜单项变成「取消归档」。
+let menuWorkspaceArchived = 0;
+// 工作区路径 -> 该组里归档会话数，由 /api/sessions 带回。
+let workspaceArchivedCounts = {};
+
+function hideWorkspaceMenu() {
+  if (workspaceMenuEl) workspaceMenuEl.hidden = true;
+  menuWorkspace = null;
+}
+
+function openWorkspaceMenu(event, group) {
+  if (!workspaceMenuEl) return;
+  menuWorkspace = group;
+  if (workspacePinEl) {
+    workspacePinEl.textContent = group.pinned ? "取消置顶工作区" : "置顶工作区";
+  }
+  // 这一组里有归档会话时，菜单给「取消归档」；否则给「归档」。
+  // 整组都归档后组本身会从列表里消失（归档默认不显示），所以这是唯一的入口。
+  const archived = Number(workspaceArchivedCounts[group.workspace] || 0);
+  menuWorkspaceArchived = archived;
+  if (workspaceArchiveEl) {
+    workspaceArchiveEl.textContent = archived
+      ? "取消归档（" + archived + "）"
+      : "归档全部会话";
+  }
+  workspaceMenuEl.hidden = false;
+  const rect = workspaceMenuEl.getBoundingClientRect();
+  const pad = 8;
+  let left = event.clientX;
+  let top = event.clientY;
+  if (left + rect.width > window.innerWidth - pad) left = window.innerWidth - rect.width - pad;
+  if (top + rect.height > window.innerHeight - pad) top = window.innerHeight - rect.height - pad;
+  workspaceMenuEl.style.left = Math.max(pad, left) + "px";
+  workspaceMenuEl.style.top = Math.max(pad, top) + "px";
+}
+
+async function toggleWorkspacePin() {
+  const group = menuWorkspace;
+  hideWorkspaceMenu();
+  if (!group || !group.workspace) return;
+  try {
+    const data = await api("/api/workspace/pin", {
+      workspace: group.workspace,
+      pinned: !group.pinned,
+    });
+    setSessionStatus(data.pinned ? "工作区已置顶" : "工作区已取消置顶");
+    await loadSessions();
+  } catch (err) {
+    setSessionStatus(String(err));
+  }
+}
+
+async function renameWorkspaceFromGroupMenu() {
+  const group = menuWorkspace;
+  hideWorkspaceMenu();
+  if (!group || !group.workspace) return;
+  const name = window.prompt(
+    "工作区显示名\n" + group.workspace,
+    group.label
+  );
+  if (name === null) return;
+  const value = name.trim();
+  if (!value) {
+    setSessionStatus("工作区名称不能为空");
+    return;
+  }
+  try {
+    const data = await api("/api/workspace/rename", {
+      workspace: group.workspace,
+      name: value,
+    });
+    const note = data.dir && data.dir !== value ? "（目录: " + data.dir + "）" : "";
+    setSessionStatus("工作区已重命名为: " + data.name + note);
+    await loadSessions();
+  } catch (err) {
+    setSessionStatus(String(err));
+  }
+}
+
+function newSessionInGroupWorkspace() {
+  const group = menuWorkspace;
+  hideWorkspaceMenu();
+  if (!group) return;
+  openNewSessionDialog(group.workspace || "");
+}
+
+// 批量操作核对表：归档可以撤销，另外两个不行，所以确认文案和按钮名都不同。
+const WORKSPACE_BULK = {
+  archive: {
+    label: "归档全部会话",
+    confirm: (name) => "归档「" + name + "」里的全部会话？\n\n归档后默认不在侧栏显示，勾选「显示归档」可以再看到。",
+    done: (n) => "已归档 " + n + " 个会话",
+  },
+  unarchive: {
+    label: "取消归档",
+    confirm: (name) => "把「" + name + "」里已归档的会话全部恢复显示？",
+    done: (n) => "已取消归档 " + n + " 个会话",
+  },
+  trash: {
+    label: "会话移到回收站",
+    confirm: (name) => "把「" + name + "」里的全部会话移到回收站？\n\n可以从「回收站」恢复。",
+    done: (n) => "已移入回收站 " + n + " 个会话",
+  },
+  purge: {
+    label: "删除全部会话",
+    confirm: (name) => "彻底删除「" + name + "」里的全部会话？\n\n这个操作不可恢复，不进回收站。",
+    done: (n) => "已永久删除 " + n + " 个会话",
+  },
+};
+
+async function bulkWorkspaceAction(action) {
+  const group = menuWorkspace;
+  const archivedCount = menuWorkspaceArchived;
+  hideWorkspaceMenu();
+  if (!group || !group.workspace) return;
+  // 归档按钮是双态：有归档会话时走取消归档。
+  const effective = (action === "archive" && archivedCount > 0) ? "unarchive" : action;
+  const spec = WORKSPACE_BULK[effective];
+  if (!spec) return;
+  if (!window.confirm(spec.confirm(group.label))) return;
+  try {
+    const data = await api("/api/workspace/bulk", {
+      workspace: group.workspace,
+      action: effective,
+    });
+    const done = (data.done || []).length;
+    const skipped = (data.skipped || []).length;
+    let note = spec.done(done);
+    // 正在跑的会话不会被强制中断，要说清楚少做了哪些，不然用户以为全清空了。
+    if (skipped) note += "；" + skipped + " 个正在运行的会话已跳过";
+    const failures = data.failures || [];
+    if (failures.length) note += "；" + failures.length + " 个失败";
+    setSessionStatus(note);
+    await loadSessions();
+  } catch (err) {
+    setSessionStatus(String(err));
+  }
+}
+
+if (workspaceArchiveEl) {
+  workspaceArchiveEl.onclick = (event) => {
+    event.stopPropagation();
+    bulkWorkspaceAction("archive");
+  };
+}
+if (workspaceTrashEl) {
+  workspaceTrashEl.onclick = (event) => {
+    event.stopPropagation();
+    bulkWorkspaceAction("trash");
+  };
+}
+if (workspacePurgeEl) {
+  workspacePurgeEl.onclick = (event) => {
+    event.stopPropagation();
+    bulkWorkspaceAction("purge");
+  };
+}
+
+if (workspacePinEl) {
+  workspacePinEl.onclick = (event) => {
+    event.stopPropagation();
+    toggleWorkspacePin();
+  };
+}
+if (workspaceRenameEl) {
+  workspaceRenameEl.onclick = (event) => {
+    event.stopPropagation();
+    renameWorkspaceFromGroupMenu();
+  };
+}
+if (workspaceNewSessionEl) {
+  workspaceNewSessionEl.onclick = (event) => {
+    event.stopPropagation();
+    newSessionInGroupWorkspace();
+  };
+}
+
 function openSessionMenu(event, session) {
+  // 两个菜单互斥：先关掉工作区菜单，否则两个浮层会叠在一起。
+  hideWorkspaceMenu();
   menuSession = session;
   sessionPinEl.textContent = session.pinned ? "取消置顶" : "置顶";
   sessionArchiveEl.textContent = session.archived ? "取消归档" : "归档";
@@ -28828,6 +29794,10 @@ function openSessionMenu(event, session) {
     const state = sessionDotState(session);
     sessionDestroyEl.disabled = state === "running" || state === "waiting";
   }
+  // 工作区相关的操作只在会话确实记了工作区时可用；老会话可能没记。
+  const hasWorkspace = !!(session.workspace && session.workspace.trim());
+  if (sessionNewInWorkspaceEl) sessionNewInWorkspaceEl.disabled = !hasWorkspace;
+  if (sessionRenameWorkspaceEl) sessionRenameWorkspaceEl.disabled = !hasWorkspace;
   sessionMenuEl.hidden = false;
   const rect = sessionMenuEl.getBoundingClientRect();
   const pad = 8;
@@ -28853,6 +29823,44 @@ async function renameSessionFromMenu() {
   try {
     const data = await api("/api/session/title", { session: session.uuid, title: value });
     statusEl.textContent = "已修改会话名称: " + data.title;
+    await loadSessions();
+  } catch (err) {
+    statusEl.textContent = String(err);
+  }
+}
+
+// 在这个会话所属的工作区里新开一个会话。直接把工作区带进新建流程，
+// 省得用户再手打一遍路径。
+function newSessionInWorkspaceFromMenu() {
+  const session = menuSession;
+  hideSessionMenu();
+  if (!session || !session.workspace) return;
+  newSession(session.workspace);
+}
+
+async function renameWorkspaceFromMenu() {
+  const session = menuSession;
+  hideSessionMenu();
+  if (!session || !session.workspace) return;
+  const current = session.workspace_name || _basename(session.workspace);
+  const name = window.prompt(
+    "工作区显示名\n" + session.workspace,
+    current
+  );
+  if (name === null) return;
+  const value = name.trim();
+  if (!value) {
+    statusEl.textContent = "工作区名称不能为空";
+    return;
+  }
+  try {
+    const data = await api("/api/workspace/rename", {
+      workspace: session.workspace,
+      name: value,
+    });
+    // 目录名和显示名可能不同：显示名只是标签，会话文件仍留在原目录。
+    const note = data.dir && data.dir !== value ? "（目录: " + data.dir + "）" : "";
+    statusEl.textContent = "工作区已重命名为: " + data.name + note;
     await loadSessions();
   } catch (err) {
     statusEl.textContent = String(err);
@@ -29086,6 +30094,14 @@ sessionRenameEl.onclick = (event) => {
   event.stopPropagation();
   renameSessionFromMenu();
 };
+sessionNewInWorkspaceEl.onclick = (event) => {
+  event.stopPropagation();
+  newSessionInWorkspaceFromMenu();
+};
+sessionRenameWorkspaceEl.onclick = (event) => {
+  event.stopPropagation();
+  renameWorkspaceFromMenu();
+};
 sessionExportEl.onclick = (event) => {
   event.stopPropagation();
   const session = menuSession;
@@ -29141,11 +30157,18 @@ exportModalEl.addEventListener("click", (event) => {
 });
 document.addEventListener("click", () => {
   if (!sessionMenuEl.hidden) hideSessionMenu();
+  hideWorkspaceMenu();
 });
 document.addEventListener("contextmenu", (event) => {
   if (!sessionMenuEl.hidden && !sessionMenuEl.contains(event.target)) hideSessionMenu();
+  if (workspaceMenuEl && !workspaceMenuEl.hidden && !workspaceMenuEl.contains(event.target)) {
+    hideWorkspaceMenu();
+  }
 });
-window.addEventListener("blur", hideSessionMenu);
+window.addEventListener("blur", () => {
+  hideSessionMenu();
+  hideWorkspaceMenu();
+});
 
 function sessionDateLabel(value) {
   const text = String(value || "");
@@ -29165,64 +30188,88 @@ function sessionDateLabel(value) {
   return text.slice(0, 4) + "-" + text.slice(4, 6) + "-" + text.slice(6);
 }
 
+// 侧栏会话按「工作区 → 日期」两层组织。置顶的单独排在最前面，
+// 因为它跨工作区，塞进任何一个工作区里都不合适。
+function workspaceGroupKey(row) {
+  return row.workspace || "";
+}
+
 function renderSessionRows() {
   sessionsEl.textContent = "";
-  let group = "";
-  for (const s of sessionRows) {
-    const label = s.pinned ? "置顶" : sessionDateLabel(s.date);
-    if (label !== group) {
-      group = label;
-      const heading = document.createElement("div");
-      heading.className = "session-group";
-      heading.textContent = label;
-      sessionsEl.appendChild(heading);
+  // 先置顶，再按工作区分组；组内沿用后端给的顺序（序号倒序）。
+  const pinned = sessionRows.filter((s) => s.pinned);
+  const rest = sessionRows.filter((s) => !s.pinned);
+  if (pinned.length) {
+    const heading = document.createElement("div");
+    heading.className = "session-group";
+    heading.textContent = "置顶";
+    sessionsEl.appendChild(heading);
+    for (const s of pinned) sessionsEl.appendChild(sessionRowEl(s));
+  }
+  const order = [];
+  const buckets = new Map();
+  for (const s of rest) {
+    const key = workspaceGroupKey(s);
+    if (!buckets.has(key)) {
+      buckets.set(key, []);
+      order.push(key);
     }
-    const row = document.createElement("div");
-    row.className = "session-row";
-    const button = document.createElement("button");
-    button.className = "session" + (s.uuid === currentSession ? " active" : "");
-    if (s.workspace) button.title = "工作空间: " + s.workspace;
-    const title = document.createElement("span");
-    title.className = "title";
-    // 只有需要用户注意的状态才画点：跑着、等你确认、上一轮出错。
-    // 正常结束后恢复正常，不留任何标记。
-    const state = sessionDotState(s);
-    if (state) {
-      const dot = document.createElement("span");
-      dot.className = "running-dot";
-      dot.dataset.state = state;
-      dot.title = state === "waiting"
-        ? "等你确认"
-        : (state === "error" ? "上一轮出错" : "正在运行");
-      title.appendChild(dot);
+    buckets.get(key).push(s);
+  }
+  // 置顶的工作区组排在前面，其余保持后端给的顺序（最近活跃优先）。
+  order.sort((a, b) => {
+    const pa = buckets.get(a)[0].workspace_pinned ? 0 : 1;
+    const pb = buckets.get(b)[0].workspace_pinned ? 0 : 1;
+    return pa - pb;
+  });
+  for (const key of order) {
+    const rows = buckets.get(key);
+    const sample = rows[0];
+    const label = sample.workspace_name || _basename(sample.workspace) || "未指定工作区";
+    const details = document.createElement("details");
+    details.className = "session-workspace";
+    details.open = workspaceGroupOpen(key, true);
+    const summary = document.createElement("summary");
+    summary.className = "session-workspace-head";
+    summary.textContent = label;
+    summary.title = sample.workspace || "";
+    if (sample.workspace_pinned) {
+      const pin = document.createElement("span");
+      pin.className = "session-workspace-pin";
+      pin.textContent = "📌";
+      pin.title = "已置顶";
+      summary.appendChild(pin);
     }
-    title.appendChild(document.createTextNode(s.title));
-    const meta = document.createElement("span");
-    meta.className = "meta";
-    const flags = (s.pinned ? " · 置顶" : "") + (s.archived ? " · 归档" : "");
-    // 日期已经在分组标题上，不再重复；其余信息（uuid、工作空间、条数、大小）保留。
-    const workspaceName = (s.workspace || "").split(/[\\\\/]/).filter(Boolean).pop();
-    const parts = [s.uuid];
-    if (workspaceName) parts.push(workspaceName);
-    parts.push(s.count + " 条");
-    if (s.size) parts.push(formatBytes(s.size));
-    meta.textContent = parts.join(" · ") + flags;
-    button.title = [
-      s.title,
-      "uuid: " + s.uuid,
-      s.workspace ? "工作空间: " + s.workspace : "",
-      s.size ? "大小: " + formatBytes(s.size) : "",
-    ].filter(Boolean).join("\n");
-    button.appendChild(title);
-    button.appendChild(meta);
-    button.onclick = () => openSession(s.uuid);
-    button.oncontextmenu = (event) => {
+    // 组头右键：置顶整组 / 改显示名 / 在这个工作区新建会话。
+    // 组头的点击归 details 管折叠，右键要 preventDefault 免得弹出浏览器菜单。
+    summary.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      openSessionMenu(event, s);
-    };
-    row.appendChild(button);
-    sessionsEl.appendChild(row);
+      hideSessionMenu();
+      openWorkspaceMenu(event, {
+        workspace: sample.workspace || "",
+        label: label,
+        pinned: !!sample.workspace_pinned,
+      });
+    });
+    details.appendChild(summary);
+    // 工作区里再按日期分段。
+    let currentDate = "";
+    for (const s of rows) {
+      const dateLabel = sessionDateLabel(s.date);
+      if (dateLabel !== currentDate) {
+        currentDate = dateLabel;
+        const dateHeading = document.createElement("div");
+        dateHeading.className = "session-group session-date";
+        dateHeading.textContent = dateLabel;
+        details.appendChild(dateHeading);
+      }
+      details.appendChild(sessionRowEl(s));
+    }
+    details.addEventListener("toggle", () => {
+      workspaceGroupSetOpen(key, details.open);
+    });
+    sessionsEl.appendChild(details);
   }
   if (sessionRows.length < sessionTotal) {
     const more = document.createElement("button");
@@ -29232,6 +30279,80 @@ function renderSessionRows() {
     more.onclick = () => loadSessions(false);
     sessionsEl.appendChild(more);
   }
+}
+
+function _basename(path) {
+  return String(path || "").split(/[\\\\/]/).filter(Boolean).pop() || "";
+}
+
+// 工作区分组折叠状态记在 localStorage：跨刷新保持，和左栏其它分组一致。
+const WORKSPACE_OPEN_KEY = "benben.workspace.open";
+function workspaceOpenMap() {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_OPEN_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (err) {
+    return {};
+  }
+}
+function workspaceGroupOpen(key, fallback) {
+  const map = workspaceOpenMap();
+  return key in map ? !!map[key] : fallback;
+}
+function workspaceGroupSetOpen(key, open) {
+  try {
+    const map = workspaceOpenMap();
+    map[key] = !!open;
+    localStorage.setItem(WORKSPACE_OPEN_KEY, JSON.stringify(map));
+  } catch (err) {
+    // 隐私模式下写不进去，本次会话内仍然正常工作。
+  }
+}
+
+function sessionRowEl(s) {
+  const row = document.createElement("div");
+  row.className = "session-row";
+  const button = document.createElement("button");
+  button.className = "session" + (s.uuid === currentSession ? " active" : "");
+  const title = document.createElement("span");
+  title.className = "title";
+  // 只有需要用户注意的状态才画点：跑着、等你确认、上一轮出错。
+  // 正常结束后恢复正常，不留任何标记。
+  const state = sessionDotState(s);
+  if (state) {
+    const dot = document.createElement("span");
+    dot.className = "running-dot";
+    dot.dataset.state = state;
+    dot.title = state === "waiting"
+      ? "等你确认"
+      : (state === "error" ? "上一轮出错" : "正在运行");
+    title.appendChild(dot);
+  }
+  title.appendChild(document.createTextNode(s.title));
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  const flags = (s.pinned ? " · 置顶" : "") + (s.archived ? " · 归档" : "");
+  // 工作区和日期都已经在分组标题上，这里只留不可见但定位用的信息。
+  const parts = [s.uuid, s.count + " 条"];
+  if (s.size) parts.push(formatBytes(s.size));
+  meta.textContent = parts.join(" · ") + flags;
+  button.title = [
+    s.title,
+    "uuid: " + s.uuid,
+    s.workspace ? "工作空间: " + s.workspace : "",
+    s.size ? "大小: " + formatBytes(s.size) : "",
+  ].filter(Boolean).join("\n");
+  button.appendChild(title);
+  button.appendChild(meta);
+  button.onclick = () => openSession(s.uuid);
+  button.oncontextmenu = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openSessionMenu(event, s);
+  };
+  row.appendChild(button);
+  return row;
 }
 
 async function loadSessions(reset = true) {
@@ -29257,6 +30378,8 @@ async function loadSessions(reset = true) {
     }
     sessionRows = reset ? page : sessionRows.concat(page);
     sessionTotal = Number(data.total) || sessionRows.length;
+    // 每个工作区里有多少归档会话：决定右键菜单给"归档"还是"取消归档"。
+    workspaceArchivedCounts = data.archived_by_workspace || {};
     sessionOffset = sessionRows.length;
     sessionsData = sessionRows;
     renderSessionRows();
@@ -29898,7 +31021,8 @@ async function saveSettings() {
     if (runtime.plan_guard) {
       planGuardEl.value = runtime.plan_guard;
     }
-    planGuardEl.disabled = !planToggleEl.checked;
+    // 守卫下拉跟着计划模式显隐：关掉计划模式后它没有意义，占一行只是干扰。
+    syncPlanGuard();
     const restart = data.restart_required || [];
     settingsStatusEl.textContent =
       "已保存" +
@@ -29983,7 +31107,7 @@ function renderSessionConnections(connections, activeName) {
   for (const item of connections || []) {
     const option = document.createElement("option");
     option.value = item.name;
-    option.textContent = item.name + (item.has_key ? "" : "（无 key）");
+    option.textContent = item.name + (item.has_key ? "" : " ⚠");
     sessionConnectionEl.appendChild(option);
   }
   const names = (connections || []).map(item => item.name);
@@ -30188,7 +31312,7 @@ function applyRuntimeSettings(data) {
   if (data.plan_guard) {
     planGuardEl.value = data.plan_guard;
   }
-  planGuardEl.disabled = !planToggleEl.checked;
+  syncPlanGuard();
   const reasoning = data.reasoning || {};
   const label = reasoning.label || "";
   const apiFormat = data.api_format || "openai-chat-completions";
@@ -30223,13 +31347,21 @@ streamToggleEl.onchange = async () => {
   }
 };
 
+// 守卫下拉在计划模式关掉时禁用。它现在收在"高级"里，不再需要跟着显隐
+// ——折叠面板本身就是低频区，展开时能看见全部选项反而更好。
+function syncPlanGuard() {
+  if (!planGuardEl) return;
+  const on = !!(planToggleEl && planToggleEl.checked);
+  planGuardEl.disabled = !on;
+}
+
 async function setPlanMode(enabled, guard) {
   const payload = { enabled: enabled };
   if (guard) payload.guard = guard;
   const data = await api("/api/plan", payload);
   planToggleEl.checked = data.plan_mode;
   planGuardEl.value = data.plan_guard;
-  planGuardEl.disabled = !data.plan_mode;
+  syncPlanGuard();
   statusEl.textContent = "计划模式: " + (data.plan_mode ? "on" : "off")
     + " | 守卫: " + data.plan_guard;
   return data;
@@ -30953,9 +32085,12 @@ function renderWorkspaceOptions() {
   }
 }
 
-function openNewSessionDialog() {
+// 预填工作区：从工作区组的右键菜单进来时带上它的路径，
+// 从侧栏"+ 新建"进来时沿用当前全局工作区。
+function openNewSessionDialog(workspace) {
   renderWorkspaceOptions();
-  newSessionWorkspaceEl.value = globalWorkspace || currentWorkspace;
+  const preset = (workspace || "").trim();
+  newSessionWorkspaceEl.value = preset || globalWorkspace || currentWorkspace;
   newSessionStatusEl.textContent = "";
   newSessionModalEl.hidden = false;
   newSessionWorkspaceEl.focus();
@@ -32124,7 +33259,12 @@ function showSkillPanel(name) {
   skillMainEl.hidden = name !== "main";
   skillCreateFormEl.hidden = name !== "create";
   skillInstallFormEl.hidden = name !== "install";
-  skillDetailEl.hidden = name !== "detail";
+}
+
+// 右侧详情和左边的列表同时存在，所以它不参与上面的平级切换。
+function showSkillDetailPane(show) {
+  if (skillPlaceholderEl) skillPlaceholderEl.hidden = show;
+  if (skillDetailEl) skillDetailEl.hidden = !show;
 }
 
 async function openSkillModal() {
@@ -32216,80 +33356,55 @@ function renderSkillList(rows) {
     skillListEl.appendChild(line);
     return;
   }
+  // 按来源（scope）分组，组内按名字排序。scope_label 是后端给的中文标签，
+  // external 那几种会带上具体目录名，正好能区分 ~/.claude 和 ~/.codex。
+  const order = [];
+  const groups = new Map();
   for (const row of rows) {
-    const item = document.createElement("div");
-    item.className = "skill-item";
-    const head = document.createElement("div");
-    head.className = "head";
-    const name = document.createElement("span");
-    name.className = "name";
-    name.textContent = row.name;
-    head.appendChild(name);
-    const scope = document.createElement("span");
-    scope.className = "badge";
-    scope.textContent = row.scope_label || row.scope;
-    head.appendChild(scope);
-    if (row.has_scripts) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "scripts";
-      head.appendChild(badge);
+    const key = row.scope_label || row.scope || "其他";
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      order.push(key);
     }
-    if (row.has_resources) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "resources";
-      head.appendChild(badge);
-    }
-    if (!row.editable) {
-      const badge = document.createElement("span");
-      badge.className = "badge readonly";
-      badge.textContent = "只读";
-      head.appendChild(badge);
-    }
-    if (row.invalid) {
-      const badge = document.createElement("span");
-      badge.className = "badge readonly";
-      badge.textContent = "无效";
-      head.appendChild(badge);
-    }
-    item.appendChild(head);
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent =
-      row.directory + " · " + row.file_count + " 个文件 · " +
-      row.size + " 字节";
-    item.appendChild(meta);
-    if (row.description) {
-      const description = document.createElement("div");
-      description.className = "description";
-      description.textContent = row.description;
-      item.appendChild(description);
-    }
-    if (row.error) {
-      const error = document.createElement("div");
-      error.className = "description";
-      error.textContent = row.error;
-      item.appendChild(error);
-    }
-    const actions = document.createElement("div");
-    actions.className = "actions";
-    const view = document.createElement("button");
-    view.type = "button";
-    view.textContent = row.editable ? "编辑" : "查看";
-    view.onclick = () => openSkillDetail(row.name, row.scope);
-    actions.appendChild(view);
-    if (row.editable) {
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "danger";
-      remove.textContent = "删除";
-      remove.onclick = () => deleteSkill(row);
-      actions.appendChild(remove);
-    }
-    item.appendChild(actions);
-    skillListEl.appendChild(item);
+    groups.get(key).push(row);
   }
+  for (const key of order) {
+    const heading = document.createElement("div");
+    heading.className = "skill-group-title";
+    heading.textContent = key;
+    skillListEl.appendChild(heading);
+    const items = groups.get(key).slice().sort((a, b) => a.name.localeCompare(b.name));
+    for (const row of items) {
+      const entry = document.createElement("button");
+      entry.type = "button";
+      entry.className = "skill-entry";
+      entry.dataset.name = row.name;
+      entry.dataset.scope = row.scope || "";
+      entry.textContent = row.name;
+      const mark = row.invalid ? "无效" : (!row.editable ? "只读" : "");
+      if (mark) {
+        const flag = document.createElement("span");
+        flag.className = "flag";
+        flag.textContent = mark;
+        entry.appendChild(flag);
+      }
+      entry.title = row.description || row.directory || row.name;
+      entry.onclick = () => openSkillDetail(row.name, row.scope);
+      skillListEl.appendChild(entry);
+    }
+  }
+  // 列表重建后选中态丢了，按当前详情里显示的技能重新标一次。
+  if (currentSkill) highlightSkillEntry(currentSkill.name, currentSkill.scope);
+}
+
+// 左栏选中态。详情是右侧常驻的，选中哪个必须能看出来。
+function highlightSkillEntry(name, scope) {
+  if (!skillListEl) return;
+  const entries = skillListEl.querySelectorAll(".skill-entry");
+  entries.forEach((el) => {
+    const same = el.dataset.name === name && (!scope || el.dataset.scope === scope);
+    el.classList.toggle("active", same);
+  });
 }
 
 async function loadSkills() {
@@ -32357,21 +33472,70 @@ function openSkillInstall() {
   skillInstallScopeEl.value = "user";
   skillInstallNameEl.value = "";
   skillInstallStatusEl.textContent = "";
+  if (skillInstallFileEl) skillInstallFileEl.value = "";
+  syncSkillUploadState();
   skillInstallSourceEl.focus();
 }
 
+// 选中的 zip 和手填的来源二选一，这里统一决定哪个可见、按钮能不能点。
+function syncSkillUploadState() {
+  const file = skillInstallFileEl && skillInstallFileEl.files && skillInstallFileEl.files[0];
+  if (skillInstallFileLabelEl) {
+    skillInstallFileLabelEl.textContent = file ? file.name : "未选择";
+  }
+  if (skillInstallFileClearEl) skillInstallFileClearEl.hidden = !file;
+  if (file) {
+    // 选了文件就清掉来源框，避免"到底用哪个"的歧义。
+    skillInstallSourceEl.value = "";
+    skillInstallSourceEl.disabled = true;
+    skillInstallSourceEl.placeholder = "已选择 zip 文件，忽略此项";
+  } else {
+    skillInstallSourceEl.disabled = false;
+    skillInstallSourceEl.placeholder = "本地目录、.zip 或 git URL";
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function saveSkillInstall() {
+  const file = skillInstallFileEl && skillInstallFileEl.files && skillInstallFileEl.files[0];
   const source = skillInstallSourceEl.value.trim();
-  if (!source) {
-    skillInstallStatusEl.textContent = "来源不能为空";
+  if (!file && !source) {
+    skillInstallStatusEl.textContent = "请填来源，或选择一个 zip 文件";
     return;
   }
+  skillInstallSaveEl.disabled = true;
+  skillInstallStatusEl.textContent = file ? "正在上传…" : "正在安装…";
   try {
-    const data = await api("/api/skills/install", {
-      source: source,
-      name: skillInstallNameEl.value.trim(),
-      scope: skillInstallScopeEl.value,
-    });
+    let data;
+    if (file) {
+      // 浏览器拿不到本地路径，只能把内容传上去；后端落成临时 zip 再走同一条
+      // 安装流程（解压校验、风险扫描、审批都在那边）。
+      const content = await readFileAsBase64(file);
+      data = await api("/api/skills/upload", {
+        content: content,
+        filename: file.name,
+        name: skillInstallNameEl.value.trim(),
+        scope: skillInstallScopeEl.value,
+      });
+    } else {
+      data = await api("/api/skills/install", {
+        source: source,
+        name: skillInstallNameEl.value.trim(),
+        scope: skillInstallScopeEl.value,
+      });
+    }
     skillInstallStatusEl.textContent = "";
     await loadSkills();
     showSkillPanel("main");
@@ -32385,11 +33549,14 @@ async function saveSkillInstall() {
     }
   } catch (err) {
     skillInstallStatusEl.textContent = String(err);
+  } finally {
+    skillInstallSaveEl.disabled = false;
   }
 }
 
 async function openSkillDetail(name, scope) {
-  showSkillPanel("detail");
+  showSkillDetailPane(true);
+  highlightSkillEntry(name, scope);
   skillDetailStatusEl.textContent = "";
   skillDetailMetaEl.textContent = "加载中…";
   try {
@@ -32513,7 +33680,16 @@ skillCreateSaveEl.onclick = saveSkillCreate;
 skillInstallOpenEl.onclick = openSkillInstall;
 skillInstallCancelEl.onclick = () => showSkillPanel("main");
 skillInstallSaveEl.onclick = saveSkillInstall;
-skillDetailBackEl.onclick = () => showSkillPanel("main");
+if (skillInstallFileEl) {
+  skillInstallFileEl.onchange = syncSkillUploadState;
+}
+if (skillInstallFileClearEl) {
+  skillInstallFileClearEl.onclick = () => {
+    if (skillInstallFileEl) skillInstallFileEl.value = "";
+    syncSkillUploadState();
+  };
+}
+// 详情现在是右侧常驻面板，不再需要“返回列表”。
 skillDetailSaveEl.onclick = saveSkillUpdate;
 skillDetailDeleteEl.onclick = () => {
   if (currentSkill) deleteSkill(currentSkill);
@@ -32687,31 +33863,31 @@ async function send(explicitText) {
   const text = auto ? explicitText : inputEl.value.trim();
   if ((!text && uploads.length === 0) || reading > 0 || sendEl.disabled) return;
   if (!auto && /^\/help\s*$/.test(text)) {
-    inputEl.value = "";
+    clearInput();
     openHelpModal();
     return;
   }
   const streamMatch = auto ? null : text.match(/^\/stream(?:\s+(.*))?$/);
   if (streamMatch) {
-    inputEl.value = "";
+    clearInput();
     handleStreamCommand(streamMatch[1] || "");
     return;
   }
   const workspaceMatch = auto ? null : text.match(/^\/workspace(?:\s+(.*))?$/);
   if (workspaceMatch) {
-    inputEl.value = "";
+    clearInput();
     handleWorkspaceCommand(workspaceMatch[1] || "");
     return;
   }
   const mcpMatch = auto ? null : text.match(/^\/mcp(?:\s+(.*))?$/);
   if (mcpMatch) {
-    inputEl.value = "";
+    clearInput();
     handleMcpCommand(mcpMatch[1] || "");
     return;
   }
   const skillMatch = auto ? null : text.match(/^\/skill(?:\s+(.*))?$/);
   if (skillMatch) {
-    inputEl.value = "";
+    clearInput();
     const sub = (skillMatch[1] || "").trim().toLowerCase();
     openSkillModal().then(() => {
       if (sub === "create") openSkillCreate();
@@ -32721,46 +33897,46 @@ async function send(explicitText) {
   }
   const sessionMatch = auto ? null : text.match(/^\/session(?:\s+(.*))?$/);
   if (sessionMatch) {
-    inputEl.value = "";
+    clearInput();
     handleSessionCommand(sessionMatch[1] || "");
     return;
   }
   if (!auto && /^\/status$/.test(text)) {
-    inputEl.value = "";
+    clearInput();
     handleStatusCommand();
     return;
   }
   const shellMatch = auto ? null : text.match(/^\/shell(?:\s+(.*))?$/);
   if (shellMatch) {
-    inputEl.value = "";
+    clearInput();
     handleShellCommand(shellMatch[1] || "");
     return;
   }
   const planMatch = auto ? null : text.match(/^\/plan(?:\s+(.*))?$/);
   if (planMatch) {
-    inputEl.value = "";
+    clearInput();
     handlePlanCommand(planMatch[1] || "");
     return;
   }
   if (!auto && /^\/connect(?:\s+.*)?$/.test(text)) {
-    inputEl.value = "";
+    clearInput();
     openConnectModal();
     return;
   }
   const compactMatch = auto ? null : text.match(/^\/compact(?:\s+(\d+))?$/);
   if (compactMatch) {
-    inputEl.value = "";
+    clearInput();
     compactContext(compactMatch[1] ? parseInt(compactMatch[1], 10) : 2);
     return;
   }
   if (!auto && /^\/compact\b/.test(text)) {
-    inputEl.value = "";
+    clearInput();
     openCompactConfigModal();
     return;
   }
   const modelMatch = auto ? null : text.match(/^\/model(?:\s+([\s\S]*))?$/);
   if (modelMatch) {
-    inputEl.value = "";
+    clearInput();
     handleModelCommand((modelMatch[1] || "").trim());
     return;
   }
@@ -32830,7 +34006,7 @@ async function send(explicitText) {
   }
   addUserMessage(text, images);
   if (!auto) {
-    inputEl.value = "";
+    clearInput();
     uploads = [];
     filesEl.value = "";
     filesLabel.textContent = "";
@@ -33072,19 +34248,21 @@ inputEl.addEventListener("keydown", (event) => {
   loadSessions();
   await refreshConnections().catch(() => {});
   loadModels();
-  // 选择器用这一格会话的模型/连接填充（新会话继承全局默认）。
-  if (activeSessionId()) {
-    try {
-      const runtime = await api("/api/runtime");
-      renderSessionModels([runtime.model], runtime.model);
-      await loadSessionPicker();
-    } catch (err) {
-      statusEl.textContent = String(err);
-    }
+  // 选择器总是要填：没有会话时填的是全局默认连接/模型，用户可以先挑好再发
+  // 第一条消息（选了会存进 pendingModelChoice，等会话建出来再落上去）。
+  // 以前这段包在 if (activeSessionId()) 里，新标签页/新端口打开时 localStorage
+  // 是空的、没有会话可恢复，两个下拉就一直是空白。
+  try {
+    await loadSessionPicker();
+  } catch (err) {
+    statusEl.textContent = String(err);
   }
   // 起手就把 DOM 指到这一格会话；否则所有渲染都会写到容器上而不是某一格。
   switchToPane(paneKey());
   syncSessionControls();
+  // 守卫的可用状态跟计划模式走。loadRuntimeSettings 只在恢复会话那条分支里
+  // 跑，空状态进来时不会调，这里补一次。
+  syncPlanGuard();
   refreshMCPStatus();
   refreshSkillStatus();
   loadSSH();
@@ -34865,6 +36043,8 @@ def run_web(
                         "connection": (live.snapshot()["connection"] if live else "")
                         or defaults["connection"].name,
                         "workspace": workspace.root,
+                        "workspace_name": _workspace_display_name(workspace.root),
+                        "workspace_pinned": _workspace_pinned(workspace.root),
                         "title": "新会话",
                         "size": 0,
                         "pinned": False,
@@ -34875,6 +36055,14 @@ def run_web(
                     (params.get("archived") or ["0"])[0].lower()
                     in ("1", "true", "yes", "all")
                 )
+                # 按工作区统计归档了多少个：侧栏把归档会话过滤掉了，工作区组的
+                # 右键菜单需要知道能不能提供"取消归档"，否则整组归档后就没入口了。
+                archived_by_workspace: dict[str, int] = {}
+                for row in rows:
+                    if not row.get("archived"):
+                        continue
+                    ws = str(row.get("workspace") or "")
+                    archived_by_workspace[ws] = archived_by_workspace.get(ws, 0) + 1
                 if not include_archived:
                     rows = [row for row in rows if not row.get("archived")]
                 query = (params.get("q") or [""])[0].strip().lower()
@@ -34920,6 +36108,7 @@ def run_web(
                     "total": total,
                     "offset": offset,
                     "limit": limit,
+                    "archived_by_workspace": archived_by_workspace,
                 })
                 return
             if parsed.path == "/api/trash":
@@ -35384,6 +36573,53 @@ def run_web(
                             str(name or ""),
                             str(payload.get("scope") or "user"),
                         )
+                    elif action == "upload":
+                        # 浏览器拿不到 <input type=file> 的真实路径，只能把内容传上来。
+                        # 落成临时 zip 再交给 manager.install，后面解压、风险扫描、
+                        # 审批、安装全部走同一条已验证的路径。
+                        data_b64 = payload.get("content")
+                        filename = payload.get("filename")
+                        if not isinstance(data_b64, str) or not data_b64:
+                            self._error(400, "content must be a non-empty base64 string")
+                            return
+                        if not isinstance(filename, str):
+                            self._error(400, "filename must be a string")
+                            return
+                        name = payload.get("name")
+                        if name is not None and not isinstance(name, str):
+                            self._error(400, "name must be a string")
+                            return
+                        try:
+                            blob = base64.b64decode(data_b64, validate=True)
+                        except (binascii.Error, ValueError):
+                            self._error(400, "content is not valid base64")
+                            return
+                        if not blob:
+                            self._error(400, "uploaded file is empty")
+                            return
+                        if len(blob) > SKILL_MAX_UPLOAD_BYTES:
+                            self._error(413, "uploaded file too large")
+                            return
+                        # 只认 zip：目录和 git 源本来就不需要上传。
+                        head = blob[:4]
+                        if head[:2] != b"PK":
+                            self._error(400, "only .zip uploads are supported")
+                            return
+                        tmpdir = tempfile.mkdtemp(prefix="skill-upload-")
+                        try:
+                            safe = os.path.basename(filename or "skill.zip")
+                            if not safe.lower().endswith(".zip"):
+                                safe += ".zip"
+                            tmp_path = os.path.join(tmpdir, safe)
+                            with open(tmp_path, "wb") as handle:
+                                handle.write(blob)
+                            result = manager.install(
+                                tmp_path,
+                                str(name or ""),
+                                str(payload.get("scope") or "user"),
+                            )
+                        finally:
+                            _force_rmtree(tmpdir)
                     elif action == "remove":
                         name = payload.get("name")
                         if not isinstance(name, str) or not name:
@@ -35726,6 +36962,63 @@ def run_web(
                     self._error(404, str(exc))
                     return
                 self._json(200, {"session": session_id, **flags})
+                return
+
+            if parsed.path == "/api/workspace/rename":
+                raw_workspace = payload.get("workspace")
+                if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+                    self._error(400, "workspace must be a non-empty string")
+                    return
+                new_name = payload.get("name")
+                if not isinstance(new_name, str):
+                    self._error(400, "name must be a string")
+                    return
+                try:
+                    result = _rename_workspace(raw_workspace.strip(), new_name)
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
+                return
+
+            if parsed.path == "/api/workspace/bulk":
+                # 对整组会话批量操作：归档 / 取消归档 / 移到回收站 / 彻底删除。
+                raw_workspace = payload.get("workspace")
+                if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+                    self._error(400, "workspace must be a non-empty string")
+                    return
+                action = payload.get("action")
+                if not isinstance(action, str) or action not in (
+                    "archive", "unarchive", "trash", "purge"
+                ):
+                    self._error(400, "action must be archive/unarchive/trash/purge")
+                    return
+                try:
+                    result = bulk_workspace_sessions(
+                        raw_workspace.strip(), action, registry
+                    )
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
+                return
+
+            if parsed.path == "/api/workspace/pin":
+                # 工作区组的置顶只是排序偏好，和会话自己的 pinned 是两回事。
+                raw_workspace = payload.get("workspace")
+                if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+                    self._error(400, "workspace must be a non-empty string")
+                    return
+                pinned = payload.get("pinned")
+                if not isinstance(pinned, bool):
+                    self._error(400, "pinned must be a boolean")
+                    return
+                try:
+                    result = _set_workspace_pinned(raw_workspace.strip(), pinned)
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
                 return
 
             if parsed.path == "/api/session/title":
@@ -37580,6 +38873,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     workspace.confirm_skip_paths = tuple(args.confirm_skip_paths or ())
     atexit.register(workspace.close)
+    # 第一次用（还没有任何工作区记录）时，把启动工作区登记进去，
+    # 否则侧栏一个工作区分组都没有、新建会话无处落脚。
+    # 只在"从未初始化过"时做一次：用户故意清空工作区后不该被反复加回来。
+    try:
+        ensure_startup_workspace(workspace.root)
+    except SessionError:
+        pass
     workspace.skills = (
         discover_skills(workspace.root, only_own=args.only_own_skills) if args.skills else {}
     )

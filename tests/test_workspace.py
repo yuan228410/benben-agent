@@ -141,7 +141,8 @@ check(
 )
 
 sessions_dir = os.path.join(home, ".benben-agent", "sessions")
-session_files = sorted(Path(sessions_dir).glob("*.jsonl"))
+# 会话按工作区分目录存放，要递归找。
+session_files = sorted(Path(sessions_dir).glob("*/*.jsonl"))
 metas = []
 uuids = {}
 for path in session_files:

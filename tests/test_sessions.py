@@ -24,7 +24,10 @@ def check(name, cond, detail=""):
 
 
 os.makedirs(agent.SESSIONS_DIR, exist_ok=True)
-path = os.path.join(agent.SESSIONS_DIR, "001-20261111-a1b2c3d4.jsonl")
+# 会话现在按工作区分目录存放：写进该工作区自己的子目录，扫描才看得见。
+session_dir = agent._session_workspace_dir("/tmp/ws")
+os.makedirs(session_dir, exist_ok=True)
+path = os.path.join(session_dir, "001-20261111-a1b2c3d4.jsonl")
 records = [
     {"_type": "meta", "version": 1, "uuid": "a1b2c3d4", "sequence": 1,
      "created": "2026-11-11T10:00:00", "model": "m", "workspace": "/tmp/ws"},
@@ -72,7 +75,9 @@ check("cache invalidated", len(calls) == 2, calls)
 check("new count", rows2[0]["count"] == 4, rows2[0])
 
 new_session = agent.create_session("m", "/tmp/ws")
-check("new sessions subdir", os.path.dirname(new_session.path) == agent.SESSIONS_DIR, new_session.path)
+check("new session in workspace dir",
+      os.path.dirname(new_session.path) == agent._session_workspace_dir("/tmp/ws"),
+      new_session.path)
 os.remove(new_session.path)
 
 legacy_name = "002-20261111-b2c3d4e5.jsonl"
@@ -85,7 +90,10 @@ with open(legacy_path, "w", encoding="utf-8") as handle:
 moved = agent.migrate_legacy_sessions()
 check("legacy session moved", moved == 1, moved)
 check("legacy source removed", not os.path.exists(legacy_path))
-check("legacy target exists", os.path.exists(os.path.join(agent.SESSIONS_DIR, legacy_name)))
+# 迁移按 meta 里的 workspace 归档到对应工作区目录，不再堆在 sessions/ 根下。
+check("legacy target exists",
+      os.path.exists(os.path.join(agent._session_workspace_dir("/tmp/ws"), legacy_name)),
+      os.listdir(agent.SESSIONS_DIR))
 
 # ---------- command helpers ----------
 rows = agent.session_summaries()
@@ -160,7 +168,9 @@ if os.path.exists(export_path):
     check("cli export markdown", "# 会话记录" in exported_text and "## 用户" in exported_text, exported_text[:300])
 check("cli session delete", "deleted session" in result.stdout, result.stdout[-800:])
 check("cli delete removed file", not os.path.exists(path))
-check("cli kept other file", os.path.exists(os.path.join(agent.SESSIONS_DIR, legacy_name)))
+check("cli kept other file",
+      os.path.exists(os.path.join(agent._session_workspace_dir("/tmp/ws"), legacy_name)),
+      os.listdir(agent.SESSIONS_DIR))
 
 shutil.rmtree(HOME, ignore_errors=True)
 print()

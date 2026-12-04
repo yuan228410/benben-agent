@@ -101,7 +101,10 @@ check("session user timestamp", "_ts" in records[1], records)
 check("session assistant timestamp", "_ts" in records[2], records)
 
 # A past-dated session for deterministic daily generation.
-past_path = os.path.join(agent.SESSIONS_DIR, "010-20261112-aaaa1111.jsonl")
+# 会话按工作区存放，写进对应子目录，按日期扫会话时才看得到。
+_past_dir = agent._session_workspace_dir(base)
+os.makedirs(_past_dir, exist_ok=True)
+past_path = os.path.join(_past_dir, "010-20261112-aaaa1111.jsonl")
 with open(past_path, "w", encoding="utf-8") as handle:
     for record in [
         {"_type": "meta", "created": "2026-11-12T09:00:00", "workspace": base},
@@ -151,7 +154,7 @@ try:
 
     # A: startup catch-up writes yesterday.
     yesterday = agent._memory_yesterday()
-    yesterday_path = os.path.join(agent.SESSIONS_DIR, "011-20261112-bbbb2222.jsonl")
+    yesterday_path = os.path.join(agent._session_workspace_dir(base), "011-20261112-bbbb2222.jsonl")
     with open(yesterday_path, "w", encoding="utf-8") as handle:
         for record in [
             {"_type": "meta", "created": yesterday + "T09:00:00", "workspace": base},

@@ -24,10 +24,13 @@ def check(name, cond, detail=""):
 
 
 os.makedirs(agent.SESSIONS_DIR, exist_ok=True)
+# 会话按工作区存放在子目录里，写进对应目录才扫描得到。
+_session_dir = agent._session_workspace_dir("/tmp/ws")
+os.makedirs(_session_dir, exist_ok=True)
 
 
 def write_session(uuid, records, partial=None):
-    path = os.path.join(agent.SESSIONS_DIR, f"001-20261113-{uuid}.jsonl")
+    path = os.path.join(_session_dir, f"001-20261113-{uuid}.jsonl")
     with open(path, "wb") as handle:
         for record in records:
             handle.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
