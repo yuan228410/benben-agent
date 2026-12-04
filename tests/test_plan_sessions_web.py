@@ -120,7 +120,7 @@ _session_req = urllib.request.Request(
     headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
 )
 with urllib.request.urlopen(_session_req, timeout=30) as _resp:
-    SESSION = json.loads(_resp.read())["pending"]
+    SESSION = json.loads(_resp.read())["session"]
 
 
 def api(path, body=None, expect_error=False, session=None):
@@ -220,7 +220,7 @@ try:
 
     code, text = api("/api/new", {})
     check("new session ok", code == 200, text)
-    new_id = json.loads(text)["pending"]
+    new_id = json.loads(text)["session"]
     # 新会话是独立的一格，计划模式回到默认值；旧会话不受影响。
     runtime = api_json("/api/runtime", session=new_id)
     check("new session plan mode reset", runtime["plan_mode"] is False, runtime)

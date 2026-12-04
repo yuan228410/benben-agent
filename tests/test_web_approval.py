@@ -150,7 +150,7 @@ def make_api(url):
             return 200, response.read().decode("utf-8")
 
     # 多会话之后每个请求都要指明会话；测试里固定用同一个。
-    session_id = json.loads(request_raw("/api/new", {})[1])["pending"]
+    session_id = json.loads(request_raw("/api/new", {})[1])["session"]
 
     def request(path, body=None, expect_error=False):
         if isinstance(body, dict) and "session" not in body:
@@ -330,6 +330,11 @@ try:
         check("cancel approval event", approval is not None, events[-5:])
         request("/api/chat/stop", {})
         done, rest = read_until(response, "done")
+        # 没等到 done 时把收到的事件类型打出来：是没发、发晚了，还是
+        # 半路断了，一眼能分清楚。
+        if done is None:
+            seen = [e.get("type") for e in (events + rest)]
+            print("      [cancel] events seen:", seen[-12:])
         check("cancel done", done is not None, done)
         text = "\n".join(
             str(event.get("text") or "")

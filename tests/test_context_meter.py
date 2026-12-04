@@ -130,7 +130,11 @@ function el() {
     id: "", value: "", textContent: "", innerText: "",
     hidden: false, checked: false, disabled: false, open: false,
     scrollTop: 0, scrollHeight: 0, clientHeight: 0,
-    children: [], childNodes: [], dataset: {}, style: {},
+    children: [], childNodes: [], dataset: {},
+    // 真实浏览器里 style 是 CSSStyleDeclaration，主题色卡用 setProperty。
+    style: { _v: {}, setProperty(k, v) { this._v[k] = v; },
+             getPropertyValue(k) { return this._v[k] || ""; },
+             removeProperty(k) { delete this._v[k]; } },
     addEventListener() {}, removeEventListener() {},
     appendChild(c) { return c; }, append() {}, prepend() {}, remove() {},
     setAttribute() {}, getAttribute: () => null, removeAttribute() {},

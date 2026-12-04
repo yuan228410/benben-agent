@@ -222,7 +222,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     模型能力          ~/.benben-agent/models.json（上下文、模态、工具、reasoning）
 
 内置工具：list_dir、read_file、search、glob、write_file、edit_file、
-run_command、list_shells、switch_shell；启用技能时按需增加 load_skill、
+run_command、list_shells；启用技能时按需增加 load_skill、
 read_skill_resource、run_skill_script，以及 create_skill、install_skill、
 remove_skill；启用定时任务时增加 create_schedule、
 list_schedules、delete_schedule、enable_schedule、run_schedule_now、
@@ -319,25 +319,6 @@ def _force_utf8_stdio() -> None:
             reconfigure(encoding="utf-8", errors="replace")
         except (ValueError, OSError):
             pass
-
-
-def _force_utf8_stdin() -> None:
-    """Decode piped stdin as UTF-8.
-
-    Only redirected input is reconfigured: an interactive console on Windows
-    already uses the console code page, and forcing UTF-8 there would break
-    typing non-ASCII characters.
-    """
-    stream = sys.stdin
-    if stream is None or stream.isatty():
-        return
-    reconfigure = getattr(stream, "reconfigure", None)
-    if reconfigure is None:
-        return
-    try:
-        reconfigure(encoding="utf-8", errors="replace")
-    except (ValueError, OSError):
-        pass
 
 
 _force_utf8_stdio()
@@ -485,7 +466,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.48.1"
+AGENT_VERSION = "0.49.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1096,9 +1077,8 @@ def shell_prompt_section(state: ShellState | None) -> str:
         "cmd 用 dir/type/findstr。"
     )
     lines.append(
-        "run_command 的 shell 参数可指定本次用哪个 shell 执行（不影响全局默认）；"
-        "不传就用默认 shell。可以用 list_shells 查实时状态，"
-        "用 switch_shell 永久切换默认 shell。"
+        "run_command 的 shell 参数可指定本次用哪个 shell 执行；"
+        "不传就用当前 shell。可以用 list_shells 查实时状态。"
     )
     lines.append(
         "系统提示只在启动时生成，之后不会因为切换 shell 而更新。"
@@ -1107,8 +1087,7 @@ def shell_prompt_section(state: ShellState | None) -> str:
         "run_command 的 shell 参数由你自己判断：默认用当前 shell，"
         "命令语法不匹配时（需要 POSIX 的 grep/sed 而当前是 PowerShell，或反之）"
         "就换一个能执行该命令的 shell，按那个 shell 的语法写命令。"
-        "选择合适的 shell 是你的职责，不必每次都问用户；"
-        "不要随意用 switch_shell 改全局默认，除非用户要求。"
+        "选择合适的 shell 是你的职责，不必每次都问用户。"
     )
     return "\n".join(lines)
 
@@ -6117,16 +6096,6 @@ def detect_gui_backend_name() -> str | None:
     return None
 
 
-def _display_server() -> str | None:
-    """The display GUI tools should talk to, or None when there is no screen."""
-    backend = detect_gui_backend_name()
-    if backend == "x11":
-        return os.environ.get("DISPLAY") or None
-    if backend == "wayland":
-        return os.environ.get("WAYLAND_DISPLAY") or None
-    return "desktop" if backend in ("macos", "windows") else None
-
-
 def _gui_x11_tools() -> dict[str, str]:
     """X11 helpers that exist here: capture and input synthesis."""
     tools: dict[str, str] = {}
@@ -8610,7 +8579,19 @@ class Session:
             raise SessionError(str(exc)) from exc
 
 
-def create_session(model: str, workspace: str) -> Session:
+def create_session(
+    model: str,
+    workspace: str,
+    uuid: str | None = None,
+) -> Session:
+    """Create the transcript file for a conversation.
+
+    ``uuid`` lets the caller keep an id it already handed out: the web UI
+    shows a new conversation in the sidebar before the first message exists,
+    so that id must survive into the file. Without it the sidebar row would
+    change identity the moment the first message is sent. The CLI leaves it
+    empty and gets a fresh random id.
+    """
     try:
         _ensure_sessions_dir()
     except OSError as exc:
@@ -8624,8 +8605,12 @@ def create_session(model: str, workspace: str) -> Session:
         match = re.match(r"(\d+)-", os.path.basename(path))
         if match:
             sequence = max(sequence, int(match.group(1)) + 1)
+    # 调用方给定了 id 就一直用它；文件名冲突只挪序号，不换 id。
+    fixed_uuid = (uuid or "").strip() or None
+    if fixed_uuid is not None and not re.fullmatch(r"[0-9a-f]{8}", fixed_uuid):
+        raise SessionError(f"invalid session id: {fixed_uuid}")
     while True:
-        uuid = os.urandom(4).hex()
+        uuid = fixed_uuid or os.urandom(4).hex()
         name = f"{sequence:03d}-{time.strftime('%Y%m%d')}-{uuid}.jsonl"
         path = os.path.join(SESSIONS_DIR, name)
         try:
@@ -8931,30 +8916,75 @@ def session_workspace(uuid: str) -> str | None:
     return workspace
 
 
-def _session_title(path: str) -> str:
-    title: str | None = None
-    first_user: str | None = None
+def _session_title_tail(path: str, max_scan: int = 512 * 1024) -> str | None:
+    """Last title record, read backwards from the end.
+
+    A renamed conversation appends a title record, so the newest one is near
+    the tail. Reading the whole file forwards to find it cost ~140ms on a
+    13MB transcript, and /api/sessions looks at every changed file.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            pos = handle.tell()
+            scanned = 0
+            tail = b""
+            chunk = 64 * 1024
+            while pos > 0 and scanned < max_scan:
+                step = min(chunk, pos)
+                pos -= step
+                scanned += step
+                handle.seek(pos)
+                tail = handle.read(step) + tail
+                lines = tail.split(b"\n")
+                # 第一段可能不完整，除非已经读到文件开头。
+                candidates = lines if pos == 0 else lines[1:]
+                for raw in reversed(candidates):
+                    if b'"title"' not in raw:
+                        continue
+                    try:
+                        record = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(record, dict) or record.get("_type") != "title":
+                        continue
+                    value = record.get("title")
+                    if isinstance(value, str) and value.strip():
+                        return " ".join(value.split())
+                tail = lines[0] if lines else b""
+    except OSError:
+        pass
+    return None
+
+
+def _session_first_user(path: str, max_bytes: int = 32 * 1024) -> str | None:
+    """First user message, which sits at the head of a transcript."""
+    read = 0
     try:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                if '"title"' not in line and '"role"' not in line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if record.get("_type") == "title":
-                    value = record.get("title")
-                    if isinstance(value, str) and value.strip():
-                        title = " ".join(value.split())
-                    continue
-                if first_user is None and record.get("role") == "user" and not record.get("_compact"):
-                    first_user = _message_text(record.get("content")) or "(无文字)"
+                read += len(line.encode("utf-8"))
+                if '"role"' in line:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        record = None
+                    if (
+                        isinstance(record, dict)
+                        and record.get("role") == "user"
+                        and not record.get("_compact")
+                    ):
+                        return _message_text(record.get("content")) or "(无文字)"
+                if read > max_bytes:
+                    break
     except OSError:
         pass
-    return title or first_user or "(无文字)"
+    return None
+
+
+def _session_title(path: str) -> str:
+    """Explicit title if the user set one, else the first thing they asked."""
+    return _session_title_tail(path) or _session_first_user(path) or "(无文字)"
 
 
 def _session_count(path: str) -> int:
@@ -12430,32 +12460,6 @@ MEMORY_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-SWITCH_SHELL_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "switch_shell",
-        "description": (
-            "Switch the default shell used by run_command and skill scripts for the "
-            "rest of this session. Use list_shells first when unsure. To run a single "
-            "command with a different shell without changing the default, pass the "
-            "shell parameter of run_command instead."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": (
-                        "Shell name or absolute path: bash, zsh, sh, ksh, dash, pwsh, "
-                        "powershell, git-bash, cmd, or auto."
-                    ),
-                }
-            },
-            "required": ["name"],
-        },
-    },
-}
-
 
 def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     """Tool list for the workspace as the *current* session sees it.
@@ -12573,7 +12577,6 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             "shell parameter lists several options."
         )
         tools.append(list_shells)
-        tools.append(SWITCH_SHELL_SCHEMA)
         if gui_enabled:
             for schema in GUI_SCHEMAS:
                 name = schema["function"]["name"]
@@ -17901,7 +17904,7 @@ class Workspace:
         if fallback_from is not None:
             parts.append(
                 f"[fallback] {fallback_from.name} could not handle the command; "
-                f"retried with {shell.name}; use switch_shell {shell.name} to make it persistent"
+                f"retried with {shell.name}; pass shell={shell.name} to keep using it"
             )
         if note:
             parts.append(note if note.startswith("[") else f"[fallback] {note}")
@@ -18067,11 +18070,17 @@ class Workspace:
                 "no available shell recognized the command; "
                 "it may not be installed, may be misspelled, or may use unsupported syntax"
             )
-            suggestion = "install the missing tool, check spelling, or use switch_shell"
+            suggestion = (
+                "install the missing tool, check spelling, or pass an explicit "
+                "shell= parameter"
+            )
             prefix = ""
         else:
             reason = "no available shell could be started; check the shell installation"
-            suggestion = "install the missing tool, check spelling, or use switch_shell"
+            suggestion = (
+                "install the missing tool, check spelling, or pass an explicit "
+                "shell= parameter"
+            )
             prefix = ""
         note = (
             prefix
@@ -19137,6 +19146,13 @@ class Workspace:
         return text or "(no text detected)"
 
     def switch_shell(self, name: str) -> str:
+        """Switch the default shell. Reachable from /shell, not from a tool.
+
+        It used to be exposed to the model as switch_shell, which was wrong:
+        the setting is process-wide, so a model flipping it in one session
+        silently changed the default for every other session. Per-command
+        selection through run_command's shell parameter covers the real need.
+        """
         if not isinstance(name, str) or not name.strip():
             raise ToolError("shell name must be a non-empty string")
         try:
@@ -19294,7 +19310,6 @@ class Workspace:
             "job_list": self.job_list,
             "http_request": self.http_request,
             "list_shells": self.list_shells,
-            "switch_shell": self.switch_shell,
             "view_screen": self.view_screen,
             "list_windows": self.list_windows,
             "click": self.click,
@@ -23352,6 +23367,7 @@ def _outline_cache_put(key: "tuple[str, int, int]", value: "tuple[int, list, str
 
 
 def _outline_cache_clear() -> None:
+    """Drop every cached outline. Tests use it to isolate cases from each other."""
     with _OUTLINE_CACHE_LOCK:
         _OUTLINE_CACHE.clear()
 
@@ -23731,7 +23747,6 @@ CODE_LINE_RE = re.compile(
 
 COMPRESS_MIN_LIMIT = 600
 COMPRESS_MAX_LIMIT = 1_000_000
-COMPRESS_ELLIPSIS = "…"
 # Share of the budget, in percent, reserved for each tier.
 COMPRESS_SIGNAL_SHARE = 55
 COMPRESS_HEAD_SHARE = 80
@@ -24960,8 +24975,12 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 /* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
 .session-model { max-width: 150px; font-size: 12px; }
 .session-model:disabled { opacity: 0.55; }
-/* 侧栏里的"正在运行"小圆点。 */
-.running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: running-pulse 1.2s ease-in-out infinite; }
+/* 侧栏的状态圆点：跑着=强调色，等确认=琥珀，出错=红。 */
+.running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
+.running-dot[data-state="running"] { background: var(--accent); animation: running-pulse 1.2s ease-in-out infinite; }
+/* 等你确认：慢一点闪，颜色也和"在跑"区分开。 */
+.running-dot[data-state="waiting"] { background: var(--warn); animation: running-pulse 2s ease-in-out infinite; }
+.running-dot[data-state="error"] { background: var(--danger); }
 @keyframes running-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 .empty-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; color: var(--text-muted); }
 .empty-state[hidden] { display: none; }
@@ -27109,12 +27128,28 @@ option { background: var(--surface); color: var(--text); }
 const token = new URLSearchParams(location.search).get("token") || "";
 // The session this tab is looking at. Each browser tab has its own value, so
 // two tabs are two independent conversations; the server keeps them apart by
-// this id. "pendingSession" is a freshly created id that has no transcript yet
-// (a message is sent before any file exists).
+// this id. A brand new conversation already has its final id (the transcript
+// file is created with that same id on the first message), so there is no
+// separate "pending" identity to track.
 let currentSession = null;
-let pendingSession = null;
+// 打开会话的请求序号：连点两个会话时，先发的可能后返回，不拦的话会把
+// 视图和 currentSession 一起切回旧的那个，用户以为在 B、实际发到 A。
+let openSessionSeq = 0;
 function activeSessionId() {
-  return currentSession || pendingSession || "";
+  return currentSession || "";
+}
+
+// 记住正在看哪一格，刷新后回到它。只存已落盘的会话（有 uuid 的），
+// 占位 id 不存——那个会话还没写盘，刷新后本来就该是新的。
+const LAST_SESSION_KEY = "benben-session";
+function rememberSession(uuid) {
+  try {
+    if (uuid) localStorage.setItem(LAST_SESSION_KEY, uuid);
+    else localStorage.removeItem(LAST_SESSION_KEY);
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+function rememberedSession() {
+  try { return localStorage.getItem(LAST_SESSION_KEY) || ""; } catch (e) { return ""; }
 }
 let currentWorkspace = "";
 let globalWorkspace = "";
@@ -27122,8 +27157,6 @@ let sessionsData = [];
 let sessionOffset = 0;
 let sessionTotal = 0;
 let sessionRows = [];
-let lastRuntimeSignature = "";
-let runtimeDriftShown = "";
 let mcpItems = [];
 let editingMcp = null;
 const SESSION_PAGE_SIZE = 50;
@@ -27165,6 +27198,7 @@ let modelInfoModel = "";
 // 容器，"停止"按钮也只有一份，切过去看到的是别人的运行状态。现在按会话
 // uuid 各建一份 DOM，没打开过的会话不建节点（懒加载）。
 const logRootEl = document.getElementById("log");
+const logWrapEl = document.getElementById("log-wrap");
 const emptyStateEl = document.getElementById("empty-state");
 const sessionPanes = new Map();   // key -> pane 状态快照
 
@@ -27191,11 +27225,19 @@ function newPane(el, key) {
     autoScroll: true,
     controller: null,
     busy: false,
+    waiting: false,
+    // 这一格会话自己的状态提示（处理中 / 已停止 / 请求失败）。
+    // 状态栏是全局共用的，切换会话时靠它恢复成对应那一格的内容。
+    statusNote: "",
+    // 这一格挂着的审批请求。弹窗只有一个，切走时要收起，切回来再恢复；
+    // 否则在 A 等确认时切到 B，点"允许"会把请求发到 B 上（后端会拒绝，
+    // 但 A 就白白等到超时）。
+    approval: null,
   };
 }
 
 function paneKey() {
-  return currentSession || pendingSession || "__pending__";
+  return currentSession || "__pending__";
 }
 
 function collectGlobals(pane) {
@@ -27285,6 +27327,14 @@ function switchToPane(key, options) {
   curPaneKey = key;
   logEl = pane.el;
   applyGlobals(pane);
+  // 状态栏是全局的一行，但它上面的提示常常是"这一格会话"的（处理中、
+  // 已停止、请求失败）。切过去要换成那一格自己的，否则上一格的信息会
+  // 留在下面显示。与具体会话无关的提示（设置已保存之类）保持不动。
+  if (statusEl) {
+    if (pane.statusNote !== undefined) statusEl.textContent = pane.statusNote;
+  }
+  // 审批弹窗跟着会话走：收起上一格的，换上这一格的（如果有）。
+  renderApproval(pane.approval || null);
   syncSessionControls();
   syncEmptyState();
   if (settings.scrollToBottom) {
@@ -27293,6 +27343,14 @@ function switchToPane(key, options) {
 }
 
 // 底部按钮和"处理中"只反映当前这一格会话。
+// 写一条"属于当前这一格会话"的状态提示：同时记到 pane 上，切走再切回来
+// 能恢复；切到别的会话时不会带着这一格的信息过去。
+function setSessionStatus(text) {
+  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  if (pane) pane.statusNote = text;
+  if (statusEl) statusEl.textContent = text;
+}
+
 function syncSessionControls() {
   const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
   const running = !!(pane && pane.busy);
@@ -27301,6 +27359,100 @@ function syncSessionControls() {
     stopEl.disabled = !running;
   }
   if (sendEl) sendEl.disabled = running;
+  syncSessionDots();
+}
+
+// 向服务端问一次这一格会话到底还在不在跑，然后更新 busy/按钮/圆点。
+// 本地维护只在"这一轮由本页发起且正常结束"时可信；网络中断、关标签页、
+// 刷新之后，服务端可能还在跑，前端不能凭本地状态就说它停了。
+async function reconcileBusy(sessionId) {
+  if (!sessionId) return false;
+  try {
+    const data = await api("/api/runtime?session=" + encodeURIComponent(sessionId));
+    const pane = sessionPanes.get(sessionId);
+    if (pane) {
+      pane.busy = !!data.busy;
+      pane.waiting = !!data.waiting;
+    }
+    if (sessionId === curPaneKey) syncSessionControls();
+    else syncSessionDots();
+    return !!data.busy;
+  } catch (err) {
+    // 查不到就保持原样，不要凭猜测改成"已停止"。
+    return null;
+  }
+}
+
+// 侧栏的小圆点跟着会话自己的 busy 走，不再轮询服务端：
+// 只有本页发起的回合会改变它，别的标签页新增的会话不需要实时反映。
+// 两手来源：服务端知道"在不在跑、是不是在等确认"，前端知道"这一轮是不是
+// 刚出错"（服务端不记这个）。合成一个状态字符串给渲染用。
+function sessionDotState(row) {
+  const pane = row.uuid ? sessionPanes.get(row.uuid) : null;
+  if (pane) {
+    // 本页有这个会话就以它为准，不要回退到 row.running 里的旧值——
+    // 那样一旦标成 running 就再也清不掉了。
+    if (pane.busy) return pane.waiting ? "waiting" : "running";
+    return row.dotError ? "error" : "";
+  }
+  if (row.running === "waiting") return "waiting";
+  if (row.running === "running") return "running";
+  if (row.dotError) return "error";
+  return "";
+}
+
+// 标记"这一格在等用户确认"。传 null 表示按当前 pane 走（流事件已经在
+// withPane 的上下文里，logEl 指向的就是发起这一轮的那一格）。
+function markPaneWaiting(waiting, sessionId) {
+  const key = sessionId === undefined
+    ? (curPaneKey || paneKey())
+    : sessionId;
+  const pane = sessionPanes.get(key);
+  if (!pane || pane.waiting === waiting) return;
+  pane.waiting = waiting;
+  if (waiting) pane.busy = true;
+  syncSessionDots();
+  if (key === curPaneKey) syncSessionControls();
+}
+
+// 这一格刚出错，侧栏用红点提示；重新跑起来时自动清掉。
+function markPaneError() {
+  const key = curPaneKey || paneKey();
+  const row = sessionRows.find((item) => item.uuid === key);
+  if (!row || row.dotError) return;
+  row.dotError = true;
+  syncSessionDots();
+}
+
+function syncSessionDots() {
+  // 正在跑的会话按 uuid 统计。侧栏里能看到的行（包括刚建、尚未落盘的）
+  // 都在 /api/sessions 里，所以这里直接用 pane 的 key 对就行。
+  const busy = new Map();
+  for (const [key, pane] of sessionPanes) {
+    if (key === "__pending__" || !pane.busy) continue;
+    busy.set(key, pane.waiting ? "waiting" : "running");
+  }
+  let changed = false;
+  for (const row of sessionRows) {
+    const pane = sessionPanes.get(row.uuid);
+    let next;
+    if (pane) {
+      // 本页有这个会话：它自己的 busy 说了算。这是最准的来源——回合是
+      // 本页发起的，结束也是本页知道的。
+      next = pane.busy ? (pane.waiting ? "waiting" : "running") : "idle";
+    } else {
+      // 本页没打开过它，只能用服务端上次给的值。
+      next = (row.running === "waiting" || row.running === "running")
+        ? row.running : "idle";
+    }
+    if (row.running !== next) {
+      row.running = next;
+      // 一旦这一格重新跑起来，上一次的错误标记就该清掉。
+      if (next !== "idle") row.dotError = false;
+      changed = true;
+    }
+  }
+  if (changed) renderSessionRows();
 }
 
 // 主题：auto 跟随系统，light/dark 强制。存 localStorage，刷新后保留。
@@ -27460,7 +27612,10 @@ function syncEmptyState() {
   const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
   const hasContent = !!(pane && pane.el.childElementCount > 0);
   emptyStateEl.hidden = hasContent;
-  if (logRootEl) logRootEl.hidden = !hasContent;
+  // 藏的是外层的 #log-wrap（它和空状态都占 flex:1，同时可见会各占一半），
+  // 绝不能藏 #log 本身：#log 装着所有会话格子，藏了就是每一格都看不见，
+  // 表现成"切回来内容没了，刷新才出来"。
+  if (logWrapEl) logWrapEl.hidden = !hasContent;
 }
 
 if (typeof MutationObserver === "function" && logRootEl) {
@@ -28632,7 +28787,13 @@ function openSessionMenu(event, session) {
   sessionArchiveEl.textContent = session.archived ? "取消归档" : "归档";
   sessionArchiveEl.disabled = session.uuid === currentSession;
   // 正在跑的会话不能删：它还在往那个文件里写。
-  if (sessionDestroyEl) sessionDestroyEl.disabled = !!session.running;
+  // 注意 running 是状态字符串（idle/running/waiting），"idle" 也是真值，
+  // 不能直接转布尔——那样按钮会永远禁用。
+  if (sessionDestroyEl) {
+    // 只有真在跑（或等确认）才禁删；上一轮出错不影响删除。
+    const state = sessionDotState(session);
+    sessionDestroyEl.disabled = state === "running" || state === "waiting";
+  }
   sessionMenuEl.hidden = false;
   const rect = sessionMenuEl.getBoundingClientRect();
   const pad = 8;
@@ -28989,11 +29150,16 @@ function renderSessionRows() {
     if (s.workspace) button.title = "工作空间: " + s.workspace;
     const title = document.createElement("span");
     title.className = "title";
-    if (s.running) {
-      // 这一格还在跑（可能就在另一个标签页里），用一个小圆点提示输出在继续。
+    // 只有需要用户注意的状态才画点：跑着、等你确认、上一轮出错。
+    // 正常结束后恢复正常，不留任何标记。
+    const state = sessionDotState(s);
+    if (state) {
       const dot = document.createElement("span");
       dot.className = "running-dot";
-      dot.title = "正在运行";
+      dot.dataset.state = state;
+      dot.title = state === "waiting"
+        ? "等你确认"
+        : (state === "error" ? "上一轮出错" : "正在运行");
       title.appendChild(dot);
     }
     title.appendChild(document.createTextNode(s.title));
@@ -29047,6 +29213,14 @@ async function loadSessions(reset = true) {
     if (sessionArchivedEl.checked) params.set("archived", "1");
     const data = await api("/api/sessions?" + params.toString());
     const page = data.sessions || [];
+    // 重新拉列表会把 row 对象换成新的，上一轮的"出错了"标记要带过去，
+    // 否则一次后台刷新就把红点抹掉了。
+    const errorFlags = new Map(
+      sessionRows.filter((row) => row.dotError).map((row) => [row.uuid, true])
+    );
+    for (const row of page) {
+      if (errorFlags.has(row.uuid)) row.dotError = true;
+    }
     sessionRows = reset ? page : sessionRows.concat(page);
     sessionTotal = Number(data.total) || sessionRows.length;
     sessionOffset = sessionRows.length;
@@ -29960,18 +30134,6 @@ function setReasoningOptions(apiFormat, label) {
   reasoningEl.value = label || "";
 }
 
-function runtimeSignature(data) {
-  // 会话 id 不算漂移：每个标签页有自己的会话，切换会话、删除当前会话都是
-  // 正常的。之前这里带了 session，而漂移检查读的是不带 session 的
-  // /api/runtime（session 为空、模型是全局默认），两边签名永远对不上，
-  // 于是每次会话变化都误报"已在别处更改"。
-  return [
-    data.workspace || "",
-    data.model || "",
-    data.connection || "",
-  ].join("|");
-}
-
 function applyRuntimeSettings(data) {
   // show_thinking 固定为 true（前端只负责折叠展示），不再同步到开关。
   if (typeof data.stream === "boolean") {
@@ -29985,9 +30147,6 @@ function applyRuntimeSettings(data) {
   }
   if (typeof data.model === "string" && data.model) {
     currentModel = data.model;
-  }
-  if ("session" in data && "workspace" in data) {
-    lastRuntimeSignature = runtimeSignature(data);
   }
   if (typeof data.plan_mode === "boolean") {
     planToggleEl.checked = data.plan_mode;
@@ -30017,69 +30176,6 @@ async function loadRuntimeSettings() {
     statusEl.textContent = String(err);
   }
 }
-
-async function checkRuntimeDrift() {
-  if (document.hidden || chatController) return;
-  try {
-    // 用和 applyRuntimeSettings 同一个来源（带 session 的 runtime），否则
-    // 拿全局默认的模型去和会话的模型比，永远算得出"变了"。
-    const sid = activeSessionId();
-    const data = await api("/api/runtime" + (sid ? "?session=" + encodeURIComponent(sid) : ""));
-    const signature = runtimeSignature(data);
-    if (!lastRuntimeSignature) {
-      lastRuntimeSignature = signature;
-      return;
-    }
-    if (signature !== lastRuntimeSignature && signature !== runtimeDriftShown) {
-      runtimeDriftShown = signature;
-      // 切换会话不再算"漂移"——每个标签页有自己的会话，这是正常的。
-      // 只有工作空间这类进程级设置变了才需要提示。
-      statusEl.textContent =
-        "⚠ 工作空间或默认模型已在别处更改；刷新页面以同步";
-    }
-  } catch (err) {
-    // Polling should stay quiet; explicit actions still surface errors.
-  }
-}
-
-setInterval(checkRuntimeDrift, 5000);
-
-// 侧栏的"正在运行"小圆点：并行会话可能在别的标签页里跑，需要轮询才知道。
-async function refreshRunningFlags() {
-  if (document.hidden) return;
-  try {
-    const params = new URLSearchParams({
-      limit: String(Math.max(sessionRows.length, SESSION_PAGE_SIZE)),
-      offset: "0",
-    });
-    if (sessionArchivedEl.checked) params.set("archived", "1");
-    const data = await api("/api/sessions?" + params.toString());
-    const running = new Set(
-      (data.sessions || []).filter(row => row.running).map(row => row.uuid)
-    );
-    let changed = false;
-    for (const row of sessionRows) {
-      const flag = running.has(row.uuid);
-      if (!!row.running !== flag) {
-        row.running = flag;
-        changed = true;
-      }
-      // 本页这一格如果正在服务端跑（例如刷新后重连，或另一个标签页发起的），
-      // 停止按钮要如实反映出来。
-      const pane = sessionPanes.get(row.uuid);
-      if (pane && pane.busy !== flag && !pane.controller) {
-        pane.busy = flag;
-        if (row.uuid === curPaneKey) syncSessionControls();
-      }
-    }
-    if (changed) renderSessionRows();
-  } catch (err) {
-    // 轮询失败保持安静，下一次再试。
-  }
-}
-
-// 5 秒一次：/api/sessions 要 stat 所有会话文件，没必要更密。
-setInterval(refreshRunningFlags, 5000);
 
 
 streamToggleEl.onchange = async () => {
@@ -30575,38 +30671,43 @@ modelEl.onchange = async () => {
 };
 
 async function openSession(uuid) {
+  const seq = ++openSessionSeq;
   try {
     // 打开是懒加载：服务端只在第一次访问时读盘，没点开过的会话不占内存。
     const data = await api("/api/open", { session: uuid });
+    // 期间用户又点了别的会话：这次响应已经过期，整段丢弃。
+    if (seq !== openSessionSeq) return;
     currentSession = data.session || uuid;
-    pendingSession = null;
+    rememberSession(currentSession);
     if (data.workspace) currentWorkspace = data.workspace;
     // 切到这一格会话的 DOM：别的会话即使还在跑，输出也不会串到这里。
-    // 已经在跑或已有内容的会话不清空——它的输出还要继续往这里写。
-    const existing = sessionPanes.get(currentSession);
-    const keepLive = !!(existing && (existing.busy || existing.el.childElementCount > 0));
     switchToPane(currentSession);
-    if (!keepLive) {
+    // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
+    const pane = sessionPanes.get(currentSession);
+    if (!(pane && pane.busy)) {
       // 打开历史会话：压缩块回到它真实发生的位置。
       renderHistory(data.messages, true);
     }
     loadSessions();
     await loadRuntimeSettings();
+    if (seq !== openSessionSeq) return;
     // 这一格的模型/连接跟会话走，和别的标签页无关。
     renderSessionModels([data.model], data.model);
     if (data.connection && sessionConnectionEl) {
       sessionConnectionEl.value = data.connection;
     }
     await loadSessionPicker();
+    if (seq !== openSessionSeq) return;
     if (data.workspace_warning) {
       statusEl.textContent = "⚠ " + data.workspace_warning;
     } else if (data.workspace_changed) {
       statusEl.textContent = "workspace: " + currentWorkspace;
     }
   } catch (err) {
-    statusEl.textContent = String(err);
+    if (seq === openSessionSeq) statusEl.textContent = String(err);
   }
 }
+
 
 function renderTrash(rows, totalSize) {
   trashListEl.textContent = "";
@@ -30714,8 +30815,14 @@ async function emptyTrash() {
   }
 }
 
-function showApproval(data) {
-  currentApprovalId = data.id || null;
+// 弹窗只有一个，但审批请求属于某一格会话。把它记在那一格上，
+// 切换会话时收起/恢复，避免在 A 等确认时切到 B、结果把批准发到 B 上。
+function renderApproval(data) {
+  currentApprovalId = data ? (data.id || null) : null;
+  if (!data) {
+    approvalModalEl.hidden = true;
+    return;
+  }
   approvalActionEl.value = data.action || "";
   approvalDetailEl.textContent = data.detail || "";
   approvalStatusEl.textContent = data.timeout
@@ -30724,11 +30831,21 @@ function showApproval(data) {
   approvalAllowEl.disabled = false;
   approvalDenyEl.disabled = false;
   approvalModalEl.hidden = false;
-  statusEl.textContent = "等待确认…";
   approvalAllowEl.focus();
 }
 
-function closeApprovalModal() {
+function showApproval(data) {
+  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  if (pane) pane.approval = data;
+  renderApproval(data);
+  setSessionStatus("等待确认…");
+}
+
+function closeApprovalModal(forget) {
+  if (forget !== false) {
+    const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+    if (pane) pane.approval = null;
+  }
   approvalModalEl.hidden = true;
   currentApprovalId = null;
 }
@@ -30744,8 +30861,10 @@ async function respondApproval(allow) {
   approvalStatusEl.textContent = allow ? "正在允许…" : "正在拒绝…";
   try {
     await api("/api/approvals/respond", { id: id, allow: allow, session: activeSessionId() });
+    // 确认过了，这一格不再等用户；它继续跑（或者因为被拒而继续走流程）。
+    markPaneWaiting(false, activeSessionId());
     closeApprovalModal();
-    statusEl.textContent = allow ? "已允许，继续执行…" : "已拒绝";
+    setSessionStatus(allow ? "已允许，继续执行…" : "已拒绝");
   } catch (err) {
     approvalStatusEl.textContent = String(err);
     approvalAllowEl.disabled = false;
@@ -30760,7 +30879,7 @@ async function removeSession(uuid, title, purge) {
     await api("/api/delete", { session: uuid, purge: !!purge });
     if (wasCurrent) {
       currentSession = null;
-      pendingSession = null;
+      rememberSession(null);
       // 这一格的 DOM 也没用了，连状态一起丢掉。
       const pane = sessionPanes.get(uuid);
       if (pane) {
@@ -30770,21 +30889,15 @@ async function removeSession(uuid, title, purge) {
       curPaneKey = null;
       logEl = logRootEl;
       renderHistory([]);
+      // 删掉当前会话后不自动新建：会话只在用户点"新建"时产生。
+      // 页面落回空状态，下次发消息时会按需创建（send 里有兜底）。
+      syncSessionControls();
+      syncEmptyState();
     }
     statusEl.textContent = purge
       ? "会话已删除: " + uuid
       : "会话已移到回收站: " + uuid;
     loadSessions();
-    if (wasCurrent) {
-      // 当前会话没了，开一个新的占位，页面继续可用。
-      try {
-        const fresh = await api("/api/new", {});
-        pendingSession = fresh.pending;
-        switchToPane(paneKey());
-      } catch (err) {
-        statusEl.textContent = String(err);
-      }
-    }
   } catch (err) {
     statusEl.textContent = String(err);
   }
@@ -30824,11 +30937,13 @@ async function newSession(workspace, fromDialog = false) {
   const body = value ? { workspace: value } : {};
   try {
     const data = await api("/api/new", body);
-    // 新会话只是会话表里新的一格：拿到占位 id，其它会话照常在跑。
-    currentSession = null;
-    pendingSession = data.pending || null;
+    // 新会话只是会话表里新的一格，其它会话照常在跑。
+    currentSession = data.session || null;
+    rememberSession(null);
     currentWorkspace = data.workspace || currentWorkspace;
     switchToPane(paneKey(), { reset: true });
+    // 新的占位 id 一换，侧栏那一行也要跟着换。
+    renderSessionRows();
     renderHistory([]);
     uploads = [];
     filesEl.value = "";
@@ -30837,10 +30952,10 @@ async function newSession(workspace, fromDialog = false) {
     closeNewSessionDialog();
     await loadSessions();
     await loadRuntimeSettings();
-    if (pendingSession) {
+    if (currentSession) {
       // 新会话继承全局默认连接/模型。
       try {
-        const runtime = await api("/api/runtime?session=" + encodeURIComponent(pendingSession));
+        const runtime = await api("/api/runtime?session=" + encodeURIComponent(currentSession));
         renderSessionModels([runtime.model], runtime.model);
         await loadSessionPicker();
       } catch (err) {
@@ -32506,6 +32621,7 @@ function dispatchStreamEvent(event) {
   else if (event.type === "approval") {
     finishStreamBubble();
     endStreamThinking();
+    markPaneWaiting(true);
     try {
       showApproval(JSON.parse(event.text));
     } catch (err) {
@@ -32525,7 +32641,8 @@ function dispatchStreamEvent(event) {
     endStreamThinking();
     addLine("warning", "⚠ " + event.text);
     failed = true;
-    statusEl.textContent = "请求失败";
+    markPaneError();
+    setSessionStatus("请求失败");
     closeApprovalModal();
   }
   return failed;
@@ -32615,15 +32732,14 @@ async function send(explicitText) {
   }
   const images = uploads.slice();
   const previousSession = currentSession;
-  // 这一轮归属哪个会话：已打开的用它，页面刚加载时的空会话用 pending id。
-  // 两者都没有就先向服务端要一个，避免消息落到"不属于任何会话"的地方。
+  // 这一轮归属哪个会话：有就沿用；页面停在空状态（没有会话）时，现在才建
+  // ——会话只在用户真的发出消息时产生，不在页面加载时产生。
   let sendSession = activeSessionId();
   if (!sendSession) {
     try {
       const fresh = await api("/api/new", {});
-      pendingSession = fresh.pending;
-      sendSession = pendingSession;
-      currentSession = null;
+      currentSession = fresh.session || null;
+      sendSession = currentSession;
       renderHistory([], false);
     } catch (err) {
       statusEl.textContent = String(err);
@@ -32662,6 +32778,8 @@ async function send(explicitText) {
   const controller = new AbortController();
   runPane.controller = controller;
   runPane.busy = true;
+  // 后台会话开跑也要让侧栏知道，不只是当前显示的这一格。
+  syncSessionDots();
   if (runKey === curPaneKey) {
     lastToolDetail = null;
     toolDetailIndex = runPane.toolDetailIndex;
@@ -32674,7 +32792,7 @@ async function send(explicitText) {
     chatController = controller;
     scrollLog(true);
     syncSessionControls();
-    statusEl.textContent = "处理中…";
+    setSessionStatus("处理中…");
   }
   addUserMessage(text, images);
   if (!auto) {
@@ -32710,6 +32828,9 @@ async function send(explicitText) {
     }
     return result;
   };
+  // 这两个要放在 try 外面：finally 里要读它们判断这一轮是否正常收尾。
+  let doneEvent = null;
+  let failed = false;
   try {
     const response = await fetch("/api/chat/stream", {
       method: "POST",
@@ -32725,8 +32846,6 @@ async function send(explicitText) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let doneEvent = null;
-    let failed = false;
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) break;
@@ -32752,18 +32871,22 @@ async function send(explicitText) {
       }
     }
     if (doneEvent) {
-      // 第一条消息之后才有真实会话 uuid：把占位 id 落成正式会话。
-      // 这一格 DOM 也得跟着搬过去，否则下一条消息会按真实 id 另开一格空的，
-      // 把还带着内容和回复的旧格藏起来，界面上就成了"消息丢了"。
+      // 正常情况下这里不需要搬：创建时就用的是这一格的 id，服务端不会换。
+      // 留着是兜底——万一两边对不上（换了 id 策略、恢复旧会话），把面板
+      // 跟着真实 id 走，总比另开一格空的、把内容藏起来好。
       if (doneEvent.session && doneEvent.session !== runKey) {
         migratePane(runKey, doneEvent.session);
         runKey = doneEvent.session;
+        // pane 的 key 刚换成真实 uuid，侧栏这一行才对得上。
+        syncSessionDots();
       }
       if (runKey === curPaneKey) {
         // 只在前台会话真正完成时更新全局 id；后台会话完成不能抢走当前视图、
         // 也不能清空别人的 pending id。
         currentSession = doneEvent.session;
-        pendingSession = null;
+        rememberSession(currentSession);
+        // 占位行换成真行：loadSessions 是异步的，先重绘一次免得中间空一下。
+        renderSessionRows();
         if (!failed) statusEl.textContent = doneEvent.stopped
           ? "已停止"
           : (doneEvent.ok ? "" : "达到最大步数，任务未完成");
@@ -32772,7 +32895,7 @@ async function send(explicitText) {
       loadRuntimeSettings();
       loadSessionPicker();
     } else if (!failed) {
-      statusEl.textContent = "连接中断，未收到完成事件";
+      setSessionStatus("连接中断，未收到完成事件");
     }
   } catch (err) {
     if (runKey === curPaneKey) {
@@ -32784,27 +32907,38 @@ async function send(explicitText) {
       endStreamThinking();
     });
     const aborted = controller.signal.aborted;
-    runPane.busy = false;
     if (runPane.controller === controller) runPane.controller = null;
-    // 只更新"当前这一格"的按钮：别的会话可能还在跑，不能把它一起复位。
-    if (runKey === curPaneKey) {
-      chatController = null;
-      syncSessionControls();
+
+    // 这一轮是不是真的结束了。三种情况可以确定：
+    //   - 收到 done：服务端已经收尾；
+    //   - 用户点了停止：等服务端把 active 清掉；
+    //   - 请求根本没能建立（例如 409/400），服务端从来没开始过。
+    // 其余情况（连接中途断掉、浏览器关掉再回来）服务端可能仍在跑，
+    // 本地不能自作主张说它停了——那样按钮会显示"发送"，点下去 409。
+    const settled = !!doneEvent || aborted;
+    if (settled) {
+      // 停止时服务端要一点时间收尾，轮询到它清掉为止。
       if (aborted) {
         const deadline = Date.now() + 15000;
         while (Date.now() < deadline) {
-          try {
-            const data = await api("/api/runtime");
-            if (!data.busy) break;
-          } catch (err) {
-            // Keep polling until the deadline; the request may still be active.
-          }
+          const busy = await reconcileBusy(runKey);
+          if (busy === false || busy === null) break;
           await new Promise(resolve => setTimeout(resolve, 300));
         }
-        statusEl.textContent = "已停止";
+      } else {
+        runPane.busy = false;
       }
+    } else {
+      // 没收到 done 就断了：以服务端为准。
+      await reconcileBusy(runKey);
+    }
+    if (runKey === curPaneKey) {
+      chatController = null;
+      syncSessionControls();
+      if (aborted) setSessionStatus("已停止");
       inputEl.focus();
     }
+    syncSessionDots();
   }
 }
 
@@ -32855,25 +32989,46 @@ inputEl.addEventListener("keydown", (event) => {
 });
 
 (async () => {
-  // 页面刚打开时还没有会话：先要一个占位 id，再按它读状态。
-  // 反过来先读 /api/state 会拿不到会话（404），那个错误不该显示给用户。
-  // token 为空表示服务端没开校验，直接用即可。
-  try {
-    const fresh = await api("/api/new", {});
-    pendingSession = fresh.pending;
-  } catch (err) {
-    statusEl.textContent = String(err);
+  // 刷新页面时回到上次看的那一格。服务端已经有它的内存状态，/api/open
+  // 直接返回，不会重读文件；顺带带回 running，好把停止按钮和侧栏小圆点
+  // 恢复成真实状态（刷新前它可能正在跑）。
+  //
+  // 只有记着的会话确实不存在了（被删除、换了 profile）才新建占位。
+  const remembered = rememberedSession();
+  if (remembered) {
+    try {
+      const opened = await api("/api/open", { session: remembered });
+      currentSession = opened.session || remembered;
+      currentModel = opened.model || "";
+      currentWorkspace = opened.workspace || currentWorkspace;
+      switchToPane(currentSession);
+      renderHistory(opened.messages, true);
+      // 服务端说它还在跑：恢复停止按钮，否则用户没法停掉刷新前的那一轮。
+      const pane = sessionPanes.get(currentSession);
+      if (pane) {
+        // 和 /api/sessions 一样是状态字符串，不是布尔。
+        pane.busy = opened.running === "running" || opened.running === "waiting";
+        pane.waiting = opened.running === "waiting";
+      }
+    } catch (err) {
+      // 记着的会话打不开了：清掉记录，走新建流程。
+      rememberSession(null);
+      currentSession = null;
+    }
   }
+  // 没有可恢复的会话就不创建。会话只在用户点"新建"或发出第一条消息时产生，
+  // 否则每刷一次页面就多一个空会话，列表会不断堆积。
+  // 此时页面停在空状态，输入框照常可用。
   if (activeSessionId()) {
     try {
       const state = await api("/api/state");
-      currentSession = state.session;
-      currentModel = state.model || "";
+      if (state.session) currentSession = state.session;
+      currentModel = state.model || currentModel;
       currentWorkspace = state.workspace || currentWorkspace;
       globalWorkspace = state.default_workspace || globalWorkspace;
       if (currentModel) setModelOptions([currentModel], currentModel);
-      // 刷新页面等同重新加载历史：压缩块按真实位置渲染。
-      renderHistory(state.messages, true);
+      // 已经恢复过历史就不再重绘（renderHistory 会清空容器）。
+      if (!remembered) renderHistory(state.messages, true);
       renderModelInfo(state.model_info, state.context);
       applyRuntimeSettings(state);
     } catch (err) {
@@ -33126,6 +33281,9 @@ class WebSession:
                 "show_thinking": self._show_thinking,
                 "stream": self._stream_enabled,
                 "active": self._active,
+                # 卡在审批上时 active 仍然为真，但用户看不出它在等自己，
+                # 侧栏用另一个颜色标出来。
+                "waiting": self._approval is not None,
                 "plan_mode": self._plan_mode,
                 "plan_guard": self._plan_guard,
                 "plan_pending": self._plan_result is not None,
@@ -33139,6 +33297,7 @@ class WebSession:
     def history(self) -> list[dict[str, Any]]:
         with self._lock:
             return history_view(self._messages, lazy_images=True, include_tools=True)
+
 
     def context_state(self, info: "ModelInfo", client: "BaseChatClient") -> dict[str, Any]:
         with self._lock:
@@ -33199,7 +33358,11 @@ class WebSession:
         # 独占性由 _active 保证（同一会话同时只有一个回合），锁不承担这个职责。
         with self._lock:
             if self._disk_session is None:
-                self._disk_session = create_session(client.model, workspace.root)
+                # 用这一格自己的 id：侧栏在第一条消息之前就显示它了，落盘时
+                # 换一个 id 会让那一行突然变成另一个会话。
+                self._disk_session = create_session(
+                    client.model, workspace.root, uuid=self.uuid
+                )
             disk = self._disk_session
             if disk.model_override is None:
                 # Record the model a fresh transcript started with, so opening
@@ -33640,6 +33803,18 @@ class SessionRegistry:
     def count(self) -> int:
         with self._lock:
             return len(self._sessions)
+
+    def unsaved_ids(self) -> list[str]:
+        """Sessions that exist in memory but have no transcript on disk yet.
+
+        A conversation created by /api/new lives here until its first message
+        is written. The sidebar should still show it -- that is the
+        conversation the user is talking to.
+        """
+        with self._lock:
+            values = list(self._sessions.values())
+        return [entry.uuid for entry in values if entry.session_uuid is None]
+
 
     def ids_in_use(self) -> set[str]:
         with self._lock:
@@ -34282,10 +34457,10 @@ def run_web(
             except SessionError as exc:
                 self._error(500, str(exc))
                 return
-            # 第一轮消息把 /api/new 的占位会话落成了磁盘上的真实会话。
-            # registry 还用占位 id 做键、WebSession.uuid 也还是占位 id，
-            # 必须一起换成真实 uuid，否则前端拿 done 里的真实 id 来查时会
-            # 新建一个空的 WebSession，第二条消息的历史就"消失"了。
+            # 兜底：正常情况下不会进来。会话从 /api/new 起就用最终 id，
+            # 落盘时 create_session 沿用它，两边一致。留着是防旧数据——
+            # 磁盘上早先写下的会话若带别的 uuid，这里把内存和 registry
+            # 一起对齐，免得按 id 查不到、又新建一个空壳。
             if session.uuid != turn_session.uuid:
                 old_uuid = session.uuid
                 session.uuid = turn_session.uuid
@@ -34640,6 +34815,28 @@ def run_web(
             if parsed.path == "/api/sessions":
                 params = parse_qs(parsed.query)
                 rows = session_summaries()
+                # 刚建的会话还在内存里（第一条消息之前不落盘），磁盘上找不到。
+                # 但它正是用户此刻在用的那一格，侧栏得能看见它、看见它的状态。
+                # 放在最前面，等它落盘后自然被磁盘那条取代。
+                # 插在置顶项之后：置顶排序不该被一个刚建的空会话打乱。
+                insert_at = sum(1 for row in rows if row.get("pinned"))
+                for uuid in registry.unsaved_ids():
+                    live = registry.get(uuid)
+                    rows.insert(insert_at, {
+                        "uuid": uuid,
+                        "sequence": 0,
+                        "date": time.strftime("%Y%m%d"),
+                        "count": 0,
+                        "model": (live.snapshot()["model"] if live else "") or defaults["client"].model,
+                        "connection": (live.snapshot()["connection"] if live else "")
+                        or defaults["connection"].name,
+                        "workspace": workspace.root,
+                        "title": "新会话",
+                        "size": 0,
+                        "pinned": False,
+                        "archived": False,
+                        "unsaved": True,
+                    })
                 include_archived = (
                     (params.get("archived") or ["0"])[0].lower()
                     in ("1", "true", "yes", "all")
@@ -34672,11 +34869,18 @@ def run_web(
                 except ValueError:
                     offset = 0
                 page = rows[offset:] if limit <= 0 else rows[offset:offset + limit]
-                # 标记正在跑的会话，侧栏据此显示小圆点：多会话并行时用户要
-                # 知道哪一格的输出还在继续。
+                # 标记会话状态，侧栏据此显示带颜色的小圆点：
+                #   running  - 正在跑
+                #   waiting  - 停下来等用户确认（审批弹窗）
+                #   idle     - 没在动
                 for row in page:
                     live = registry.get(row["uuid"])
-                    row["running"] = bool(live is not None and live.active)
+                    if live is None or not live.active:
+                        row["running"] = "idle"
+                    elif live.snapshot()["waiting"]:
+                        row["running"] = "waiting"
+                    else:
+                        row["running"] = "running"
                 self._json(200, {
                     "sessions": page,
                     "total": total,
@@ -34816,6 +35020,7 @@ def run_web(
                         "default_workspace": default_workspace,
                         "shell": workspace.shell_state.to_dict(),
                         "busy": snapshot["active"],
+                        "waiting": snapshot["waiting"],
                         "confirm": bool(workspace.confirm),
                         "plan_pending": snapshot["plan_pending"],
                         "show_thinking": snapshot["show_thinking"],
@@ -34896,6 +35101,7 @@ def run_web(
                     context_state = session.context_state(current_info, active_client)
                     self._json(200, {
                         "busy": snapshot["active"],
+                        "waiting": snapshot["waiting"],
                         "api_format": active_connection.api_format,
                         "show_thinking": snapshot["show_thinking"],
                         "stream": snapshot["stream"],
@@ -35060,9 +35266,11 @@ def run_web(
                     bool(workspace._plan_mode_default),
                     str(workspace._plan_guard_default),
                 )
+                # session 就是这一格的 id，和落盘后完全一致（create_session
+                # 会沿用它）。以前这里返回 null、另给一个 pending 字段，前端
+                # 得维护"占位 id"这套额外状态，还得在首轮结束时换一次身份。
                 self._json(200, {
-                    "session": None,
-                    "pending": fresh_uuid,
+                    "session": fresh_uuid,
                     "messages": [],
                     "workspace": workspace.root,
                     "workspace_changed": changed,
@@ -35762,7 +35970,12 @@ def run_web(
                     "workspace": workspace.root,
                     "model": snapshot["model"] or defaults["client"].model,
                     "connection": snapshot["connection"] or defaults["connection"].name,
-                    "running": snapshot["active"],
+                    # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
+                    # 前端两处写法就得分叉，容易一处漏改。
+                    "running": (
+                        "waiting" if snapshot["waiting"]
+                        else ("running" if snapshot["active"] else "idle")
+                    ),
                 })
                 return
 

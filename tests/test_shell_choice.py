@@ -84,9 +84,9 @@ check(
     run_schema["function"]["parameters"]["required"],
 )
 check(
-    "switch_shell points at the run_command parameter",
-    "shell parameter of run_command" in tools["switch_shell"]["function"]["description"],
-    tools["switch_shell"]["function"]["description"],
+    "switch_shell is not offered to the model",
+    "switch_shell" not in tools,
+    sorted(tools),
 )
 check(
     "list_shell description mentions the run_command parameter",

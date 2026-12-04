@@ -197,7 +197,7 @@ def call(path, body=None, timeout=15):
 
 def new_session() -> str:
     _, _, payload = call("/api/new", body={})
-    return json.loads(payload)["pending"]
+    return json.loads(payload)["session"]
 
 
 try:

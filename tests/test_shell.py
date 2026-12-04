@@ -316,12 +316,20 @@ out = ws.run_command("echo shell-ok")
 check("workspace run_command", "exit code: 0" in out and "shell-ok" in out, out)
 check("workspace shell result", f"shell: {real_sh_name} (" in out, out)
 check("workspace list_shells", ws.list_shells().startswith(f"current: {real_sh_name}"))
+# /shell 走的是 Workspace.switch_shell()，不经过工具分发。
 switched = ws.switch_shell(real_sh_name)
 check("workspace switch", f"switched shell to: {real_sh_name}" in switched, switched)
 tool_names = {tool["function"]["name"] for tool in agent.tool_schemas(ws)}
-check("shell tools advertised", {"list_shells", "switch_shell"} <= tool_names, tool_names)
+# 只暴露 list_shells：switch_shell 改的是进程级默认，模型不该有这个权力
+# （另一个会话会跟着变）。按需切换用 run_command 的 shell 参数。
+check("list_shells advertised", "list_shells" in tool_names, tool_names)
+check("switch_shell not advertised", "switch_shell" not in tool_names, tool_names)
 check("dispatch list_shells", ws.dispatch("list_shells", {}).startswith(f"current: {real_sh_name}"))
-check("dispatch switch_shell", "switched shell" in ws.dispatch("switch_shell", {"name": real_sh_name}))
+try:
+    ws.dispatch("switch_shell", {"name": real_sh_name})
+    check("dispatch switch_shell rejected", False, "should not be callable")
+except Exception as exc:  # noqa: BLE001 - 未知工具就是报错
+    check("dispatch switch_shell rejected", "switch_shell" in str(exc) or "unknown" in str(exc).lower(), exc)
 
 # ---------- automatic fallback ----------
 fallback_root = os.path.join(root, "fallback")

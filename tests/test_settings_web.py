@@ -255,7 +255,7 @@ try:
         headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
     )
     with urllib.request.urlopen(new_req, timeout=30) as new_resp:
-        busy_session = json.loads(new_resp.read())["pending"]
+        busy_session = json.loads(new_resp.read())["session"]
 
     def run_chat():
         req = urllib.request.Request(

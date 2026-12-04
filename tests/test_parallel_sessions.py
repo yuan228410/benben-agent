@@ -111,7 +111,7 @@ def call(path, body=None, timeout=20):
 
 def new_session() -> str:
     _, payload = call("/api/new", body={})
-    return json.loads(payload)["pending"]
+    return json.loads(payload)["session"]
 
 
 def chat(session, message, timeout=30):
@@ -124,17 +124,22 @@ try:
           (log_path.read_text(errors="replace")[-400:] if log_path.exists() else "no log"))
 
     if token:
-        # ---- 1. the placeholder id must become the real one -------------
+        # ---- 1. the id stays the same across the first turn --------------
+        # /api/new used to hand out a placeholder that the first turn replaced
+        # with a different uuid, so the UI had to migrate everything to the new
+        # id. The conversation now keeps its id from creation (the transcript
+        # file is created with that same id), so both sides agree from the
+        # start -- one less thing that can go out of sync.
         a = new_session()
         _, payload = chat(a, "hello")
         first = json.loads(payload)
         check("first turn answers", first.get("ok") is True, first)
         real = first.get("session")
-        check("done reports a real session id", bool(real) and real != a, (a, real))
+        check("the session keeps the id it was created with",
+              bool(real) and real == a, (a, real))
 
-        # The UI learns the real id from the done event and uses it from then
-        # on. A second message must land on the same transcript, so the history
-        # it reports has to contain the first exchange.
+        # A second message must land on the same transcript, so the history it
+        # reports has to contain the first exchange.
         _, payload = chat(real, "second")
         second = json.loads(payload)
         check("second turn on the real id answers", second.get("ok") is True, second)

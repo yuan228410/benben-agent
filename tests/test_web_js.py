@@ -98,6 +98,61 @@ if PANE_TEST.exists():
 else:
     check("pane test harness present", False, str(PANE_TEST))
 
+# 一轮结束后按钮要换回"发送"。这条专门防作用域错误：doneEvent 一旦声明在
+# try 里面，finally 就够不到，抛 ReferenceError 之后同步按钮那步不执行，
+# 按钮会一直停在"停止"。node --check 看不出这种问题。
+SETTLE_TEST = Path(__file__).resolve().with_name("web_js_send_settle_test.js")
+if SETTLE_TEST.exists():
+    settle_result = subprocess.run(
+        [node, str(SETTLE_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    settle_output = settle_result.stdout + settle_result.stderr
+    check(
+        "stop button turns back into send after a turn",
+        settle_result.returncode == 0
+        and "all send-settle checks passed" in settle_result.stdout,
+        settle_output[-2000:],
+    )
+else:
+    check("send-settle test harness present", False, str(SETTLE_TEST))
+
+# 侧栏圆点的状态合成：跑着 / 等确认 / 出错 / 新会话占位行。
+DOT_TEST = Path(__file__).resolve().with_name("web_js_dot_state_test.js")
+if DOT_TEST.exists():
+    dot_result = subprocess.run(
+        [node, str(DOT_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    dot_output = dot_result.stdout + dot_result.stderr
+    check(
+        "sidebar dot reflects running / waiting / error",
+        dot_result.returncode == 0
+        and "all dot state checks passed" in dot_result.stdout,
+        dot_output[-2000:],
+    )
+else:
+    check("dot state test harness present", False, str(DOT_TEST))
+
+# 切换会话时，历史必须重新渲染。以前拿"这一格是否已有内容"当条件，有就
+# 跳过；残留的空壳或过期内容于是永远留在那儿，切过去看着是空的，刷新才好。
+# 只有正在跑的会话才该跳过——它还在往这一格里写。
+# #log 是所有会话格子的容器。空状态曾经把它整个藏起来，结果一切换会话
+# 每一格都看不见（"切回来内容没了，刷新才出来"）。藏的必须是外层 wrap。
+check(
+    "empty state hides the wrapper, never the pane container",
+    "logWrapEl.hidden = !hasContent" in text
+    and "logRootEl.hidden" not in text,
+)
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))

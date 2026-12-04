@@ -287,7 +287,7 @@ if url:
         headers={"Content-Type": "application/json", "X-Token": token}, method="POST",
     )
     with urllib.request.urlopen(_new, timeout=30) as _resp:
-        _SESSION = json.loads(_resp.read())["pending"]
+        _SESSION = json.loads(_resp.read())["session"]
 
     req = urllib.request.Request(
         base + "/api/chat", data=json.dumps({"message": "hi", "images": [], "session": _SESSION}).encode(),

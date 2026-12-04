@@ -178,9 +178,9 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 /shell auto            重新自动检测
 ```
 
-模型也能回答“有哪些 shell”“当前用哪个”，并在用户要求时通过 `switch_shell` 工具切换。Web 聊天框输入 `/shell` 也可以查看或切换。
+模型也能回答“有哪些 shell”“当前用哪个”。切换默认 shell 是人的设置，走 `/shell`（CLI 与 Web 聊天框都支持）：模型没有这个工具，它按命令语法自己选 `run_command` 的 `shell` 参数。
 
-系统提示词只在启动时生成一次，切换 shell 后不会重写，避免破坏 prompt 缓存。模型通过 `list_shells`、`switch_shell` 和 `run_command` 返回的 `shell:` 行获取当前 shell。注意 `run_command` 工具描述里嵌入的可用 shell 列表是启动时的快照，`switch_shell` 或 `/shell` 切换后不会刷新，需要最新列表时调用 `list_shells`。
+系统提示词只在启动时生成一次，切换 shell 后不会重写，避免破坏 prompt 缓存。模型通过 `list_shells` 和 `run_command` 返回的 `shell:` 行获取当前 shell。注意 `run_command` 工具描述里嵌入的可用 shell 列表是启动时的快照，`/shell` 切换后不会刷新，需要最新列表时调用 `list_shells`。
 
 ### 为单条命令指定 shell
 
@@ -195,7 +195,7 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 - 命令要按所选 shell 的语法写：POSIX 用 `grep`/`sed`/`awk`，PowerShell 用 `Get-ChildItem`/`Select-String`，cmd 用 `dir`/`findstr`。
 - 只读判定按所选 shell 的语法计算：在 Git Bash 里 `cat` 属于只读命令，不需要批准；在 PowerShell 里所有命令都按可能修改状态处理。
 - shell 名不存在时直接报错，并附上当前可用 shell 列表。
-- 需要持久改变默认 shell 时用 `switch_shell` 或 `/shell`。
+- 需要持久改变默认 shell 时用 `/shell`（模型的 `run_command` 只能按次指定）。
 
 `run_command` 的工具描述里会动态注入当前默认 shell 和可用 shell 列表，模型据此自行选择：用哪个 shell 是模型自己的判断，不必每次问用户。
 
@@ -224,7 +224,7 @@ Windows 乱码处理：
 行为：
 
 - 按当前可用 shell 的顺序尝试，成功时在结果里标注 `[fallback]`。
-- 回退只对本次命令生效，不改变当前 shell；需要持久切换用 `/shell` 或 `switch_shell`。
+- 回退只对本次命令生效，不改变当前 shell；需要持久切换用 `/shell`。
 - 所有 shell 都不认识时，结果会给出 `[fallback] reason`、每个 shell 的简短错误，以及安装工具/更换命令的建议。
 - 普通失败（权限、文件不存在、语法错误等）不会触发回退，避免重复执行。
 - 显式指定了 `shell` 的命令不做回退；失败时提示换一个 shell 或改写成该 shell 的语法。
@@ -1778,7 +1778,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `job_list` | 列出后台任务的状态、已运行时间和命令 | 无 |
 | `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字） | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
 | `list_shells` | 列出检测到的 shell 和当前 shell | 无 |
-| `switch_shell` | 切换默认 shell | 无 |
+| `list_shells` | 列出可用 shell 与当前值 | 无 |
 | `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
 | `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |
 | `click` | 移动鼠标并点击，支持左中右键、双击、窗口相对坐标（需 `--gui-use`） | `--confirm` 时询问 |
@@ -1819,7 +1819,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
 | `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式守卫 |
 
-全部功能开启时共 55 个工具（不含 MCP 动态注入的工具）。
+全部功能开启时共 54 个工具（不含 MCP 动态注入的工具）。
 
 审批列的含义：
 
@@ -1981,7 +1981,9 @@ Markdown 支持范围贴近 GFM：
 - 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。把 `compress.enabled` 设为 `false` 则恢复成从头截断。`run_command` 在读取输出时就按上限截断，不会把整份输出缓冲进内存；文件读取默认最多 3000 行。
 - `search`/`glob` 是纯 Python 实现，跳过 `.git`、`node_modules`、`__pycache__` 等目录，支持工作区外路径；`glob` 在遍历阶段就剪枝并限制 10 秒扫描预算，`search` 跳过常见二进制扩展名，并限制单文件 2 MB、默认最多 20k 文件/200 MB/10 秒。`search` 会从正则里提取必然出现的字面量子串（如 `class\s+Workspace` 中的 `Workspace`），先用 `in` 过滤掉绝大多数行再跑正则，有字面量的模式快 1.5–3 倍，结果与不加预过滤完全一致；`foo|bar`、`x?` 这类提取不出必然子串的模式自动退回纯正则。
 - `read_file_outline` 的解析结果按 `(realpath, mtime_ns, size)` 做 LRU 缓存（上限 128 个文件，带锁）：`ast.parse` 在 3 万行的文件上要 0.5 秒左右，而模型经常反复看同一个文件，命中后降到 0.2 毫秒。缓存的是解析出的结构列表而非最终字符串，所以不同 `max_items` 不会串结果；文件一改，`mtime`/`size` 变化会自动重算。
-- 工具列表（`tool_schemas`）按输入签名缓存：每个模型调用都要带一份工具 schema，而构造它要复制 `run_command` 的描述（含 shell 提示）并探测 GUI 能力。签名覆盖所有影响输出的开关（shell、skills、MCP、计划模式等），任一变化即重算，所以 `switch_shell` 后下一步模型看到的 `run_command` 描述是最新的。
+- 工具列表（`tool_schemas`）按输入签名缓存：每个模型调用都要带一份工具 schema，而构造它要复制 `run_command` 的描述（含 shell 提示）并探测 GUI 能力。签名覆盖所有影响输出的开关（shell、skills、MCP、计划模式等），任一变化即重算。
+- 缓存挂在**当前会话**上，不是共享的 workspace：签名里的计划模式是会话级的，挂在 workspace 上只有一份，两个会话会互相挤掉对方的缓存，甚至读到对方的工具列表（计划模式的会话看不到 `submit_plan`）。没有会话绑定时（CLI）才回落 workspace。
+- 因此 `/shell` 这类全局改动会让签名变化，但缓存按会话各存一份，各会话在下次调用 `tool_schemas()` 时按新签名重建；它不保证别的会话已经打开的回合立刻看到新描述。
 - 同一个 assistant 回合里的多个 `tool_calls`，若全是纯读取类工具（`read_file`/`read_files`/`search`/`glob`/`list_dir`/`read_file_outline`/`job_output`/`job_list`），会用最多 4 个线程并发执行，结果仍按模型给出的顺序回填；含写类或 GUI 工具时保持串行。同一回合里重复的 `(工具, 参数)` 只执行一次，后续重复项收到一句指向首个结果的提示而不是完整副本。
 - 模型写错的工具名和参数名会被规范化而不是直接报错（历史会话里每次写错都白费一轮模型调用）：`read_command` 按 `run_command` 处理，`cmd`/`timeout`/`timeout_ms` 按 `command`/`timeout_seconds` 处理，文件工具的 `file`/`file_path` 按 `path`、`write_file` 的 `text` 按 `content`、搜索的 `query`/`regex`/`dir` 按 `pattern`/`path` 处理。只映射语义完全相同的名字，模型自己拼对的参数不会被覆盖；映射后仍走原工具的审批和只读检查。
 - 文件工具不再限制在工作区内：`write_file`、`edit_file` 可以写任意可写路径。默认 `--confirm` 关闭，Web 模式默认也不审批；需要写操作确认时请加 `--confirm`（Web 用 `--confirm --web`），不要让不可信的网页或文件内容驱动写系统配置。
@@ -2012,7 +2014,7 @@ python3 tests/run_all.py
 - 交互模式下网络/API 错误只打印原因并保留历史，不会退出；可以直接重试，或 `/exit` 后用 `-c` 恢复。
 - 网页使用 SSE 传输，流式关闭时会在完整响应后一次性返回；只适合本机单用户使用，不做多用户隔离。
 - 网页里 assistant 输出的远程 `https` 图片会直接加载，会向图片服务器暴露本机 IP；上传的图片以 base64 写入会话文件，带图会话会明显变大。
-- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成，`switch_shell` 或 `/shell` 切换后不会刷新；需要实时列表时调用 `list_shells`。
+- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成，`/shell` 切换后不会刷新；需要实时列表时调用 `list_shells`。
 - 计划模式默认只靠提示词约束模型（`--plan-guard off`），模型理论上仍能改动文件；开 `approve` 或 `deny` 才有硬性拦截，网页端的 `approve` 会降级为"拒绝并让模型转述给你"。
 - 切换计划模式会重建系统提示词和工具列表，击穿一次 prompt 缓存。
 

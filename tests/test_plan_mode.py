@@ -435,7 +435,7 @@ def web_api(path, body=None):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=30) as response:
-            _PLAN_SESSION = json.loads(response.read())["pending"]
+            _PLAN_SESSION = json.loads(response.read())["session"]
     if isinstance(body, dict) and "session" not in body:
         body = {**body, "session": _PLAN_SESSION}
     if body is None and path.startswith(("/api/runtime", "/api/state")):

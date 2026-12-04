@@ -167,7 +167,7 @@ def _ensure_session(token, base):
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=30) as response:
-        _SESSION["id"] = json.loads(response.read())["pending"]
+        _SESSION["id"] = json.loads(response.read())["session"]
     return _SESSION["id"]
 
 
@@ -368,14 +368,17 @@ try:
         and html.count('class="settings-tab') >= 5
         and 'data-panel="model"' in html
         and 'id="connection-select"' in html
-        and 'id="theme-select"' in html,
+        # 主题从下拉改成了色卡网格。
+        and 'id="theme-grid"' in html,
     )
     check(
         "web html session extras",
         'id="session-archived"' in html
         and 'id="session-pin"' in html
         and 'id="session-archive"' in html
-        and "checkRuntimeDrift" in html,
+        # 右键菜单里的"彻底删除"，以及不再有跨标签页漂移轮询。
+        and 'id="session-destroy"' in html
+        and "checkRuntimeDrift" not in html,
     )
     check(
         "web html stream toggle",

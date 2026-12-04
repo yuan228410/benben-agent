@@ -160,7 +160,11 @@ const stubEl = () => {
   const el = {
     hidden: false, innerHTML: "", textContent: "", value: "", title: "",
     disabled: false, checked: false, scrollTop: 0, scrollHeight: 0,
-    dataset: {}, style: {}, classList: mkClassList(),
+    dataset: {}, classList: mkClassList(),
+    // 真实浏览器里 style 是 CSSStyleDeclaration，主题色卡用 setProperty。
+    style: { _v: {}, setProperty(k, v) { this._v[k] = v; },
+             getPropertyValue(k) { return this._v[k] || ""; },
+             removeProperty(k) { delete this._v[k]; } },
     addEventListener() {}, removeEventListener() {}, appendChild() {},
     removeChild() {}, remove() {}, focus() {}, blur() {}, click() {},
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null,
