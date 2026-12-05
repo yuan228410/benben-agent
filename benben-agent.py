@@ -8248,6 +8248,84 @@ def ensure_startup_workspace(workspace: str) -> dict[str, Any] | None:
     return created
 
 
+def _register_workspace(workspace: str) -> dict[str, Any]:
+    """Record a workspace the user named, so it exists on its own.
+
+    Creating a workspace is an explicit act: the user pointed the agent at a
+    directory. It belongs in the table right away, not only once a session
+    happens to be written under it.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        raise SessionError("workspace must not be empty")
+
+    def mutate(rows: dict[str, Any]) -> dict[str, Any]:
+        entry = rows.get(key)
+        if not isinstance(entry, dict):
+            display = _workspace_display_default(workspace)
+            dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+            entry = {"name": display, "dir": dir_name}
+        rows[key] = entry
+        return {"workspace": key, "name": str(entry.get("name") or ""), "dir": str(entry.get("dir") or "")}
+
+    result = _update_workspaces(mutate)
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return result
+
+
+def _delete_workspace(workspace: str) -> dict[str, Any]:
+    """Remove a workspace from the table, and nothing else.
+
+    Deleting a workspace is an explicit act, so it happens here and nowhere
+    else. Deleting sessions must never call this: a workspace that lost its
+    last conversation still exists as a place the user chose.
+
+    The transcript directory is left alone. The sessions inside it are the
+    user's, and the directory name is reused if the same workspace comes
+    back later.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        raise SessionError("workspace must not be empty")
+
+    def mutate(rows: dict[str, Any]) -> dict[str, Any]:
+        rows.pop(key, None)
+        return {"workspace": key}
+
+    result = _update_workspaces(mutate)
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return result
+
+
+def workspace_listings() -> list[dict[str, Any]]:
+    """Every known workspace, whether or not it still holds a session.
+
+    A workspace is a place the user pointed the agent at; it outlives the
+    conversations inside it. Deleting the last session of a workspace must
+    not make the workspace disappear -- only an explicit action may do that.
+    The sidebar therefore needs the full list, not just the workspaces that
+    happen to have rows in the current session page.
+    """
+    rows = _load_workspaces()
+    listings: list[dict[str, Any]] = []
+    for key, entry in rows.items():
+        if not isinstance(entry, dict):
+            continue
+        path = _workspace_key(key)
+        if not path:
+            continue
+        listings.append({
+            "workspace": path,
+            "name": str(entry.get("name") or "") or _workspace_display_default(path),
+            "dir": str(entry.get("dir") or ""),
+            "pinned": bool(entry.get("pinned")),
+        })
+    listings.sort(key=lambda item: (0 if item["pinned"] else 1, item["name"].lower()))
+    return listings
+
+
 def _workspace_names_snapshot() -> dict[str, dict[str, Any]]:
     """One read of the table for a whole listing pass.
 
@@ -25307,6 +25385,8 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .session-workspace-head::marker { color: var(--text-faint); }
 /* 置顶的工作区组：组头加个小标记，和"置顶"会话区呼应。 */
 .session-workspace-pin { margin-left: auto; font-size: 9px; opacity: 0.85; }
+/* 空工作区：会话删光之后它还在，这里说明它是空的，不是加载失败。 */
+.session-workspace-empty { margin: 2px 0 2px 8px; color: var(--text-faint); font-size: 10px; }
 .session-date { margin: 4px 0 2px 8px; font-weight: 500; font-size: 10px; }
 .mcp-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .mcp-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -26917,6 +26997,8 @@ option { background: var(--surface); color: var(--text); }
   <button id="workspace-archive" type="button">归档全部会话</button>
   <button id="workspace-trash" class="danger" type="button">会话移到回收站</button>
   <button id="workspace-purge" class="danger" type="button">删除全部会话</button>
+  <hr class="menu-sep">
+  <button id="workspace-delete" class="danger" type="button">删除工作区</button>
 </div>
 <div id="session-menu" class="session-menu" hidden>
   <button id="session-pin" type="button">置顶</button>
@@ -29560,11 +29642,15 @@ const workspaceNewSessionEl = document.getElementById("workspace-new-session");
 const workspaceArchiveEl = document.getElementById("workspace-archive");
 const workspaceTrashEl = document.getElementById("workspace-trash");
 const workspacePurgeEl = document.getElementById("workspace-purge");
+const workspaceDeleteEl = document.getElementById("workspace-delete");
 let menuWorkspace = null;
 // 打开菜单时该工作区的归档会话数：>0 时菜单项变成「取消归档」。
 let menuWorkspaceArchived = 0;
 // 工作区路径 -> 该组里归档会话数，由 /api/sessions 带回。
 let workspaceArchivedCounts = {};
+// 工作区列表，独立于会话。删光一个工作区里的会话，工作区本身还在，
+// 侧栏照样要把它列出来——不然用户会以为删会话顺带删了工作区。
+let workspaceList = [];
 
 function hideWorkspaceMenu() {
   if (workspaceMenuEl) workspaceMenuEl.hidden = true;
@@ -29634,6 +29720,27 @@ async function renameWorkspaceFromGroupMenu() {
     });
     const note = data.dir && data.dir !== value ? "（目录: " + data.dir + "）" : "";
     setSessionStatus("工作区已重命名为: " + data.name + note);
+    await loadSessions();
+  } catch (err) {
+    setSessionStatus(String(err));
+  }
+}
+
+// 删除工作区：只从工作区表里去掉这一条，会话文件不动。
+// 这是唯一能删掉工作区的地方——删会话不会连带删工作区。
+async function deleteWorkspaceFromGroupMenu() {
+  const group = menuWorkspace;
+  hideWorkspaceMenu();
+  if (!group || !group.workspace) return;
+  const confirmed = window.confirm(
+    "删除工作区「" + group.label + "」？\n\n"
+    + "这个工作区会从侧栏消失，它里面的会话不受影响。\n"
+    + "要删会话请用「删除全部会话」。"
+  );
+  if (!confirmed) return;
+  try {
+    await api("/api/workspace/delete", { workspace: group.workspace });
+    setSessionStatus("工作区已删除: " + group.label);
     await loadSessions();
   } catch (err) {
     setSessionStatus(String(err));
@@ -29735,6 +29842,12 @@ if (workspaceNewSessionEl) {
   workspaceNewSessionEl.onclick = (event) => {
     event.stopPropagation();
     newSessionInGroupWorkspace();
+  };
+}
+if (workspaceDeleteEl) {
+  workspaceDeleteEl.onclick = (event) => {
+    event.stopPropagation();
+    deleteWorkspaceFromGroupMenu();
   };
 }
 
@@ -30175,40 +30288,66 @@ function renderSessionRows() {
     }
     buckets.get(key).push(s);
   }
-  // 置顶的工作区组排在前面，其余保持后端给的顺序（最近活跃优先）。
-  order.sort((a, b) => {
-    const pa = buckets.get(a)[0].workspace_pinned ? 0 : 1;
-    const pb = buckets.get(b)[0].workspace_pinned ? 0 : 1;
-    return pa - pb;
-  });
+  // 工作区列表是权威：它记着用户建过的每一个工作区，跟里面还有没有会话无关。
+  // 只按会话分组的话，最后一个会话一删，工作区就从侧栏消失了，
+  // 用户会以为"删会话顺带把工作区删了"。所以这里以工作区列表为准，
+  // 会话列表只负责往组里填内容。
+  const known = new Map();
+  for (const item of workspaceList) {
+    const path = String(item.workspace || "");
+    if (!path) continue;
+    known.set(path, item);
+  }
+  // 会话里出现、但工作区表里没有的（比如老会话），也得显示出来。
   for (const key of order) {
-    const rows = buckets.get(key);
+    if (known.has(key)) continue;
+    const sample = buckets.get(key)[0];
+    known.set(key, {
+      workspace: key,
+      name: sample.workspace_name || "",
+      pinned: !!sample.workspace_pinned,
+    });
+  }
+  const groups = Array.from(known.keys());
+  // 置顶的工作区组排在前面，其余按名称排。
+  groups.sort((a, b) => {
+    const pa = known.get(a).pinned ? 0 : 1;
+    const pb = known.get(b).pinned ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    const na = known.get(a).name || _basename(a);
+    const nb = known.get(b).name || _basename(b);
+    return na.localeCompare(nb);
+  });
+  for (const key of groups) {
+    const meta = known.get(key);
+    const rows = buckets.get(key) || [];
     const sample = rows[0];
-    const label = sample.workspace_name || _basename(sample.workspace) || "未指定工作区";
+    const label = meta.name || (sample && sample.workspace_name)
+      || _basename(key) || "未指定工作区";
     const details = document.createElement("details");
     details.className = "session-workspace";
     details.open = workspaceGroupOpen(key, true);
     const summary = document.createElement("summary");
     summary.className = "session-workspace-head";
     summary.textContent = label;
-    summary.title = sample.workspace || "";
-    if (sample.workspace_pinned) {
+    summary.title = key;
+    if (meta.pinned) {
       const pin = document.createElement("span");
       pin.className = "session-workspace-pin";
       pin.textContent = "📌";
       pin.title = "已置顶";
       summary.appendChild(pin);
     }
-    // 组头右键：置顶整组 / 改显示名 / 在这个工作区新建会话。
+    // 组头右键：置顶整组 / 改显示名 / 在这个工作区新建会话 / 删除工作区。
     // 组头的点击归 details 管折叠，右键要 preventDefault 免得弹出浏览器菜单。
     summary.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
       hideSessionMenu();
       openWorkspaceMenu(event, {
-        workspace: sample.workspace || "",
+        workspace: key,
         label: label,
-        pinned: !!sample.workspace_pinned,
+        pinned: !!meta.pinned,
       });
     });
     details.appendChild(summary);
@@ -30224,6 +30363,14 @@ function renderSessionRows() {
         details.appendChild(dateHeading);
       }
       details.appendChild(sessionRowEl(s));
+    }
+    // 空工作区：会话删光之后它还在，但得说清楚它是空的，
+    // 否则用户以为侧栏坏了。点一下就能在这个工作区新建会话。
+    if (!rows.length) {
+      const empty = document.createElement("div");
+      empty.className = "session-workspace-empty";
+      empty.textContent = "没有会话";
+      details.appendChild(empty);
     }
     details.addEventListener("toggle", () => {
       workspaceGroupSetOpen(key, details.open);
@@ -30339,6 +30486,8 @@ async function loadSessions(reset = true) {
     sessionTotal = Number(data.total) || sessionRows.length;
     // 每个工作区里有多少归档会话：决定右键菜单给"归档"还是"取消归档"。
     workspaceArchivedCounts = data.archived_by_workspace || {};
+    // 工作区列表单独拿：会话删光之后，工作区还得留在侧栏里。
+    if (Array.isArray(data.workspaces)) workspaceList = data.workspaces;
     sessionOffset = sessionRows.length;
     sessionsData = sessionRows;
     renderSessionRows();
@@ -31807,12 +31956,22 @@ async function openSession(uuid) {
     if (data.workspace) currentWorkspace = data.workspace;
     // 切到这一格会话的 DOM：别的会话即使还在跑，输出也不会串到这里。
     switchToPane(currentSession);
-    // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
+    // 以服务端说的为准，别信本地那个 busy 标志。本地标志只在本页发起的
+    // 那一轮里可靠：审批超时后服务端早就收工了，本地的 busy 却还卡在 true，
+    // 于是这里跳过 renderHistory，消息区就一直空着——来回切也没用，
+    // 刷新一下（pane 全清）才恢复。
+    const serverRunning = data.running === "running" || data.running === "waiting";
     const pane = sessionPanes.get(currentSession);
-    if (!(pane && pane.busy)) {
+    if (pane) {
+      pane.busy = serverRunning;
+      pane.waiting = data.running === "waiting";
+    }
+    // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
+    if (!serverRunning) {
       // 打开历史会话：压缩块回到它真实发生的位置。
       renderHistory(data.messages, true);
     }
+    syncSessionControls();
     loadSessions();
     await loadRuntimeSettings();
     if (seq !== openSessionSeq) return;
@@ -31974,7 +32133,6 @@ function closeApprovalModal(forget) {
   approvalModalEl.hidden = true;
   currentApprovalId = null;
 }
-
 async function respondApproval(allow) {
   const id = currentApprovalId;
   if (!id) {
@@ -32033,6 +32191,12 @@ function renderWorkspaceOptions() {
   const seen = [];
   if (globalWorkspace) seen.push(globalWorkspace);
   if (currentWorkspace && !seen.includes(currentWorkspace)) seen.push(currentWorkspace);
+  // 工作区列表也要进下拉：里面可能有还没建过会话的工作区，
+  // 用户新建会话时照样能选到它。
+  for (const item of workspaceList) {
+    const workspace = String(item.workspace || "");
+    if (workspace && !seen.includes(workspace)) seen.push(workspace);
+  }
   for (const row of sessionsData) {
     const workspace = row.workspace || "";
     if (workspace && !seen.includes(workspace)) seen.push(workspace);
@@ -32048,7 +32212,8 @@ function renderWorkspaceOptions() {
 // 从侧栏"+ 新建"进来时沿用当前全局工作区。
 function openNewSessionDialog(workspace) {
   renderWorkspaceOptions();
-  const preset = (workspace || "").trim();
+  // 这个参数只认路径字符串：直接当事件处理器用时传进来的其实是 Event 对象。
+  const preset = typeof workspace === "string" ? workspace.trim() : "";
   newSessionWorkspaceEl.value = preset || globalWorkspace || currentWorkspace;
   newSessionStatusEl.textContent = "";
   newSessionModalEl.hidden = false;
@@ -32061,9 +32226,19 @@ function closeNewSessionDialog() {
 }
 
 async function newSession(workspace, fromDialog = false) {
-  const value = (workspace === undefined ? "" : workspace || "").trim();
+  // workspace 可能是 undefined、null 或事件对象，都按空路径处理。
+  const value = typeof workspace === "string" ? workspace.trim() : "";
   const body = value ? { workspace: value } : {};
   try {
+    // 用户点名了一个工作区，就让它立刻成为一个独立存在的工作区，
+    // 别等会话落盘才在侧栏上冒出来。
+    if (value) {
+      try {
+        await api("/api/workspace/register", { workspace: value });
+      } catch (err) {
+        // 登记失败不挡住建会话：会话本身才是主要目的。
+      }
+    }
     const data = await api("/api/new", body);
     // 新会话只是会话表里新的一格，其它会话照常在跑。
     currentSession = data.session || null;
@@ -33802,6 +33977,10 @@ function dispatchStreamEvent(event) {
     endStreamThinking();
     addLine("warning", "⚠ " + event.text);
     if (event.text && event.text.indexOf("审批") >= 0) {
+      // 审批超时或被取消：服务端不再等用户了，这一格也不再"跑着"。
+      // 不清掉 busy 的话，这一格会永远显示成运行中，连带点开时跳过历史渲染，
+      // 消息区一片空白，刷新才恢复。
+      markPaneWaiting(false);
       closeApprovalModal();
     }
   }
@@ -34111,7 +34290,8 @@ async function send(explicitText) {
   }
 }
 
-document.getElementById("new").onclick = openNewSessionDialog;
+// 不能直接把 openNewSessionDialog 挂成 onclick：那样点进来第一个参数是事件对象。
+document.getElementById("new").onclick = () => openNewSessionDialog();
 newSessionCloseEl.onclick = closeNewSessionDialog;
 newSessionCancelEl.onclick = closeNewSessionDialog;
 newSessionStartEl.onclick = async () => {
@@ -36068,7 +36248,14 @@ def run_web(
                     "offset": offset,
                     "limit": limit,
                     "archived_by_workspace": archived_by_workspace,
+                    # 工作区列表独立于会话：会话删光，工作区还在。
+                    # 侧栏只按会话分组的话，最后一个会话一删，工作区就跟着没了。
+                    "workspaces": workspace_listings(),
                 })
+                return
+            if parsed.path == "/api/workspaces":
+                # 工作区是独立于会话的东西：会话全删光，这里照样有它。
+                self._json(200, {"workspaces": workspace_listings()})
                 return
             if parsed.path == "/api/trash":
                 rows = trashed_session_rows()
@@ -36956,6 +37143,34 @@ def run_web(
                     result = bulk_workspace_sessions(
                         raw_workspace.strip(), action, registry
                     )
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
+                return
+
+            if parsed.path == "/api/workspace/register":
+                # 用户点名了一个工作区：立刻登记，别等会话落盘才出现。
+                raw_workspace = payload.get("workspace")
+                if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+                    self._error(400, "workspace must be a non-empty string")
+                    return
+                try:
+                    result = _register_workspace(raw_workspace.strip())
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
+                return
+
+            if parsed.path == "/api/workspace/delete":
+                # 删工作区只能从这里来。删会话不会连带删工作区。
+                raw_workspace = payload.get("workspace")
+                if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+                    self._error(400, "workspace must be a non-empty string")
+                    return
+                try:
+                    result = _delete_workspace(raw_workspace.strip())
                 except SessionError as exc:
                     self._error(400, str(exc))
                     return

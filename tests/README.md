@@ -92,7 +92,7 @@ python3 tests/test_tool_fixes.py
 | `test_skills.py` | 技能发现、技能工具、脚本 |
 | `test_skills_manage.py` | 技能创建/更新/删除、默认全局作用域、目录/zip/git 安装、风险扫描、待确认批准、备份、工具暴露、CLI |
 | `test_skills_web.py` | Web 技能列表/搜索/详情/创建/编辑/删除/安装/批准/拒绝、禁用模式 |
-| `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`） |
+| `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`）；另有几个专项回归：切会话时日志区不消失、侧栏圆点状态、发送按钮收尾、点开会话渲染历史（本地 busy 卡住时也照常渲染）、工作区分组（会话删光后工作区仍在）、新建会话对话框不把事件对象当路径 |
 | `test_web_approval.py` | Web 审批：允许/拒绝/停止/超时、计划模式守卫弹窗、非流式 409、前端弹窗 HTML |
 | `test_settings_web.py` | Web 默认设置：读取/保存、立即生效、重启项、校验、密钥隐藏、对话中 409 |
 | `test_plan_sessions_web.py` | 计划状态按会话隔离、切换后不串计划、删除后计划清理、恢复会话不还原已删计划 |
@@ -123,6 +123,7 @@ python3 tests/test_tool_fixes.py
 | `test_resume_replay.py` | `-c` 恢复会话时的历史回显：只取最后 N 个用户回合、`0` 关闭、轮数超过实际回合数不报错、消息列表不被改写（纯显示）、tool_call 折成一行摘要且最多列三个工具名、compact 摘要与图片载体不计入轮数、助手多段文本全部保留、回显走 Markdown 渲染（表格对齐、粗体去标记）、配置默认值与边界校验、CLI 端到端（按配置回显指定轮数、`0` 时只剩消息数那一行） |
 | `test_markdown_render.py` | 终端 Markdown 渲染：GFM 表格规则（`\|` 转义不再崩、表头/分隔行单元格数不等不算表格、正文行增删、无竖线行仍属表格、遇块级结构结束）、表格按终端宽度收窄（装得下时逐字节不变、窄列不被折、多列与超宽单列都有界）、ANSI 折行不丢字不切断转义且样式跨行、反斜杠转义、图片/链接/自动链接；流式与非流式输出逐字节等价（20 个样本 × 9 种分片方式）、表格延后到结束才出现、中断不丢字、渲染过程不含光标移动；CLI 端到端（伪终端渲染、管道保持裸 Markdown） |
 | `test_workspace.py` | 工作空间校验、`/session new <path>`、`/workspace`、`-c` 恢复自动切换 |
+| `test_workspace_lifecycle.py` | 工作空间的生命周期：删光/归档/回收/批量删除会话都不带走工作空间，只有显式删除才真的删，删掉的工作区不会自己回来，会话文件不受影响 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
 | `test_memory_cleanup.py` | 长期记忆去重、按数量/时间清理、情景记忆清理 |

@@ -165,6 +165,75 @@ if BLANK_TEST.exists():
 else:
     check("blank pane test harness present", False, str(BLANK_TEST))
 
+# 点开会话时消息区空白：以前 openSession 只看本地的 pane.busy，审批超时后
+# 那个标志卡在 true，就跳过 renderHistory，消息区一直空着，刷新才恢复。
+# 现在以 /api/open 返回的 running 为准。
+OPEN_SESSION_TEST = Path(__file__).resolve().with_name("web_js_open_session_test.js")
+if OPEN_SESSION_TEST.exists():
+    open_result = subprocess.run(
+        [node, str(OPEN_SESSION_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    open_output = open_result.stdout + open_result.stderr
+    check(
+        "opening a session renders its history even after a stale busy flag",
+        open_result.returncode == 0
+        and "all open-session checks passed" in open_result.stdout,
+        open_output[-2000:],
+    )
+else:
+    check("open-session test harness present", False, str(OPEN_SESSION_TEST))
+
+# 工作区是独立于会话的东西。侧栏的组以前按会话列表分桶，会话删光，
+# 那个工作区的组就整个不见了——用户看到的是"删会话顺带把工作区删了"。
+# 这条守住：工作区列表才是权威，空工作区照样列出来。
+WORKSPACE_GROUP_TEST = Path(__file__).resolve().with_name("web_js_workspace_group_test.js")
+if WORKSPACE_GROUP_TEST.exists():
+    group_result = subprocess.run(
+        [node, str(WORKSPACE_GROUP_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    group_output = group_result.stdout + group_result.stderr
+    check(
+        "a workspace stays in the sidebar after its sessions are gone",
+        group_result.returncode == 0
+        and "all workspace group checks passed" in group_result.stdout,
+        group_output[-2000:],
+    )
+else:
+    check("workspace group test harness present", False, str(WORKSPACE_GROUP_TEST))
+
+# 侧栏"+ 新建"曾经把事件对象当工作区路径传进去，一打开就抛
+# "(workspace || "").trim is not a function"。这条守住它的两条修法：
+# 调用点不传事件对象，函数内部也只认字符串。
+NEW_SESSION_TEST = Path(__file__).resolve().with_name("web_js_new_session_test.js")
+if NEW_SESSION_TEST.exists():
+    new_session_result = subprocess.run(
+        [node, str(NEW_SESSION_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    new_session_output = new_session_result.stdout + new_session_result.stderr
+    check(
+        "opening the new-session dialog survives a click event",
+        new_session_result.returncode == 0
+        and "all new-session checks passed" in new_session_result.stdout,
+        new_session_output[-2000:],
+    )
+else:
+    check("new-session test harness present", False, str(NEW_SESSION_TEST))
+
 # 切换会话时，历史必须重新渲染。以前拿"这一格是否已有内容"当条件，有就
 # 跳过；残留的空壳或过期内容于是永远留在那儿，切过去看着是空的，刷新才好。
 # 只有正在跑的会话才该跳过——它还在往这一格里写。
