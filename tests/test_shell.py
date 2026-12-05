@@ -273,7 +273,9 @@ prompt = agent.build_system_prompt(root, {}, posix_state)
 check("prompt startup shell", "启动时 shell：sh" in prompt)
 check("prompt available", "可用 shell（按优先顺序）：sh" in prompt)
 check("prompt static note", "系统提示只在启动时生成" in prompt)
-check("prompt startup date", "启动日期：" in prompt)
+# 启动日期已删除：它记的是进程启动那天的日期，跨天就成了过期锚点，
+# 而"用只读时间命令查当前时间"那条规则已经覆盖了这个需求。
+check("prompt drops the startup date", "启动日期" not in prompt)
 check("prompt posix commands", "grep/awk/sed" in prompt)
 check("prompt no fabrication", "不要编造" in prompt)
 check("prompt online lookup", "curl" in prompt and "Invoke-WebRequest" in prompt)

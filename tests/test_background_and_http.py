@@ -96,6 +96,12 @@ try:
     check("tail keeps the end", "500" in short, short[-80:])
 
     print("\n== 防泄漏：数量上限 ==")
+    # 数量上限是“同时在跑”的上限，所以测之前必须先把之前的任务停干净。
+    # 前面几段留下的任务在 POSIX 上早就退出了（不占槽位），在 Windows 上
+    # PowerShell 起进程慢，可能还占着位置，于是这里第一次 run_command 就
+    # 撞上限报错。跨平台的差异，测试自己得先清场。
+    ws.background_jobs.stop_all()
+    time.sleep(0.3)
     held = []
     for _ in range(mod.MAX_BACKGROUND_JOBS):
         result = ws.run_command(slow_cmd, timeout_seconds=5, background=True)
@@ -119,8 +125,14 @@ try:
     mod.BACKGROUND_JOB_TIMEOUT = 0.5
     try:
         timeout_ws = mod.Workspace(tempfile.mkdtemp(prefix="benben-jobs-to-"))
+        # 命令要跨平台：Windows 的 shell 没有 sleep，直接写死会启动失败，
+        # 测的就不是“自动超时”而是“命令报错”了。
+        if mod.os.name == "nt":
+            timeout_cmd = "Start-Sleep -Seconds 60"
+        else:
+            timeout_cmd = "sleep 60"
         tid = timeout_ws.run_command(
-            "sleep 60", timeout_seconds=5, background=True
+            timeout_cmd, timeout_seconds=5, background=True
         ).split()[1]
         time.sleep(1.2)
         state = timeout_ws.job_output(id=tid)
