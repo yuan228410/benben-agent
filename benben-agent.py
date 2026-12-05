@@ -269,7 +269,6 @@ import queue
 import re
 import secrets
 import select
-import sre_parse
 import shlex
 import shutil
 import stat
@@ -297,6 +296,16 @@ try:
     import termios
 except ImportError:  # Windows
     termios = None  # type: ignore[assignment]
+
+# ``sre_parse`` is deprecated since 3.11 -- its code lives on as ``re._parser``
+# -- and importing it prints a DeprecationWarning on every start. Python 3.8
+# through 3.10 only have the public name, so try the new location first and
+# fall back. Both expose the same ``parse`` and ``LITERAL`` that
+# ``_required_literal`` reads.
+try:
+    from re import _parser as _sre_parse
+except ImportError:  # Python < 3.11
+    import sre_parse as _sre_parse  # type: ignore[no-redef]
 
 try:
     import readline  # noqa: F401  enables line editing (wide chars, history) for input()
@@ -1161,7 +1170,7 @@ SYSTEM_PROMPT = """你叫笨笨，是一个在终端中工作的 AI 助手。你
   - 看实现：read_file（带行号）/ read_files（一次多个）；
   - 找文件：glob。
   一条 `grep -n … | head` 就是一个回合，同样的信息 search 一次就能拿到。
-- search 用 Python 正则：多个模式用 `a|b`，不要写 grep 的 `a\|b`（会被当成字面竖线）。
+- search 用 Python 正则：多个模式用 `a|b`，不要写 grep 的 `a\\|b`（会被当成字面竖线）。
 - 读代码要有预算：同一文件 read_file 超过 3 次、或同一段内容读了两次以上，说明方法
   错了，换 read_file_outline 或 search 重新定位。
 - 预览项目（“看下这个项目”“介绍下这个仓库”这类请求）只读关键文件，不要通读：
@@ -17439,8 +17448,8 @@ def _translate_bre_pattern(pattern: str) -> str:
     """Turn grep/egrep BRE escapes into what Python ``re`` means by them.
 
     ``search`` takes a Python regex, but the model (and anyone who lives in a
-    shell) writes ``def main\|def foo`` expecting alternation. Python reads
-    ``\|`` as a literal pipe, so the search matches nothing and returns
+    shell) writes ``def main\\|def foo`` expecting alternation. Python reads
+    ``\\|`` as a literal pipe, so the search matches nothing and returns
     "(no matches)" -- a silent wrong answer, which is worse than an error.
 
     Only the two escapes whose meaning differs in a way that changes results
@@ -17524,7 +17533,7 @@ def _required_literal(pattern: str) -> str | None:
     repeated may match without them. Requires 3+ chars so the test is worth it.
     """
     try:
-        parsed = sre_parse.parse(pattern)
+        parsed = _sre_parse.parse(pattern)
     except re.error:
         return None
     best = ""
@@ -17536,7 +17545,7 @@ def _required_literal(pattern: str) -> str | None:
             best = "".join(map(chr, run))
 
     for op, _av in parsed:
-        if op is sre_parse.LITERAL:
+        if op is _sre_parse.LITERAL:
             run.append(_av)
         else:
             flush()
