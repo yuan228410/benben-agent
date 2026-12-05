@@ -38,7 +38,25 @@ check(
 )
 check(
     "prompt timeout rule",
-    "timeout_seconds" in agent.SYSTEM_PROMPT and "tail -f" in agent.SYSTEM_PROMPT,
+    "timeout_seconds" in agent.SHELL_PROMPT_SECTION
+    and "tail -f" in agent.SHELL_PROMPT_SECTION,
+)
+check(
+    "command guidance is injected when the shell is on",
+    "timeout_seconds" in agent.build_system_prompt(
+        tempfile.mkdtemp(prefix="timeout-prompt-"), {}, None, "web"
+    ),
+)
+check(
+    "command guidance is dropped when the shell is off",
+    "timeout_seconds"
+    not in agent.build_system_prompt(
+        tempfile.mkdtemp(prefix="timeout-prompt-"),
+        {},
+        None,
+        "web",
+        shell_enabled=False,
+    ),
 )
 check(
     "timeout result guidance",

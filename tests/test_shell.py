@@ -284,10 +284,30 @@ check("prompt plan first", "复杂任务" in prompt and "确认后再执行" in 
 check("prompt progress updates", "阶段性汇报" in prompt and "不要长时间没有任何反馈" in prompt)
 check("prompt self verify", "先自己验证" in prompt)
 check("prompt interactive mode", "交互模式" in prompt)
-one_shot_prompt = agent.build_system_prompt(root, {}, posix_state, "one_shot")
+one_shot_prompt = agent.build_system_prompt(
+    root, {}, posix_state, "one_shot", confirm=False
+)
 check("prompt one-shot mode", "一次性任务" in one_shot_prompt)
+check(
+    "prompt one-shot without confirm says no confirmation",
+    "无法等待后续确认" in one_shot_prompt,
+)
+check(
+    "prompt one-shot with confirm warns about the prompt",
+    "无法等待后续确认"
+    not in agent.build_system_prompt(
+        root, {}, posix_state, "one_shot", confirm=True
+    ),
+)
 web_prompt = agent.build_system_prompt(root, {}, posix_state, "web")
 check("prompt web no approval", "网页模式没有工具审批" in web_prompt)
+check(
+    "prompt web with confirm drops the no-approval claim",
+    "网页模式没有工具审批"
+    not in agent.build_system_prompt(
+        root, {}, posix_state, "web", confirm=True
+    ),
+)
 check("prompt completion report", "改了什么" in web_prompt)
 check("prompt loop guard", "连续两次" in web_prompt and "停止" in web_prompt)
 check("prompt network privacy", "不可信 URL" in web_prompt)

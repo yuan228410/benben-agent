@@ -27,6 +27,8 @@ python3 tests/test_shell.py
 python3 tests/test_shell_choice.py
 python3 tests/test_plan_mode.py
 python3 tests/test_prompt_sections.py
+python3 tests/test_prompt_truth.py
+python3 tests/test_tool_ergonomics.py
 python3 tests/test_scheduler.py
 python3 tests/test_schedule_web.py
 python3 tests/test_memory.py
@@ -110,6 +112,8 @@ python3 tests/test_tool_fixes.py
 | `test_shell_choice.py` | `run_command` 的 `shell` 参数：按指定 shell 执行、不改默认、不回退、只读判定、工具描述 |
 | `test_plan_mode.py` | 计划模式：工具不削减、`submit_plan`、守卫三档、提示词、CLI、Web API、配置持久化、会话级计划状态 |
 | `test_prompt_sections.py` | 提示词条件注入：GUI/SSH 段只在对应开关打开时出现、默认不含、不重复 schema 已有内容、通用安全约束在任何组合下都在 |
+| `test_prompt_truth.py` | 提示词与工具列表必须一致：计划模式按会话取值、`confirm` 决定审批说明、one_shot/scheduled 不承诺弹窗、文件工具如实支持绝对路径、schema 里 `required` 都是已声明的属性 |
+| `test_tool_ergonomics.py` | 工具使用体验：`search`/`glob` 接受单个文件、grep 的 `a\|b` 不再静默漏搜、冗余 `cd <workspace> &&` 被剥离（其它目录不动）、`edit_file` 失败时给出最接近的行号、提示词把专用工具排在 grep 前面 |
 | `test_scheduler.py` | 时间表达式、任务存储、只读/完整权限、运行记录、补跑一次、CLI `/schedule`、任务文件不含 API key |
 | `test_schedule_web.py` | Web 定时任务 API、轮询通知、启停/运行/记录/删除、禁用模式 |
 | `test_memory.py` | 长期记忆、情景记忆、自动日总结、内置定时任务、只读权限、CLI `/memory` |
