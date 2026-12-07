@@ -309,11 +309,15 @@ for (const [label, data] of cases) console.log(fmt(data));
     js_path = os.path.join(home, "fmt.js")
     with open(js_path, "w", encoding="utf-8") as handle:
         handle.write(script)
+    # node 一律输出 UTF-8；不指定 encoding 时 subprocess 会用 locale 的默认
+    # 编码（中文 Windows 是 GBK），解码线程会在中文输出上抛 UnicodeDecodeError
+    # 并让 stdout 保持 None——测试于是报 "'NoneType' has no attribute 'strip'"。
     completed = subprocess.run(
-        ["node", js_path], capture_output=True, text=True, timeout=60
+        ["node", js_path], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
     )
-    check("node 跑通", completed.returncode == 0, completed.stderr[:400])
-    lines = [line for line in completed.stdout.strip().split("\n") if line]
+    check("node 跑通", completed.returncode == 0, (completed.stderr or "")[:400])
+    lines = [line for line in (completed.stdout or "").strip().split("\n") if line]
     check("四种情况都有输出", len(lines) == 4, lines)
     for line in lines:
         check(f"没有 undefined: {line!r}", "undefined" not in line, line)

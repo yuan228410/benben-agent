@@ -775,6 +775,22 @@ try:
         handle.write(json.dumps({"role": "user", "content": "trash me"}) + "\n")
     deleted_payload = api_json("/api/delete", {"session": trash_uuid})
     check("web delete trashes", deleted_payload.get("trashed") is True, deleted_payload)
+
+    # 新建后一条消息都没发的会话：只有内存槽，没有 transcript 文件。
+    # 删它以前会拿文件去找，报 "session not found"，但用户确实看到那一行。
+    empty = api_json("/api/new", {})
+    empty_id = empty["session"]
+    empty_delete = api_json("/api/delete", {"session": empty_id})
+    check(
+        "web deletes a session that was never saved",
+        empty_delete.get("deleted") == empty_id,
+        empty_delete,
+    )
+    check("the empty slot is dropped", empty_delete.get("dropped") is True, empty_delete)
+    check("the reply flags an unsaved session", empty_delete.get("unsaved") is True, empty_delete)
+    # 再删一次就是真的不存在了
+    code, text = api("/api/delete", {"session": empty_id}, expect_error=True)
+    check("deleting it twice is a 404", code == 404, f"{code} {text}")
     trash_payload = api_json("/api/trash")
     check(
         "web trash list",
