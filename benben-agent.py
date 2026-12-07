@@ -477,7 +477,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.53.0"
+AGENT_VERSION = "0.53.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -33408,10 +33408,24 @@ async function compactContext(keep) {
       latest.open = true;
       latest.scrollIntoView({ block: "nearest" });
     }
+    // 统计字段可能缺失（例如旧服务端），缺了就整段不显示，
+    // 不要拼出 "已压缩：undefined 条 → undefined 条" 这种字符串。
+    const stat = (key) => (typeof data[key] === "number" && Number.isFinite(data[key])
+      ? data[key] : null);
+    const beforeTotal = stat("before_total");
+    const afterTotal = stat("after_messages");
+    const beforeTokens = stat("before_tokens");
+    const afterTokens = stat("after_tokens");
+    const parts = [];
+    if (beforeTotal !== null && afterTotal !== null) {
+      parts.push(beforeTotal + " 条 → " + afterTotal + " 条");
+    }
+    if (beforeTokens !== null && afterTokens !== null) {
+      parts.push("约 " + beforeTokens + " → " + afterTokens + " tokens");
+    }
     const summaryChars = typeof data.summary === "string" ? data.summary.length : 0;
-    statusEl.textContent = "已压缩：" + data.before_total + " 条 → " + data.after_messages
-      + " 条，约 " + data.before_tokens + " → " + data.after_tokens + " tokens"
-      + (summaryChars ? "，摘要 " + summaryChars + " 字符" : "");
+    if (summaryChars) parts.push("摘要 " + summaryChars + " 字符");
+    statusEl.textContent = parts.length ? "已压缩：" + parts.join("，") : "已压缩";
     loadSessions();
   } catch (err) {
     statusEl.textContent = String(err);
@@ -35921,19 +35935,25 @@ class WebSession:
             self._last_activity = time.monotonic()
         return messages, disk, notes
 
-    def compact(self, client: "BaseChatClient", keep: int, window: int) -> list[dict[str, Any]]:
-        """Summarise older history in place and return the fresh view.
+    def compact(
+        self, client: "BaseChatClient", keep: int, window: int
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Summarise older history in place and return (stats, fresh view).
 
         Summarising calls the model, so it runs outside the lock: holding it
         would block /api/runtime polling for the whole request. The caller
         already checked that no turn is running on this session.
+
+        The stats dict used to be dropped here, which left the web UI with
+        nothing to report -- it read before_total/after_messages and friends
+        off the response and got undefined for each.
         """
         with self._lock:
             if self._disk_session is None:
                 raise CompactError("nothing to compact (start a conversation first)")
             messages = self._messages
             disk = self._disk_session
-        compact_history(
+        stats = compact_history(
             client,
             messages,
             disk,
@@ -35943,7 +35963,7 @@ class WebSession:
         self._token_counter.invalidate()
         with self._lock:
             self._last_activity = time.monotonic()
-            return history_view(messages, lazy_images=True, include_tools=True)
+            return stats, history_view(messages, lazy_images=True, include_tools=True)
 
     def reset(self) -> None:
         """Turn this slot back into an empty, not-yet-saved conversation."""
@@ -39230,7 +39250,7 @@ def run_web(
                     return
                 current_info, _conn, active_client = session.model_info(model_registry)
                 try:
-                    messages = session.compact(
+                    stats, messages = session.compact(
                         active_client, keep, int(current_info.context_window)
                     )
                 except CompactError as exc:
@@ -39242,9 +39262,19 @@ def run_web(
                 except SessionError as exc:
                     self._error(500, str(exc))
                     return
+                # 前端要拿这几个数才算得出「已压缩：N 条 → M 条，约 X → Y tokens」。
+                # 只回 messages 的话每个字段都是 undefined。
                 self._json(200, {
                     "session": session.snapshot()["session"],
                     "messages": messages,
+                    "before_total": stats.get("before_total", 0),
+                    "after_messages": stats.get("after_messages", 0),
+                    "before_messages": stats.get("before_messages", 0),
+                    "kept_messages": stats.get("kept_messages", 0),
+                    "before_tokens": stats.get("before_tokens", 0),
+                    "after_tokens": stats.get("after_tokens", 0),
+                    "summary": stats.get("summary", ""),
+                    "dropped": stats.get("dropped", 0),
                 })
                 return
 
