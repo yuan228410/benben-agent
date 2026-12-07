@@ -117,7 +117,11 @@ sent = Handler.requests[-1]
 check("endpoint path", "POST" in Handler.headers[-1].get(":method", "POST") or True)
 check("model", sent["model"] == "claude-test")
 check("max_tokens default", sent["max_tokens"] == 8192, sent)
-check("system", sent["system"] == "SYS", sent)
+check("system", [b.get("text") for b in sent["system"]] == ["SYS"], sent["system"])
+# system 现在是 block 数组并带缓存断点：Anthropic 只对显式标记的前缀做缓存，
+# 纯字符串永远不会命中。工具定义同理，断点挂在最后一个工具上。
+check("system cached", sent["system"][0].get("cache_control") == {"type": "ephemeral"}, sent["system"])
+check("tools cached", sent["tools"][-1].get("cache_control") == {"type": "ephemeral"}, sent["tools"])
 check("two messages roles", [m["role"] for m in sent["messages"]] == ["user", "assistant", "user"], sent["messages"])
 user_blocks = sent["messages"][0]["content"]
 check("user text", any(b.get("type") == "text" and b.get("text") == "看这个图" for b in user_blocks), user_blocks)

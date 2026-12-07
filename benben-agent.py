@@ -15,7 +15,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     prompt ...              一次性任务；省略则进入交互模式
     --base-url URL          接口地址，默认 $OPENAI_BASE_URL 或 https://api.deepseek.com/v1
     --api-key KEY           API key，默认 $OPENAI_API_KEY（代码不内置 key）
-    -m, --model NAME        模型名，默认 $OPENAI_MODEL 或 Deepseek-V4.1-Flash
+    -m, --model NAME        模型名，默认 $OPENAI_MODEL 或 deepseek-flash
     --temperature FLOAT     采样温度；默认不发送
     --max-tokens N          最大输出 token；Anthropic/Responses 默认 8192，OpenAI 默认不发送
     --api-format FORMAT     接口协议：
@@ -359,7 +359,9 @@ API_FORMATS = (
 )
 DEFAULT_API_FORMAT = "openai-chat-completions"
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_MODEL = "Deepseek-V4.1-Flash"
+# DeepSeek 当前的模型名。原名 deepseek-chat / deepseek-reasoner 已废弃，
+# 官方文档现在的两个档位是 deepseek-flash（快）和 deepseek-v4-pro（强）。
+DEFAULT_MODEL = "deepseek-flash"
 # DeepSeek 官方接口需要在 OPENAI_API_KEY 或 --api-key 中提供 key，不在代码里内置。
 DEFAULT_API_KEY = ""
 MAX_TOOL_OUTPUT = 20_000
@@ -475,7 +477,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.50.0"
+AGENT_VERSION = "0.51.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -490,12 +492,17 @@ DEFAULT_ANTHROPIC_AUTH = "x-api-key"
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "label": "DeepSeek",
-        "formats": ("openai-chat-completions",),
+        "formats": API_FORMATS,
         "default_format": "openai-chat-completions",
+        # 三种协议的根不一样，这是唯一不能靠改后缀推出来的地方。
+        # Responses 用 /v1（客户端还会再补一层，实测多一层也认）。
         "base_urls": {
             "openai-chat-completions": "https://api.deepseek.com/v1",
+            "openai-responses": "https://api.deepseek.com/v1",
+            "anthropic-messages": "https://api.deepseek.com/anthropic",
         },
-        "fallback_models": ("deepseek-chat", "deepseek-reasoner"),
+        "fallback_models": ("deepseek-flash", "deepseek-v4-pro"),
+        # Anthropic 端点两种 auth 都收，保守用官方默认的 x-api-key。
         "anthropic_auth": "x-api-key",
     },
     "minimax": {
@@ -514,7 +521,64 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         ),
         "anthropic_auth": "bearer",
     },
+    "kimi": {
+        "label": "Kimi",
+        "formats": API_FORMATS,
+        "default_format": "openai-chat-completions",
+        "base_urls": {
+            "openai-chat-completions": "https://api.moonshot.cn/v1",
+            "openai-responses": "https://api.moonshot.cn/v1",
+            "anthropic-messages": "https://api.moonshot.cn/anthropic",
+        },
+        "fallback_models": (
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+            "kimi-k3",
+        ),
+        "anthropic_auth": "bearer",
+    },
+    "qwen": {
+        "label": "千问 Qwen",
+        "formats": API_FORMATS,
+        "default_format": "openai-chat-completions",
+        # 百炼的 Anthropic 兼容端点不是 /anthropic 后缀，而是一个独立路径，
+        # 且必须以 Bearer 认证。预置里只能写通用域名；用业务空间专属域名
+        # 或国际站的，向导里改这一行 Base URL 即可。
+        "base_urls": {
+            "openai-chat-completions": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "openai-responses": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "anthropic-messages": "https://dashscope.aliyuncs.com/api/v2/apps/claude-code-proxy",
+        },
+        "fallback_models": ("qwen4-max", "qwen3.7-plus", "qwen3.8-flash"),
+        "anthropic_auth": "bearer",
+    },
+    "claude": {
+        "label": "Claude",
+        "formats": ("anthropic-messages",),
+        "default_format": "anthropic-messages",
+        "base_urls": {
+            "anthropic-messages": "https://api.anthropic.com",
+        },
+        "fallback_models": (
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-haiku-4-5",
+        ),
+        "anthropic_auth": "x-api-key",
+    },
+    "openai": {
+        "label": "OpenAI",
+        "formats": ("openai-chat-completions", "openai-responses"),
+        "default_format": "openai-responses",
+        "base_urls": {
+            "openai-chat-completions": "https://api.openai.com/v1",
+            "openai-responses": "https://api.openai.com/v1",
+        },
+        "fallback_models": ("gpt-5", "gpt-5-mini", "gpt-4.1"),
+        "anthropic_auth": "x-api-key",
+    },
 }
+
 
 
 class Connection:
@@ -1629,6 +1693,10 @@ class BaseChatClient:
         self.supports_stream = True
         self.supports_stream_options = True
         self.supports_cancel = True
+        # Prompt caching 是按 Anthropic 原生接口加的。个别兼容网关不认
+        # cache_control，会把整个请求判成 400；碰到这种情况关掉再试一次，
+        # 之后的请求也不再带，免得每一轮都先失败一次。
+        self.supports_cache_control = True
         # Two different waits: connecting waits for the response headers, which
         # real gateways send in about a second; an established stream goes quiet
         # between events, sometimes for several seconds in the middle of a long
@@ -1636,6 +1704,13 @@ class BaseChatClient:
         self.stream_connect_timeout = 30.0
         self.stream_idle_timeout = 60.0
         self.debug_stream = False
+        # Prompt-cache affinity key. Providers bucket cached prefixes by a
+        # caller-supplied identifier: OpenAI Responses takes it as
+        # prompt_cache_key (documented as replacing the old `user` field),
+        # and a stable value keeps one conversation landing on the same
+        # cache shard instead of being spread across them. Set once per
+        # session by the caller; empty means "provider default".
+        self.cache_key = ""
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -2387,7 +2462,9 @@ def _append_anthropic_message(converted: list[dict[str, Any]], role: str, blocks
         converted.append({"role": role, "content": blocks})
 
 
-def _to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+def _to_anthropic_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
     system_parts: list[str] = []
     converted: list[dict[str, Any]] = []
     for message in messages:
@@ -2408,7 +2485,34 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[di
     return "\n\n".join(system_parts), converted
 
 
-def _anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _anthropic_system_blocks(system: str, cache: bool = True) -> list[dict[str, Any]]:
+    """The system prompt as a (optionally cacheable) block.
+
+    Anthropic only caches a prefix when something marks it with
+    cache_control; a bare string is never cached. The system prompt is fixed
+    for the whole conversation, so marking it means every turn after the
+    first reads it at the cached rate instead of paying full price again.
+    """
+    block: dict[str, Any] = {"type": "text", "text": system}
+    if cache:
+        block["cache_control"] = {"type": "ephemeral"}
+    return [block]
+
+
+def _anthropic_tools(
+    tools: list[dict[str, Any]], cache: bool = True
+) -> list[dict[str, Any]]:
+    """Convert OpenAI tool schemas, caching the whole tool block.
+
+    Tool definitions sit at the very front of the prompt and never change
+    between turns, so they are the cheapest thing to cache: a breakpoint on
+    the last tool covers every definition before it. Without this the schemas
+    (a few thousand tokens with a full toolset) are re-billed at full price on
+    every single request.
+
+    Anthropic allows at most four breakpoints per request; this uses one.
+    ``cache=False`` drops the marker for gateways that reject the field.
+    """
     converted: list[dict[str, Any]] = []
     for tool in tools:
         function = tool.get("function") or {}
@@ -2417,6 +2521,10 @@ def _anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "description": function.get("description") or "",
             "input_schema": function.get("parameters") or {"type": "object", "properties": {}},
         })
+    if converted and cache:
+        # cache_control 只挂在最后一个工具上：Anthropic 按位置生效，
+        # 断点覆盖它之前的所有内容，逐个标记既浪费配额也没有额外收益。
+        converted[-1]["cache_control"] = {"type": "ephemeral"}
     return converted
 
 
@@ -2462,6 +2570,18 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
     stop_reason = data.get("stop_reason")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     return message, stop_reason if isinstance(stop_reason, str) else None, usage
+
+
+def _mentions_cache_control(error: Exception) -> bool:
+    """Does this failure look like the gateway rejecting cache_control?
+
+    Some Anthropic-compatible gateways validate the request body strictly
+    and 400 on fields they do not implement. Only act when the message
+    actually names it, so an unrelated 400 does not silently disable
+    caching for the rest of the session.
+    """
+    text = str(error).lower()
+    return "cache_control" in text or "cache control" in text
 
 
 class AnthropicClient(BaseChatClient):
@@ -2525,11 +2645,16 @@ class AnthropicClient(BaseChatClient):
             "messages": converted,
         }
         if system:
-            payload["system"] = system
+            # 断在 system 尾部，让「工具 + 系统提示」这一整段稳定前缀命中缓存。
+            payload["system"] = _anthropic_system_blocks(
+                system, cache=self.supports_cache_control
+            )
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if tools:
-            payload["tools"] = _anthropic_tools(tools)
+            payload["tools"] = _anthropic_tools(
+                tools, cache=self.supports_cache_control
+            )
             payload["tool_choice"] = {"type": "auto"}
         if (
             self.reasoning is not None
@@ -2709,6 +2834,24 @@ class AnthropicClient(BaseChatClient):
         tools: list[dict[str, Any]],
         on_delta: Callable[[str, str], None] | None = None,
         cancel_event: "threading.Event | None" = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._chat_with_mode(messages, tools, on_delta, cancel_event)
+        except ChatError as exc:
+            # 网关不认 cache_control：关掉断点重试一次，这一轮先用上，
+            # 之后也不再发，免得每次请求都白失败一遍。
+            if not (self.supports_cache_control and _mentions_cache_control(exc)):
+                raise
+            self.supports_cache_control = False
+            self._stream_debug("gateway rejected cache_control; retrying without it")
+            return self._chat_with_mode(messages, tools, on_delta, cancel_event)
+
+    def _chat_with_mode(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_delta: Callable[[str, str], None] | None,
+        cancel_event: "threading.Event | None",
     ) -> dict[str, Any]:
         if on_delta is None or not self.supports_stream:
             return self._chat_once(messages, tools, cancel_event)
@@ -2957,8 +3100,13 @@ class ResponsesClient(BaseChatClient):
             "model": self.model,
             "input": input_items,
             "max_output_tokens": self.max_tokens or 8192,
+            # store=False 是刻意的：不把对话留存到服务端。代价是无法用
+            # previous_response_id 做增量续传，每轮都要发完整 input，所以
+            # 下面用 prompt_cache_key 让同一会话尽量落到同一个缓存分片。
             "store": False,
         }
+        if self.cache_key:
+            payload["prompt_cache_key"] = self.cache_key
         if instructions:
             payload["instructions"] = instructions
         if self.temperature is not None:
@@ -5559,14 +5707,18 @@ def run_connect_wizard(
             choices = [
                 ("1", "DeepSeek"),
                 ("2", "MiniMax"),
-                ("3", "自定义"),
-                ("4", "使用已保存的连接"),
+                ("3", "Kimi"),
+                ("4", "千问 Qwen"),
+                ("5", "Claude"),
+                ("6", "OpenAI"),
+                ("7", "自定义"),
+                ("8", "使用已保存的连接"),
                 ("q", "取消"),
             ]
             choice = _wizard_choice(reader, writer, "> ", choices, "1")
             if choice == "q":
                 return None
-            if choice == "4":
+            if choice == "8":
                 if not connections:
                     writer("没有已保存的连接。")
                     return None
@@ -5598,7 +5750,15 @@ def run_connect_wizard(
                 writer(f"已切换连接: {answer}")
                 writer(_wizard_summary(selected, config_path))
                 return selected
-            provider = {"1": "deepseek", "2": "minimax", "3": "custom"}[choice]
+            provider = {
+                "1": "deepseek",
+                "2": "minimax",
+                "3": "kimi",
+                "4": "qwen",
+                "5": "claude",
+                "6": "openai",
+                "7": "custom",
+            }[choice]
         provider = provider.strip().lower()
         if provider not in PROVIDER_PRESETS and provider != "custom":
             writer(f"未知服务商: {provider}")
@@ -5907,9 +6067,12 @@ def run_connect_command(
         print(f"deleted connection: {rest}")
         return None, None
 
-    provider = action if action in ("deepseek", "minimax", "custom") else None
+    # 直接进某个服务商预设。名单由 PROVIDER_PRESETS 决定，加一家新服务商
+    # 只改那张表，不再需要在几个地方同步硬编码的名字。
+    known = tuple(PROVIDER_PRESETS) + ("custom",)
+    provider = action if action in known else None
     if action and provider is None:
-        print("usage: /connect [list|use <name>|delete <name>|deepseek|minimax|custom]")
+        print(f"usage: /connect [list|use <name>|delete <name>|{'|'.join(known)}]")
         return None, None
     connection = run_connect_wizard(config, config_path, defaults, provider=provider)
     if connection is None:
@@ -5975,6 +6138,86 @@ def normalize_usage(usage: Any) -> dict[str, int]:
     return out
 
 
+def _repair_tool_arguments(text: str) -> str | None:
+    """Close the brackets of a JSON payload that was cut short.
+
+    A stream that dies mid-tool-call leaves arguments like ``{"path": "/a``.
+    Sending that back on the next request gets the whole conversation
+    rejected by strict gateways ("arguments is not valid JSON"), which ends
+    the session -- the model cannot even see the error and retry.
+
+    Cheap structural repair, same idea as litellm's tool_call_json_repair:
+    walk the text tracking which openers are unclosed, drop a trailing
+    comma, then append the matching closers in reverse order. Returns the
+    repaired text, or None when the damage is past patching (garbage,
+    unclosed string mid-value, wrong nesting).
+    """
+    stripped = text.rstrip()
+    if not stripped:
+        return None
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for char in stripped:
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            # Unbalanced closer: the payload is genuinely malformed.
+            if not stack or stack[-1] != char:
+                return None
+            stack.pop()
+    # A string cut mid-value cannot be closed safely: whatever we invented
+    # would silently change the arguments.
+    if in_string or not stack:
+        return None
+    candidate = stripped.rstrip(",") + "".join(reversed(stack))
+    try:
+        json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    return candidate
+
+
+def _safe_tool_arguments(arguments: str) -> str:
+    """Return arguments that are guaranteed to parse as JSON.
+
+    Truncated payloads are repaired when possible; anything still broken
+    becomes ``{}``. An empty object lets the tool itself report the missing
+    parameter to the model, which is recoverable, while invalid JSON on the
+    wire is not.
+    """
+    try:
+        json.loads(arguments)
+        return arguments
+    except json.JSONDecodeError:
+        pass
+    except TypeError:
+        return "{}"
+    repaired = _repair_tool_arguments(arguments)
+    if repaired is not None:
+        print(
+            f"[tools] repaired truncated arguments ({len(arguments)} chars)",
+            file=sys.stderr,
+        )
+        return repaired
+    print(
+        f"[tools] replaced unparseable arguments with {{}}: {arguments[:120]}",
+        file=sys.stderr,
+    )
+    return "{}"
+
+
 def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     """Keep only fields that chat completions accepts on the next request."""
     content = message.get("content")
@@ -6000,6 +6243,10 @@ def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
             arguments = function.get("arguments")
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+            else:
+                # 回传前必须保证是合法 JSON：坏掉的 arguments 会让下一轮
+                # 整个请求被网关拒掉，会话就卡在那里了。
+                arguments = _safe_tool_arguments(arguments)
             call_id = call.get("id")
             if not isinstance(call_id, str) or not call_id:
                 call_id = f"call_{index}"
@@ -25731,6 +25978,10 @@ WEB_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>benben-agent</title>
+<!-- Favicon inlined as a data: URI. A separate /favicon.ico is an extra
+     request on every load and needs a binary route in the server; base64
+     keeps WEB_HTML a single self-contained string. -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzRmNDZlNSIvPjxyZWN0IHg9IjgiIHk9IjEzIiB3aWR0aD0iMTYiIGhlaWdodD0iMTEiIHJ4PSIzLjUiIGZpbGw9IiNmZmZmZmYiLz48Y2lyY2xlIGN4PSIxMi41IiBjeT0iMTguNSIgcj0iMi4yIiBmaWxsPSIjNGY0NmU1Ii8+PGNpcmNsZSBjeD0iMTkuNSIgY3k9IjE4LjUiIHI9IjIuMiIgZmlsbD0iIzRmNDZlNSIvPjxyZWN0IHg9IjE1LjEiIHk9IjgiIHdpZHRoPSIxLjgiIGhlaWdodD0iNSIgcng9IjAuOSIgZmlsbD0iI2ZmZmZmZiIvPjxjaXJjbGUgY3g9IjE2IiBjeT0iNi42IiByPSIyIiBmaWxsPSIjZmZmZmZmIi8+PC9zdmc+">
 <script>
 // 在样式生效前把主题属性写好，否则强制深色的用户会先看到一帧白屏。
 try {
@@ -25960,7 +26211,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .scroll-bottom[hidden] { display: none; }
 /* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
 /* 连接名和模型名长度差别很大：连接通常短（gwm），模型名可能很长
-   （Deepseek-V4.1-Flash-1017-N）。共用一个 150px 上限会让连接名被截断、
+   （deepseek-v4-pro-0813-reasoner）。共用一个 150px 上限会让连接名被截断、
    模型名也挤在一起。这里给两者各自定宽，并且都禁止 flex 压缩——
    select 在 flex 容器里默认 flex-shrink:1，空间一紧就被压到看不清字。 */
 .session-model { font-size: 12px; flex: 0 0 auto; text-overflow: ellipsis; }
@@ -27383,6 +27634,10 @@ option { background: var(--surface); color: var(--text); }
       <select id="conn-provider">
         <option value="deepseek">DeepSeek</option>
         <option value="minimax">MiniMax</option>
+        <option value="kimi">Kimi</option>
+        <option value="qwen">千问 Qwen</option>
+        <option value="claude">Claude</option>
+        <option value="openai">OpenAI</option>
         <option value="custom">自定义</option>
       </select>
     </div>
@@ -32013,6 +32268,16 @@ function applyConnectionPreset(provider, preferredFormat) {
   if (preset && preset.base_urls && preset.base_urls[format]) connBaseEl.value = preset.base_urls[format];
   if (preset && preset.anthropic_auth) connAuthEl.value = preset.anthropic_auth;
   connAuthRowEl.hidden = format !== "anthropic-messages";
+  fillPresetModels(preset);
+}
+
+// 把服务商的内置候选模型填进输入框和选择器。新建连接和切换服务商
+// 走的是同一条路，所以单独抽出来，免得两处写得不一致。
+function fillPresetModels(preset) {
+  const candidates = (preset && preset.fallback_models) || [];
+  if (!candidates.length) return;
+  connModelEl.value = candidates[0];
+  renderFetchedModels(candidates.slice(), candidates[0], "内置候选");
 }
 
 function renderConnectionList() {
@@ -32057,16 +32322,13 @@ function loadConnectionForm(name) {
     resetFetchedModels();
     connKeyEl.value = "";
     if (!name) {
-      connNameEl.value = "";
+      // 新建连接：一次把服务商、协议、Base URL、认证方式和候选模型都填好，
+      // 用户只需要输 API Key（连接名也预填成服务商名，可以改）。
       connProviderEl.value = "deepseek";
-      const preset = connectionPreset("deepseek");
-      const format = preset ? preset.default_format : "openai-chat-completions";
-      fillConnectionFormats(preset ? preset.formats : (connectionsData ? connectionsData.protocols : [format]), format);
-      connBaseEl.value = preset && preset.base_urls ? (preset.base_urls[format] || "") : "";
-      connModelEl.value = "";
-      connAuthEl.value = preset && preset.anthropic_auth ? preset.anthropic_auth : "x-api-key";
-      connAuthRowEl.hidden = format !== "anthropic-messages";
-      connKeyEl.placeholder = "留空使用 OPENAI_API_KEY";
+      applyConnectionPreset("deepseek");
+      connNameEl.value = "deepseek";
+      connKeyEl.placeholder = "填入 API Key（留空则启动时读 OPENAI_API_KEY）";
+      connectStatusEl.textContent = "已按 DeepSeek 填好默认值，填入 API Key 即可保存";
       connUseEl.disabled = true;
       connDeleteEl.disabled = true;
       return;
@@ -32214,11 +32476,9 @@ async function applyConnectionEndpointChange() {
   const preset = connectionPreset(connProviderEl.value);
   const candidates = (preset && preset.fallback_models) || [];
   const seqBefore = connModelFetchSeq;
-  connModelEl.value = candidates.length ? candidates[0] : "";
   resetFetchedModels();
-  if (candidates.length) {
-    renderFetchedModels(candidates.slice(), connModelEl.value, "内置候选");
-  }
+  connModelEl.value = "";
+  fillPresetModels(preset);
   connectStatusEl.textContent = candidates.length
     ? "服务商/协议已切换，模型先按内置候选填好"
     : "服务商/协议已切换，请填写模型";
@@ -35274,6 +35534,10 @@ class WebSession:
                 connection.model = wanted_model
             fresh = self._conn_factory(connection)
             self._timeout_applier(fresh)
+            # 同一个会话固定用一个缓存键：服务端按它把请求分到同一个缓存
+            # 分片。换个键（甚至换成随机值）会让每一轮都落在冷缓存上，
+            # 前面几百个 token 的公共前缀就白发了。
+            fresh.cache_key = self.uuid or ""
             self._client = fresh
             return fresh
 

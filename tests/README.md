@@ -20,6 +20,8 @@ python3 tests/test_usage.py
 python3 tests/test_reasoning.py
 python3 tests/test_anthropic.py
 python3 tests/test_responses.py
+python3 tests/test_prompt_cache.py
+python3 tests/test_tool_arguments.py
 python3 tests/test_config.py
 python3 tests/test_connect.py
 python3 tests/test_web_connections.py

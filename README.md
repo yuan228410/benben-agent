@@ -10,7 +10,7 @@ export OPENAI_API_KEY=sk-...
 python3 benben-agent.py "列出当前目录，并总结这些文件是做什么的"
 ```
 
-默认地址和模型由 `benben-agent.py` 里的 `DEFAULT_BASE_URL` / `DEFAULT_MODEL` 决定，代码当前是 `https://api.deepseek.com/v1` 和 `Deepseek-V4.1-Flash`。也可以用 `OPENAI_BASE_URL` / `OPENAI_MODEL` 环境变量覆盖。
+默认地址和模型由 `benben-agent.py` 里的 `DEFAULT_BASE_URL` / `DEFAULT_MODEL` 决定，代码当前是 `https://api.deepseek.com/v1` 和 `deepseek-flash`。也可以用 `OPENAI_BASE_URL` / `OPENAI_MODEL` 环境变量覆盖。
 
 换其他网关、模型或 key：
 
@@ -39,7 +39,7 @@ you> /compact         # 压缩历史，保留最近 2 个用户回合
 you> /compact 4       # 压缩历史，保留最近 4 个用户回合
 you> /model list      # 按名称排序列出网关可用模型（带编号，* 为当前模型）
 you> /model 2         # 按编号切换
-you> /model deepseek-reasoner  # 或直接写模型名
+you> /model deepseek-v4-pro    # 或直接写模型名
 you> /model           # 查看当前模型
 you> /shell           # 查看当前和可用 shell
 you> /shell zsh       # 切换 shell
@@ -99,19 +99,38 @@ python3 benben-agent.py --connect
 /connect delete <name>      删除连接（不能删除当前连接）
 /connect deepseek           直接进入 DeepSeek 预设
 /connect minimax            直接进入 MiniMax 预设
+/connect kimi               直接进入 Kimi 预设
+/connect qwen               直接进入千问（百炼）预设
+/connect claude             直接进入 Claude 预设
+/connect openai             直接进入 OpenAI 预设
 /connect custom             自定义 base URL、协议和模型
 ```
 
-内置预设：
+内置预设（`/connect` 向导和 Web 连接设置共用同一张表）：
 
-| 服务商 | 协议 | 地址 |
-| --- | --- | --- |
-| DeepSeek | `openai-chat-completions` | `https://api.deepseek.com/v1` |
-| MiniMax | `openai-chat-completions` | `https://api.minimaxi.com/v1` |
-| MiniMax | `openai-responses` | `https://api.minimaxi.com/v1` |
-| MiniMax | `anthropic-messages` | `https://api.minimaxi.com/anthropic` |
+| 服务商 | 协议 | 地址 | 认证 |
+| --- | --- | --- | --- |
+| DeepSeek | `openai-chat-completions` | `https://api.deepseek.com/v1` | |
+| DeepSeek | `openai-responses` | `https://api.deepseek.com/v1` | |
+| DeepSeek | `anthropic-messages` | `https://api.deepseek.com/anthropic` | `x-api-key` |
+| MiniMax | `openai-chat-completions` | `https://api.minimaxi.com/v1` | |
+| MiniMax | `openai-responses` | `https://api.minimaxi.com/v1` | |
+| MiniMax | `anthropic-messages` | `https://api.minimaxi.com/anthropic` | `bearer` |
+| Kimi | `openai-chat-completions` | `https://api.moonshot.cn/v1` | |
+| Kimi | `openai-responses` | `https://api.moonshot.cn/v1` | |
+| Kimi | `anthropic-messages` | `https://api.moonshot.cn/anthropic` | `bearer` |
+| 千问 Qwen | `openai-chat-completions` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | |
+| 千问 Qwen | `openai-responses` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | |
+| 千问 Qwen | `anthropic-messages` | `https://dashscope.aliyuncs.com/api/v2/apps/claude-code-proxy` | `bearer` |
+| Claude | `anthropic-messages` | `https://api.anthropic.com` | `x-api-key` |
+| OpenAI | `openai-chat-completions` | `https://api.openai.com/v1` | |
+| OpenAI | `openai-responses` | `https://api.openai.com/v1` | |
 
-向导会尝试通过 `/models` 拉取模型列表（分页接口会自动翻页取全）；接口不支持时可以直接输入模型名。Web 连接设置会把结果放进可滚动的“模型列表”下拉框，选择后填入模型输入框。MiniMax 默认使用 `bearer` 认证，其他 Anthropic 连接默认 `x-api-key`。
+各家的协议根路径不一样（不是简单换个后缀），所以预设表按「服务商 × 协议」逐个存地址。选了服务商之后，协议、Base URL、认证方式和候选模型会自动填好，只剩 API Key 要手动输入。等官方拉模型列表（`/models`）成功时会用真实列表覆盖候选，失败就保留内置候选，因此不会留下「provider=minimax、model=deepseek-chat」这种自相矛盾的组合。
+
+> 千问的 Anthropic 兼容端点是独立路径（`/api/v2/apps/claude-code-proxy`），且必须用 `bearer`。如果用百炼的业务空间专属域名（`https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）或国际站，在向导/Web 里把 Base URL 改成对应地址即可，其余照旧。
+
+向导会尝试通过 `/models` 拉取模型列表（分页接口会自动翻页取全）；接口不支持时可以直接输入模型名。Web 连接设置会把结果放进可滚动的“模型列表”下拉框，选择后填入模型输入框。MiniMax / Kimi / 千问的 Anthropic 端点默认使用 `bearer` 认证，其余（含 Claude 官方）默认 `x-api-key`。
 
 配置优先级：
 
@@ -264,7 +283,7 @@ Windows 乱码处理：
 | `prompt` | 无 | 一次性任务；省略则进入交互模式 |
 | `--base-url` | `$OPENAI_BASE_URL` 或 `https://api.deepseek.com/v1` | 接口地址，末尾的 `/v1` 由此参数给出 |
 | `--api-key` | `$OPENAI_API_KEY` | DeepSeek key，也可用环境变量或此参数提供 |
-| `-m, --model` | `$OPENAI_MODEL` 或 `Deepseek-V4.1-Flash` | 模型名 |
+| `-m, --model` | `$OPENAI_MODEL` 或 `deepseek-flash` | 模型名 |
 | `--api-format` | `openai-chat-completions` | `openai-chat-completions`（`/chat/completions`）、`openai-responses`（`/responses`）、`anthropic-messages`（`/v1/messages`）；默认值可在代码顶部 `DEFAULT_API_FORMAT` 修改 |
 | `--anthropic-version` | `2023-06-01` | Anthropic API 版本头 |
 | `--anthropic-auth` | `x-api-key` | Anthropic 认证方式：`x-api-key` 或 `bearer` |
@@ -529,7 +548,7 @@ python3 benben-agent.py --memory --thinking
 ~/.benben-agent/models.json
 ```
 
-首次启动且没有该文件时会写入兜底配置。形状：
+首次启动且没有该文件时会写入兜底配置，此时 `models` 是空的——真实条目要你自己按需加，`/model info` 面板里的「保存到 models.json」也是往这里写。默认写出的形状：
 
 ```json
 {
@@ -544,22 +563,28 @@ python3 benben-agent.py --memory --thinking
     "reasoning_providers": [],
     "api_formats": [],
     "notes": "Used when the model is not listed in models.json",
-    "updated": "2026-11-23"
+    "updated": "2026-12-07"
   },
+  "models": {}
+}
+```
+
+自己加条目时，`models` 的键是 `provider/model`（保存时会统一转小写），值只需要写你关心的字段（上下文、输出上限、模态、工具和 reasoning 支持），没写的走 `fallback`。例如：
+
+```json
+{
   "models": {
-    "deepseek/deepseek-chat": {
-      "name": "DeepSeek Chat",
-      "context_window": 128000,
-      "max_output_tokens": 8192,
+    "deepseek/deepseek-v4-pro": {
+      "name": "DeepSeek V4 Pro",
+      "context_window": 1000000,
+      "max_output_tokens": 393216,
       "input": ["text"],
       "output": ["text"],
       "supports_tools": true,
       "supports_parallel_tools": true,
-      "supports_reasoning": false,
-      "reasoning_providers": [],
-      "api_formats": ["openai-chat-completions"],
-      "notes": "按实际网关修改",
-      "updated": "2026-11-12"
+      "supports_reasoning": true,
+      "reasoning_providers": ["deepseek"],
+      "api_formats": ["openai-chat-completions", "openai-responses", "anthropic-messages"]
     }
   }
 }
@@ -1892,7 +1917,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 
 ## 图片识别
 
-模型需要支持多模态。识图时请确认默认模型 `Deepseek-V4.1-Flash` 支持图片输入，否则通过 `--base-url` / `-m` 换成支持图片的模型。
+模型需要支持多模态。识图时请确认默认模型 `deepseek-flash` 支持图片输入，否则通过 `--base-url` / `-m` 换成支持图片的模型。
 
 ```bash
 python3 benben-agent.py -i screenshot.png "这个报错是什么原因"
