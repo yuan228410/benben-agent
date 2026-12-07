@@ -13576,20 +13576,9 @@ class BotStore:
     # ---- 读 ----
 
     def _default_bot(self) -> dict[str, Any]:
-        return {
-            "id": DEFAULT_BOT_ID,
-            "name": "笨笨",
-            "avatar": "🤖",
-            "model": "",
-            "connection": "",
-            "read_only": False,
-            "greeting": "",
-            "persona": DEFAULT_BOT_PERSONA,
-            "guidelines": list(DEFAULT_BOT_GUIDELINES),
-            "builtin": True,
-            "path": "",
-            "on_disk": False,
-        }
+        """The built-in bot, as stored. Only differs from the prompt profile
+        by the on-disk fields, so both come from one place."""
+        return dict(_default_bot_profile(), path="", on_disk=False)
 
     def _read_file(self, path: str, bot_id: str) -> dict[str, Any] | None:
         try:
@@ -33344,10 +33333,20 @@ async function loadBots() {
   }
 }
 
-function renderBotList() {
-  botsEl.textContent = "";
+// 侧栏和设置面板里的列表都是同一套行，只差一个搜索过滤和点击行为，
+// 所以合成一个渲染器而不是各写一遍。
+function renderBotList(target, options) {
+  const opts = options || {};
+  const el = target || botsEl;
+  const keyword = opts.filter ? (botSearchEl.value || "").trim().toLowerCase() : "";
+  el.textContent = "";
   for (const bot of botRows) {
-    botsEl.appendChild(botRowEl(bot));
+    if (keyword
+        && !bot.name.toLowerCase().includes(keyword)
+        && !(bot.persona || "").toLowerCase().includes(keyword)) {
+      continue;
+    }
+    el.appendChild(botRowEl(bot, opts.onPick));
   }
 }
 
@@ -33410,8 +33409,14 @@ function renderBotPicker(preferred) {
 }
 
 // frontmatter 的值统一加引号：名字里有冒号或 # 时也不会被解析成别的东西。
+// 和 Python 侧 _yaml_quote 用同一套转义规则，两边生成的 Markdown 才会一致。
+// 以前这里把 " 换成 '，于是预览里显示 说'你好'、后端存的是 说"你好"。
 function botYamlValue(value) {
-  return '"' + String(value || "").replace(/"/g, "'").replace(/[\r\n]+/g, " ") + '"';
+  const text = String(value || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/[\r\n]+/g, " ");
+  return '"' + text + '"';
 }
 
 function botMarkdown() {
@@ -33512,16 +33517,7 @@ sessionBotEl.onchange = async () => {
 };
 
 function renderBotFormList() {
-  const keyword = (botSearchEl.value || "").trim().toLowerCase();
-  botListEl.textContent = "";
-  for (const bot of botRows) {
-    if (keyword
-        && !bot.name.toLowerCase().includes(keyword)
-        && !(bot.persona || "").toLowerCase().includes(keyword)) {
-      continue;
-    }
-    botListEl.appendChild(botRowEl(bot, (id) => openBotPanel(id)));
-  }
+  renderBotList(botListEl, { filter: true, onPick: (id) => openBotPanel(id) });
 }
 
 async function loadBotConnections() {
@@ -43444,9 +43440,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: unknown bot: {args.bot}", file=sys.stderr)
             return 2
         current_bot_id = found_bot["id"]
-    # 只读是机器人给的属性。CLI 只有一个会话，直接落在 workspace 上。
-    profile = bot_store.get(current_bot_id)
-    workspace.read_only = bool(profile and profile.get("read_only"))
+
+    def apply_bot_read_only() -> None:
+        """A bot can forbid changes. The CLI has one implicit session, so
+        the flag lands on the workspace; the web path keeps it per session."""
+        profile = bot_store.get(current_bot_id)
+        workspace.read_only = bool(profile and profile.get("read_only"))
+
+    apply_bot_read_only()
     if args.web:
         workspace.prompt_mode = "web"
     elif args.prompt or args.image:
@@ -43689,8 +43690,13 @@ def main(argv: list[str] | None = None) -> int:
                         f"keeping {workspace.root}",
                         file=sys.stderr,
                     )
-    messages = [
-        {
+    def make_system_message() -> dict[str, Any]:
+        """The CLI's system message.
+
+        The initial prompt and every rebuild go through this, so a change to
+        one cannot silently leave the other describing a different workspace.
+        """
+        return {
             "role": "system",
             "content": build_system_prompt(
                 workspace.root,
@@ -43715,7 +43721,8 @@ def main(argv: list[str] | None = None) -> int:
                 bot=bot_store.get(current_bot_id),
             ),
         }
-    ]
+
+    messages = [make_system_message()]
     session = None
     if resume_uuid is not None:
         try:
@@ -43735,33 +43742,8 @@ def main(argv: list[str] | None = None) -> int:
         """Rebuild the system prompt after workspace or plan changes."""
         nonlocal tools
         # 切机器人可能带来新的只读属性，工具列表也跟着变。
-        profile = bot_store.get(current_bot_id)
-        workspace.read_only = bool(profile and profile.get("read_only"))
-        messages[0] = {
-            "role": "system",
-            "content": build_system_prompt(
-                workspace.root,
-                workspace.skills,
-                workspace.shell_state,
-                workspace.prompt_mode,
-                scheduler_enabled=scheduler is not None,
-                memory_enabled=memory is not None,
-                memory_digest=(
-                    memory.prompt_digest() if memory is not None else ""
-                ),
-                plan_mode=workspace.plan_mode,
-                skills_enabled=workspace.skills_enabled,
-                gui_enabled=bool(workspace.allow_gui),
-                ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
-                confirm=bool(workspace.confirm),
-                shell_enabled=bool(workspace.allow_shell),
-                network_enabled=not workspace.memory_only,
-                write_enabled=not workspace.read_only,
-                read_only=bool(workspace.read_only),
-                plan_guard=str(workspace.plan_guard),
-                bot=bot_store.get(current_bot_id),
-            ),
-        }
+        apply_bot_read_only()
+        messages[0] = make_system_message()
         tools = tool_schemas(workspace)
 
     plan = PlanModeController(
