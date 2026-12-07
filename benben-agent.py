@@ -398,6 +398,24 @@ HTTP_TIMEOUT_MAX = 300.0
 HTTP_MAX_RESPONSE_CHARS = 100_000
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGES = 4
+# 网关在 /models 里用这些名字标记“这个模型会出图”。阿里系中转常见的是
+# image-generation，另外两种是 OpenRouter/自建网关注里见过的写法。
+IMAGE_GENERATION_ENDPOINTS = frozenset({
+    "image-generation",
+    "image_generation",
+    "images",
+})
+# 一次回复最多保留几张生成的图。图像模型一次能出 1-6 张，全存下来会让
+# 会话文件暴涨（每张 base64 PNG 通常几 MB），这里只留前几张。
+MAX_GENERATED_IMAGES = 6
+# 子 agent 的种类。键存在即能力存在：没有 vision 就没有 describe_image，
+# 没有 image_gen 就没有 generate_image，不做任何探测或猜测。
+SUBAGENT_VISION = "vision"
+SUBAGENT_IMAGE_GEN = "image_gen"
+SUBAGENT_KINDS = (SUBAGENT_VISION, SUBAGENT_IMAGE_GEN)
+# 子 agent 的默认超时（秒）。出图模型实测一次 11-12 秒，还给 5xx 留重试余量。
+SUBAGENT_VISION_TIMEOUT = 120.0
+SUBAGENT_IMAGE_TIMEOUT = 300.0
 MAX_SEARCH_FILE = 2_000_000
 MAX_GLOB_RESULTS = 500
 MAX_GLOB_SECONDS = 10.0
@@ -477,7 +495,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.53.1"
+AGENT_VERSION = "0.54.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1615,6 +1633,81 @@ def _abort_response(response: Any) -> None:
             pass
 
 
+class _RequestCancelled(Exception):
+    """Raised by the cancellable HTTP helpers when the user stops the turn."""
+
+
+def _open_with_cancel(
+    opener: Any,
+    request: Any,
+    timeout: float,
+    cancel_event: "threading.Event | None",
+) -> Any:
+    """Open a request so a stop request is honoured mid-connect.
+
+    ``opener.open`` blocks until the response headers arrive. On an address
+    that never completes the TCP handshake that is the full timeout, and the
+    user watches a spinner that will not stop. Run it on a worker thread and
+    watch the flag here instead.
+    """
+    if cancel_event is None:
+        return opener.open(request, timeout=timeout)
+
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            box["response"] = opener.open(request, timeout=timeout)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=worker, daemon=True).start()
+    while not done.wait(0.1):
+        if cancel_event.is_set():
+            # 连接可能还没建立，没有 response 可关；worker 是 daemon，
+            # 由底层 timeout 自行回收，这里直接返回即可。
+            leftover = box.get("response")
+            if leftover is not None:
+                _abort_response(leftover)
+            done.wait(0.5)
+            raise _RequestCancelled()
+    if "error" in box:
+        raise box["error"]
+    return box["response"]
+
+
+def _read_body_cancellable(response: Any, cancel_event: "threading.Event") -> bytes:
+    """Read a response body while still reacting to a stop request.
+
+    ``read()`` returns only when the body ends or the socket times out, so a
+    server that trickles bytes keeps the turn alive for the whole timeout.
+    Read on a worker and shut the socket down when the flag is set.
+    """
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            box["raw"] = response.read(HTTP_MAX_RESPONSE_CHARS * 4)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=worker, daemon=True).start()
+    while not done.wait(0.1):
+        if cancel_event.is_set():
+            _abort_response(response)
+            done.wait(0.5)
+            raise _RequestCancelled()
+    if "error" in box:
+        raise box["error"]
+    return box["raw"]
+
+
 def _arguments_complete(value: str) -> bool:
     """Whether a tool-argument string is a complete, well-formed JSON object.
 
@@ -2160,7 +2253,12 @@ class ChatClient(BaseChatClient):
             raise ChatError(f"Unexpected API response: {json.dumps(data)[:1000]}")
         content = message.get("content")
         if isinstance(content, list):
-            message["content"] = _plain_text(content)
+            # 图像生成类模型的回复是 content part 而不是文本，先摘出图片再
+            # 扁平化，否则整条回复会变成空串（用户花了钱、模型也出了图，
+            # 结果落到历史里什么都不剩）。
+            _split_generated_images(message)
+            if isinstance(message.get("content"), list):
+                message["content"] = _plain_text(message["content"])
         elif content is None:
             message["content"] = ""
         usage = data.get("usage")
@@ -2203,6 +2301,8 @@ class ChatClient(BaseChatClient):
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_slots: dict[int, dict[str, Any]] = {}
+        # 图文生成模型的流式 delta 可能直接夹带 image part，先收在这里。
+        image_parts: list[dict[str, Any]] = []
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
         saw_event = False
@@ -2234,6 +2334,11 @@ class ChatClient(BaseChatClient):
                 if isinstance(delta, dict):
                     text = delta.get("content")
                     if isinstance(text, list):
+                        # 图像生成模型的流式 delta 可能直接带 image part。
+                        # 顺手收起来：不处理的话它既不进 content_parts，
+                        # 也不会被后面的 _plain_text 看到，等于白丢。
+                        for part in _generated_image_parts(text):
+                            image_parts.append(part)
                         text = _plain_text(text)
                     if isinstance(text, str) and text:
                         content_parts.append(text)
@@ -2292,6 +2397,14 @@ class ChatClient(BaseChatClient):
             "role": "assistant",
             "content": "".join(content_parts),
         }
+        if image_parts:
+            # 落进本地字段，不回传给模型：base64 图动辄几十万 token。
+            message["_generated_images"] = image_parts
+            if not message["content"]:
+                message["content"] = (
+                    "（已生成图像）" if len(image_parts) == 1
+                    else f"（已生成 {len(image_parts)} 张图像）"
+                )
         if reasoning_parts:
             message["reasoning_content"] = "".join(reasoning_parts)
         if tool_slots:
@@ -2327,7 +2440,7 @@ class ChatClient(BaseChatClient):
             payload["stream_options"] = {"include_usage": True}
         while True:
             try:
-                return self._stream_chat(payload, on_delta, cancel_event)
+                reply = self._stream_chat(payload, on_delta, cancel_event)
             except StreamNotSupported:
                 if payload.pop("stream_options", None) is not None:
                     self.supports_stream_options = False
@@ -2336,6 +2449,28 @@ class ChatClient(BaseChatClient):
                 self.supports_stream = False
                 self._stream_debug("fallback to non-streaming")
                 return self._chat_once(messages, tools, cancel_event)
+            # 图像生成模型在流式下可能只回一个空的 usage chunk（百炼中转就是
+            # 这样：choices 为空，图完全不出现）。这种情况下流式拿到的东西
+            # 比非流式少，而且用户会以为模型什么都没说。重试一次非流式，
+            # 图就在那里。
+            if self._stream_returned_nothing(reply):
+                self._stream_debug("empty stream; retrying without stream")
+                payload.pop("stream", None)
+                payload.pop("stream_options", None)
+                return self._chat_once(messages, tools, cancel_event)
+            return reply
+
+    @staticmethod
+    def _stream_returned_nothing(reply: dict[str, Any]) -> bool:
+        """Whether a streamed reply carried no text, no image and no tool call."""
+        if not isinstance(reply, dict):
+            return True
+        if reply.get("tool_calls"):
+            return False
+        if reply.get("_generated_images"):
+            return False
+        content = reply.get("content")
+        return not (isinstance(content, str) and content.strip())
 
 
 # --------------------------------------------------------------------------- #
@@ -2363,6 +2498,124 @@ def _plain_text(content: Any) -> str:
             if isinstance(part, dict) and part.get("type") == "text"
         )
     return ""
+
+def _generated_image_parts(content: Any) -> list[dict[str, Any]]:
+    """Pull image parts out of an assistant reply, in image_url form.
+
+    Image-generation models return their output as content parts rather than
+    text: ``{"type": "image_url", "image_url": {"url": "data:image/png;..."}}``.
+    ``_plain_text`` only understands text parts, so without this the whole
+    reply collapsed to an empty string -- the picture was paid for, generated,
+    and then thrown away before it reached the transcript.
+
+    Three shapes are accepted because the three protocols disagree:
+      - Chat Completions: {"type": "image_url", "image_url": {"url": ...}}
+      - Responses:        {"type": "output_image", "image_url": ...}
+      - Anthropic:        {"type": "image", "source": {"type": "base64",
+                            "media_type": "image/png", "data": ...}}
+
+    Only http(s) and base64 data URLs are accepted. Anything else is dropped
+    rather than stored, so a reply cannot smuggle an unexpected scheme into
+    the transcript.
+    """
+    if not isinstance(content, list):
+        return []
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        url = _image_url_from_part(part)
+        if not url:
+            continue
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+        if len(parts) >= MAX_GENERATED_IMAGES:
+            # 图像模型一次能出 1-6 张，每张 base64 通常几 MB。全留下来会让
+            # 会话文件涨到十几 MB，重开一次会话就要读半天，只留前几张。
+            break
+    return parts
+
+
+def _image_url_from_part(part: dict[str, Any]) -> str:
+    """Return an image URL from one content part, or "" if it is not an image.
+
+    Kept separate from _generated_image_parts so the per-protocol parsers can
+    reuse it when they meet the same block in their own native shape.
+    """
+    block_type = part.get("type")
+    if block_type in ("image_url", "input_image", "output_image"):
+        holder = part.get("image_url") or part.get("url")
+        url = holder.get("url") if isinstance(holder, dict) else holder
+    elif block_type == "image":
+        source = part.get("source")
+        if isinstance(source, dict):
+            source_type = source.get("type")
+            if source_type == "base64":
+                media_type = source.get("media_type") or "image/png"
+                data = source.get("data")
+                if not isinstance(data, str) or not data:
+                    return ""
+                url = f"data:{media_type};base64,{data}"
+            elif source_type == "url":
+                url = source.get("url")
+            else:
+                return ""
+        else:
+            holder = part.get("image_url") or part.get("url")
+            url = holder.get("url") if isinstance(holder, dict) else holder
+    else:
+        return ""
+    if not isinstance(url, str) or not url:
+        return ""
+    if not url.startswith(("http://", "https://", "data:image/")):
+        return ""
+    return url
+
+
+def _split_generated_images(message: dict[str, Any]) -> dict[str, Any]:
+    """Fold generated images into a message without losing either side.
+
+    Returns the message with images moved to ``_generated_images`` (local-only,
+    stripped before the next request) and the remaining text kept as content.
+    Images are deliberately not left in ``content``: this project resends the
+    transcript every turn, and a base64 PNG is hundreds of thousands of tokens
+    of context that no text model can use.
+    """
+    content = message.get("content")
+    images = _generated_image_parts(content)
+    if not images:
+        return message
+    text = _plain_text(content)
+    if not text and len(images) == 1:
+        text = "（已生成图像）"
+    elif not text:
+        text = f"（已生成 {len(images)} 张图像）"
+    message["content"] = text
+    existing = message.get("_generated_images")
+    if isinstance(existing, list):
+        existing.extend(images)
+    else:
+        message["_generated_images"] = images
+    return message
+
+
+def _attach_generated_images(
+    message: dict[str, Any], images: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Attach already-extracted images, adding the placeholder text if needed.
+
+    The per-protocol parsers have already reduced native blocks to a text
+    string by the time they get here, so there is no content array left to
+    split; only the images and the placeholder remain.
+    """
+    if not images:
+        return message
+    message["_generated_images"] = images
+    if not str(message.get("content") or "").strip():
+        message["content"] = (
+            "（已生成图像）" if len(images) == 1
+            else f"（已生成 {len(images)} 张图像）"
+        )
+    return message
 
 
 def _anthropic_image_block(url: str) -> dict[str, Any]:
@@ -2538,6 +2791,7 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
     thinking_texts: list[str] = []
     thinking_blocks: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
+    image_blocks: list[dict[str, Any]] = []
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -2551,6 +2805,14 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
             thinking_blocks.append(block)
         elif block_type == "redacted_thinking":
             thinking_blocks.append(block)
+        elif block_type == "image":
+            # 模型会出图时，图以 image 块回来（source.base64 或 source.url）。
+            # 这里不收的话，下面只拼 texts，整条回复就是空串。
+            url = _image_url_from_part(block)
+            if url:
+                image_blocks.append(
+                    {"type": "image_url", "image_url": {"url": url}}
+                )
         elif block_type == "tool_use":
             tool_calls.append({
                 "id": block.get("id") or f"call_{len(tool_calls)}",
@@ -2567,6 +2829,8 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
         message["reasoning_content"] = "\n".join(thinking_texts)
     if thinking_blocks:
         message["_thinking_blocks"] = thinking_blocks
+    if image_blocks:
+        _attach_generated_images(message, image_blocks[:MAX_GENERATED_IMAGES])
     stop_reason = data.get("stop_reason")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     return message, stop_reason if isinstance(stop_reason, str) else None, usage
@@ -2858,11 +3122,18 @@ class AnthropicClient(BaseChatClient):
         payload = self._build_payload(messages, tools)
         payload["stream"] = True
         try:
-            return self._stream_chat(payload, on_delta, cancel_event)
+            reply = self._stream_chat(payload, on_delta, cancel_event)
         except StreamNotSupported:
             self.supports_stream = False
             self._stream_debug("fallback to non-streaming")
             return self._chat_once(messages, tools, cancel_event)
+        # 出图模型在流式下可能什么都不发。非流式还能拿到图，重试一次，
+        # 比让用户盯着空白强。
+        if ChatClient._stream_returned_nothing(reply):
+            self._stream_debug("empty stream; retrying without stream")
+            payload.pop("stream", None)
+            return self._chat_once(messages, tools, cancel_event)
+        return reply
 
 
 
@@ -2997,6 +3268,7 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
     texts: list[str] = []
     thinking_texts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
+    image_blocks: list[dict[str, Any]] = []
     for item in output:
         if not isinstance(item, dict):
             continue
@@ -3005,10 +3277,35 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
             for block in item.get("content") or []:
                 if not isinstance(block, dict):
                     continue
-                if block.get("type") == "output_text":
+                block_type = block.get("type")
+                if block_type in ("output_text", "input_text"):
                     texts.append(block.get("text") or "")
-                elif block.get("type") == "refusal":
+                elif block_type == "refusal":
                     texts.append(block.get("refusal") or "")
+                elif block_type in ("output_image", "input_image", "image_url"):
+                    # 出图模型的回复里图就是 message 内容块之一。
+                    url = _image_url_from_part(block)
+                    if url:
+                        image_blocks.append(
+                            {"type": "image_url", "image_url": {"url": url}}
+                        )
+        elif item_type in ("image_generation_call", "output_image", "image"):
+            # 有的网关把出图放在顶层 item 上，图放在 result 里
+            # （base64 裸串或 data URL，两种写法都见过）。
+            result = item.get("result") or item.get("image_url") or item.get("url")
+            if isinstance(result, dict):
+                result = result.get("url")
+            if isinstance(result, str) and result:
+                if result.startswith("data:image/"):
+                    url = result
+                elif result.startswith(("http://", "https://")):
+                    url = result
+                else:
+                    # 裸 base64：按 PNG 处理，这是这类接口最常见的输出格式。
+                    url = f"data:image/png;base64,{result}"
+                image_blocks.append(
+                    {"type": "image_url", "image_url": {"url": url}}
+                )
         elif item_type == "function_call":
             arguments = item.get("arguments") or "{}"
             if not isinstance(arguments, str):
@@ -3030,6 +3327,8 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
         message["tool_calls"] = tool_calls
     if thinking_texts:
         message["reasoning_content"] = "\n".join(thinking_texts)
+    if image_blocks:
+        _attach_generated_images(message, image_blocks[:MAX_GENERATED_IMAGES])
     incomplete = data.get("incomplete_details")
     reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
     if reason == "max_output_tokens":
@@ -3200,6 +3499,11 @@ class ResponsesClient(BaseChatClient):
                             "name": item.get("name") or "",
                             "arguments": item.get("arguments") or "",
                         }
+                    elif item.get("type") in (
+                        "image_generation_call", "output_image", "image",
+                    ):
+                        # 出图类 item 原样存下来，结尾交给 _responses_response 解。
+                        items[index] = copy.deepcopy(item)
                 continue
             if event_type == "response.function_call_arguments.delta":
                 index = event.get("output_index")
@@ -3244,6 +3548,12 @@ class ResponsesClient(BaseChatClient):
                             "name": item.get("name") or "",
                             "arguments": item.get("arguments") or "",
                         }
+                    elif item.get("type") in (
+                        "image_generation_call", "output_image", "image",
+                    ):
+                        # 图只会在 done 事件里才完整（added 时常常还没有
+                        # result），所以以这一份为准覆盖。
+                        items[index] = copy.deepcopy(item)
                 continue
             if event_type == "response.output_text.delta":
                 text = event.get("delta") or ""
@@ -3299,11 +3609,18 @@ class ResponsesClient(BaseChatClient):
         payload = self._build_payload(messages, tools)
         payload["stream"] = True
         try:
-            return self._stream_chat(payload, on_delta, cancel_event)
+            reply = self._stream_chat(payload, on_delta, cancel_event)
         except StreamNotSupported:
             self.supports_stream = False
             self._stream_debug("fallback to non-streaming")
             return self._chat_once(messages, tools, cancel_event)
+        # 出图模型在流式下可能什么都不发（只有一个 completed 事件）。这时
+        # 非流式还能拿到图，重试一次比让用户看着空白强。
+        if ChatClient._stream_returned_nothing(reply):
+            self._stream_debug("empty stream; retrying without stream")
+            payload.pop("stream", None)
+            return self._chat_once(messages, tools, cancel_event)
+        return reply
 
 
 def _natural_key(name: str) -> list[Any]:
@@ -3690,6 +4007,65 @@ def public_ssh_host(alias: str, config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_subagents(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate the ``subagents`` table.
+
+    Presence is the whole point: a ``vision`` entry means "this setup can look
+    at images", a ``image_gen`` entry means "this setup can draw them". There
+    is no probing and no guesswork -- if the key is absent the capability is
+    absent, and the tool is not offered to the model at all.
+
+    Each entry names a connection that must already exist, so a typo shows up
+    as a config error instead of a confusing failure at call time.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        print("warning: config subagents must be an object; ignoring it", file=sys.stderr)
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        kind = str(name).strip().lower()
+        if kind not in SUBAGENT_KINDS:
+            print(
+                f"warning: config subagents: unknown kind {name!r}; "
+                f"expected one of {', '.join(SUBAGENT_KINDS)}",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(entry, dict):
+            print(
+                f"warning: config subagents.{kind} must be an object; ignoring it",
+                file=sys.stderr,
+            )
+            continue
+        connection = entry.get("connection")
+        if not isinstance(connection, str) or not connection.strip():
+            print(
+                f"warning: config subagents.{kind}.connection is required; "
+                "ignoring this subagent",
+                file=sys.stderr,
+            )
+            continue
+        model = entry.get("model")
+        if not isinstance(model, str) or not model.strip():
+            print(
+                f"warning: config subagents.{kind}.model is required; "
+                "ignoring this subagent",
+                file=sys.stderr,
+            )
+            continue
+        clean: dict[str, Any] = {
+            "connection": connection.strip(),
+            "model": model.strip(),
+        }
+        timeout = entry.get("timeout_seconds")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            clean["timeout_seconds"] = float(timeout)
+        result[kind] = clean
+    return result
+
+
 def empty_config() -> dict[str, Any]:
     return {
         "version": CONFIG_VERSION,
@@ -3698,6 +4074,7 @@ def empty_config() -> dict[str, Any]:
         "mcpServers": {},
         "sshHosts": {},
         "ssh_default_host": None,
+        "subagents": {},
         "defaults": default_settings(),
     }
 
@@ -4364,6 +4741,18 @@ def extract_remote_model_info(payload: Any) -> dict[str, dict[str, Any]]:
                 break
         if isinstance(item.get("supports_reasoning"), bool):
             info["supports_reasoning"] = item["supports_reasoning"]
+        # 有些网关（例如阿里系的中转）用 supported_endpoint_types 标明模型
+        # 能干什么，而不是用 modalities。看到 image-generation 就记下
+        # “输出含图像”，界面上才能把这类模型和纯对话模型区分开。
+        endpoints = item.get("supported_endpoint_types")
+        if isinstance(endpoints, list):
+            names = {
+                str(value).strip().lower()
+                for value in endpoints
+                if isinstance(value, str)
+            }
+            if names & IMAGE_GENERATION_ENDPOINTS:
+                info["output"] = ["text", "image"]
         if info:
             result[model_name.strip().lower()] = info
     return result
@@ -4891,6 +5280,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         "mcpServers": _normalize_mcp_servers(payload.get("mcpServers")),
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
+        "subagents": _normalize_subagents(payload.get("subagents")),
         "defaults": defaults,
     }
 
@@ -4921,6 +5311,7 @@ def save_config(config: dict[str, Any], path: str | None = None) -> str:
         "mcpServers": _normalize_mcp_servers(config.get("mcpServers")),
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
+        "subagents": _normalize_subagents(config.get("subagents")),
         "defaults": defaults,
     }
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -5414,6 +5805,200 @@ def build_client(
             max_tokens=max_tokens,
         )
     return client
+
+
+# --------------------------------------------------------------------------- #
+# 子 agent：图片识别与图片生成
+# --------------------------------------------------------------------------- #
+
+
+class SubagentError(Exception):
+    """A subagent could not run: not configured, bad input, or the call failed."""
+
+
+def subagent_settings(config: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    """Return the configured subagent entry, or None when the capability is off.
+
+    Presence is capability. There is no model probing here on purpose: guessing
+    "this model probably cannot see" from a name or from /models metadata gets
+    it wrong in both directions, and a wrong guess means either a tool that
+    always fails or a capability the user paid for and never gets offered.
+    """
+    table = config.get("subagents")
+    if not isinstance(table, dict):
+        return None
+    entry = table.get(kind)
+    if not isinstance(entry, dict):
+        return None
+    connection = entry.get("connection")
+    model = entry.get("model")
+    if not isinstance(connection, str) or not connection.strip():
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return {
+        "connection": connection.strip(),
+        "model": model.strip(),
+        "timeout_seconds": entry.get("timeout_seconds"),
+    }
+
+
+def build_subagent_client(
+    config: dict[str, Any],
+    kind: str,
+    cancel_event: "threading.Event | None" = None,
+) -> BaseChatClient:
+    """Build a client for a subagent, reusing the named connection's settings.
+
+    The connection supplies base_url/api_format/key, the subagent supplies the
+    model. That way a vision model on the same gateway only needs a model name
+    here, not a duplicated block of credentials.
+    """
+    settings = subagent_settings(config, kind)
+    if settings is None:
+        raise SubagentError(f"subagent {kind} is not configured")
+    connections = config.get("connections") or {}
+    raw = connections.get(settings["connection"])
+    if not isinstance(raw, dict):
+        known = ", ".join(sorted(connections)) or "(none)"
+        raise SubagentError(
+            f"subagent {kind} points at unknown connection "
+            f"{settings['connection']!r}; saved connections: {known}"
+        )
+    try:
+        connection = connection_from_profile(settings["connection"], raw)
+    except ConfigError as exc:
+        raise SubagentError(f"subagent {kind}: {exc}") from exc
+    # Connection 不是 dataclass，只换模型名就手搓一个新实例：其余字段
+    # （base_url / 协议 / key / 认证方式）全部沿用那条 connection。
+    connection = Connection(
+        base_url=connection.base_url,
+        model=settings["model"],
+        api_format=connection.api_format,
+        api_key=connection.api_key,
+        provider=connection.provider,
+        name=connection.name,
+        anthropic_auth=connection.anthropic_auth,
+        anthropic_version=connection.anthropic_version,
+        sources=dict(connection.sources),
+        model_info=dict(connection.model_info),
+    )
+    timeout = settings.get("timeout_seconds")
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        # 出图模型通常比对话模型慢得多：实测 Qwen-Image 一次 11-12 秒，
+        # 5xx 时还要重试。给足余量，别用对话模型的默认超时。
+        timeout = SUBAGENT_IMAGE_TIMEOUT if kind == SUBAGENT_IMAGE_GEN else SUBAGENT_VISION_TIMEOUT
+    return build_client(
+        connection,
+        timeout=float(timeout),
+        max_retries=1,
+    )
+
+
+def run_vision_subagent(
+    config: dict[str, Any],
+    image_url: str,
+    question: str,
+    cancel_event: "threading.Event | None" = None,
+) -> str:
+    """Ask the configured vision model about one image; return its text answer."""
+    client = build_subagent_client(config, SUBAGENT_VISION, cancel_event)
+    prompt = (question or "").strip() or "请详细描述这张图片的内容。"
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        }
+    ]
+    try:
+        reply = client.chat(messages, [], cancel_event=cancel_event)
+    except ChatCancelled:
+        raise
+    except (ChatError, ImageError) as exc:
+        raise SubagentError(str(exc)) from exc
+    text = reply.get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise SubagentError("vision model returned an empty answer")
+    return text.strip()
+
+
+def run_image_subagent(
+    config: dict[str, Any],
+    prompt: str,
+    size: str | None = None,
+    cancel_event: "threading.Event | None" = None,
+) -> list[dict[str, Any]]:
+    """Ask the configured image model to draw something; return image parts."""
+    client = build_subagent_client(config, SUBAGENT_IMAGE_GEN, cancel_event)
+    text = (prompt or "").strip()
+    if not text:
+        raise SubagentError("prompt must not be empty")
+    messages = [{"role": "user", "content": text}]
+    try:
+        reply = client.chat(messages, [], cancel_event=cancel_event)
+    except ChatCancelled:
+        raise
+    except ChatError as exc:
+        raise SubagentError(str(exc)) from exc
+    images = reply.get("_generated_images")
+    if not isinstance(images, list) or not images:
+        raise SubagentError(
+            "image model returned no image"
+            + (f" (it said: {str(reply.get('content'))[:200]})" if reply.get("content") else "")
+        )
+    return images
+
+
+def transcribe_images_for_text_model(
+    config: dict[str, Any],
+    loaded: list[tuple[str, str]],
+    message: str,
+    cancel_event: "threading.Event | None" = None,
+) -> str:
+    """Turn uploaded images into text so a text-only model can "see" them.
+
+    The main model cannot accept image parts at all, and the API rejects them
+    with a 400. Rather than refusing the upload, hand the pictures to the
+    configured vision subagent and fold its description into the message. The
+    turn then proceeds normally: the main model reads words, the user still
+    gets an answer about their picture.
+
+    Each image gets its own section so a later "第二张图里…" question still
+    makes sense to a model that never saw the pixels.
+    """
+    if not loaded:
+        return message
+    if subagent_settings(config, SUBAGENT_VISION) is None:
+        raise SubagentError(
+            "the current model cannot read images and no vision subagent is "
+            "configured; add subagents.vision to config.json to enable this"
+        )
+    sections: list[str] = []
+    for index, (data_url, name) in enumerate(loaded, start=1):
+        label = name or f"图片 {index}"
+        try:
+            described = run_vision_subagent(
+                config,
+                data_url,
+                "请详细描述这张图片：图中有什么、关键文字（如有）原样写出、"
+                "界面上有哪些可操作的元素。用简洁的中文分点说明。",
+                cancel_event=cancel_event,
+            )
+        except SubagentError as exc:
+            raise SubagentError(f"无法识别 {label}: {exc}") from exc
+        sections.append(f"【{label}】\n{described}")
+    body = "\n\n".join(sections)
+    note = (
+        "【图片内容】（用户随消息上传了图片，已由视觉模型转成下面这段文字。"
+        "这就是你能获得的全部图片信息，原图不在工作区里，不要去找文件。）\n\n"
+    )
+    text = (message or "").strip()
+    if text:
+        return f"{text}\n\n{note}{body}"
+    return f"{note}{body}"
 
 
 def fetch_model_ids(connection: Connection, timeout: float = 10.0) -> list[str]:
@@ -6261,6 +6846,11 @@ def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     if isinstance(thinking_blocks, list) and thinking_blocks:
         # Anthropic requires signed thinking blocks to be sent back with tool results.
         cleaned["_thinking_blocks"] = thinking_blocks
+    # 生成的图不能被这套"只留请求字段"的清洗丢掉：它本来就以 _ 开头、
+    # 不会被发回模型，但落盘和界面都靠它。不带上就等于模型出的图白出。
+    generated = message.get("_generated_images")
+    if isinstance(generated, list) and generated:
+        cleaned["_generated_images"] = generated
     return cleaned
 
 
@@ -8546,23 +9136,67 @@ def ensure_startup_workspace(workspace: str) -> dict[str, Any] | None:
     return created
 
 
-def _register_workspace(workspace: str) -> dict[str, Any]:
+def _clean_workspace_name(name: str) -> str:
+    """Validate a display name and return it stripped.
+
+    Register and rename share this so the rules cannot drift apart: one
+    of them accepting a name the other rejects would be worse than either
+    rule being wrong.
+    """
+    clean = str(name or "").strip()
+    if not clean:
+        raise SessionError("workspace name must not be empty")
+    if len(clean) > 80:
+        raise SessionError("workspace name is too long (max 80)")
+    return clean
+
+
+def _reject_duplicate_workspace_name(
+    rows: dict[str, Any], key: str, clean: str
+) -> None:
+    """Refuse a display name another workspace already uses.
+
+    Two groups with the same label make the sidebar unusable -- the user
+    cannot tell which one a session belongs to. The directories are
+    distinct so no data would be mixed, but that is not the problem.
+    """
+    for other, other_entry in rows.items():
+        if other == key or not isinstance(other_entry, dict):
+            continue
+        if str(other_entry.get("name") or "") == clean:
+            raise SessionError(f"another workspace is already named {clean!r}")
+
+
+def _register_workspace(workspace: str, name: str | None = None) -> dict[str, Any]:
     """Record a workspace the user named, so it exists on its own.
 
     Creating a workspace is an explicit act: the user pointed the agent at a
     directory. It belongs in the table right away, not only once a session
     happens to be written under it.
+
+    ``name`` is the display name the user typed in the add dialog. It is
+    applied inside the same table write: registering first and renaming
+    afterwards meant a rejected name (duplicate, too long) returned an error
+    while the workspace had already been added under its default name. The
+    dialog stayed open, so the user had no reason to think anything happened.
     """
     key = _workspace_key(workspace)
     if not key:
         raise SessionError("workspace must not be empty")
+    # 名称先校验：非法名不该留下一个已登记的工作区。
+    wanted = _clean_workspace_name(name) if (name or "").strip() else ""
 
     def mutate(rows: dict[str, Any]) -> dict[str, Any]:
         entry = rows.get(key)
         if not isinstance(entry, dict):
+            # 目录名始终由路径推导，不跟着显示名走：显示名可以随时改，
+            # 而目录名是会话文件的宿主，改了就等于把记录搬到别处。
             display = _workspace_display_default(workspace)
             dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
             entry = {"name": display, "dir": dir_name}
+        if wanted:
+            _reject_duplicate_workspace_name(rows, key, wanted)
+            entry["name"] = wanted
         rows[key] = entry
         return {"workspace": key, "name": str(entry.get("name") or ""), "dir": str(entry.get("dir") or "")}
 
@@ -8800,22 +9434,10 @@ def _rename_workspace(workspace: str, name: str) -> dict[str, Any]:
     key = _workspace_key(workspace)
     if not key:
         raise SessionError("workspace must not be empty")
-    clean = str(name or "").strip()
-    if not clean:
-        raise SessionError("workspace name must not be empty")
-    if len(clean) > 80:
-        raise SessionError("workspace name is too long (max 80)")
+    clean = _clean_workspace_name(name)
 
     def mutate(rows: dict[str, Any]) -> dict[str, Any]:
-        # 显示名重复会让侧栏出现两个一模一样的组，用户分不清哪个是哪个。
-        # 目录名不同、数据也不会串，但界面上没法用，所以直接拒绝。
-        for other, other_entry in rows.items():
-            if other == key or not isinstance(other_entry, dict):
-                continue
-            if str(other_entry.get("name") or "") == clean:
-                raise SessionError(
-                    f"another workspace is already named {clean!r}"
-                )
+        _reject_duplicate_workspace_name(rows, key, clean)
         entry = rows.get(key)
         if not isinstance(entry, dict):
             entry = {"name": _workspace_display_default(workspace), "dir": ""}
@@ -9184,6 +9806,16 @@ def history_view(
         image_names = message.get("_images")
         if not isinstance(image_names, list):
             image_names = []
+        # 模型生成的图存在 _generated_images 里（不回传给模型），
+        # 数量排在用户上传的图之后，索引要和 /api/image 的取法一致。
+        generated = message.get("_generated_images")
+        if not isinstance(generated, list):
+            generated = []
+        generated_urls = [
+            (part.get("image_url") or {}).get("url")
+            for part in generated
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        ]
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
@@ -9207,6 +9839,15 @@ def history_view(
                             images.append({"id": f"{message_index}:{image_index}", "name": name})
                         else:
                             images.append(url)
+        for url in generated_urls:
+            if not isinstance(url, str) or not url:
+                continue
+            if lazy_images:
+                image_index = len(images)
+                name = f"生成的图片 {image_index + 1}"
+                images.append({"id": f"{message_index}:{image_index}", "name": name})
+            else:
+                images.append(url)
         text = "\n".join(texts).strip("\n")
         tool_calls = message.get("tool_calls") if role == "assistant" else None
         if not isinstance(tool_calls, list):
@@ -13484,6 +14125,13 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 for tool in MEMORY_SCHEMAS
                 if tool["function"]["name"] in MEMORY_READ_TOOL_NAMES
             )
+        # 看图是只读操作，生成图片会落盘，所以只读模式下只给 describe_image。
+        for kind in SUBAGENT_KINDS:
+            if kind not in workspace.subagents:
+                continue
+            if kind == SUBAGENT_IMAGE_GEN:
+                continue
+            tools.append(copy.deepcopy(SUBAGENT_SCHEMAS[kind]))
     else:
         tools = []
         for tool in TOOL_SCHEMAS:
@@ -13555,6 +14203,11 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             tools.extend(SSH_SCHEMAS)
         if workspace.memory is not None:
             tools.extend(MEMORY_SCHEMAS)
+        # 定时任务里不给子 agent：一次出图要十几秒，还可能花配额。
+        if not workspace.scheduled_run:
+            for kind in SUBAGENT_KINDS:
+                if kind in workspace.subagents:
+                    tools.append(copy.deepcopy(SUBAGENT_SCHEMAS[kind]))
     if workspace.skills or workspace.skills_enabled:
         tools.append(LOAD_SKILL_SCHEMA)
         if any(skill["has_resources"] for skill in workspace.skills.values()):
@@ -14526,6 +15179,71 @@ SSH_SCHEMAS: list[dict[str, Any]] = [
 
 
 SSH_TOOL_NAMES = frozenset({"ssh_hosts", "ssh_exec", "sftp"})
+
+SUBAGENT_SCHEMAS: dict[str, dict[str, Any]] = {
+    SUBAGENT_VISION: {
+        "type": "function",
+        "function": {
+            "name": "describe_image",
+            "description": (
+                "Look at an image with a separate vision model and get a text "
+                "answer back. Use this whenever you need to know what is in a "
+                "picture -- you cannot see images yourself unless the current "
+                "model is multimodal. Pass a local path (the file is read and "
+                "sent), or an http(s) URL. Ask a specific question when you "
+                "care about one detail; leave it out for a full description."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Local image path (absolute, ~, or relative to the "
+                            "workspace) or an http(s) URL."
+                        ),
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": (
+                            "What to ask about the image. Defaults to a full "
+                            "description. Examples: '读出图中所有文字', "
+                            "'这个报错说明了什么', '界面里哪个按钮是主操作'."
+                        ),
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    SUBAGENT_IMAGE_GEN: {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": (
+                "Draw an image from a text prompt with a separate image model. "
+                "The generated picture is saved into this conversation and "
+                "shown to the user; you get a short confirmation, not the "
+                "pixels. Write the prompt as a full visual description: "
+                "subject, style, composition, colours, and any text that must "
+                "appear in the image."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": (
+                            "What to draw. Be specific about subject, style and "
+                            "layout; put literal text to render in quotes."
+                        ),
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+}
 
 MCP_RESOURCE_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -17921,6 +18639,13 @@ class Workspace:
         self.mcp: "McpManager | None" = None
         self.ssh: "SshManager | None" = None
         self.ssh_enabled = False
+        # 子 agent 配置（config.json 的 subagents）。键存在即能力存在：
+        # 没有 vision 就不给 describe_image，没有 image_gen 就不给
+        # generate_image。不做任何"这个模型看起来能不能看图"的猜测。
+        self.subagents: dict[str, dict[str, Any]] = {}
+        # 读取当前 config 的回调，由入口注入。子 agent 每次调用都重新取一次，
+        # 这样在设置界面改完立刻生效，不用重启进程。
+        self.config_loader: "Callable[[], dict[str, Any]] | None" = None
         # Injected by the entry point (CLI or web): persists one host entry to
         # config.json. Kept as a callback because the Workspace does not own the
         # config file and the two entry points store it differently.
@@ -17977,6 +18702,23 @@ class Workspace:
     @command_tick.setter
     def command_tick(self, value: "Callable[[float], None] | None") -> None:
         _current_command_tick.set(value)
+
+    @property
+    def pending_images(self) -> "list[dict[str, Any]]":
+        """Images generate_image produced during the current turn.
+
+        Kept in a ContextVar for the same reason as cancel_event: two web
+        sessions share one Workspace, and an instance list would hand one
+        conversation's picture to whichever turn collected it first.
+        """
+        value = _current_pending_images.get()
+        if isinstance(value, list):
+            return value
+        return []
+
+    @pending_images.setter
+    def pending_images(self, value: "list[dict[str, Any]]") -> None:
+        _current_pending_images.set(value)
 
     @property
     def plan_mode(self) -> bool:
@@ -18049,6 +18791,9 @@ class Workspace:
             # GUI 能力依赖外部工具是否安装，开启时每次重新探测，保证
             # 刚装好的截图/输入工具能立刻出现在工具列表里。
             tuple(sorted(gui_capabilities().items())) if self.allow_gui and not self.scheduled_run else (),
+            # 子 agent 只按"配了哪些"决定工具在不在，所以签名里放种类名即可；
+            # 设置界面改完会 invalidate，这里也跟着变。
+            tuple(sorted(self.subagents)),
         )
 
     def invalidate_tool_schemas(self) -> None:
@@ -19370,10 +20115,15 @@ class Workspace:
         opener = urllib.request.build_opener(*handlers)
 
         started = time.monotonic()
+        cancel = self.cancel_event
         try:
-            response = opener.open(request, timeout=timeout)
+            response = _open_with_cancel(opener, request, timeout, cancel)
             status = response.status
-            raw = response.read(HTTP_MAX_RESPONSE_CHARS * 4)
+            # 读 body 走可取消路径：_open_with_cancel 只覆盖到响应头到达，
+            # 服务器还在慢吞吞吐 body 时（或连接挂起）不处理的话，
+            # 点停止要等到 timeout 才放行 —— 和之前模型请求修过的是同一个坑。
+            raw = _read_body_cancellable(response, cancel) if cancel is not None \
+                else response.read(HTTP_MAX_RESPONSE_CHARS * 4)
             # getheaders() 保留重复头（Set-Cookie 会出现多次），
             # dict() 会把它们合并成一个，登录流程里就丢了。
             resp_headers = list(response.getheaders())
@@ -19381,9 +20131,13 @@ class Workspace:
             status = exc.code
             raw = exc.read(HTTP_MAX_RESPONSE_CHARS * 4)
             resp_headers = list(exc.headers.items()) if exc.headers else []
+        except _RequestCancelled as exc:
+            raise ToolError("request cancelled by user") from exc
         except urllib.error.URLError as exc:
             raise ToolError(f"request failed: {getattr(exc, 'reason', exc)}") from exc
         except (TimeoutError, OSError) as exc:
+            if cancel is not None and cancel.is_set():
+                raise ToolError("request cancelled by user") from exc
             raise ToolError(f"request failed: {exc}") from exc
         elapsed = (time.monotonic() - started) * 1000
 
@@ -19423,9 +20177,13 @@ class Workspace:
         parts.append("--- body ---")
         parts.append(text if text else "(empty)")
         if truncated:
-            parts.append(
-                f"\n[truncated] body exceeded {HTTP_MAX_RESPONSE_CHARS} chars"
-            )
+            note = f"\n[truncated] body exceeded {HTTP_MAX_RESPONSE_CHARS} chars"
+            if ctype and "json" in ctype.lower():
+                #  JSON 被从中间切断后仍是"看起来像"的文本，模型很容易当
+                # 成完整数据去解析，然后拿着半个 base64 或半个对象报错。
+                # 明确说清楚它已经不完整，比让它自己猜省一轮来回。
+                note += " (JSON is incomplete and cannot be parsed as-is)"
+            parts.append(note)
         return "\n".join(parts)
 
     def _ssh_manager(self) -> "SshManager":
@@ -19434,6 +20192,96 @@ class Workspace:
         if self.scheduled_run:
             raise ToolError("SSH tools are disabled inside a scheduled run")
         return self.ssh
+
+    # ---- 子 agent ------------------------------------------------------- #
+
+    def _subagent_config(self) -> dict[str, Any]:
+        """Current config, re-read so settings changes apply without a restart.
+
+        ``subagents`` is global config, not per-session state, so storing it on
+        the shared Workspace is fine. The write is guarded by a compare first:
+        every session reading the same config would otherwise keep invalidating
+        the shared tool-schema cache for changes that did not happen.
+        """
+        if self.config_loader is None:
+            return {"subagents": self.subagents, "connections": {}}
+        try:
+            fresh = self.config_loader()
+        except Exception:  # noqa: BLE001 - a broken reload must not kill the turn
+            return {"subagents": self.subagents, "connections": {}}
+        if not isinstance(fresh, dict):
+            return {"subagents": self.subagents, "connections": {}}
+        table = _normalize_subagents(fresh.get("subagents"))
+        if table != self.subagents:
+            self.subagents = table
+            self.invalidate_tool_schemas()
+        return fresh
+
+    def describe_image(self, path: str = "", question: str = "") -> str:
+        """Ask the configured vision model what is in an image.
+
+        The main model may be text-only; this hands the picture to a separate
+        model and returns words, so any model can "see" through it.
+        """
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("path must be a non-empty string")
+        raw = path.strip()
+        if raw.startswith(("http://", "https://")):
+            image_url = raw
+        else:
+            try:
+                image_url, _name = load_image(raw)
+            except ImageError as exc:
+                raise ToolError(str(exc)) from exc
+        config = self._subagent_config()
+        if subagent_settings(config, SUBAGENT_VISION) is None:
+            raise ToolError(
+                "vision subagent is not configured; add subagents.vision to config.json"
+            )
+        # 本地图片会把内容发到外部 API，和 http_request 的 POST 同一个性质：
+        # 链接是模型自己写出来的，本地文件却是用户的数据。远端 URL 不额外
+        # 审批（本来就在公网上），本地文件按"外传数据"处理。
+        if not raw.startswith(("http://", "https://")):
+            if not self._approve("describe_image", f"把本地图片发给视觉模型: {raw}"):
+                raise ToolError("permission denied by user")
+        try:
+            return run_vision_subagent(
+                config, image_url, question, cancel_event=self.cancel_event
+            )
+        except SubagentError as exc:
+            raise ToolError(f"describe_image failed: {exc}") from exc
+
+    def generate_image(self, prompt: str = "") -> str:
+        """Draw an image with the configured image model and store it in the turn.
+
+        The picture has to end up on the assistant message, which the tool
+        method cannot reach on its own, so it is parked on the workspace and
+        collected by the tool loop once the call returns.
+        """
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ToolError("prompt must be a non-empty string")
+        config = self._subagent_config()
+        if subagent_settings(config, SUBAGENT_IMAGE_GEN) is None:
+            raise ToolError(
+                "image subagent is not configured; add subagents.image_gen to config.json"
+            )
+        try:
+            images = run_image_subagent(
+                config, prompt.strip(), cancel_event=self.cancel_event
+            )
+        except SubagentError as exc:
+            raise ToolError(f"generate_image failed: {exc}") from exc
+        # 挂到本轮作用域上，由工具循环在拿到结果后并进这条 assistant 消息。
+        # 直接返回图片会让几十万 token 的 base64 进入上下文。
+        pending = self.pending_images
+        pending.extend(images)
+        self.pending_images = pending
+        count = len(images)
+        return (
+            f"已生成 {count} 张图片，保存在当前会话里，用户可以直接看到。"
+            if count > 1
+            else "已生成图片，保存在当前会话里，用户可以直接看到。"
+        )
 
     def _ssh_host_with_password(
         self,
@@ -20470,6 +21318,8 @@ class Workspace:
             "job_cancel": self.job_cancel,
             "job_list": self.job_list,
             "http_request": self.http_request,
+            "describe_image": self.describe_image,
+            "generate_image": self.generate_image,
             "list_shells": self.list_shells,
             "view_screen": self.view_screen,
             "list_windows": self.list_windows,
@@ -23839,6 +24689,9 @@ def run_turn(
         else None
     )
     stream_state = {"content": False, "thinking": False}
+    # 每轮开头清空：上一轮若有图没被收走（比如模型画完又报错），
+    # 不能让它混进这一轮的 assistant 消息。
+    workspace.pending_images = []
     reply_index = 0
 
     def tool_payload(name: str, raw_arguments: Any) -> dict[str, Any] | None:
@@ -23858,8 +24711,14 @@ def run_turn(
 
     def report(kind: str, text: str, data: dict[str, Any] | None = None) -> None:
         if kind == "thinking" and stream_state["thinking"]:
+            # 思考内容已经通过 thinking_delta 一段段推给前端了。
+            # 这里再推一次完整内容会让界面上出现两个思考块：一个短的
+            # （流式中途的增量）加一个完整的，看起来像重复回答。
             stream_state["thinking"] = False
-            if printer is not None:
+            if emit is not None:
+                # 只通知前端"思考结束"，不带内容。
+                emit("thinking_end", "")
+            elif printer is not None:
                 printer.end_thinking()
             return
         if kind == "content" and stream_state["content"]:
@@ -23868,6 +24727,17 @@ def run_turn(
                 if printer is not None:
                     printer.finish_reply()
                 return
+            # 流式已经逐字推过正文了，这里只发"结束并给出权威全文"，
+            # 前端用它覆盖气泡（修正流式期间不完整的 Markdown），
+            # 不能当成新内容再追加一遍，否则同一段话会出现两次。
+            payload = {"final": True}
+            if data:
+                payload.update(data)
+            if emit_data is not None:
+                emit_data("content", text, payload)
+            else:
+                emit("content", text)
+            return
         if emit is not None:
             # data 是有结构的事件负载（目前只有 usage_live 用），
             # 走单独的通道，免得每处 emit 调用都要多传一个参数。
@@ -24161,6 +25031,20 @@ def run_turn(
                 truncated = True
             reasoning = reply.get("reasoning_content") or reply.get("reasoning") or ""
             reply = clean_assistant_message(reply)
+            # generate_image 把图暂存在本轮作用域上（工具方法拿不到当前这条
+            # assistant 消息）。在这里并进 reply，落盘和界面才看得到。
+            subagent_images = workspace.pending_images
+            if subagent_images:
+                existing = reply.get("_generated_images")
+                merged = list(existing) if isinstance(existing, list) else []
+                merged.extend(subagent_images)
+                reply["_generated_images"] = merged[:MAX_GENERATED_IMAGES]
+                workspace.pending_images = []
+                if not str(reply.get("content") or "").strip():
+                    reply["content"] = (
+                        "（已生成图像）" if len(reply["_generated_images"]) == 1
+                        else f"（已生成 {len(reply['_generated_images'])} 张图像）"
+                    )
             if isinstance(reasoning, str) and reasoning.strip():
                 reply["_thinking"] = reasoning
             last_reply = reply
@@ -24177,8 +25061,29 @@ def run_turn(
                 report("thinking", reasoning)
 
             content = reply.get("content")
+            # 生成的图不在正文里（正文只有一句占位），所以要单独告诉前端。
+            # 图本身走 /api/image，这里只传 id 和名字，不传 base64 ——
+            # 一次几 MB 的 base64 塞进事件流会把 SSE 撑爆。
+            generated = reply.get("_generated_images")
+            image_refs: list[dict[str, Any]] = []
+            if isinstance(generated, list) and generated:
+                message_index = len(messages) - 1
+                total = len(generated)
+                for offset in range(total):
+                    image_refs.append({
+                        "id": f"{message_index}:{offset}",
+                        # 命名要和 history_view 完全一致，否则刷新前后
+                        # 同一张图会显示成两个不同的名字。
+                        "name": (
+                            "生成的图片 1" if total == 1
+                            else f"生成的图片 {offset + 1}"
+                        ),
+                    })
             if content:
-                report("content", content)
+                if image_refs:
+                    report("content", content, {"images": image_refs})
+                else:
+                    report("content", content)
 
             tool_calls = reply.get("tool_calls") or []
             if not tool_calls:
@@ -26640,6 +27545,8 @@ option { background: var(--surface); color: var(--text); }
 .msg.assistant img { max-width: 100%; border-radius: var(--r-sm); margin: 6px 0; }
 .msg.user img.upload { display: block; max-width: 260px; max-height: 200px; margin-top: 6px; border-radius: var(--r-sm); border: 1px solid var(--border-strong); }
 .lazy-image { display: block; margin-top: 6px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); text-align: left; }
+.msg-images { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.msg-images img.generated { display: block; max-width: 100%; max-height: 420px; border-radius: var(--r-md); border: 1px solid var(--border-strong); background: var(--surface-3); cursor: zoom-in; }
 .lazy-image:hover { background: var(--hover); }
 .previews { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .previews img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--border-strong); }
@@ -28198,6 +29105,7 @@ option { background: var(--surface); color: var(--text); }
       <nav class="settings-tabbar" role="tablist">
         <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="subagents">图片工具</button>
         <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
         <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH</button>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
@@ -28480,6 +29388,44 @@ option { background: var(--surface); color: var(--text); }
               <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
               <input id="set-ssh-control-persist" type="number" min="0" max="3600">
             </div>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="subagents" hidden>
+          <div class="modal-note">
+            这里配的是两个工具：图片识别和图片生成。它们是普通工具，内部借用另一个模型跑一次单轮请求。
+            配了哪一项，主模型就多出对应的工具；没配就没有——不做任何猜测。
+          </div>
+          <h3 style="margin:14px 0 6px;">图片识别</h3>
+          <div class="form-row">
+            <label class="toggle"><input id="sa-vision-enabled" type="checkbox"> 启用 describe_image</label>
+          </div>
+          <div class="modal-note">开启后主模型可以让你"看"图片：它把图交给这个视觉模型，拿回文字。</div>
+          <div class="form-row">
+            <label for="sa-vision-connection">连接</label>
+            <select id="sa-vision-connection"></select>
+          </div>
+          <div class="form-row">
+            <label for="sa-vision-model">模型</label>
+            <select id="sa-vision-model"></select>
+          </div>
+          <div id="sa-vision-hint" class="modal-note"></div>
+          <h3 style="margin:14px 0 6px;">图片生成</h3>
+          <div class="form-row">
+            <label class="toggle"><input id="sa-image-enabled" type="checkbox"> 启用 generate_image</label>
+          </div>
+          <div class="modal-note">开启后主模型可以画图；生成的图存进当前会话，可以直接看到。</div>
+          <div class="form-row">
+            <label for="sa-image-connection">连接</label>
+            <select id="sa-image-connection"></select>
+          </div>
+          <div class="form-row">
+            <label for="sa-image-model">模型</label>
+            <select id="sa-image-model"></select>
+          </div>
+          <div id="sa-image-hint" class="modal-note"></div>
+          <div id="sa-status" class="modal-status"></div>
+          <div class="modal-actions">
+            <button id="sa-save" class="primary" type="button">保存图片工具配置</button>
           </div>
         </section>
         <section class="settings-panel" data-panel="compact" hidden>
@@ -29669,6 +30615,23 @@ const settingsResetEl = document.getElementById("settings-reset");
 const settingsStatusEl = document.getElementById("settings-status");
 let settingsBuiltin = null;
 let settingsData = null;
+const saVisionEnabledEl = document.getElementById("sa-vision-enabled");
+const saVisionConnectionEl = document.getElementById("sa-vision-connection");
+const saVisionModelEl = document.getElementById("sa-vision-model");
+const saVisionHintEl = document.getElementById("sa-vision-hint");
+const saImageEnabledEl = document.getElementById("sa-image-enabled");
+const saImageConnectionEl = document.getElementById("sa-image-connection");
+const saImageModelEl = document.getElementById("sa-image-model");
+const saImageHintEl = document.getElementById("sa-image-hint");
+const saStatusEl = document.getElementById("sa-status");
+const saSaveEl = document.getElementById("sa-save");
+// 每种能力要模型具备什么：识别看 input 含 image，生成看 output 含 image。
+const SUBAGENT_NEEDS = {
+  vision: { field: "input", label: "输入", capability: "图片识别" },
+  image_gen: { field: "output", label: "输出", capability: "图片生成" },
+};
+// 每个连接的模型列表缓存：切换连接时不用反复请求网关。
+const saModelCache = {};
 const compactConfigSaveEl = document.getElementById("compact-config-save");
 const compactConfigResetEl = document.getElementById("compact-config-reset");
 const compactConfigStatusEl = document.getElementById("compact-config-status");
@@ -29794,6 +30757,60 @@ async function loadStoredImage(id, name) {
   } catch (err) {
     statusEl.textContent = "图片加载失败: " + String(err);
   }
+}
+
+// 把生成的图直接显示出来（不是"点击加载"）：用户刚让模型画了一张，
+// 期待马上看到，多一次点击就是没画。图片走 /api/image，一次性 blob URL
+// 由浏览器缓存，双击可以看大图。
+function addAssistantImages(images, parent) {
+  if (!images || !images.length) return;
+  const wrap = document.createElement("div");
+  wrap.className = "msg-images";
+  for (const image of images) {
+    if (!image || !image.id) continue;
+    const img = document.createElement("img");
+    img.className = "generated";
+    img.alt = image.name || "生成的图片";
+    img.title = (image.name || "生成的图片") + " · 双击查看大图";
+    // 鉴权走 X-Token header，<img src> 带不了，所以先 fetch 成 blob URL。
+    const skeleton = document.createElement("div");
+    skeleton.className = "lazy-image";
+    skeleton.textContent = "🖼 正在加载图片…";
+    wrap.appendChild(skeleton);
+    fetch("/api/image?id=" + encodeURIComponent(image.id)
+          + "&session=" + encodeURIComponent(currentSession || ""), {
+      headers: { "X-Token": token }
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(await response.text() || response.statusText);
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      img.src = objectUrl;
+      img.dataset.ready = "1";
+      skeleton.replaceWith(img);
+      scrollLog();
+    }).catch((err) => {
+      skeleton.textContent = "🖼 图片加载失败：" + String(err);
+    });
+    // 双击看大图：重新取一次 blob，避免和缩略图共用 URL 被 revoke。
+    img.ondblclick = async () => {
+      try {
+        const response = await fetch(
+          "/api/image?id=" + encodeURIComponent(image.id)
+          + "&session=" + encodeURIComponent(currentSession || ""),
+          { headers: { "X-Token": token } });
+        if (!response.ok) throw new Error(response.statusText);
+        const url = URL.createObjectURL(await response.blob());
+        openLightbox(url, url);
+        lightboxImg.alt = image.name || "生成的图片";
+      } catch (err) {
+        setSessionStatus("图片加载失败: " + String(err));
+      }
+    };
+  }
+  (parent || historyFragment || logEl).appendChild(wrap);
+  // 重建历史时所有节点先挂到 historyFragment 上再一次性置换，
+  // 这里必须跟着走，否则图片会落到日志区末尾、跑到用户消息前面去。
+  if (!parent && !historyFragment) scrollLog();
 }
 
 lightboxEl.addEventListener("click", closeLightbox);
@@ -30314,7 +31331,9 @@ function renderMarkdown(text) {
 }
 
 function beginStreamBubble() {
-  endStreamThinking();
+  // 注意：这里不再 endStreamThinking()。模型可能一边思考一边出正文，
+  // 两个 delta 会交替到达；过去每次开始正文就把思考块收尾，导致同一次
+  // 思考被切成好几块，正文也被反复打断重建，看起来像回答了好几遍。
   finishStreamBubble();
   streamText = "";
   streamRenderedText = null;
@@ -30373,17 +31392,27 @@ function appendStreamDelta(text) {
   }
 }
 
-function finishStreamBubble(fullText) {
+function finishStreamBubble(fullText, images) {
   if (streamRenderTimer !== null) {
     clearTimeout(streamRenderTimer);
     streamRenderTimer = null;
   }
   if (!streamBubble) {
-    if (typeof fullText === "string" && fullText.length) addMarkdown(fullText);
+    if (typeof fullText === "string" && fullText.length) {
+      addMarkdown(fullText, images || []);
+    } else if (images && images.length) {
+      // 没有正文但有图（模型直接出图不说话）：仍然要建一条消息装图。
+      addMarkdown("", images);
+    }
     return;
   }
   const value = typeof fullText === "string" ? fullText : streamText;
-  streamBubble.innerHTML = renderMarkdown(value);
+  const bubble = streamBubble;
+  bubble.innerHTML = renderMarkdown(value);
+  // 图挂在刚收尾的这条气泡里，而不是另起一块：视觉上它属于这句回复。
+  if (images && images.length) {
+    addAssistantImages(images, bubble);
+  }
   streamBubble = null;
   streamText = "";
   streamRenderedText = null;
@@ -30392,7 +31421,8 @@ function finishStreamBubble(fullText) {
 
 function beginStreamThinking() {
   if (streamThinkingEl) return;
-  finishStreamBubble();
+  // 同理：开始思考时不收尾正文气泡。交错流下反复收尾会把同一段正文
+  // 拆成多个气泡；真正收尾交给 thinking_end / content 事件。
   // 思考内容用可折叠块：默认收起来，不占用对话区，想看的点开即可。
   const details = document.createElement("details");
   details.className = "thinking-block";
@@ -30422,10 +31452,15 @@ function endStreamThinking() {
   streamThinkingBody = null;
 }
 
-function addMarkdown(text) {
+function addMarkdown(text, images) {
   const div = document.createElement("div");
   div.className = "msg assistant";
   div.innerHTML = renderMarkdown(text);
+  // 生成的图挂在同一条消息里，而不是另起一块：图和它的说明文字
+  // 分属两个 div 时，看起来像是两条不同的回复。
+  if (images && images.length) {
+    addAssistantImages(images, div);
+  }
   (historyFragment || logEl).appendChild(div);
   if (!historyFragment) scrollLog();
 }
@@ -30550,7 +31585,8 @@ function renderHistory(messages, inplaceCompact = false) {
       } else if (message.role === "tool_result") {
         addToolResult(message.text || "", message.tool_call_id);
       } else if (message.role === "assistant") {
-        addMarkdown(message.text);
+        // 图和文字一起交给 addMarkdown，保证它们在同一条消息里。
+        addMarkdown(message.text, message.images || []);
       } else {
         const images = (message.images || []).map((item, index) => {
           if (typeof item === "string") {
@@ -32026,6 +33062,212 @@ function collectSettings() {
   };
 }
 
+// 拉某个连接的模型列表（带缓存），并把当前值填进下拉框。
+async function loadSubagentModels(kind, connection, current) {
+  const modelEl = kind === "vision" ? saVisionModelEl : saImageModelEl;
+  if (!connection) {
+    modelEl.textContent = "";
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "（先选连接）";
+    modelEl.appendChild(blank);
+    return;
+  }
+  let models = saModelCache[connection];
+  if (!models) {
+    modelEl.textContent = "";
+    const loading = document.createElement("option");
+    loading.value = "";
+    loading.textContent = "读取模型列表…";
+    modelEl.appendChild(loading);
+    try {
+      const data = await api(
+        "/api/models?connection=" + encodeURIComponent(connection));
+      models = data.models || [];
+      saModelCache[connection] = models;
+    } catch (err) {
+      modelEl.textContent = "";
+      const failed = document.createElement("option");
+      failed.value = "";
+      failed.textContent = "读取失败，可手动输入";
+      modelEl.appendChild(failed);
+      // 网关不通时不锁死：退回可输入，让人手填模型名。
+      modelEl.contentEditable = "true";
+      setSubagentHint(kind, "无法读取模型列表：" + String(err)
+        + "。可以直接在上面填模型名。", "warn");
+      return;
+    }
+  }
+  modelEl.textContent = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = "（未选择）";
+  modelEl.appendChild(blank);
+  let found = false;
+  for (const name of models) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    if (name === current) { option.selected = true; found = true; }
+    modelEl.appendChild(option);
+  }
+  // 已配的模型不在网关列表里（比如刚下线）时也要显示出来，
+  // 否则打开界面会看到空白，像是配置丢了。
+  if (current && !found) {
+    const option = document.createElement("option");
+    option.value = current;
+    option.textContent = current + "（不在当前列表）";
+    option.selected = true;
+    modelEl.appendChild(option);
+  }
+}
+
+function setSubagentHint(kind, text, level) {
+  const el = kind === "vision" ? saVisionHintEl : saImageHintEl;
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = level === "warn" ? "var(--warn, #b45309)"
+    : level === "ok" ? "var(--ok, #15803d)" : "";
+}
+
+// 问后端这个模型的能力，按 input/output 判断是否符合这个子 agent 的用途。
+async function checkSubagentModel(kind, connection, model) {
+  if (!connection || !model) {
+    setSubagentHint(kind, "");
+    return null;
+  }
+  try {
+    const data = await api(
+      "/api/model/info?connection=" + encodeURIComponent(connection)
+      + "&model=" + encodeURIComponent(model));
+    const need = SUBAGENT_NEEDS[kind];
+    const info = data.info || {};
+    if (data.needs_model_info) {
+      setSubagentHint(kind,
+        "这个模型还没配置能力信息，无法确认能否" + need.capability
+        + "。请到「模型能力」里配置：" + need.label + "勾选「图像」。", "warn");
+      return { unknown: true, data };
+    }
+    const capable = need.field === "input" ? data.input_image : data.output_image;
+    if (capable === true) {
+      setSubagentHint(kind, "✓ 已配置为支持" + need.capability, "ok");
+      return { capable: true, data };
+    }
+    if (capable === false) {
+      setSubagentHint(kind,
+        "这个模型的" + need.label + "能力里没有「图像」，用来做"
+        + need.capability + "会失败。请到「模型能力」里勾上"
+        + need.label + "的「图像」，或换一个模型。", "warn");
+      return { capable: false, data };
+    }
+    setSubagentHint(kind,
+      "能力信息不完整（" + need.label + "未知）。建议到「模型能力」里补齐。", "warn");
+    return { unknown: true, data };
+  } catch (err) {
+    setSubagentHint(kind, String(err), "warn");
+    return null;
+  }
+}
+
+function syncSubagentRow(enabledEl, selectEl, modelEl) {
+  const on = enabledEl.checked;
+  selectEl.disabled = !on;
+  modelEl.disabled = !on;
+}
+
+function populateSubagents(data) {
+  const connections = data.connections || {};
+  const names = Object.keys(connections).sort();
+  const fill = (select, current) => {
+    select.textContent = "";
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = names.length ? "（未选择）" : "（还没有保存的连接）";
+    select.appendChild(blank);
+    for (const name of names) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name + " · " + (connections[name] || "custom");
+      if (name === current) option.selected = true;
+      select.appendChild(option);
+    }
+  };
+  const subagents = data.subagents || {};
+  const vision = subagents.vision || {};
+  const image = subagents.image_gen || {};
+  // 开关状态 = 这个键在不在配置里。勾上才算"配了"，工具才会出现。
+  saVisionEnabledEl.checked = Boolean(subagents.vision);
+  saImageEnabledEl.checked = Boolean(subagents.image_gen);
+  fill(saVisionConnectionEl, vision.connection || "");
+  fill(saImageConnectionEl, image.connection || "");
+  // 模型是下拉：按连接拉列表，然后回填已配的模型并检查能力。
+  loadSubagentModels("vision", vision.connection || "", vision.model || "")
+    .then(() => checkSubagentModel("vision", vision.connection || "", vision.model || ""));
+  loadSubagentModels("image_gen", image.connection || "", image.model || "")
+    .then(() => checkSubagentModel("image_gen", image.connection || "", image.model || ""));
+  saStatusEl.textContent = "";
+}
+
+async function saveSubagents() {
+  const payload = {};
+  const collect = (kind, enabledEl, selectEl, modelEl) => {
+    if (!enabledEl.checked) return;
+    const connection = selectEl.value.trim();
+    const model = modelEl.value.trim();
+    if (!connection) throw new Error(kind + "：请选择连接");
+    if (!model) throw new Error(kind + "：请选择模型名");
+    payload[kind] = { connection, model };
+  };
+  saSaveEl.disabled = true;
+  saStatusEl.textContent = "保存中…";
+  try {
+    collect("vision", saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
+    collect("image_gen", saImageEnabledEl, saImageConnectionEl, saImageModelEl);
+    // 传 {} 表示两个都关：服务端按"传了就整体替换"处理。
+    const data = await api("/api/settings", { subagents: payload });
+    settingsData = data;
+    populateSubagents(data);
+    const on = Object.keys(payload);
+    saStatusEl.textContent = on.length
+      ? "已保存并生效：" + on.map(k => TOOL_NAME[k] || k).join("、")
+      : "已关闭，两个工具都不再暴露给模型";
+  } catch (err) {
+    saStatusEl.textContent = String(err);
+  } finally {
+    saSaveEl.disabled = false;
+  }
+}
+
+const TOOL_NAME = { vision: "describe_image", image_gen: "generate_image" };
+
+// 切换连接 -> 重新拉模型列表 -> 清掉旧提示。
+[saVisionConnectionEl, saImageConnectionEl].forEach((selectEl, index) => {
+  const kind = index === 0 ? "vision" : "image_gen";
+  selectEl.addEventListener("change", () => {
+    loadSubagentModels(kind, selectEl.value.trim(), "").then(() => {
+      setSubagentHint(kind, "");
+    });
+  });
+});
+
+// 选了模型 -> 立刻检查能力，符合就绿、不符合就提示去补配置。
+[saVisionModelEl, saImageModelEl].forEach((modelEl, index) => {
+  const kind = index === 0 ? "vision" : "image_gen";
+  modelEl.addEventListener("change", () => {
+    const connection = (kind === "vision"
+      ? saVisionConnectionEl : saImageConnectionEl).value.trim();
+    checkSubagentModel(kind, connection, modelEl.value.trim());
+  });
+});
+
+[saVisionEnabledEl, saImageEnabledEl].forEach(el => {
+  el.addEventListener("change", () => {
+    syncSubagentRow(saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
+    syncSubagentRow(saImageEnabledEl, saImageConnectionEl, saImageModelEl);
+  });
+});
+saSaveEl.onclick = saveSubagents;
+
 async function loadSettings() {
   settingsStatusEl.textContent = "加载中…";
   try {
@@ -32033,6 +33275,9 @@ async function loadSettings() {
     settingsData = data;
     settingsBuiltin = data.builtin || null;
     populateSettings(data.defaults || {});
+    populateSubagents(data);
+    syncSubagentRow(saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
+    syncSubagentRow(saImageEnabledEl, saImageConnectionEl, saImageModelEl);
     settingsStatusEl.textContent = data.busy
       ? "当前有对话在运行，保存会失败，请先停止。"
       : "";
@@ -35035,7 +36280,11 @@ function dispatchStreamEvent(event) {
   else if (event.type === "thinking_delta") appendStreamThinking(event.text);
   else if (event.type === "content") {
     endStreamThinking();
-    finishStreamBubble(event.text);
+    // 生成的图：后端在 content 事件的 data.images 里带上 {id, name}。
+    // 一起传给 finishStreamBubble，让图和这句回复待在同一条消息里。
+    const payload = event.data || {};
+    const images = Array.isArray(payload.images) ? payload.images : [];
+    finishStreamBubble(event.text, images);
   }
   else if (event.type === "tool") {
     finishStreamBubble();
@@ -35066,7 +36315,16 @@ function dispatchStreamEvent(event) {
   }
   else if (event.type === "thinking") {
     finishStreamBubble();
-    addLine("tool", "思考: " + event.text);
+    // 没走流式（或没开 thinking_delta）时，这里才需要整段显示思考。
+    if (!streamThinkingEl) {
+      addLine("tool", "思考: " + event.text);
+    }
+    endStreamThinking();
+  }
+  else if (event.type === "thinking_end") {
+    // 思考流式结束：内容已经在 thinking_delta 里逐段显示过了，
+    // 这里只收尾，不再追加任何文字。
+    endStreamThinking();
   }
   else if (event.type === "usage_live") {
     // 每次模型调用后到达的精简用量。优先用事件里的结构化 data；
@@ -35609,6 +36867,11 @@ _current_command_output: "ContextVar[Any | None]" = ContextVar(
 _current_command_tick: "ContextVar[Any | None]" = ContextVar(
     "benben_command_tick", default=None
 )
+# generate_image 画好的图要交给"当前这一轮"的 assistant 消息。放实例字段
+# 会串会话：并行 Web 会话共享同一个 Workspace，A 画完的图可能被 B 收走。
+_current_pending_images: "ContextVar[Any | None]" = ContextVar(
+    "benben_pending_images", default=None
+)
 
 
 class _SessionScope:
@@ -35621,7 +36884,7 @@ class _SessionScope:
 
     __slots__ = (
         "session", "handler", "token", "handler_token",
-        "cancel_token", "output_token", "tick_token",
+        "cancel_token", "output_token", "tick_token", "images_token",
     )
 
     def __init__(
@@ -35636,6 +36899,9 @@ class _SessionScope:
         self.cancel_token: Any = None
         self.output_token: Any = None
         self.tick_token: Any = None
+        # 本轮的 generate_image 产物。进 scope 时置空，出 scope 时复原，
+        # 同一线程被复用时（线程池）上一轮的图不会漏到下一轮。
+        self.images_token: Any = None
 
     def __enter__(self) -> "WebSession":
         self.token = _current_session.set(self.session)
@@ -35643,9 +36909,11 @@ class _SessionScope:
         self.cancel_token = _current_cancel_event.set(self.session.cancel)
         self.output_token = _current_command_output.set(None)
         self.tick_token = _current_command_tick.set(None)
+        self.images_token = _current_pending_images.set([])
         return self.session
 
     def __exit__(self, *exc: Any) -> None:
+        _current_pending_images.reset(self.images_token)
         _current_command_tick.reset(self.tick_token)
         _current_command_output.reset(self.output_token)
         _current_cancel_event.reset(self.cancel_token)
@@ -36423,6 +37691,10 @@ def run_web(
         "connect": int(getattr(client, "stream_connect_timeout", 30)),
     }
     config_state: dict[str, Any] = {"config": config}
+    # 子 agent 能力按配置走，改完设置立刻生效：config_loader 每次调用重新读
+    # config_state，所以不在启动时把 subagents 拷成一份死的快照。
+    workspace.subagents = _normalize_subagents(config.get("subagents"))
+    workspace.config_loader = lambda: config_state["config"]
 
     def apply_stream_timeouts(target: Any) -> None:
         """套用已保存的流式超时到（可能刚建好的）client 上。"""
@@ -36554,11 +37826,25 @@ def run_web(
             saved = copy.deepcopy(
                 config_state["config"].get("defaults") or {}
             )
+            subagents = _normalize_subagents(
+                config_state["config"].get("subagents")
+            )
+            connections = {
+                name: str(profile.get("provider") or "custom")
+                for name, profile in (
+                    config_state["config"].get("connections") or {}
+                ).items()
+                if isinstance(profile, dict)
+            }
         normalized = _normalize_defaults(saved)
         return {
             "ok": True,
             "defaults": normalized,
             "builtin": default_settings(),
+            # 键存在即能力：界面只负责把"配了/没配"如实显示出来。
+            "subagents": subagents,
+            "subagent_kinds": list(SUBAGENT_KINDS),
+            "connections": connections,
             "runtime": {
                 "confirm": bool(workspace.confirm),
                 "plan_mode": bool(plan.defaults["mode"]),
@@ -36973,6 +38259,8 @@ def run_web(
                 self._error(400, f"images must be a list of at most {MAX_IMAGES}")
                 return
             loaded = []
+            # 主模型不能读图、图片已转成文字时为真。提示要等 SSE 开始后再发。
+            image_degraded = False
             try:
                 for item in images:
                     if not isinstance(item, dict):
@@ -36989,12 +38277,27 @@ def run_web(
                 self._error(400, str(exc))
                 return
             if loaded and model_supports_images(request_model_info) is False:
-                self._error(
-                    400,
-                    f"model {request_model_info.name} is configured as text-only; "
-                    "images are not supported",
-                )
-                return
+                # 主模型不能读图：如果有视觉子 agent，就把图片转成文字再继续，
+                # 而不是把用户的上传直接拒掉。转不了才报错。
+                with config_lock:
+                    subagent_config = copy.deepcopy(config_state["config"])
+                try:
+                    message = transcribe_images_for_text_model(
+                        subagent_config,
+                        loaded,
+                        message,
+                        cancel_event=session.cancel,
+                    )
+                except SubagentError as exc:
+                    self._error(
+                        400,
+                        f"model {request_model_info.name} is configured as text-only, "
+                        f"and the vision subagent could not be used: {exc}",
+                    )
+                    return
+                # 图片已经变成文字，不能再把 data URL 发出去。
+                loaded = []
+                image_degraded = True
             if not stream and (workspace.confirm or session.plan_blocks_writes()):
                 self._error(
                     409,
@@ -37042,6 +38345,12 @@ def run_web(
                     self._sse({"type": kind, "text": text})
                 else:
                     events.append({"type": kind, "text": text})
+
+            if image_degraded:
+                # 放在 _sse_start() 之后：之前发会在 SSE 头还没写出去时就
+                # 往连接里塞裸事件，浏览器收到的不是合法的事件流。
+                # 用 tool 类型显示成普通提示行：这是正常降级，不是错误。
+                emit("tool", "🖼 主模型不支持读图，已交给视觉子 agent 转成文字")
 
             def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
                 """带结构化负载的事件。
@@ -37353,6 +38662,7 @@ def run_web(
                     if message_index < len(messages):
                         message = messages[message_index]
                         content = message.get("content")
+                        urls: list[Any] = []
                         if isinstance(content, list):
                             urls = [
                                 (part.get("image_url") or {}).get("url")
@@ -37361,6 +38671,18 @@ def run_web(
                             ]
                             if image_index < len(urls) and isinstance(urls[image_index], str):
                                 data_url = urls[image_index]
+                        if data_url is None:
+                            # 生成的图存在 _generated_images，索引排在用户上传的
+                            # 图之后，顺序必须和 history_view 完全一致。
+                            generated = message.get("_generated_images")
+                            if isinstance(generated, list):
+                                offset = image_index - len(urls)
+                                if 0 <= offset < len(generated):
+                                    part = generated[offset]
+                                    if isinstance(part, dict):
+                                        candidate = (part.get("image_url") or {}).get("url")
+                                        if isinstance(candidate, str):
+                                            data_url = candidate
                 if data_url is None:
                     self._error(404, "image not found")
                     return
@@ -37509,19 +38831,43 @@ def run_web(
             if parsed.path == "/api/models":
                 # Model discovery is a connection-level question, so it uses
                 # whichever session was asked for (or the global default).
+                # 子 agent 配置界面会带 connection 参数，直接探那条连接。
+                wanted_connection = (parse_qs(parsed.query).get("connection") or [""])[0].strip()
                 uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-                probe_state = registry.ensure(uuid)
-                if probe_state is not None:
-                    probe_info, active_connection, active_client = probe_state.model_info(model_registry)
-                else:
-                    active_client = defaults["client"]
-                    active_connection = defaults["connection"]
+                if wanted_connection:
+                    raw_profile = (config_state["config"].get("connections") or {}).get(
+                        wanted_connection
+                    )
+                    if not isinstance(raw_profile, dict):
+                        self._error(404, f"unknown connection: {wanted_connection}")
+                        return
+                    try:
+                        active_connection = connection_from_profile(
+                            wanted_connection, raw_profile
+                        )
+                    except ConfigError as exc:
+                        self._error(400, str(exc))
+                        return
+                    active_client = build_client(active_connection)
                     probe_info = model_registry.resolve(
                         active_connection.provider,
                         active_client.model,
                         active_connection.api_format,
-                        active_connection.model_info,
+                        None,
                     )
+                else:
+                    probe_state = registry.ensure(uuid)
+                    if probe_state is not None:
+                        probe_info, active_connection, active_client = probe_state.model_info(model_registry)
+                    else:
+                        active_client = defaults["client"]
+                        active_connection = defaults["connection"]
+                        probe_info = model_registry.resolve(
+                            active_connection.provider,
+                            active_client.model,
+                            active_connection.api_format,
+                            active_connection.model_info,
+                        )
                 try:
                     models = active_client.list_models()
                 except ChatError as exc:
@@ -37538,18 +38884,38 @@ def run_web(
             if parsed.path == "/api/model/info":
                 params = parse_qs(parsed.query)
                 requested = (params.get("model") or [""])[0]
+                # 子 agent 配置界面要知道"这个连接下的某个模型能不能看图/出图"，
+                # 所以要能指定连接；不指定就仍用当前会话/全局默认，保持旧行为。
+                wanted_connection = (params.get("connection") or [""])[0].strip()
                 uuid = (params.get("session") or [""])[0].strip()
-                info_state = registry.ensure(uuid)
-                if info_state is not None:
-                    active_connection = resolve_connection(info_state.connection_name)
-                    active_client = info_state.client()
-                else:
+                if wanted_connection:
+                    raw_profile = (config_state["config"].get("connections") or {}).get(
+                        wanted_connection
+                    )
+                    if not isinstance(raw_profile, dict):
+                        self._error(404, f"unknown connection: {wanted_connection}")
+                        return
+                    try:
+                        active_connection = connection_from_profile(
+                            wanted_connection, raw_profile
+                        )
+                    except ConfigError as exc:
+                        self._error(400, str(exc))
+                        return
                     active_client = defaults["client"]
-                    active_connection = defaults["connection"]
+                else:
+                    info_state = registry.ensure(uuid)
+                    if info_state is not None:
+                        active_connection = resolve_connection(info_state.connection_name)
+                        active_client = info_state.client()
+                    else:
+                        active_client = defaults["client"]
+                        active_connection = defaults["connection"]
                 target = requested.strip() or active_client.model
                 override = (
                     active_connection.model_info
                     if target == active_client.model
+                    and active_connection.name == defaults["connection"].name
                     else None
                 )
                 info = model_registry.resolve(
@@ -37558,12 +38924,21 @@ def run_web(
                     active_connection.api_format,
                     override,
                 )
-                self._json(200, {
+                payload = {
                     "provider": active_connection.provider,
+                    "connection": active_connection.name,
                     "model": target,
                     "info": info.to_dict(),
+                    # 只认 models.json 里明确写过能力的条目。remote 只是从
+                    # /models 探测到的名字，不够格当"已配置"。
                     "needs_model_info": info.source in ("fallback", "remote"),
-                })
+                    # 两个能力都按 models.json 的字面含义给：
+                    #   input  含 image -> 能识别图片
+                    #   output 含 image -> 能生成图片
+                    "input_image": "image" in info.input if info.input_known else None,
+                    "output_image": "image" in info.output if info.output_known else None,
+                }
+                self._json(200, payload)
                 return
             if parsed.path == "/api/connections":
                 with config_lock:
@@ -37776,10 +39151,64 @@ def run_web(
                 # These are defaults for new sessions only; changing them while
                 # a turn runs no longer has to be blocked, because no running
                 # session reads them once its turn has started.
-                patch = payload.get("defaults")
-                if not isinstance(patch, dict):
+                patch = payload.get("subagents")
+                if patch is not None:
+                    # 子 agent 是独立的一块：配了就有能力，没配就没有工具。
+                    # 不传这个键就是"别动它"，传 {} 才是"全部关掉"。
+                    if not isinstance(patch, dict):
+                        self._error(400, "subagents must be an object")
+                        return
+                    with config_lock:
+                        connections = set(
+                            (config_state["config"].get("connections") or {}).keys()
+                        )
+                    problems: list[str] = []
+                    for kind, entry in patch.items():
+                        if kind not in SUBAGENT_KINDS:
+                            problems.append(
+                                f"unknown subagent {kind!r}; "
+                                f"expected one of {', '.join(SUBAGENT_KINDS)}"
+                            )
+                            continue
+                        if not isinstance(entry, dict):
+                            problems.append(f"subagents.{kind} must be an object")
+                            continue
+                        connection = entry.get("connection")
+                        model = entry.get("model")
+                        if not isinstance(connection, str) or not connection.strip():
+                            problems.append(f"subagents.{kind}.connection is required")
+                        elif connection.strip() not in connections:
+                            known = ", ".join(sorted(connections)) or "(none)"
+                            problems.append(
+                                f"subagents.{kind}.connection {connection.strip()!r} "
+                                f"is not a saved connection; saved: {known}"
+                            )
+                        if not isinstance(model, str) or not model.strip():
+                            problems.append(f"subagents.{kind}.model is required")
+                    if problems:
+                        self._error(400, "; ".join(problems))
+                        return
+                    normalized_subagents = _normalize_subagents(patch)
+                    with config_lock:
+                        config_state["config"]["subagents"] = normalized_subagents
+                        try:
+                            save_config(config_state["config"], config_path)
+                        except ConfigError as exc:
+                            self._error(500, str(exc))
+                            return
+                    # 立刻生效：工具列表按 signature 缓存，改了就要让缓存失效。
+                    workspace.subagents = normalized_subagents
+                    workspace.invalidate_tool_schemas()
+                    self._json(200, {
+                        **settings_snapshot(),
+                        "applied": sorted(normalized_subagents),
+                        "restart_required": [],
+                    })
+                    return
+                if not isinstance(payload.get("defaults"), dict):
                     self._error(400, "defaults must be an object")
                     return
+                patch = payload.get("defaults")
                 with config_lock:
                     current = copy.deepcopy(
                         config_state["config"].get("defaults") or {}
@@ -38398,10 +39827,9 @@ def run_web(
                     self._error(400, "name must be a string")
                     return
                 try:
-                    result = _register_workspace(raw_workspace.strip())
-                    wanted = (raw_name or "").strip()
-                    if wanted and wanted != result.get("name"):
-                        result = _rename_workspace(result["workspace"], wanted)
+                    # 名称在同一次表写入里生效，不再“先登记再重命名”：
+                    # 那样重名失败会留下一个已经加进侧栏的工作区。
+                    result = _register_workspace(raw_workspace.strip(), raw_name)
                 except SessionError as exc:
                     self._error(400, str(exc))
                     return
@@ -40300,6 +41728,17 @@ def main(argv: list[str] | None = None) -> int:
         allow_gui=bool(args.gui),
     )
     workspace.confirm_skip_paths = tuple(args.confirm_skip_paths or ())
+    # 子 agent：键存在即能力。CLI 也走 config_loader，这样 /connect 改完连接
+    # 或手工编辑 config.json 之后，下一次工具调用就能用上新配置。
+    workspace.subagents = _normalize_subagents(config.get("subagents"))
+
+    def _load_current_config() -> dict[str, Any]:
+        try:
+            return load_config(config_path)
+        except (ConfigError, OSError):
+            return config
+
+    workspace.config_loader = _load_current_config
     atexit.register(workspace.close)
     # 第一次用（还没有任何工作区记录）时，把启动工作区登记进去，
     # 否则侧栏一个工作区分组都没有、新建会话无处落脚。
@@ -40681,15 +42120,35 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.prompt or args.image:
             task = " ".join(args.prompt)
-            if args.image and model_supports_images(model_info) is False:
-                print(
-                    f"error: model {model_info.name} is configured as text-only; "
-                    "images are not supported",
-                    file=sys.stderr,
-                )
-                return 1
+            loaded_cli: list[tuple[str, str]] = []
+            if args.image:
+                try:
+                    loaded_cli = load_images(args.image)
+                except ImageError as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    return 1
+                if model_supports_images(model_info) is False:
+                    # 主模型读不了图：交给视觉子 agent 转成文字再继续。
+                    # 转不了才报错——这比直接拒绝用户的上传友好得多。
+                    try:
+                        task = transcribe_images_for_text_model(
+                            config, loaded_cli, task
+                        )
+                    except SubagentError as exc:
+                        print(
+                            f"error: model {model_info.name} is configured as "
+                            f"text-only, and the vision subagent could not be "
+                            f"used: {exc}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    print(
+                        "[image] 主模型不支持读图，已交给视觉子 agent 转成文字",
+                        file=sys.stderr,
+                    )
+                    loaded_cli = []
             try:
-                message = build_user_message(task, load_images(args.image))
+                message = build_user_message(task, loaded_cli)
             except ImageError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
@@ -41979,14 +43438,30 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     last_activity = time.monotonic()
             if pending_images and model_supports_images(model_info) is False:
+                # 主模型读不了图：交给视觉子 agent 转成文字，别让用户白传。
+                try:
+                    loaded_pending = load_images(pending_images)
+                    user_input = transcribe_images_for_text_model(
+                        config, loaded_pending, user_input
+                    )
+                except (ImageError, SubagentError) as exc:
+                    print(
+                        f"error: model {model_info.name} is configured as text-only, "
+                        f"and the image could not be converted: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
                 print(
-                    f"error: model {model_info.name} is configured as text-only; "
-                    "clear images with /image clear or switch model",
+                    "[image] 主模型不支持读图，已交给视觉子 agent 转成文字",
                     file=sys.stderr,
                 )
-                continue
+                pending_images = []
             try:
-                message = build_user_message(user_input, load_images(pending_images))
+                message = build_user_message(
+                    user_input,
+                    [] if model_supports_images(model_info) is False
+                    else load_images(pending_images),
+                )
             except ImageError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 continue

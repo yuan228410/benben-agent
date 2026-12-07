@@ -15,6 +15,7 @@ python3 tests/test_skills.py
 python3 tests/test_compact.py
 python3 tests/test_sessions.py
 python3 tests/test_web_images.py
+python3 tests/test_generated_images.py
 python3 tests/test_robustness.py
 python3 tests/test_usage.py
 python3 tests/test_reasoning.py
@@ -102,11 +103,15 @@ python3 tests/test_tool_fixes.py
 | `test_settings_web.py` | Web 默认设置：读取/保存、立即生效、重启项、校验、密钥隐藏、对话中 409 |
 | `test_plan_sessions_web.py` | 计划状态按会话隔离、切换后不串计划、删除后计划清理、恢复会话不还原已删计划 |
 | `test_compact.py` | 会话压缩、compact 标记、恢复 |
+| `test_compact_stats_web.py` | 压缩统计要送到浏览器：`compact_history` 的 stats 字段齐全且方向正确、`WebSession.compact` 返回 `(stats, view)` 而不是只回 view、`/api/compact` 回包里六个统计字段都是数字而非 null（走真实 HTTP 对话 + 本地假模型全链路）、前端格式化在字段缺失/为 null 时不输出 undefined |
 | `test_reasoning.py` | `--reasoning` 映射和请求字段 |
 | `test_anthropic.py` | Anthropic 协议转换、工具循环、Web |
 | `test_responses.py` | Responses 协议转换、工具循环、Web |
 | `test_sessions.py` | 会话列表、标题、`/session` CLI、导出、迁移、缓存 |
 | `test_web_images.py` | 图片懒加载、`/api/image`、token 校验 |
+| `test_http_request_cancel.py` | `http_request` 能被停止：连接阶段挂起（本地黑洞 socket，不依赖外网）和读 body 阶段挂起（慢速吐 body）时，停止后 5 秒内退出并说明是用户取消；不取消时正常请求照常返回；无 `cancel_event` 时退回同步路径；连接被拒绝时立刻报错不挂住 |
+| `test_generated_images.py` | 图像生成模型的输出不丢：从 `content` part 提取图（三种协议各自的块形状、拒绝 `file://` 和 `javascript:`、数量上限）、拆成占位文字 + 本地 `_generated_images`、不回传给模型、`clean_assistant_message` 和落盘都保留、`history_view` 索引与 `/api/image` 反查一致、流式拿到空回复时回退非流式（假网关复现百炼中转的真实行为）、`/models` 的 `image-generation` 标签识别；另含 Anthropic `image` 块与 Responses `output_image`/`image_generation_call` 的非流式与流式端到端 |
+| `test_subagents.py` | 图片识别/生成工具（内部用另一个模型实现，非 agent）按"配置即能力"工作：配置规范化（未知种类、缺字段、空白、超时、大小写）、`subagent_settings` 的键即能力判定、**四种配置组合下工具列表的差异**（不配就没有工具，只配一个就只有那一个）、只读模式保留 `describe_image` 去掉 `generate_image`、定时任务两个都去掉、工具签名随配置变化、客户端沿用连接但换模型名、按种类给默认超时、连接名不存在时报错列出已知连接；Web 端 GET/POST、立刻生效、写盘、未知连接/种类/缺字段/类型错误的 400 校验且不污染配置 |
 | `test_robustness.py` | 协议响应容错、畸形工具调用容错 |
 | `test_config.py` | 配置读写、权限、校验、优先级、模型解析、client 工厂 |
 | `test_connect.py` | `/connect` 向导、预设、切换/删除、`--profile`、`--no-env` |
@@ -132,6 +137,7 @@ python3 tests/test_tool_fixes.py
 | `test_markdown_render.py` | 终端 Markdown 渲染：GFM 表格规则（`\|` 转义不再崩、表头/分隔行单元格数不等不算表格、正文行增删、无竖线行仍属表格、遇块级结构结束）、表格按终端宽度收窄（装得下时逐字节不变、窄列不被折、多列与超宽单列都有界）、ANSI 折行不丢字不切断转义且样式跨行、反斜杠转义、图片/链接/自动链接；流式与非流式输出逐字节等价（20 个样本 × 9 种分片方式）、表格延后到结束才出现、中断不丢字、渲染过程不含光标移动；CLI 端到端（伪终端渲染、管道保持裸 Markdown） |
 | `test_workspace.py` | 工作空间校验、`/session new <path>`、`/workspace`、`-c` 恢复自动切换 |
 | `test_workspace_lifecycle.py` | 工作空间的生命周期：删光/归档/回收/批量删除会话都不带走工作空间，只有显式删除才真的删，删掉的工作区不会自己回来，会话文件不受影响 |
+| `test_workspace_naming.py` | 添加工作区时的显示名：默认取路径最后一段（尾斜杠、中文、空路径都正确）、可以手填、空白被 strip、空名回落默认名、超长与重名被拒且**不留下半成品工作区**（注册与命名是一次表写入）、再次登记可改名但目录名不变、重名判定跳过自己、`_rename_workspace` 与注册共用同一套名字校验、Web 接口 `200/400` 分支与列表回显 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
 | `test_memory_cleanup.py` | 长期记忆去重、按数量/时间清理、情景记忆清理 |

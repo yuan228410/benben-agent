@@ -1,0 +1,300 @@
+"""工作区命名：添加工作区时可以顺手给个显示名。
+
+两个来源的检查：
+
+  1. 模型层 _register_workspace / _rename_workspace 的行为；
+  2. Web 端 /api/workspace/register 的 400 分支。
+
+重点守一件事：注册和命名必须是**一次**表写入。之前是先登记再改名，
+重名失败时接口回 400、弹窗留在原地，可工作区已经以默认名加进侧栏了——
+用户看不出发生过什么，刷新后才多出一个他没要的组。
+
+Run: python tests/test_workspace_naming.py
+"""
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+home = tempfile.mkdtemp(prefix="ws-naming-")
+os.environ["HOME"] = home
+os.environ["USERPROFILE"] = home
+os.environ["BENBEN_CONFIG"] = os.path.join(home, "config.json")
+os.environ["BENBEN_HOME"] = home
+
+spec = importlib.util.spec_from_file_location("agent", str(ROOT / "benben-agent.py"))
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    print(("ok   " if cond else "FAIL ") + name + ("" if cond else f" {detail}"))
+    if not cond:
+        failures.append(name)
+
+
+def table():
+    return agent._load_workspaces()
+
+
+def make_dir(name):
+    path = os.path.join(home, "dirs", name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+# ---------------------------------------------------------------- 默认名
+
+print("== 默认名由路径推导 ==")
+check(
+    "普通路径取最后一段",
+    agent._workspace_display_default("/home/me/proj") == "proj",
+)
+check(
+    "尾部斜杠不影响",
+    agent._workspace_display_default("/home/me/proj/") == "proj",
+)
+check(
+    "中文目录名原样保留",
+    agent._workspace_display_default("/home/me/项目") == "项目",
+)
+check(
+    "空路径有兜底文案",
+    agent._workspace_display_default("") == "未指定工作区",
+)
+
+# ---------------------------------------------------------------- 不传名字
+
+print("\n== 不传名字：沿用目录名 ==")
+plain = make_dir("plain")
+result = agent._register_workspace(plain)
+check("名字默认取目录名", result["name"] == "plain", result)
+check("目录名同样取目录名", result["dir"] == "plain", result)
+
+# ---------------------------------------------------------------- 传名字
+
+print("\n== 传名字：显示名被采用 ==")
+named = make_dir("named")
+result = agent._register_workspace(named, "我的项目")
+check("显示名是用户填的", result["name"] == "我的项目", result)
+check(
+    "目录名仍是路径推导，不跟显示名走",
+    result["dir"] == "named",
+    result,
+)
+check(
+    "表里存的是用户填的名字",
+    table()[agent._workspace_key(named)]["name"] == "我的项目",
+    table().get(agent._workspace_key(named)),
+)
+
+print("\n== 名字两端空白被去掉 ==")
+spaced = make_dir("spaced")
+result = agent._register_workspace(spaced, "  留白  ")
+check("strip 之后入库", result["name"] == "留白", result)
+
+print("\n== 空名字等同不传 ==")
+blank = make_dir("blank")
+result = agent._register_workspace(blank, "   ")
+check("回落默认名", result["name"] == "blank", result)
+
+# ---------------------------------------------------------------- 非法名字
+
+print("\n== 非法名字必须在写入前被拒绝 ==")
+
+
+def expect_error(workspace, name):
+    try:
+        agent._register_workspace(workspace, name)
+    except agent.SessionError as exc:
+        return str(exc)
+    return ""
+
+
+rejected = make_dir("rejected")
+message = expect_error(rejected, "x" * 81)
+check("超过 80 字符被拒绝", "too long" in message, message)
+check(
+    "被拒绝时没有偷偷登记工作区",
+    agent._workspace_key(rejected) not in table(),
+    list(table()),
+)
+
+dupe = make_dir("dupe")
+message = expect_error(dupe, "我的项目")
+check("重名被拒绝", "already named" in message, message)
+check(
+    "重名失败同样不留下半成品工作区",
+    agent._workspace_key(dupe) not in table(),
+    list(table()),
+)
+
+print("\n== 同一个工作区再次登记可以带名字 ==")
+again = agent._register_workspace(named, "改过的名字")
+check("改名生效", again["name"] == "改过的名字", again)
+check("目录名不因为改名而变", again["dir"] == "named", again)
+check(
+    "表里只有一条记录",
+    len([k for k in table() if k == agent._workspace_key(named)]) == 1,
+    list(table()),
+)
+
+print("\n== 重名判定跳过自己 ==")
+message = expect_error(named, "改过的名字")
+check("自己用自己现在的名字不算重名", message == "", message)
+
+print("\n== 大小写不同视为不同名字 ==")
+case_dir = make_dir("case")
+result = agent._register_workspace(case_dir, "MyProj")
+check("大小写不同可共存", result["name"] == "MyProj", result)
+
+# ---------------------------------------------------------------- 重命名校验复用
+
+print("\n== _rename_workspace 与非法的名字 ==")
+target = make_dir("rename-target")
+agent._register_workspace(target)
+for bad, label in (("", "空名字"), ("  ", "全空白"), ("y" * 81, "超长")):
+    try:
+        agent._rename_workspace(target, bad)
+        message = ""
+    except agent.SessionError as exc:
+        message = str(exc)
+    check(f"重命名拒绝{label}", bool(message), label)
+
+check(
+    "被拒绝的重命名没有改动原名字",
+    table()[agent._workspace_key(target)]["name"] == "rename-target",
+    table().get(agent._workspace_key(target)),
+)
+
+# ---------------------------------------------------------------- Web 接口
+
+print("\n== /api/workspace/register 走 Web 层 ==")
+
+server_proc = None
+try:
+    env = dict(os.environ)
+    log_path = os.path.join(home, "web.log")
+    log_handle = open(log_path, "w", encoding="utf-8")
+    server_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "benben-agent.py"),
+            "--web",
+            "--web-token",
+            "--port",
+            "0",
+            "--host",
+            "127.0.0.1",
+            "--no-config",
+        ],
+        stdout=log_handle,
+        stderr=log_handle,
+        env=env,
+    )
+
+    url = None
+    for _ in range(200):
+        log_handle.flush()
+        with open(log_path, encoding="utf-8") as reader:
+            text = reader.read()
+        match = re.search(r"http://\S+\?token=[\w-]+", text)
+        if match:
+            url = match.group(0)
+            break
+        time.sleep(0.1)
+
+    check("web server started", url is not None, text[-300:] if not url else "")
+
+    if url:
+        base = url.split("?", 1)[0].rstrip("/")
+        token = url.split("?token=", 1)[1]
+
+        def call(method, path, payload=None):
+            data = json.dumps(payload).encode() if payload is not None else None
+            headers = {"X-Token": token}
+            if data:
+                headers["Content-Type"] = "application/json"
+            request = urllib.request.Request(
+                base + path, data=data, headers=headers, method=method
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode() or "{}")
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode() or "{}")
+
+        web_a = make_dir("web-a")
+        status, body = call(
+            "POST", "/api/workspace/register", {"workspace": web_a, "name": "网页加的"}
+        )
+        check("带名字注册返回 200", status == 200, body)
+        check("回包 name 是用户填的", body.get("name") == "网页加的", body)
+        check("回包 dir 由路径推导", body.get("dir") == "web-a", body)
+
+        web_b = make_dir("web-b")
+        status, body = call(
+            "POST", "/api/workspace/register", {"workspace": web_b, "name": "网页加的"}
+        )
+        check("重名返回 400", status == 400, body)
+        check(
+            "400 之后 web-b 没有进表",
+            agent._workspace_key(web_b) not in table(),
+            list(table()),
+        )
+
+        status, body = call(
+            "POST", "/api/workspace/register", {"workspace": web_a, "name": 123}
+        )
+        check("name 不是字符串返回 400", status == 400, body)
+
+        status, body = call(
+            "POST", "/api/workspace/register", {"workspace": web_a, "name": "x" * 81}
+        )
+        check("超长名字返回 400", status == 400, body)
+
+        status, body = call("POST", "/api/workspace/register", {"workspace": web_a})
+        check("不传 name 仍然成功", status == 200, body)
+        check("不传 name 保留已有名字", body.get("name") == "网页加的", body)
+
+        status, body = call("GET", "/api/workspaces")
+        names = {row["workspace"]: row["name"] for row in body.get("workspaces", [])}
+        check(
+            "列表里名字正确",
+            names.get(agent._workspace_key(web_a)) == "网页加的",
+            names,
+        )
+        check(
+            "被拒绝的那个不在列表里",
+            agent._workspace_key(web_b) not in names,
+            names,
+        )
+finally:
+    if server_proc is not None:
+        server_proc.terminate()
+        try:
+            server_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server_proc.kill()
+    shutil.rmtree(home, ignore_errors=True)
+
+print()
+if failures:
+    print(f"FAILURES: {len(failures)}")
+    for name in failures:
+        print("  - " + name)
+    sys.exit(1)
+print("all checks passed")
