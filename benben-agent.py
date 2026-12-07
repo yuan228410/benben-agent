@@ -495,7 +495,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.54.0"
+AGENT_VERSION = "0.54.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -30005,6 +30005,16 @@ function setSessionStatus(text) {
   if (statusEl) statusEl.textContent = text;
 }
 
+// 清掉状态栏，连 pane 上记着的那份一起清。
+// 只用 statusEl.textContent = "" 是不够的：切走再切回来时 switchToPane 会从
+// pane.statusNote 恢复，于是"处理中…"又冒出来——即使那一轮早就结束了。
+function clearSessionStatus(key) {
+  const target = key || curPaneKey;
+  const pane = target ? sessionPanes.get(target) : null;
+  if (pane) pane.statusNote = "";
+  if (statusEl && (!key || key === curPaneKey)) statusEl.textContent = "";
+}
+
 function syncSessionControls() {
   const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
   const running = !!(pane && pane.busy);
@@ -30753,9 +30763,9 @@ async function loadStoredImage(id, name) {
     const objectUrl = URL.createObjectURL(blob);
     openLightbox(objectUrl, objectUrl);
     lightboxImg.alt = name || "图片";
-    statusEl.textContent = "";
+    clearSessionStatus();
   } catch (err) {
-    statusEl.textContent = "图片加载失败: " + String(err);
+    setSessionStatus("图片加载失败: " + String(err));
   }
 }
 
@@ -34180,7 +34190,11 @@ async function openSession(uuid) {
       pane.waiting = data.running === "waiting";
     }
     // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
-    if (!serverRunning) {
+    // 但"这一格还没渲染过东西"时仍要渲染：服务端的 active 标志可能比实际
+    // 收尾慢一拍（SSE 的 done 到了、end_turn 还没跑完），这时跳过渲染会让
+    // 整格空白，只能刷新才恢复——就是那个偶发的"切会话显示空"。
+    const paneEmpty = !pane || !pane.el || pane.el.childNodes.length === 0;
+    if (!serverRunning || paneEmpty) {
       // 打开历史会话：压缩块回到它真实发生的位置。
       renderHistory(data.messages, true);
     }
@@ -36619,19 +36633,30 @@ async function send(explicitText) {
         rememberSession(currentSession);
         // 占位行换成真行：loadSessions 是异步的，先重绘一次免得中间空一下。
         renderSessionRows();
-        if (!failed) statusEl.textContent = doneEvent.stopped
-          ? "已停止"
-          : (doneEvent.ok ? "" : "达到最大步数，任务未完成");
+        if (!failed) {
+          // 用 clearSessionStatus 而不是直接赋空串：状态也要从 pane 上清掉，
+          // 否则切走再切回来，switchToPane 会把"处理中…"从 statusNote 恢复
+          // 出来，看起来像一轮永远没结束。
+          if (doneEvent.stopped) {
+            setSessionStatus("已停止");
+          } else if (doneEvent.ok) {
+            clearSessionStatus(runKey);
+          } else {
+            setSessionStatus("达到最大步数，任务未完成");
+          }
+        }
       }
       if (doneEvent.session !== previousSession) loadSessions();
       loadRuntimeSettings();
       loadSessionPicker();
     } else if (!failed) {
-      setSessionStatus("连接中断，未收到完成事件");
+      // 后台会话断了不能把“连接中断”写到用户正在看的那一格上。
+      if (runKey === curPaneKey) setSessionStatus("连接中断，未收到完成事件");
     }
   } catch (err) {
     if (runKey === curPaneKey) {
-      statusEl.textContent = err && err.name === "AbortError" ? "已停止" : String(err);
+      // 直接赋 textContent 会把 pane.statusNote 留在旧值上，切回来又冒出来。
+      setSessionStatus(err && err.name === "AbortError" ? "已停止" : String(err));
     }
   } finally {
     withPane(() => {
