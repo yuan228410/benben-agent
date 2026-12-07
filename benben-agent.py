@@ -477,7 +477,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.51.0"
+AGENT_VERSION = "0.52.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -8648,6 +8648,64 @@ def _workspace_key(workspace: str) -> str:
     if not root:
         return ""
     return os.path.normpath(_expand_user(root))
+
+
+# 目录浏览一次最多返回多少个子目录。给个上限是为了避免在 /usr 这类目录下
+# 生成一个上千项的响应，让选择器卡住。
+WORKSPACE_BROWSE_LIMIT = 500
+
+
+def _browse_directories(raw_path: str, show_hidden: bool = False) -> dict[str, Any]:
+    """List the subdirectories of *raw_path* for the workspace picker.
+
+    Only directories are returned -- a workspace is a directory, so listing
+    files would just be noise. The listing deliberately has no root
+    restriction: the agent can already read the whole filesystem, so hiding
+    paths here would be theatre rather than security.
+
+    Unlike ``os.walk`` this does not follow symlinks into a different tree;
+    it only reports the entries themselves.
+    """
+    root = _workspace_key(raw_path) or _expand_user("~")
+    # _expand_user("~") 走 os.path.join(home, "")，POSIX 上会留下尾部斜杠，
+    # normpath 掉，否则选择器里显示成 /home/user/ 且父目录计算也跟着歪。
+    root = os.path.normpath(root)
+    if not os.path.isdir(root):
+        raise SessionError(f"不是一个目录: {root}")
+
+    entries: list[dict[str, str]] = []
+    try:
+        with os.scandir(root) as scan:
+            for entry in scan:
+                name = entry.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    # 权限不足或链接断开：跳过这一项，不要因为一个坏条目
+                    # 让整个目录列不出来。
+                    continue
+                entries.append({"name": name, "path": os.path.join(root, name)})
+    except PermissionError as exc:
+        raise SessionError(f"没有权限读取: {root}") from exc
+    except OSError as exc:
+        raise SessionError(f"读取目录失败: {exc}") from exc
+
+    entries.sort(key=lambda item: item["name"].lower())
+    truncated = len(entries) > WORKSPACE_BROWSE_LIMIT
+    if truncated:
+        entries = entries[:WORKSPACE_BROWSE_LIMIT]
+
+    parent = os.path.dirname(root)
+    return {
+        "path": root,
+        "parent": parent if parent and parent != root else "",
+        "dirs": entries,
+        "truncated": truncated,
+        "shown_hidden": bool(show_hidden),
+    }
 
 
 def _workspace_display_name(workspace: str) -> str:
@@ -26047,9 +26105,15 @@ try {
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
 #app { display: flex; height: 100vh; }
-aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-.brand { font-weight: 600; margin-bottom: 12px; flex: none; }
+aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: 12px 10px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .sessions-group { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+/* 侧栏顶部：标题占左边，操作按钮靠右，整行对齐基线，不再各自换行。 */
+.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex: none; }
+.side-title { color: var(--text-body); font-size: 12px; font-weight: 600; letter-spacing: 0.02em; }
+/* 第二行：添加工作区（弱化）与显示归档（开关），与上一行拉开层次。 */
+.side-subbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--divider-soft); flex: none; }
+.subbar-button { padding: 3px 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-dim); border-radius: 6px; cursor: pointer; font: inherit; font-size: 11px; white-space: nowrap; }
+.subbar-button:hover { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
 .group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--text-body); font-size: 12px; font-weight: 600; }
 .group-head > span { min-width: 0; }
 #sessions { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
@@ -26128,7 +26192,32 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .settings-inline-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .head-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .archived-toggle { display: inline-flex; align-items: center; gap: 3px; color: var(--text-dim); font-size: 11px; font-weight: 400; cursor: pointer; white-space: nowrap; }
+.archived-toggle:hover { color: var(--text-body); }
 .archived-toggle input { margin: 0; }
+/* 添加工作区：路径输入 + 浏览按钮同一行，输入框吃掉剩余宽度。 */
+.ws-path-row { display: flex; gap: 6px; align-items: center; }
+.ws-path-row input { flex: 1; min-width: 0; }
+.ws-path-row button { flex: none; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-body); cursor: pointer; font: inherit; }
+.ws-path-row button:hover { background: var(--hover); color: var(--text-strong); }
+/* 新建会话：已有工作区下拉框和自由输入框各占一整行。
+   路径通常很长，左右并排两边都会被截断。 */
+.ws-pick { display: block; width: 100%; padding: 6px; margin-bottom: 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+.ws-pick:focus { border-color: var(--accent-border); outline: none; }
+.ws-browser { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.ws-browser[hidden] { display: none; }
+.ws-browser-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.ws-up { flex: none; width: 24px; height: 24px; padding: 0; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; line-height: 1; }
+.ws-up:hover:not(:disabled) { background: var(--hover); color: var(--text-strong); }
+.ws-up:disabled { opacity: 0.4; cursor: default; }
+.ws-browser-path { flex: 1; min-width: 0; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.ws-browser-list { max-height: 240px; overflow-y: auto; padding: 4px; }
+.ws-dir { display: block; width: 100%; text-align: left; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-body); cursor: pointer; font: inherit; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-dir:hover { background: var(--hover); color: var(--text-strong); }
+.ws-empty { padding: 10px 8px; color: var(--text-dim); font-size: 12px; }
+.ws-browser-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--surface-2); }
+.ws-browser-actions .modal-note { margin: 0; }
+.ws-browser-actions button { flex: none; padding: 4px 12px; border: 1px solid var(--accent-border); border-radius: 6px; background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; }
+.ws-browser-actions button:hover { background: var(--accent-bg-2); }
 /* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
    否则会被后面定义的 .modal-card 宽度和 max-height 覆盖掉。 */
 .modal-card.settings-card {
@@ -26183,9 +26272,13 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-row label { display: block; color: var(--text-dim); font-size: 12px; margin-bottom: 4px; }
 #model { width: 100%; padding: 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); }
 .model-info { margin-top: 6px; color: var(--text-dim); font-size: 11px; line-height: 1.45; word-break: break-word; }
-.group-head-actions { display: flex; align-items: center; gap: 6px; }
-#new, #trash-open { padding: 3px 9px; border: 1px solid var(--border-strong); background: var(--surface-3); border-radius: 6px; cursor: pointer; font-size: 12px; }
+.group-head-actions { display: flex; align-items: center; gap: 4px; }
+#new, #trash-open { padding: 3px 9px; border: 1px solid var(--border-strong); background: var(--surface-3); border-radius: 6px; cursor: pointer; font: inherit; font-size: 12px; color: var(--text-body); white-space: nowrap; }
+#new:hover, #trash-open:hover { background: var(--hover); color: var(--text-strong); }
 #trash-open { font-weight: 400; }
+/* 新建是主动作，用强调色把它和旁边的工具按钮分开。 */
+#new.primary-action { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+#new.primary-action:hover { background: var(--accent-bg-2); color: var(--accent-strong); }
 .session-row { display: flex; gap: 6px; margin-bottom: 2px; }
 .session { display: block; flex: 1; min-width: 0; text-align: left; padding: 5px 7px; border: 1px solid transparent; background: transparent; border-radius: 5px; cursor: pointer; line-height: 1.35; }
 .session:hover { background: var(--hover); }
@@ -26304,7 +26397,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 }
 @media (max-width: 560px) {
   aside { width: 168px; padding: 8px; }
-  .brand { font-size: 13px; }
+  /* 窄屏下两个按钮挤一行会换行，改成图标化的短标签并允许收缩。 */
+  #new, #trash-open { padding: 3px 6px; font-size: 11px; }
+  .side-subbar { margin-bottom: 6px; padding-bottom: 6px; }
+  .subbar-button { padding: 3px 6px; font-size: 10px; }
   #log { padding: 10px 10px 10px 0; }
   .composer-bar, .composer-left, .composer-right { gap: 6px; }
   #files-label { max-width: 90px; }
@@ -27506,19 +27602,19 @@ option { background: var(--surface); color: var(--text); }
 <body>
 <div id="app">
   <aside>
-    <div class="brand">benben-agent</div>
     <section id="sessions-group" class="sessions-group">
-      <div class="group-head">
-        <span class="head-left">
-          会话
-          <label class="archived-toggle" title="显示归档会话">
-            <input id="session-archived" type="checkbox"> 归档
-          </label>
-        </span>
+      <div class="side-head">
+        <span class="side-title">会话</span>
         <div class="group-head-actions">
-          <button id="trash-open" type="button">回收站</button>
-          <button id="new" type="button">+ 新建</button>
+          <button id="trash-open" type="button" title="打开回收站">回收站</button>
+          <button id="new" class="primary-action" type="button" title="新建会话">＋ 新建</button>
         </div>
+      </div>
+      <div class="side-subbar">
+        <button id="workspace-new" class="subbar-button" type="button" title="添加一个工作区">＋ 添加工作区</button>
+        <label class="archived-toggle" title="显示归档会话">
+          <input id="session-archived" type="checkbox"> 显示归档
+        </label>
       </div>
       <div id="sessions"></div>
     </section>
@@ -27715,15 +27811,54 @@ option { background: var(--surface); color: var(--text); }
       <button id="new-session-close" class="close" type="button" title="关闭">×</button>
     </div>
     <div class="form-row">
-      <label for="new-session-workspace">工作空间</label>
-      <input id="new-session-workspace" list="workspace-options" autocomplete="off" placeholder="留空则使用当前全局工作空间">
-      <datalist id="workspace-options"></datalist>
+      <label for="new-session-workspace-pick">工作空间</label>
+      <select id="new-session-workspace-pick" class="ws-pick">
+        <option value="">选择已有工作区…</option>
+      </select>
+      <input id="new-session-workspace" autocomplete="off" placeholder="或输入新路径（支持 ~ 和相对路径）">
     </div>
-    <div class="modal-note">支持 ~ 和相对路径；留空使用当前工作空间。</div>
+    <div class="modal-note">从下拉框选一个已有工作区，或直接输入路径；留空使用当前工作空间。</div>
     <div id="new-session-status" class="modal-status"></div>
     <div class="modal-actions">
       <button id="new-session-start" class="primary" type="button">新建</button>
       <button id="new-session-cancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+<div id="workspace-add-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 560px;">
+    <div class="modal-head">
+      <strong>添加工作区</strong>
+      <button id="workspace-add-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div class="form-row">
+      <label for="workspace-add-path">路径</label>
+      <div class="ws-path-row">
+        <input id="workspace-add-path" list="workspace-add-options" autocomplete="off"
+               placeholder="留空使用用户目录；支持 ~ 和相对路径">
+        <button id="workspace-add-browse" type="button">浏览…</button>
+      </div>
+      <datalist id="workspace-add-options"></datalist>
+    </div>
+    <div id="workspace-browser" class="ws-browser" hidden>
+      <div class="ws-browser-head">
+        <button id="workspace-browser-up" class="ws-up" type="button" title="上级目录">↑</button>
+        <span id="workspace-browser-path" class="ws-browser-path"></span>
+        <label class="archived-toggle" title="显示以点开头的目录">
+          <input id="workspace-browser-hidden" type="checkbox"> 显示隐藏
+        </label>
+      </div>
+      <div id="workspace-browser-list" class="ws-browser-list"></div>
+      <div class="ws-browser-actions">
+        <span id="workspace-browser-note" class="modal-note"></span>
+        <button id="workspace-browser-pick" class="primary" type="button">选这个目录</button>
+      </div>
+    </div>
+    <div class="modal-note">只登记工作区，不会创建目录，也不会新建会话。</div>
+    <div id="workspace-add-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="workspace-add-ok" class="primary" type="button">添加</button>
+      <button id="workspace-add-cancel" type="button">取消</button>
     </div>
   </div>
 </div>
@@ -29245,11 +29380,27 @@ const sessionsEl = document.getElementById("sessions");
 const sessionArchivedEl = document.getElementById("session-archived");
 const newSessionModalEl = document.getElementById("new-session-modal");
 const newSessionWorkspaceEl = document.getElementById("new-session-workspace");
-const newSessionOptionsEl = document.getElementById("workspace-options");
+const newSessionWorkspacePickEl = document.getElementById("new-session-workspace-pick");
 const newSessionStatusEl = document.getElementById("new-session-status");
 const newSessionStartEl = document.getElementById("new-session-start");
 const newSessionCancelEl = document.getElementById("new-session-cancel");
 const newSessionCloseEl = document.getElementById("new-session-close");
+// 添加工作区弹窗
+const wsAddModalEl = document.getElementById("workspace-add-modal");
+const wsAddPathEl = document.getElementById("workspace-add-path");
+const wsAddOptionsEl = document.getElementById("workspace-add-options");
+const wsAddStatusEl = document.getElementById("workspace-add-status");
+const wsAddOkEl = document.getElementById("workspace-add-ok");
+const wsAddCancelEl = document.getElementById("workspace-add-cancel");
+const wsAddCloseEl = document.getElementById("workspace-add-close");
+const wsAddBrowseEl = document.getElementById("workspace-add-browse");
+const wsBrowserEl = document.getElementById("workspace-browser");
+const wsBrowserUpEl = document.getElementById("workspace-browser-up");
+const wsBrowserPathEl = document.getElementById("workspace-browser-path");
+const wsBrowserHiddenEl = document.getElementById("workspace-browser-hidden");
+const wsBrowserListEl = document.getElementById("workspace-browser-list");
+const wsBrowserNoteEl = document.getElementById("workspace-browser-note");
+const wsBrowserPickEl = document.getElementById("workspace-browser-pick");
 const sessionMenuEl = document.getElementById("session-menu");
 const sessionRenameEl = document.getElementById("session-rename");
 const sessionPinEl = document.getElementById("session-pin");
@@ -32887,35 +33038,152 @@ async function removeSession(uuid, title, purge) {
   }
 }
 
-function renderWorkspaceOptions() {
-  newSessionOptionsEl.textContent = "";
+// ---------- 添加工作区 ----------
+// 只登记工作区，不建会话、不建目录。目录选择器走 /api/workspace/browse。
+let browsePath = "";
+
+function renderWorkspaceAddOptions() {
+  wsAddOptionsEl.textContent = "";
   const seen = [];
-  if (globalWorkspace) seen.push(globalWorkspace);
-  if (currentWorkspace && !seen.includes(currentWorkspace)) seen.push(currentWorkspace);
-  // 工作区列表也要进下拉：里面可能有还没建过会话的工作区，
-  // 用户新建会话时照样能选到它。
   for (const item of workspaceList) {
     const workspace = String(item.workspace || "");
     if (workspace && !seen.includes(workspace)) seen.push(workspace);
   }
-  for (const row of sessionsData) {
-    const workspace = row.workspace || "";
-    if (workspace && !seen.includes(workspace)) seen.push(workspace);
-  }
+  if (currentWorkspace && !seen.includes(currentWorkspace)) seen.push(currentWorkspace);
+  if (globalWorkspace && !seen.includes(globalWorkspace)) seen.push(globalWorkspace);
   for (const workspace of seen) {
     const option = document.createElement("option");
     option.value = workspace;
-    newSessionOptionsEl.appendChild(option);
+    wsAddOptionsEl.appendChild(option);
   }
+}
+
+function openWorkspaceAddDialog() {
+  renderWorkspaceAddOptions();
+  wsAddPathEl.value = "";
+  wsAddStatusEl.textContent = "";
+  wsBrowserEl.hidden = true;
+  browsePath = "";
+  wsAddModalEl.hidden = false;
+  wsAddPathEl.focus();
+}
+
+function closeWorkspaceAddDialog() {
+  wsAddModalEl.hidden = true;
+  wsBrowserEl.hidden = true;
+}
+
+function renderBrowseRows(data) {
+  browsePath = data.path || "";
+  wsBrowserPathEl.textContent = browsePath || "（用户目录）";
+  wsBrowserPathEl.title = browsePath;
+  wsBrowserUpEl.disabled = !data.parent;
+  wsBrowserListEl.textContent = "";
+  const dirs = data.dirs || [];
+  if (!dirs.length) {
+    const empty = document.createElement("div");
+    empty.className = "ws-empty";
+    empty.textContent = "这个目录下没有子目录"
+      + (data.shown_hidden ? "" : "（隐藏目录未显示）");
+    wsBrowserListEl.appendChild(empty);
+  } else {
+    for (const item of dirs) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "ws-dir";
+      button.textContent = "📁 " + item.name;
+      button.title = item.path;
+      // 点目录是"进去看看"，不是直接选中；选中靠下面那个按钮。
+      button.onclick = () => loadBrowse(item.path);
+      wsBrowserListEl.appendChild(button);
+    }
+  }
+  wsBrowserNoteEl.textContent = data.truncated
+    ? "目录过多，只显示前 " + dirs.length + " 个"
+    : "";
+}
+
+async function loadBrowse(path) {
+  wsBrowserNoteEl.textContent = "读取中…";
+  try {
+    const data = await api("/api/workspace/browse", {
+      path: path || "",
+      show_hidden: wsBrowserHiddenEl.checked,
+    });
+    renderBrowseRows(data);
+    wsAddPathEl.value = data.path || "";
+  } catch (err) {
+    wsBrowserNoteEl.textContent = String(err);
+  }
+}
+
+async function toggleWorkspaceBrowser() {
+  if (!wsBrowserEl.hidden) {
+    wsBrowserEl.hidden = true;
+    return;
+  }
+  wsBrowserEl.hidden = false;
+  // 优先从输入框里已有的路径开始浏览，否则从用户目录开始。
+  await loadBrowse(wsAddPathEl.value.trim());
+}
+
+async function submitWorkspaceAdd() {
+  const value = wsAddPathEl.value.trim();
+  wsAddOkEl.disabled = true;
+  wsAddStatusEl.textContent = "正在添加…";
+  try {
+    const data = await api("/api/workspace/register", { workspace: value });
+    await loadSessions();
+    closeWorkspaceAddDialog();
+    setSessionStatus("已添加工作区: " + (data.name || data.workspace || value));
+  } catch (err) {
+    wsAddStatusEl.textContent = String(err);
+  } finally {
+    wsAddOkEl.disabled = false;
+  }
+}
+
+// 工作区下拉框：把已有工作区全部填进 <select>，用户点开就能直接选。
+// 用 select 而不是 datalist：datalist 只是输入框的补全建议，各浏览器
+// 触发方式不一致（要点两下或输入一个字符），看起来不像"可选的下拉框"。
+function renderWorkspaceOptions(current) {
+  const seen = [];
+  const add = (value) => {
+    const workspace = String(value || "");
+    if (workspace && !seen.includes(workspace)) seen.push(workspace);
+  };
+  // 顺序：当前输入值 → 全局默认 → 当前会话 → 已登记工作区 → 会话里出现过的。
+  add(current);
+  add(globalWorkspace);
+  add(currentWorkspace);
+  // 工作区列表单独拿过：里面可能有还没建过会话的工作区，
+  // 用户新建会话时照样要能选到它。
+  for (const item of workspaceList) add(item.workspace);
+  for (const row of sessionsData) add(row.workspace);
+
+  newSessionWorkspacePickEl.textContent = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = seen.length ? "选择已有工作区…" : "还没有工作区，直接输入路径";
+  newSessionWorkspacePickEl.appendChild(blank);
+  for (const workspace of seen) {
+    const option = document.createElement("option");
+    option.value = workspace;
+    option.textContent = workspace;
+    newSessionWorkspacePickEl.appendChild(option);
+  }
+  // 输入框里的值如果正好是某个已有工作区，就把下拉框也选上，两边保持一致。
+  newSessionWorkspacePickEl.value = seen.includes(String(current || "")) ? current : "";
 }
 
 // 预填工作区：从工作区组的右键菜单进来时带上它的路径，
 // 从侧栏"+ 新建"进来时沿用当前全局工作区。
 function openNewSessionDialog(workspace) {
-  renderWorkspaceOptions();
   // 这个参数只认路径字符串：直接当事件处理器用时传进来的其实是 Event 对象。
   const preset = typeof workspace === "string" ? workspace.trim() : "";
-  newSessionWorkspaceEl.value = preset || globalWorkspace || currentWorkspace;
+  const value = preset || globalWorkspace || currentWorkspace || "";
+  renderWorkspaceOptions(value);
+  newSessionWorkspaceEl.value = value;
   newSessionStatusEl.textContent = "";
   newSessionModalEl.hidden = false;
   newSessionWorkspaceEl.focus();
@@ -32980,7 +33248,8 @@ async function newSession(workspace, fromDialog = false) {
 
 async function compactContext(keep) {
   if (reading > 0 || sendEl.disabled) return;
-  if (!confirm("把较早的对话压缩成摘要？原记录仍保留在会话文件里，但不再发送给模型。")) return;
+  // 不弹确认框：压缩只是把较早的对话换成摘要，原记录仍在会话文件里，
+  // 压缩结果和统计都会显示在对话区和状态栏，没必要多一步点击。
   const value = Number.isInteger(keep) && keep >= 0 ? keep : 2;
   compactEl.disabled = true;
   sendEl.disabled = true;
@@ -34993,6 +35262,30 @@ async function send(explicitText) {
 
 // 不能直接把 openNewSessionDialog 挂成 onclick：那样点进来第一个参数是事件对象。
 document.getElementById("new").onclick = () => openNewSessionDialog();
+// 添加工作区：侧栏副行按钮 + 弹窗内的浏览/确认。
+document.getElementById("workspace-new").onclick = () => openWorkspaceAddDialog();
+wsAddCloseEl.onclick = closeWorkspaceAddDialog;
+wsAddCancelEl.onclick = closeWorkspaceAddDialog;
+wsAddOkEl.onclick = submitWorkspaceAdd;
+wsAddBrowseEl.onclick = toggleWorkspaceBrowser;
+wsBrowserHiddenEl.onchange = () => loadBrowse(browsePath);
+wsBrowserUpEl.onclick = () => {
+  if (!browsePath) return;
+  const parent = browsePath.replace(/[/\\]+$/, "").replace(/[/\\][^/\\]*$/, "");
+  loadBrowse(parent || "/");
+};
+wsBrowserPickEl.onclick = () => {
+  // 选中当前浏览到的目录，收起选择器，回到主弹窗。
+  wsAddPathEl.value = browsePath;
+  wsBrowserEl.hidden = true;
+  wsAddStatusEl.textContent = "";
+};
+wsAddPathEl.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    submitWorkspaceAdd();
+  }
+});
 newSessionCloseEl.onclick = closeNewSessionDialog;
 newSessionCancelEl.onclick = closeNewSessionDialog;
 newSessionStartEl.onclick = async () => {
@@ -35008,6 +35301,18 @@ newSessionWorkspaceEl.addEventListener("keydown", (event) => {
     event.preventDefault();
     newSessionStartEl.click();
   }
+});
+// 选了下拉框里的工作区就填进输入框；两边始终表示同一个值。
+newSessionWorkspacePickEl.onchange = () => {
+  const picked = newSessionWorkspacePickEl.value;
+  if (picked) newSessionWorkspaceEl.value = picked;
+};
+// 手打路径时，如果正好等于某个已有工作区，下拉框跟着同步；否则回到占位项。
+newSessionWorkspaceEl.addEventListener("input", () => {
+  const typed = newSessionWorkspaceEl.value.trim();
+  const options = Array.from(newSessionWorkspacePickEl.options || []);
+  const hit = options.some(option => option.value && option.value === typed);
+  newSessionWorkspacePickEl.value = hit ? typed : "";
 });
 compactEl.onclick = () => compactContext(2);
 sendEl.onclick = send;
@@ -37879,6 +38184,26 @@ def run_web(
                 try:
                     result = bulk_workspace_sessions(
                         raw_workspace.strip(), action, registry
+                    )
+                except SessionError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(200, {"ok": True, **result})
+                return
+
+            if parsed.path == "/api/workspace/browse":
+                # 给「添加工作区」的目录选择器用。只读，只列子目录。
+                # 路径留空就当用户目录：选择器第一次打开应该落在那里。
+                raw_path = payload.get("path")
+                if raw_path is None:
+                    raw_path = ""
+                if not isinstance(raw_path, str):
+                    self._error(400, "path must be a string")
+                    return
+                show_hidden = payload.get("show_hidden")
+                try:
+                    result = _browse_directories(
+                        raw_path.strip(), bool(show_hidden)
                     )
                 except SessionError as exc:
                     self._error(400, str(exc))
