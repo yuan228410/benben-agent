@@ -277,6 +277,79 @@ check("无预设时提示词不含工作方式", "你的工作方式" not in sys
 server.shutdown()
 
 # ---------------------------------------------------------------------------
+print("\n== 7b. 回传消息经过清洗（有 role、无 reasoning_content）==")
+server, model, port = start_server([
+    {"content": "思考中", "reasoning_content": "INTERNAL-THOUGHT", "tool_calls": [{
+        "id": "c1", "type": "function",
+        "function": {"name": "list_dir", "arguments": json.dumps({"path": "."})}
+    }]},
+    {"content": "完成。", "tool_calls": []},
+])
+ws = make_workspace()
+runner = make_runner(ws, port)
+runner.run("列目录", read_only=True, max_steps=5)
+second_msgs = model.calls[1]["messages"] if len(model.calls) > 1 else []
+assistant_msgs = [m for m in second_msgs if m.get("tool_calls")]
+check("回传的 assistant 消息带 role", bool(assistant_msgs) and all(m.get("role") == "assistant" for m in assistant_msgs))
+check("reasoning_content 不回传", not any("reasoning_content" in m for m in second_msgs))
+check("tool 消息仍在", any(m.get("role") == "tool" for m in second_msgs))
+server.shutdown()
+
+# ---------------------------------------------------------------------------
+print("\n== 7c. run_command 只读判定与 shell/别名 ==")
+
+
+def dispatch_result(ws, read_only, name, arguments):
+    runner = make_runner(ws, 1)
+    return runner._filter_dispatch(read_only)(name, arguments)
+
+
+ws = make_workspace()
+# 参数别名 cmd 应归一成 command，报错信息里带真实命令而不是空串
+msg = dispatch_result(ws, True, "run_command", {"cmd": "rm -rf /tmp/x"})
+check("cmd 别名仍是拒绝", isinstance(msg, str) and "read-only" in msg, str(msg)[:120])
+check("cmd 别名报错不为空命令", "'' was rejected" not in str(msg), str(msg)[:120])
+# 只读命令放行（真的执行）
+msg = dispatch_result(ws, True, "run_command", {"command": "echo ok", "timeout_seconds": 5})
+check("只读命令被放行", "read-only subtask" not in str(msg), str(msg)[:120])
+# 显式指定 shell 时按该 shell 的规则判（cmd 一律视为可能写）
+msg = dispatch_result(ws, True, "run_command", {"command": "dir", "shell": "cmd"})
+check("cmd shell 按 cmd 规则判", "read-only" in str(msg) or "shell" in str(msg).lower(), str(msg)[:120])
+# 可写子任务不拦
+msg = dispatch_result(ws, False, "run_command", {"command": "echo x", "timeout_seconds": 5})
+check("可写子任务不拦命令", "read-only subtask" not in str(msg), str(msg)[:120])
+
+# ---------------------------------------------------------------------------
+print("\n== 7d. max_steps 归一 ==")
+runner_anon = ba.TaskSubagentRunner(ba.Workspace(tempfile.mkdtemp(prefix="ws-")), lambda c: None, None)
+for bad, expect in ((None, ba.TASK_PROFILE_STEPS_DEFAULT), ("10", 10), (12.9, 12),
+                    (0, 1), (-5, 1), (10_000, ba.TASK_PROFILE_STEPS_MAX)):
+    got = runner_anon._resolve_steps(bad, None)
+    check("max_steps %r -> %r" % (bad, expect), got == expect, "实际 %r" % (got,))
+for bad in ("abc", True, [1]):
+    try:
+        runner_anon._resolve_steps(bad, None)
+        check("max_steps %r 报错" % (bad,), False, "未报错")
+    except ba.ToolError:
+        check("max_steps %r 报错" % (bad,), True)
+# 预设里的步数也被采纳并夹紧
+check("预设步数被采纳", runner_anon._resolve_steps(None, {"max_steps": 7}) == 7)
+
+# ---------------------------------------------------------------------------
+print("\n== 7e. cancel watcher 不泄漏线程 ==")
+server, model, port = start_server([{"content": "完成。", "tool_calls": []}])
+ws = make_workspace()
+runner = make_runner(ws, port)
+parent_cancel = threading.Event()  # 永不触发
+baseline = threading.active_count()
+for _ in range(5):
+    runner.run("测试", read_only=True, max_steps=2, parent_cancel=parent_cancel)
+time.sleep(0.5)
+leaked = threading.active_count() - baseline
+check("spawn 5 次后无残留线程", leaked <= 0, "残留 %d 个线程" % leaked)
+server.shutdown()
+
+# ---------------------------------------------------------------------------
 print("\n== 8. 预设合并/覆盖/禁用 ==")
 # 内置预设存在
 for name in ("explore", "review", "summarize"):
@@ -300,6 +373,23 @@ ba.BUILTIN_TASK_PROFILES["review"]["enabled"] = orig
 # 用户禁用内置名
 merged3 = ba._merge_task_profiles({"explore": {"enabled": False}})
 check("用户禁用内置名后 explore 不在", "explore" not in merged3)
+
+# 开关可逆：只写 enabled 的记录不应抹掉内置的 description / instructions
+shell_only = ba._normalize_task_profiles({"explore": {"enabled": False}})
+check("禁用后 enabled=False 记录保留", "explore" in shell_only)
+reenabled = ba._normalize_task_profiles({"explore": {"enabled": True}})
+merged_re = ba._merge_task_profiles(reenabled)
+check("重新启用后内置描述仍在", "description" in merged_re.get("explore", {}),
+      str(sorted(merged_re.get("explore", {}))))
+check("重新启用后内置工作方式仍在", "instructions" in merged_re.get("explore", {}))
+# 部分覆盖：用户只改步数，描述仍来自内置
+partial = ba._merge_task_profiles(ba._normalize_task_profiles({"explore": {"max_steps": 9}}))
+check("部分覆盖保留内置描述", "description" in partial["explore"])
+check("部分覆盖用了用户步数", partial["explore"]["max_steps"] == 9)
+check("部分覆盖结果不含 enabled", "enabled" not in partial["explore"])
+# 用户自定义新预设不受影响
+custom = ba._merge_task_profiles(ba._normalize_task_profiles({"mine": {"description": "我的"}}))
+check("自定义预设可用", custom["mine"]["description"] == "我的")
 
 # ---------------------------------------------------------------------------
 print("\n== 9. _normalize_task_profiles 校验 ==")

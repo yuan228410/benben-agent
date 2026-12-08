@@ -365,6 +365,28 @@ DEFAULT_MODEL = "deepseek-flash"
 # DeepSeek 官方接口需要在 OPENAI_API_KEY 或 --api-key 中提供 key，不在代码里内置。
 DEFAULT_API_KEY = ""
 MAX_TOOL_OUTPUT = 20_000
+# 大输出落盘阈值。达到这个长度的命令输出，完整内容写到 OUTPUT_OFFLOAD_DIR
+# 下的文件里，进上下文的只有首尾 + 文件路径。
+#
+# 为什么不是「省 token」：落盘本身不省，反而多给了一倍信息。它解决的是
+# 另一件事——以前 20k 硬截断后，第 20001 个字符往后果断消失，模型根本
+# 不知道自己漏了什么，于是基于一份残缺日志下结论。落盘后模型知道「还有
+# 多少没给、在哪、怎么取」，能自己决定要不要读剩下的，也能直接换个更
+# 精确的命令重跑。这是正确性问题，不是性能问题。
+#
+# 阈值与 MAX_TOOL_OUTPUT 对齐，不留空档：超过上下文预算的输出一律有完整
+# 备份，不存在「 20k～60k 这段被砍了就真没了」的区间。
+#
+# HEAD + TAIL 必须 <= 阈值（有测试锁住），所以给模型的字节数不超过 20k——
+# 与没落盘时一样多，不多花 token。留 15k + 5k 而不是全给头部：构建日志、
+# 测试输出、编译错误的结论都在尾巴上，纯头部截断丢的恰好是唯一有用的部分。
+OUTPUT_OFFLOAD_THRESHOLD = 20_000
+OUTPUT_OFFLOAD_HEAD = 15_000
+OUTPUT_OFFLOAD_TAIL = 5_000
+# 落盘文件按会话分目录，随会话删除一起清理（见 remove_session_offloads）。
+# 不做 TTL 或总量扫描：落盘文件的生命周期就是它所属会话的生命周期，
+# 多一套按时间的垃圾回收只会和这条规则打架。
+OUTPUT_OFFLOAD_MAX = 10_000_000
 # job_output 最多能在工具内部阻塞多久等任务退出。
 JOB_OUTPUT_MAX_WAIT = 120.0
 # 运行中的命令实时输出的默认参数，都可由配置/命令行覆盖。
@@ -433,6 +455,7 @@ SCHEDULE_VERSION = 1
 SCHEDULE_TICK_SECONDS = 1.0
 SCHEDULE_MIN_INTERVAL = 1
 SCHEDULE_MAX_OUTPUT = 20_000
+OUTPUT_OFFLOAD_DIR = os.path.join(SESSION_DIR, "tmp")
 MEMORY_DIR = os.path.join(SESSION_DIR, "memory")
 MEMORY_FILE = os.path.join(MEMORY_DIR, "MEMORY.md")
 MEMORY_EPISODES_DIR = os.path.join(MEMORY_DIR, "episodes")
@@ -4181,40 +4204,34 @@ BUILTIN_TASK_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
-def _builtin_profiles_enabled() -> dict[str, dict[str, Any]]:
-    """Return only the builtin profiles that are enabled."""
-    return {
-        name: {k: v for k, v in profile.items() if k != "enabled"}
-        for name, profile in BUILTIN_TASK_PROFILES.items()
-        if profile.get("enabled", True)
-    }
-
-
 def _merge_task_profiles(
     user_profiles: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Merge builtin and user profiles. User profiles override builtin ones.
 
-    Only profiles with ``enabled=True`` are included. User profiles always
-    carry an ``enabled`` field (default true from normalization); builtin
-    profiles have it stripped before merging so the caller sees a uniform
-    shape.
+    Only profiles with ``enabled=True`` are included, and ``enabled`` is
+    stripped from the result because it is a UI control, not a runtime field.
+
+    Overriding is **field by field**, not entry by entry. A user record with
+    only ``{"enabled": false}`` is the shape the web UI produces when the user
+    flips a builtin's switch, and it must not wipe that builtin's description
+    and instructions. Merging per field means only the keys the user actually
+    set replace the builtin's, so toggling a switch is reversible.
     """
     merged: dict[str, dict[str, Any]] = {}
-    # Builtin profiles: strip "enabled" from the output (it's a UI control,
-    # not a runtime field), but only include those that are enabled.
     for name, profile in BUILTIN_TASK_PROFILES.items():
         if not profile.get("enabled", True):
             continue
         merged[name] = {k: v for k, v in profile.items() if k != "enabled"}
-    # User profiles override builtins with the same name.
     for name, profile in user_profiles.items():
         if not profile.get("enabled", True):
-            # User explicitly disabled this profile (even if it's a builtin
-            # name): remove it from the merged set.
+            # A disabled record removes the profile outright, whether it
+            # shadows a builtin or refers to a user-defined one.
             merged.pop(name, None)
             continue
-        merged[name] = {k: v for k, v in profile.items() if k != "enabled"}
+        base = dict(merged.get(name) or {})
+        base.update({k: v for k, v in profile.items() if k != "enabled"})
+        merged[name] = base
     return merged
 
 TASK_PROFILE_NAME_MAX = 32
@@ -7265,6 +7282,53 @@ def image_data_url(ref: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def _offload_namespace_for(session_uuid: str) -> str:
+    """Directory name a session's offloaded output lives under.
+
+    Must stay in sync with ``Workspace._offload_namespace``: whatever it
+    produces is what this has to be able to find again when the session is
+    deleted.
+    """
+    return re.sub(r"[^0-9a-zA-Z_-]", "", str(session_uuid or ""))[:64]
+
+
+def remove_session_offloads(session_uuid: str) -> int:
+    """Drop every offloaded output file belonging to a session.
+
+    Same lifecycle as ``remove_session_images``: called when a session is
+    destroyed outright or purged from the trash, not when it is merely moved
+    to the trash -- restoring a session should bring back both its pictures and
+    the full command output its transcript points at.
+
+    Returns the number of files removed.
+    """
+    namespace = _offload_namespace_for(session_uuid)
+    if not namespace:
+        # CLI sessions have no uuid; their files sit in the shared bucket and
+        # are reclaimed by the startup TTL sweep instead.
+        return 0
+    directory = os.path.join(OUTPUT_OFFLOAD_DIR, namespace)
+    if not os.path.isdir(directory):
+        return 0
+    removed = 0
+    try:
+        for name in os.listdir(directory):
+            full = os.path.join(directory, name)
+            try:
+                if os.path.isfile(full):
+                    os.remove(full)
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return removed
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+    return removed
+
+
 def remove_session_images(session_uuid: str) -> int:
     """Drop every image belonging to a session. Returns how many were removed.
 
@@ -9650,6 +9714,7 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
         leftover = removed
     for uuid in doomed_uuids:
         remove_session_images(uuid)
+        remove_session_offloads(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -10031,6 +10096,7 @@ def delete_trashed_session(uuid: str) -> str:
     except OSError as exc:
         raise SessionError(str(exc)) from exc
     remove_session_images(uuid)
+    remove_session_offloads(uuid)
     return path
 
 
@@ -10048,10 +10114,11 @@ def purge_trash(days: int | None = None) -> list[str]:
             os.remove(path)
         except OSError:
             continue
-        # 会话文件没了，它的图片也留着就是孤儿。
+        # 会话文件没了，它的图片和落盘的大输出留着就是孤儿。
         match = _SESSION_FILE_RE.search(os.path.basename(path))
         if match:
             remove_session_images(match.group(3))
+            remove_session_offloads(match.group(3))
         removed.append(path)
     return removed
 
@@ -11030,8 +11097,9 @@ def destroy_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
-    # 不经过回收站就没有恢复的机会，图片留在这里只会变成孤儿。
+    # 不经过回收站就没有恢复的机会，图片和落盘的大输出留着只会变成孤儿。
     remove_session_images(uuid)
+    remove_session_offloads(uuid)
     return path
 
 
@@ -17895,9 +17963,13 @@ def _capture_process(
     live_tick_seconds: float = LIVE_TICK_SECONDS,
     stdin_data: bytes | None = None,
 ) -> tuple[int, str, str, bool, bool, bool]:
-    """Run a process and cap each output stream at MAX_TOOL_OUTPUT.
+    """Run a process and cap each output stream at OUTPUT_OFFLOAD_MAX.
 
     Returns (returncode, stdout, stderr, truncated, timed_out, cancelled).
+
+    ``truncated`` means the process produced more than the hard cap, so the
+    caller knows the text is incomplete; the caller, not this function, decides
+    between saving the full text to a file and truncating hard.
 
     ``cancel_event`` is polled while the process runs so a web "stop" click
     or Ctrl+C can kill the whole process tree instead of letting the command
@@ -17929,7 +18001,7 @@ def _capture_process(
                         text = text[:-1]
                     if text:
                         live.feed(_collapse_cr(text))
-                room = MAX_TOOL_OUTPUT - store["size"]
+                room = OUTPUT_OFFLOAD_MAX - store["size"]
                 if room <= 0:
                     store["truncated"] = True
                     continue
@@ -18047,8 +18119,17 @@ def _capture_process(
     encodings.extend(fallback_encodings or ())
     if not encodings:
         encodings = [locale.getpreferredencoding(False) or "utf-8", "utf-8"]
-    stdout = decode_output(b"".join(out["parts"]), encodings)[:MAX_TOOL_OUTPUT]
-    stderr = decode_output(b"".join(err["parts"]), encodings)[:MAX_TOOL_OUTPUT]
+    # 这里不砍到 MAX_TOOL_OUTPUT 也不砍到落盘阈值：完整的输出要能一路传到
+    # _format_command_result，由它决定是落盘（超阈值）还是硬截断。如果在读取
+    # 阶段就砍到 20k，88k 的输出到了格式化那层只剩 20k，落盘分支永远不会触发
+    # ——这是实现时真实踩到的坑。这里只留 OUTPUT_OFFLOAD_MAX 这一道硬上限，
+    # 防的是进程吐几个 GB 把内存吃穿，那个量级下截断提示会说明还剩多少没给。
+    stdout = decode_output(b"".join(out["parts"]), encodings)[
+        :OUTPUT_OFFLOAD_MAX
+    ]
+    stderr = decode_output(b"".join(err["parts"]), encodings)[
+        :OUTPUT_OFFLOAD_MAX
+    ]
     return (
         process.returncode,
         stdout,
@@ -18056,6 +18137,114 @@ def _capture_process(
         bool(out["truncated"] or err["truncated"]),
         timed_out,
         cancelled,
+    )
+
+
+def _offload_output(text: str, namespace: str = "") -> str:
+    """Write ``text`` to a file under OUTPUT_OFFLOAD_DIR, return its path.
+
+    Returns an empty string when the write fails, so callers can fall back to
+    the plain truncation behaviour instead of promising a file that is not
+    there.
+    """
+    directory = OUTPUT_OFFLOAD_DIR
+    if namespace:
+        directory = os.path.join(directory, namespace)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        path = os.path.join(
+            directory, f"{secrets.token_hex(8)}.out"
+        )
+        # 0o600: 命令输出可能带 token、内网地址或路径。目录已经是 0700，
+        # 但文件默认 0666&~umask 是 0644，一旦落盘目录以后挪到共享位置就是泄密。
+        # os.open 直接带权限位，避开「先默认创建再 chmod」的那个窗口。
+        descriptor = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8", errors="replace") as handle:
+            handle.write(text)
+    except OSError:
+        return ""
+    return path
+
+
+def _command_output_note(
+    output: str, namespace: str, *, truncated: bool
+) -> str:
+    """Turn a command's full output into what the model actually sees.
+
+    Over the budget the output is offloaded and only head+tail reaches the
+    context. ``truncated`` marks output the process produced but that was
+    dropped at OUTPUT_OFFLOAD_MAX, so the note does not pretend the file is
+    complete.
+
+    Keep the tail: a build log, a test run and a compiler error all put their
+    conclusion on the last lines. A plain ``output[:20k]`` keeps 400 lines of
+    "ok" and throws away the one line that says why it failed.
+    """
+    if len(output) <= OUTPUT_OFFLOAD_THRESHOLD and not truncated:
+        return output
+    if len(output) <= OUTPUT_OFFLOAD_THRESHOLD:
+        # The process produced more than the hard cap, yet what survived fits
+        # in the budget. offload_note would return the text untouched and the
+        # model would never learn that the tail is gone.
+        return (
+            output
+            + f"\n... [注意] 进程输出超过 {OUTPUT_OFFLOAD_MAX} 字符硬上限，"
+            "超出部分在读取阶段就丢弃了，上面这段也不包含它。"
+            "需要完整内容请用更精确的命令重跑，或重定向到工作区文件。"
+        )
+    return offload_note(output, namespace, truncated=truncated)
+
+
+def offload_note(text: str, namespace: str = "", *, truncated: bool = False) -> str:
+    """Head+tail excerpt of ``text`` plus a pointer to the full file.
+
+    Returns ``text`` unchanged when it is below the threshold, so this is
+    safe to call unconditionally. The note always states the original size
+    and the path; a reader that is not told how much is missing will assume
+    the excerpt is the whole thing.
+
+    ``truncated`` says the caller already lost the tail of the real output (the
+    process produced more than OUTPUT_OFFLOAD_MAX). Without it the note would
+    claim the file holds the complete output, which is exactly the kind of
+    quiet incompleteness this whole feature exists to prevent.
+    """
+    if len(text) <= OUTPUT_OFFLOAD_THRESHOLD:
+        return text
+    path = _offload_output(text, namespace)
+    # Never let head and tail overlap. The constants are held in that relation
+    # by a test, but clamping keeps a bad re-tuning ugly-but-honest instead of
+    # emitting the same characters twice with a negative "省略" count.
+    head_len = min(OUTPUT_OFFLOAD_HEAD, len(text))
+    tail_len = min(OUTPUT_OFFLOAD_TAIL, max(0, len(text) - head_len))
+    head = text[:head_len]
+    tail = text[len(text) - tail_len:] if tail_len else ""
+    middle = len(text) - head_len - tail_len
+    # Hard-capped at OUTPUT_OFFLOAD_MAX: the file is missing everything past
+    # that point, and nothing knows how much that was.
+    loss = (
+        f"\n... [注意] 进程输出超过 {OUTPUT_OFFLOAD_MAX} 字符硬上限，"
+        "超出部分在读取阶段就丢弃了，"
+        "下面这个文件里也缺这一段（具体缺多少已无从得知）。"
+        "需要完整内容请用更精确的命令重跑，或重定向到工作区文件。\n"
+        if truncated
+        else ""
+    )
+    if not path:
+        return (
+            head
+            + f"\n... ({middle} 字符未显示；落盘失败，可用更精确的命令重跑)\n"
+            + loss
+            + tail
+        )
+    return (
+        head
+        + f"\n... ({middle} 字符省略，输出 {len(text)} 字符已存到 {path})\n"
+        + f"... 用 read_file(path=\"{path}\", offset=..., limit=...) 看剩下的，"
+        + "或用 search 在该文件里找关键字\n"
+        + loss
+        + tail
     )
 
 
@@ -20015,6 +20204,11 @@ class Workspace:
         self._plan_guard_default = "off"
         self._plan_result_default: dict[str, Any] | None = None
         self.plan_sessions: dict[str, dict[str, Any]] = {}
+        # 当前处理的会话 id。Web 是多会话并发的，所以真值在 _current_session
+        # 这个 ContextVar 里（由 _SessionScope 按请求设置）；CLI 是单会话单线程，
+        # 由入口在这里赋值。两处都靠 _offload_namespace 读，否则 CLI 落盘会
+        # 落到共享桶里，删会话时也找不回来。
+        self.session_uuid = ""
         self.scheduler: "SchedulerService | None" = None
         self.memory: "MemoryService | None" = None
         self.mcp: "McpManager | None" = None
@@ -20667,7 +20861,11 @@ class Workspace:
                                             f"{shown}:{number}: {raw.rstrip(chr(10))[:300]}"
                                         )
                                     if len(hits) >= limit:
-                                        hits.append(f"... (stopped at {limit} matches)")
+                                        hits.append(
+                                            f"... (stopped at {limit} matches; "
+                                            "加 include 缩小文件范围、用更具体的 pattern，"
+                                            "或调大 max_results（上限 500）)"
+                                        )
                                         return render()
                             continue
                         for number, raw in enumerate(handle, 1):
@@ -20691,7 +20889,11 @@ class Workspace:
                                     hits.append(f"{shown}:{number}: {text}")
                                 if len(hits) + len(blocks) >= limit:
                                     hits.extend(block[0] for block in blocks)
-                                    hits.append(f"... (stopped at {limit} matches)")
+                                    hits.append(
+                                        f"... (stopped at {limit} matches; "
+                                        "加 include 缩小文件范围、用更具体的 pattern，"
+                                        "或调小 context 减少行数占用)"
+                                    )
                                     return render()
                             window.append((number, text))
                             if blocks:
@@ -20700,12 +20902,20 @@ class Workspace:
                                     hits.extend(b[0] for b in finished)
                                     blocks = [b for b in blocks if number < b[1]]
                                     if len(hits) >= limit:
-                                        hits.append(f"... (stopped at {limit} matches)")
+                                        hits.append(
+                                            f"... (stopped at {limit} matches; "
+                                            "加 include 缩小文件范围、用更具体的 pattern，"
+                                            "或调小 context 减少行数占用)"
+                                        )
                                         return render()
                     if blocks:
                         hits.extend(block[0] for block in blocks)
                         if len(hits) >= limit:
-                            hits.append(f"... (stopped at {limit} matches)")
+                            hits.append(
+                                f"... (stopped at {limit} matches; "
+                                "加 include 缩小文件范围、用更具体的 pattern，"
+                                "或调大 max_results（上限 500）)"
+                            )
                 except (OSError, ValueError):
                     continue
         if budget_hit:
@@ -20780,7 +20990,10 @@ class Workspace:
                 f"... (stopped after scan budget: {MAX_GLOB_SECONDS:g}s)"
             )
         elif limited:
-            matches.append(f"... (truncated at {MAX_GLOB_RESULTS})")
+            matches.append(
+                f"... (truncated at {MAX_GLOB_RESULTS}; "
+                "用 path 指定更小的目录，或把 pattern 写得更具体)"
+            )
         return "\n".join(matches) or "(no matches)"
 
     def _write_text(self, full: str, text: str, newline: str | None = None) -> None:
@@ -21248,9 +21461,22 @@ class Workspace:
         if stderr:
             parts.append("stderr:\n" + stderr)
         output = "\n".join(parts)
-        if truncated or len(output) > MAX_TOOL_OUTPUT:
-            output = output[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
-        return output
+        return _command_output_note(
+            output, self._offload_namespace(), truncated=truncated
+        )
+
+    def _offload_namespace(self) -> str:
+        """Per-session subdirectory for offloaded output.
+
+        Web binds the session per request through ``_current_session``; the CLI
+        has no such scope, so the entry point stores its single session id on
+        the workspace instead. Both are consulted here, otherwise CLI output
+        lands in the shared bucket and ``remove_session_offloads`` can never
+        find it again.
+        """
+        owner = self._plan_owner
+        uuid = getattr(owner, "uuid", "") or self.session_uuid
+        return _offload_namespace_for(uuid)
 
     def _format_command_result(
         self,
@@ -21274,9 +21500,11 @@ class Workspace:
         if stderr:
             parts.append("stderr:\n" + stderr)
         output = "\n".join(parts)
-        if truncated or len(output) > MAX_TOOL_OUTPUT:
-            output = output[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
-        return output
+        # Truncation is centralised: offload over the budget, keep head+tail so
+        # the conclusion at the end of a build log survives.
+        return _command_output_note(
+            output, self._offload_namespace(), truncated=truncated
+        )
 
 
     def _timeout_note(self, timeout: int) -> str:
@@ -21504,9 +21732,20 @@ class Workspace:
         head = (
             f"{job.id}  {job.status()}  {job.elapsed():.1f}s  rc={job.returncode}"
         )
-        text = job.output(limit)
+        # 先取满，再自己截尾部：limit < 上限 并不代表真的被截了。
+        # 以前拿 limit 做判据，一个只输出 12 字符的任务也会被告知“只显示了
+        # 尾部 4000 字符”，模型于是以为漏了内容，白多跑一轮。
+        full_text = job.output(BACKGROUND_JOB_OUTPUT_CHARS)
+        text = full_text[-limit:] if limit > 0 else full_text
         if not text:
             return head + "\n(no output yet)"
+        hidden = len(full_text) - len(text)
+        if hidden > 0:
+            text += (
+                f"\n... (只显示了尾部 {limit} 字符，前面还有 {hidden} 字符没显示；"
+                f"最多可取 {BACKGROUND_JOB_OUTPUT_CHARS}，用 "
+                f"job_output(id=\"{job.id}\", tail_chars=...) 看更多)"
+            )
         return f"{head}\n---\n{text}"
 
     def job_cancel(self, id: str = "") -> str:
@@ -21786,11 +22025,27 @@ class Workspace:
             parent_cancel=self.cancel_event,
             parent_connection=self._active_connection_name(),
         )
-        if result.ok:
-            return result.text
-        # Failed/cancelled/stepped-out: return the reason so the main model
-        # can decide whether to retry or take a different approach.
-        return result.text
+        # Failed/cancelled/stepped-out all return their reason as text too, so
+        # the main model can decide whether to retry or change approach.
+        return result.text + self._spawn_task_usage_note(result)
+
+    def _spawn_task_usage_note(self, result: "TaskSubagentResult") -> str:
+        """One-line usage report for a finished subtask.
+
+        The subtask's tokens are spent against the same quota but never pass
+        through run_turn, so without this the main session's counters would
+        silently under-report what the turn actually cost.
+        """
+        usage = result.usage or {}
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+        total = int(usage.get("total_tokens") or 0) or (prompt + completion)
+        if not total:
+            return ""
+        return (
+            f"\n\n[子任务用量] {result.steps} 步，"
+            f"输入 {prompt} / 输出 {completion} / 合计 {total} token"
+        )
 
     def _make_subagent_client(self, connection: "Connection") -> "BaseChatClient":
         """Build a client for a subtask connection.
@@ -21802,7 +22057,18 @@ class Workspace:
         return build_client(connection, timeout=120.0, max_retries=1)
 
     def _active_connection_name(self) -> str:
-        """The connection name the current session is using."""
+        """The connection name the current session is actually using.
+
+        The web UI lets each conversation pick its own connection+model, so
+        the global ``config["active"]`` is only a fallback: reading it alone
+        would run the subtask on a different model than the one the user is
+        talking to.
+        """
+        session = _current_session.get()
+        if session is not None:
+            session_connection = str(getattr(session, "connection_name", "") or "")
+            if session_connection:
+                return session_connection
         if self.config_loader is None:
             return ""
         config = self.config_loader()
@@ -23996,6 +24262,9 @@ class SchedulerService:
             if not os.path.isdir(scheduled.root):
                 raise ToolError(f"workspace not found: {scheduled.root}")
             session = create_session(client.model, scheduled.root)
+            # 定时任务没有 _SessionScope，与 CLI 一样把会话 id 挂到 workspace 上，
+            # 否则它落盘的大输出会掉进共享桶，删会话时找不回来。
+            scheduled.session_uuid = session.uuid
             try:
                 session.set_title(f"定时任务: {task.get('name') or task['id']}")
             except SessionError:
@@ -26787,58 +27056,77 @@ def run_turn(
             # 结果已经要回到上下文里了，再执行一次只是浪费 I/O 和 token。
             # 只对无副作用的工具去重；重复的那一条回一句提示而不是完整副本。
             seen_calls: dict[tuple[str, str], str] = {}
-            parallel_safe = len(calls) > 1 and all(
-                name in PARALLEL_SAFE_TOOL_NAMES for name, _id, _args in calls
-            )
             results: list[tuple[str, str, Any, ToolImage | None]] = []
 
-            def run_serial() -> None:
-                plan_submitted_this_turn = False
-                for name, call_id, raw_arguments in calls:
-                    if cancel_event is not None and cancel_event.is_set():
-                        results.append((name, call_id, "cancelled by user", None))
-                        continue
-                    if plan_submitted_this_turn:
-                        # 本回合里 submit_plan 已提交：排在它后面的工具不再执行
-                        # （计划模式下不该在用户批准前继续动手），但必须回填一条
-                        # tool 消息，否则 assistant 的 tool_call 没有对应响应，下一轮
-                        # 请求会被网关拒绝。只看本回合，上一轮被拒绝的计划不影响。
-                        results.append((name, call_id, "skipped: a plan was submitted in this turn", None))
-                        continue
-                    report("tool",
-                           f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
-                           else f"[{name}] {_one_line(raw_arguments, 120)}",
-                           tool_payload(name, raw_arguments))
-                    key = (name, raw_arguments)
-                    if name in PARALLEL_SAFE_TOOL_NAMES:
-                        if key in seen_calls:
-                            result_text = f"(same request as call {seen_calls[key]}; result above)"
-                            image = None
-                        else:
-                            result_text, image = execute_tool(name, raw_arguments)
-                            seen_calls[key] = call_id
-                    else:
-                        # 有副作用的工具：之前的读取结果可能已经过期，不再去重。
-                        seen_calls.clear()
-                        result_text, image = execute_tool(name, raw_arguments)
-                    results.append((name, call_id, result_text, image))
-                    if name == "submit_plan" and not str(result_text).startswith("error:"):
-                        plan_submitted_this_turn = True
-                    if verbose_tools:
-                        report("tool_result", _clip_tool_text(result_text))
+            def report_call(name: str, raw_arguments: str) -> None:
+                report("tool",
+                       f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
+                       else f"[{name}] {_one_line(raw_arguments, 120)}",
+                       tool_payload(name, raw_arguments))
 
-            def run_parallel() -> None:
-                # 纯读取类工具之间没有依赖，用线程池同时跑，按原顺序收集结果。
-                # 执行阶段不再响应 cancel（单个读取很快，而中断会让结果列表
-                # 缺项），下一轮模型调用前会检查。
+            # 混合回合：模型经常一个回合里同时发读取和写入（比如
+            # read_file + read_file + edit_file + read_file）。以前只要有一个
+            # 非读取工具，整回合就退化成串行——前面那些互相独立的读取白等了。
+            #
+            # 现在按「连续读取段」切分：段内的读取工具互不依赖，丢线程池同时跑；
+            # 段与段之间、以及任何写操作，都严格按模型给的顺序串行。写操作是
+            # 切断点，因为它可能改变后续读取要看到的内容。
+            #
+            # 只改调度，不改语义：submit_plan 拦截、去重、取消检查全部保留，
+            # 而且仍然只有一条执行路径（run_segment），不再有并行/串行两套
+            # 各写一遍的逻辑。
+            segments: list[list[tuple[str, str, str]]] = []
+            current_segment: list[tuple[str, str, str]] = []
+            for call in calls:
+                name = call[0]
+                if name in PARALLEL_SAFE_TOOL_NAMES:
+                    current_segment.append(call)
+                    continue
+                # 写操作自成一段：先把它前面的读取段收尾。
+                if current_segment:
+                    segments.append(current_segment)
+                    current_segment = []
+                segments.append([call])
+            if current_segment:
+                segments.append(current_segment)
+
+            def run_segment(segment: list[tuple[str, str, str]]) -> None:
+                """Execute one segment; read-only runs of >1 go through a pool."""
+                # 判据是「全是读取工具」而不是「条数 > 1」：闸门可能把段里的
+                # 调用剔掉一部分，剩下的仍可能是多个写操作，那些必须逐个跑。
+                parallel = (
+                    len(segment) > 1
+                    and all(n in PARALLEL_SAFE_TOOL_NAMES for n, _i, _a in segment)
+                )
+                if not parallel:
+                    for name, call_id, raw_arguments in segment:
+                        report_call(name, raw_arguments)
+                        key = (name, raw_arguments)
+                        if name in PARALLEL_SAFE_TOOL_NAMES:
+                            if key in seen_calls:
+                                results.append((
+                                    name, call_id,
+                                    f"(same request as call {seen_calls[key]}; result above)",
+                                    None,
+                                ))
+                                continue
+                        result_text, image = execute_tool(name, raw_arguments)
+                        if name in PARALLEL_SAFE_TOOL_NAMES:
+                            seen_calls[key] = call_id
+                        else:
+                            # 有副作用的工具：之前的读取结果可能已经过期，不再去重。
+                            seen_calls.clear()
+                        results.append((name, call_id, result_text, image))
+                    return
+
+                # 纯读取段：去重后并发执行，按原顺序收集。
+                # 执行阶段不响应 cancel（单个读取很快，中断会让结果列表缺项），
+                # 下一轮模型调用前会检查。
                 unique: dict[tuple[str, str], str] = {}
-                for name, call_id, raw_arguments in calls:
+                for name, call_id, raw_arguments in segment:
                     key = (name, raw_arguments)
                     unique.setdefault(key, call_id)
-                    report("tool",
-                           f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
-                           else f"[{name}] {_one_line(raw_arguments, 120)}",
-                           tool_payload(name, raw_arguments))
+                    report_call(name, raw_arguments)
                 with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
                     future_map = {
                         pool.submit(execute_tool, key[0], key[1]): key
@@ -26855,26 +27143,56 @@ def run_turn(
                             # 转成错误文本，traceback 仍然打到 stderr。
                             traceback.print_exc()
                             executed[key] = (f"error: {type(exc).__name__}: {exc}", None)
-                for name, call_id, raw_arguments in calls:
+                for name, call_id, raw_arguments in segment:
                     key = (name, raw_arguments)
                     first_id = unique[key]
                     if first_id == call_id:
                         result_text, image = executed[key]
+                        seen_calls[key] = call_id
                     else:
                         result_text, image = (
                             f"(same request as call {first_id}; result above)",
                             None,
                         )
                     results.append((name, call_id, result_text, image))
+
+            plan_submitted_this_turn = False
+            for segment in segments:
+                # 先逐条过取消/计划闸门，只留下真正该执行的那些。闸门是每条
+                # 调用各自的判断（取消时刻、计划提交时刻都可能变），但执行
+                # 只按段做一次——段内并发的前提就是这批调用一起跑。
+                runnable: list[tuple[str, str, str]] = []
+                for name, call_id, raw_arguments in segment:
+                    if cancel_event is not None and cancel_event.is_set():
+                        results.append((name, call_id, "cancelled by user", None))
+                        continue
+                    if plan_submitted_this_turn:
+                        # 本回合里 submit_plan 已提交：排在它后面的工具不再执行
+                        # （计划模式下不该在用户批准前继续动手），但必须回填一条
+                        # tool 消息，否则 assistant 的 tool_call 没有对应响应，下一轮
+                        # 请求会被网关拒绝。只看本回合，上一轮被拒绝的计划不影响。
+                        results.append((name, call_id, "skipped: a plan was submitted in this turn", None))
+                        continue
+                    runnable.append((name, call_id, raw_arguments))
+                if not runnable:
+                    continue
+                before = len(results)
+                run_segment(runnable)
+                # run_segment 追加了本段的结果；用 before 做偏移，而不是靠
+                # results 的真值判断（len 为 0 时 `results and len(...)` 会给出 0，
+                # 和「第一段」这个合法取值撞在一起）。
+                fresh = results[before:]
+                for _name, _call_id, result_text, _image in fresh:
+                    if (
+                        _name == "submit_plan"
+                        and not str(result_text).startswith("error:")
+                    ):
+                        plan_submitted_this_turn = True
                 if verbose_tools:
-                    for _name, _call_id, result_text, _image in results:
+                    for _name, _call_id, result_text, _image in fresh:
                         report("tool_result", _clip_tool_text(result_text))
 
             pending_images: list[tuple[str, ToolImage]] = []
-            if parallel_safe:
-                run_parallel()
-            else:
-                run_serial()
 
             for _name, call_id, result_text, tool_image in results:
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
@@ -26936,6 +27254,35 @@ def run_turn(
 # designed for concurrent access (ContextVar for per-request state). The
 # subagent's cancel event is chained to the parent's so stopping the parent
 # stops the child.
+
+
+def _subagent_command_is_read_only(
+    workspace: "Workspace", arguments: dict[str, Any]
+) -> bool:
+    """Whether a subtask's run_command call only inspects state.
+
+    The shell is resolved the same way Workspace.run_command resolves it --
+    an explicit ``shell`` argument wins, otherwise the session's current shell
+    -- because ``is_read_only_command`` applies different rules per shell kind
+    and cmd.exe is always treated as mutating. Guessing from ``os.name`` would
+    judge the command against the wrong rules.
+    """
+    command = str(arguments.get("command") or "")
+    requested = str(arguments.get("shell") or "").strip()
+    current = workspace.shell_state.current
+    if requested:
+        try:
+            current, _available = select_shell(
+                requested, existing=workspace.shell_state.available
+            )
+        except ShellError:
+            # An unknown shell will fail in run_command anyway; judging the
+            # command against the fallback shell keeps us from silently
+            # guessing in the permissive direction.
+            current = workspace.shell_state.current
+    if current is None:
+        return False
+    return is_read_only_command(command, current.kind, shell_name=current.name)
 
 
 TASK_SUBAGENT_SYSTEM_PROMPT = """你是任务子代理，负责完成一个独立的子任务。
@@ -27035,14 +27382,16 @@ class TaskSubagentRunner:
         workspace = self._workspace
 
         def dispatch(name: str, arguments: dict[str, Any]) -> Any:
+            # Normalize aliases first. workspace.dispatch does this too, but the
+            # check below reads arguments by their canonical names, so a model
+            # that spells ``cmd`` instead of ``command`` would otherwise look
+            # like an empty command and be rejected with a misleading message.
+            name, arguments = _normalize_tool_call(name, arguments)
             if read_only and name not in TASK_SUBAGENT_READ_ONLY_TOOLS:
                 return f"error: read-only subtask cannot run {name}"
             if read_only and name == "run_command":
-                command = str(arguments.get("command") or "")
-                shell_kind = "posix"
-                if os.name == "nt":
-                    shell_kind = "powershell"
-                if not is_read_only_command(command, shell_kind):
+                if not _subagent_command_is_read_only(workspace, arguments):
+                    command = str(arguments.get("command") or "")
                     return (
                         "error: read-only subtask can only run read-only commands; "
                         f"{command[:80]!r} was rejected"
@@ -27050,6 +27399,25 @@ class TaskSubagentRunner:
             return workspace.dispatch(name, arguments)
 
         return dispatch
+
+    def _resolve_steps(self, max_steps: Any, preset: dict[str, Any] | None) -> int:
+        """``max_steps`` as a usable int, falling back to the preset/default.
+
+        The value arrives straight from a tool call, so it can be a string, a
+        float, a bool or a negative number; ``range()`` on any of those either
+        raises or silently does nothing.
+        """
+        if max_steps is None and preset:
+            max_steps = preset.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
+        if max_steps is None:
+            return TASK_PROFILE_STEPS_DEFAULT
+        if isinstance(max_steps, bool) or not isinstance(max_steps, (int, float, str)):
+            raise ToolError("max_steps must be an integer between 1 and 500")
+        try:
+            value = int(float(max_steps))
+        except (TypeError, ValueError):
+            raise ToolError("max_steps must be an integer between 1 and 500") from None
+        return max(TASK_PROFILE_STEPS_MIN, min(value, TASK_PROFILE_STEPS_MAX))
 
     def run(
         self,
@@ -27081,8 +27449,7 @@ class TaskSubagentRunner:
 
         if read_only is None:
             read_only = bool(preset.get("read_only", True)) if preset else True
-        if max_steps is None:
-            max_steps = int(preset.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)) if preset else TASK_PROFILE_STEPS_DEFAULT
+        steps_limit = self._resolve_steps(max_steps, preset)
         if not model and preset:
             model = str(preset.get("model") or "")
 
@@ -27113,109 +27480,102 @@ class TaskSubagentRunner:
         user_msg = {"role": "user", "content": task.strip()}
         messages: list[dict[str, Any]] = [system_msg, user_msg]
 
-        # Chain cancel: parent cancel stops this subtask
+        # Chain cancel: parent cancel stops this subtask. The watcher waits on
+        # two events: the parent's cancel, or this run finishing. Waiting on
+        # the parent alone would leave one thread blocked forever per spawned
+        # subtask, because a subtask usually ends before the parent is stopped.
         cancel = threading.Event()
+        finished = threading.Event()
         if parent_cancel is not None:
             def _watch() -> None:
-                parent_cancel.wait()
-                cancel.set()
+                while not finished.is_set():
+                    if parent_cancel.wait(0.2):
+                        cancel.set()
+                        return
             watcher = threading.Thread(target=_watch, daemon=True)
             watcher.start()
 
-        # Run the agent loop. We bypass workspace.dispatch's own read_only
-        # check (which reads the *main* session's state) by calling the
-        # filtered dispatch directly through a temporary monkeypatch of the
-        # tool execution path. Instead, we pass a custom tools list and
-        # rely on run_turn's execute_tool calling workspace.dispatch — but
-        # that would hit the main session's read_only. So we wrap:
-        # temporarily set workspace.read_only for the duration.
-        #
-        # Actually, run_turn calls workspace.dispatch(name, arguments) which
-        # checks session_read_only(self). For the subtask we need a different
-        # behavior. The cleanest approach: run_turn accepts a tools list, and
-        # we pre-filter it. But dispatch still enforces read_only at the
-        # workspace level.
-        #
-        # Solution: we don't use run_turn's dispatch path. Instead we run a
-        # simplified loop here that calls our filtered dispatch directly.
-        # This avoids touching workspace.read_only (which is per-session via
-        # ContextVar anyway, so it wouldn't leak — but being explicit is
-        # safer).
-
+        # The loop is a reduced copy of run_turn's core: it calls the filtered
+        # dispatch directly instead of run_turn, because dispatch enforces the
+        # *main* session's read-only state while this subtask has its own.
         usage_total: dict[str, Any] = {}
         steps = 0
         cancelled = False
         final_text = ""
 
-        # We need to run the loop ourselves to use the filtered dispatch.
-        # This is a simplified version of run_turn's core loop.
-        for _ in range(max_steps):
-            if cancel.is_set():
-                cancelled = True
-                break
-            steps += 1
-            try:
-                reply = client.chat(messages, tools, cancel_event=cancel)
-            except ChatCancelled:
-                cancelled = True
-                break
-            except ChatError as exc:
-                return TaskSubagentResult(
-                    ok=False,
-                    text=f"子任务模型调用失败: {exc}",
-                    steps=steps,
-                    usage=usage_total,
-                )
-
-            # Accumulate usage
-            call_usage = client.last_usage if isinstance(client.last_usage, dict) else {}
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
-                val = call_usage.get(key)
-                if isinstance(val, int):
-                    usage_total[key] = usage_total.get(key, 0) + val
-
-            messages.append(reply)
-            content = reply.get("content")
-            if isinstance(content, str) and content.strip():
-                final_text = content.strip()
-
-            tool_calls = reply.get("tool_calls") or []
-            if not tool_calls:
-                # Final answer reached
-                return TaskSubagentResult(
-                    ok=True,
-                    text=final_text or "(子任务完成但无文本输出)",
-                    steps=steps,
-                    usage=usage_total,
-                )
-
-            # Execute tool calls sequentially (subtasks are latency-tolerant)
-            for call in tool_calls:
+        try:
+            for _ in range(steps_limit):
                 if cancel.is_set():
                     cancelled = True
                     break
-                call_id = call.get("id") or f"call_{steps}"
-                func = call.get("function") or {}
-                name = str(func.get("name") or "")
-                raw_args = func.get("arguments") or "{}"
+                steps += 1
                 try:
-                    arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except (json.JSONDecodeError, ValueError, TypeError):
-                    arguments = {}
-                if not isinstance(arguments, dict):
-                    arguments = {}
-                try:
-                    result = dispatch(name, arguments)
-                    result_text = str(result) if result is not None else ""
-                except ToolError as exc:
-                    result_text = f"error: {exc}"
-                except Exception as exc:  # noqa: BLE001
-                    result_text = f"error: {exc}"
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": result_text,
-                })
+                    reply = client.chat(messages, tools, cancel_event=cancel)
+                except ChatCancelled:
+                    cancelled = True
+                    break
+                except ChatError as exc:
+                    return TaskSubagentResult(
+                        ok=False,
+                        text=f"子任务模型调用失败: {exc}",
+                        steps=steps,
+                        usage=usage_total,
+                    )
+
+                call_usage = client.last_usage if isinstance(client.last_usage, dict) else {}
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
+                    val = call_usage.get(key)
+                    if isinstance(val, int):
+                        usage_total[key] = usage_total.get(key, 0) + val
+
+                # Same cleaning as run_turn: the raw reply carries a
+                # reasoning_content field and no role, and some gateways
+                # reject that on the next request (Anthropic drops it).
+                reply = clean_assistant_message(reply)
+                messages.append(reply)
+                content = reply.get("content")
+                if isinstance(content, str) and content.strip():
+                    final_text = content.strip()
+
+                tool_calls = reply.get("tool_calls") or []
+                if not tool_calls:
+                    return TaskSubagentResult(
+                        ok=True,
+                        text=final_text or "(子任务完成但无文本输出)",
+                        steps=steps,
+                        usage=usage_total,
+                    )
+
+                # Tool calls run one at a time: a subtask is latency-tolerant
+                # and sequential execution keeps its history linear.
+                for call in tool_calls:
+                    if cancel.is_set():
+                        cancelled = True
+                        break
+                    call_id = call.get("id") or f"call_{steps}"
+                    func = call.get("function") or {}
+                    name = str(func.get("name") or "")
+                    raw_args = func.get("arguments") or "{}"
+                    try:
+                        arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        arguments = {}
+                    if not isinstance(arguments, dict):
+                        arguments = {}
+                    try:
+                        result = dispatch(name, arguments)
+                        result_text = str(result) if result is not None else ""
+                    except ToolError as exc:
+                        result_text = f"error: {exc}"
+                    except Exception as exc:  # noqa: BLE001
+                        result_text = f"error: {exc}"
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": result_text,
+                    })
+        finally:
+            finished.set()
 
         if cancelled:
             return TaskSubagentResult(
@@ -27228,7 +27588,7 @@ class TaskSubagentRunner:
 
         return TaskSubagentResult(
             ok=False,
-            text=f"子任务达到步数上限（{max_steps} 步）。已有进展:\n{final_text[:500]}" if final_text else f"子任务达到步数上限（{max_steps} 步），无输出",
+            text=f"子任务达到步数上限（{steps_limit} 步）。已有进展:\n{final_text[:500]}" if final_text else f"子任务达到步数上限（{steps_limit} 步），无输出",
             steps=steps,
             usage=usage_total,
         )
@@ -36082,10 +36442,14 @@ function renderTaskProfiles() {
 function renderTaskProfileDetail(container, name) {
   if (!name) return;
   const merged = (settingsData && settingsData.task_profiles_merged) || {};
-  const profile = merged[name] || taskProfiles[name] || {};
+  const userProfile = taskProfiles[name] || null;
+  const base = merged[name] || {};
+  // 编辑中的值优先：merged 是上次提交的快照，而 taskProfiles 里是用户刚改的。
+  // 后端按字段合并，所以未改的字段回落到 merged 里的内置值。
+  const profile = Object.assign({}, base, userProfile || {});
   const isBuiltin = TASK_BUILTIN_NAMES.has(name);
-  const userOverride = taskProfiles[name] || null;
-  const enabled = userOverride
+  const userOverride = userProfile;
+  const enabled = userOverride && userOverride.enabled !== undefined
     ? userOverride.enabled !== false
     : (isBuiltin ? (taskBuiltinStates[name] !== false) : true);
 
@@ -36173,7 +36537,9 @@ function renderTaskProfileDetail(container, name) {
   followOpt.value = "";
   followOpt.textContent = "跟随主会话（默认）";
   modelSelect.appendChild(followOpt);
-  const activeConn = (settingsData && settingsData.connections) ? Object.keys(settingsData.connections)[0] : "";
+  // 模型列表要从主会话实际使用的连接拉，否则候选项跟当前会话对不上。
+  const activeConn = (settingsData && settingsData.active_connection)
+    || ((settingsData && settingsData.connections) ? Object.keys(settingsData.connections)[0] : "");
   modelSelect.onchange = () => updateTaskProfileField(name, "model", modelSelect.value.trim(), isBuiltin);
   modelSelect.value = profile.model || "";
   modelRow.appendChild(modelSelect);
@@ -36215,8 +36581,8 @@ function renderTaskProfileDetail(container, name) {
 }
 
 function toggleTaskProfileEnabled(name, enabled, isBuiltin) {
-  // For builtin: store the override in user profiles
-  // For user profiles: update the enabled field directly
+  // 只写 enabled，不动其他字段：后端按字段合并，内置预设的描述和
+  // 工作方式不会被这次开关覆盖掉。
   if (!taskProfiles[name]) {
     taskProfiles[name] = {};
   }
@@ -41094,6 +41460,13 @@ def run_web(
                 ).items()
                 if isinstance(profile, dict)
             }
+            active_connection = str(config_state["config"].get("active") or "")
+            session_owner = _current_session.get()
+            if session_owner is not None:
+                active_connection = (
+                    str(getattr(session_owner, "connection_name", "") or "")
+                    or active_connection
+                )
         normalized = _normalize_defaults(saved)
         return {
             "ok": True,
@@ -41106,6 +41479,7 @@ def run_web(
             "task_profiles_merged": all_profiles,
             "task_profiles_builtin_states": builtin_states,
             "connections": connections,
+            "active_connection": active_connection,
             "runtime": {
                 "confirm": bool(workspace.confirm),
                 "plan_mode": bool(plan.defaults["mode"]),
@@ -45600,6 +45974,16 @@ def main(argv: list[str] | None = None) -> int:
 
     messages = [make_system_message()]
     session = None
+
+    def bind_session(current: "Session | None") -> None:
+        """Keep workspace.session_uuid in step with the CLI's current session.
+
+        The CLI has no _SessionScope, so offloaded command output would
+        otherwise land in the shared bucket instead of <uuid>/, where it can
+        never be removed along with the session.
+        """
+        workspace.session_uuid = getattr(current, "uuid", "") or ""
+
     if resume_uuid is not None:
         try:
             session = load_session(resume_uuid, messages)
@@ -45613,6 +45997,7 @@ def main(argv: list[str] | None = None) -> int:
         print_replay_history(
             messages[1:], args.resume_history_turns, len(messages) - 1
         )
+        bind_session(session)
 
     def refresh_system_prompt() -> None:
         """Rebuild the system prompt after workspace or plan changes."""
@@ -45714,6 +46099,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"error: {exc}", file=sys.stderr)
                     return 1
                 print(f"session: {os.path.basename(session.path)} (continue with -c {session.uuid})")
+            bind_session(session)
             messages.append(message)
             auto_cfg = auto_compact_config(args)
             auto_stats = maybe_auto_compact(
@@ -46095,6 +46481,7 @@ def main(argv: list[str] | None = None) -> int:
                         messages = messages[:1]
                         pending_images = []
                         session = None
+                        bind_session(None)
                         restore_session_plan(None)
                         print("history cleared; the next message starts a new session")
                     continue
@@ -46280,6 +46667,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"resumed session: {os.path.basename(session.path)} "
                         f"({len(messages) - 1} messages)"
                     )
+                    bind_session(session)
                     print_replay_history(
                         messages[1:], args.resume_history_turns, len(messages) - 1
                     )
@@ -46494,6 +46882,7 @@ def main(argv: list[str] | None = None) -> int:
                     messages = messages[:1]
                     pending_images = []
                     session = None
+                    bind_session(None)
                     restore_session_plan(None)
                     print("history cleared; the next message starts a new session")
                 continue
@@ -46502,6 +46891,7 @@ def main(argv: list[str] | None = None) -> int:
                 messages = messages[:1]
                 pending_images = []
                 session = None
+                bind_session(None)
                 restore_session_plan(None)
                 print("history cleared; the next message starts a new session")
                 continue
@@ -47047,6 +47437,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"error: {exc}", file=sys.stderr)
                     continue
                 print(f"session: {os.path.basename(session.path)} (continue with -c {session.uuid})")
+            bind_session(session)
             messages.append(message)
             pending_images = []
             auto_cfg = auto_compact_config(args)

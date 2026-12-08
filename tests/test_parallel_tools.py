@@ -298,7 +298,38 @@ try:
     contents = {m.get("tool_call_id"): m["content"] for m in messages7 if m.get("role") == "tool"}
     check("mid-batch cancel returns False", ok7 is False)
     check("every tool_call answered after mid-batch cancel", ids == got, (ids, got))
-    check("unexecuted call is a cancel placeholder", contents.get("c") == "cancelled by user", contents)
+    # b 和 c 是对同一个文件的重复读取，落在同一个并行读取段里，所以它们会一起
+    # 跑完——这正是混合回合并行要的效果。取消不会让段内的调用中途消失（那会
+    # 让 tool 消息缺项），而是在下一轮模型调用前统一检查后中止。
+    # b 拿到真实内容；c 因为和 b 完全相同，按去重规则回一句指向性提示而不是
+    # 第二份副本，两条都有回答，网关不会缺项。
+    check("cancel keeps every call answered",
+          "A" in (contents.get("b") or "") and contents.get("c"),
+          contents)
+    check("dedup pointer stays inside a parallel read segment",
+          "same request as call b" in (contents.get("c") or ""), contents)
+    # 写操作后面的读取会另起一段，那一段在取消生效后执行，必须是占位符。
+    ws_cancel2 = mod.Workspace(tempfile.mkdtemp(), allow_shell=False)
+    with open(os.path.join(ws_cancel2.root, "a.txt"), "w") as handle:
+        handle.write("A\n")
+    cancel_mid2 = threading.Event()
+    original_cancel_read2 = ws_cancel2.read_file
+    def write_then_cancel(path, content, **_kw):
+        cancel_mid2.set()
+        return original_cancel_read("a.txt")
+    ws_cancel2.write_file = write_then_cancel
+    client7b = ScriptedClient([
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "w", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "w.txt", "content": "x"})}},
+            {"id": "r", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})}},
+        ]},
+    ])
+    messages7b = [{"role": "user", "content": "go"}]
+    mod.run_turn(client7b, ws_cancel2, messages7b, 3, cancel_event=cancel_mid2)
+    ws_cancel2.read_file = original_cancel_read2
+    contents2 = {m.get("tool_call_id"): m["content"] for m in messages7b if m.get("role") == "tool"}
+    check("call after a cancel-setting write is a placeholder",
+          contents2.get("r") == "cancelled by user", contents2)
 
     # 去重不能跨越写操作：read -> write(同文件) -> read 必须重新读
     ws_stale = mod.Workspace(tempfile.mkdtemp(), allow_shell=False)

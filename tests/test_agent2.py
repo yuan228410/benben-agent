@@ -140,7 +140,7 @@ check("search include filter", "notes.txt" not in out and "app.py" in out, out)
 out = ws.search("needle", ignore_case=True, include="*.py")
 check("search ignore_case", "lib.py:1:" in out, out)
 out = ws.search("." , max_results=1)
-check("search max_results", out.endswith("(stopped at 1 matches)"), out)
+check("search max_results", "(stopped at 1 matches" in out, out)
 try:
     ws.search("(")
     check("search bad regex raises", False)

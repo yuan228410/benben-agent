@@ -65,6 +65,8 @@ python3 tests/test_web_token.py
 python3 tests/test_docs_consistency.py
 python3 tests/test_plan_controller.py
 python3 tests/test_parallel_sessions.py
+python3 tests/test_spawn_task.py
+python3 tests/test_output_offload.py
 python3 tests/test_registry_concurrency.py
 python3 tests/test_compact_single_request.py
 python3 tests/test_estimate_perf.py
@@ -159,6 +161,8 @@ python3 tests/test_bots.py
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
+| `test_output_offload.py` | 大输出落盘：阈值边界（恰到阈值原样返回、超一字符即落盘）、文件内容与原输出一致且提示里的路径能 `read_file`/`search` 续读、落盘失败退化成截断提示而不谎报文件、文件 0600 与目录 0700、落盘文件随会话删除清理（彻底删除与清空回收站会删、仅移入回收站则保留、多文件全部清掉且不影响其他会话、重复删除与空 uuid 不报错、三条删除路径都挂了清理）、10 MB 硬上限时明确告知文件也缺这一段（不再用「完整输出」措辞）、无空档（超预算一律落盘且声称长度与实际一致）、报错在尾部时仍可见且给模型的长度不超预算、`job_output` 的尾部提示只在真被截断时出现、常量不变量（阈值≥HEAD+TAIL、阈值==MAX_TOOL_OUTPUT、TAIL>0、硬上限>阈值）、调参失当时 head/tail 仍不重叠且省略数不为负 |
+| `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与用户预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、配置校验、`scheduled_run` 下不提供 `spawn_task` |
 | `test_registry_concurrency.py` | `ModelRegistry` 并发安全：`resolve()` 走兜底遍历时用快照而非活字典（防止另一个会话 `merge_remote()` 扩容时抛 `dictionary changed size during iteration`）、写操作持锁、`_sse` 的写入在锁内（命令的 stdout/stderr 两个线程会同时写同一个 SSE 流） |
 | `test_tool_cache_isolation.py` | 工具列表缓存按会话隔离：缓存键含会话级的 `plan_mode`，缓存在绑定会话上（CLI 无会话时回落 workspace）、`WebSession` 的 `__slots__` 含缓存字段与失效方法、并发下两种计划模式互不串味、同一状态第二次调用命中缓存 |
 | `test_compact_single_request.py` | 压缩改单次请求：只发一次模型调用、超窗口时丢最早的消息、承接旧摘要、预算计算与截断 |
@@ -173,6 +177,6 @@ python3 tests/test_bots.py
 | `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响 |
 | `test_stream_timeout_settings.py` | 流式超时：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值而不是回到默认 |
 | `test_confirm_skip_paths.py` | 免确认目录：默认包含 /tmp 与 /var/tmp、`write_file`/`edit_file`/`multi_edit` 命中时不再询问、`..` 与符号链接不能逃出白名单、同前缀目录不误匹配、空列表等于全部询问、`multi_edit` 有一个文件在外就询问、只读运行仍然拒绝写入、不影响 shell 重定向的只读判定 |
-| `test_parallel_tools.py` | 性能改动的等价性：`tool_schemas` 按签名缓存及失效（含 MCP 同数量换 schema）、同一回合多个只读工具并发执行且结果顺序/内容与串行一致、混合读写保持串行、重复 `(tool, args)` 去重返回指向而非副本且不跨越写操作、每个 `tool_call` 都有对应 tool 消息（`submit_plan` 后跳过但占位、中途取消占位、拒绝计划后下一回合不受影响、`submit_plan` 失败不算提交）、并发路径单个工具意外异常不丢整批结果、`search` 字面量预过滤与无预过滤参照逐 pattern 输出一致（含内联 `(?i)`、非 ASCII、VERBOSE、可选量词）、`IncrementalTokenCounter` 与全量 `estimate_tokens` 等价、`compact_history` 原地改写及各类原地修改均被检测、append 保持增量、HTTP 端到端 tool 消息序列 |
+| `test_parallel_tools.py` | 性能改动的等价性：`tool_schemas` 按签名缓存及失效（含 MCP 同数量换 schema）、同回合工具按「连续读取段」调度（段内只读工具并发且结果顺序/内容与串行一致、写操作是切断点且段间严格串行、写完之后的读取重新执行不被去重、段内取消不产生 tool_call 缺项）、重复 `(tool, args)` 去重返回指向而非副本且不跨越写操作、每个 `tool_call` 都有对应 tool 消息（`submit_plan` 后跳过但占位、中途取消占位、拒绝计划后下一回合不受影响、`submit_plan` 失败不算提交）、并发路径单个工具意外异常不丢整批结果、`search` 字面量预过滤与无预过滤参照逐 pattern 输出一致（含内联 `(?i)`、非 ASCII、VERBOSE、可选量词）、`IncrementalTokenCounter` 与全量 `estimate_tokens` 等价、`compact_history` 原地改写及各类原地修改均被检测、append 保持增量、HTTP 端到端 tool 消息序列 |
 | `test_tool_fixes.py` | 基于历史会话统计的工具修补：`cd`/`pushd`/`popd`/`dirs` 前缀的复合命令算只读（confirm 模式不再弹窗，带变量/命令替换/未知选项的仍不算）、`run_command` 描述明确不要 `cd`、工具名/参数名别名（`read_command`、`cmd`/`timeout`/`timeout_ms`、`file`/`file_path`、`query`/`dir` 等）映射后仍走原审批与只读检查、正确拼写的参数不被覆盖、`job_output(wait_seconds)` 阻塞等任务退出且可被取消/上限封顶/非法值忽略 |
 | `test_bots.py` | 机器人（bot）：内置默认 bot 不落盘也有出厂人设与准则、Markdown 渲染与解析往返一致、frontmatter 缺失也能解析、保存/删除/复制/恢复出厂、名称与长度校验、会话 meta 记录 bot、切换 bot 追加记录且后写的赢、升级前的旧会话回落到默认 bot、提示词按「身份→平台事实→行为准则→工具指引」分层、bot 的标题被降级因而伪造不了系统段落 |
