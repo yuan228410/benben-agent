@@ -346,14 +346,27 @@ if url:
         page = response.read().decode("utf-8")
     check("the page has the bot panel", 'data-panel="bots"' in page)
     check("the page has the bot settings tab", 'data-tab="bots"' in page)
-    check("the page has the bot sidebar", 'id="bots"' in page)
     check("the page has the bot picker", 'id="session-bot"' in page)
-    # 侧栏点机器人要经过新建会话弹窗：不然工作空间落在哪全凭当时全局状态，
-    # 用户既看不到也没法选。
+    # 侧栏不再列一份机器人：它只出现在「设置 → 机器人」里。留着两份列表只会
+    # 让人分不清哪份能改，也要多维护一个容器。
     check(
-        "clicking a bot asks for a workspace",
-        "function startChatWith(botId) {\n  // 不直接建会话" in page
-        and "openNewSessionDialog(null, botId);" in page,
+        "the sidebar no longer lists bots",
+        'id="bots-group"' not in page and 'id="bots"' not in page,
+    )
+    check("the settings panel still lists bots", 'id="bot-list"' in page)
+    # loadBots 必须自己把设置面板那个容器画出来，否则打开设置是空的，
+    # 直到新建/删除触发一次重绘才出现（默认机器人“消失了”的根因）。
+    _load_bots = re.search(r"async function loadBots\(\) \{.*?\n\}", page, re.S)
+    _load_body = _load_bots.group(0) if _load_bots else ""
+    check(
+        "loadBots renders the settings panel list",
+        "renderBotFormList()" in _load_body,
+        _load_body[:200],
+    )
+    # 开聊入口只剩设置面板那个按钮，它必须先问工作空间。
+    check(
+        "the chat button asks for a workspace",
+        "openNewSessionDialog(null, botId);" in page,
     )
     # 机器人下拉必须永远有内容：数据没回来时也要有兜底项，否则用户看到的
     # 是一个空白下拉（"没有选机器人这一步"），提交还可能带上已删除的 id。
@@ -377,7 +390,7 @@ if url:
     # 所有「新建会话」入口都要经过弹窗，不能直接 newSession()：
     # 绕过去就意味着既不问工作区也不给选机器人。
     for label, marker in (
-        ("sidebar bot click", "function startChatWith(botId)"),
+        ("bot chat button", "async function chatWithBot()"),
         ("session menu", "function newSessionInWorkspaceFromMenu()"),
         ("workspace menu", "function newSessionInGroupWorkspace()"),
     ):

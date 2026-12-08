@@ -138,12 +138,44 @@ check(
     f"table={table_keys()}",
 )
 
-print("== 会话文件不受影响 ==")
-# 删工作区只是从表里去掉一条记录，磁盘上的会话文件还在。
+print("== 删工作区会连带删掉它的会话 ==")
+# 语义：删工作区是"连这个工作区的会话一起删"，和删单个会话（工作区留下）
+# 正好相反。所以断言改成"目录和文件都没了"，而且不碰别的目录。
+other_ws = tempfile.mkdtemp(prefix="ws-other-")
+agent._register_workspace(other_ws, "别的工作区")
+other_session = agent.create_session("m", other_ws)
+other_path = other_session.path
+
 session6 = agent.create_session("m", ws_a)
 path6 = session6.path
-agent._delete_workspace(ws_a)
-check("the transcript file survives the workspace delete", os.path.exists(path6), path6)
+session_dir6 = os.path.dirname(path6)
+check("删除前会话文件存在", os.path.exists(path6))
+result6 = agent._delete_workspace(ws_a)
+check("transcript is gone after the workspace delete", not os.path.exists(path6), path6)
+check(
+    "the workspace directory is gone too",
+    not os.path.isdir(session_dir6),
+    session_dir6,
+)
+check(
+    "the reply reports how many sessions went with it",
+    result6.get("removed_sessions") == 1,
+    result6,
+)
+check(
+    "another workspace's transcript is untouched",
+    os.path.exists(other_path),
+    other_path,
+)
+
+print("== 空工作区的目录也会被清掉 ==")
+empty_ws = tempfile.mkdtemp(prefix="ws-empty-")
+agent._register_workspace(empty_ws, "空工作区")
+empty_dir = agent._session_workspace_dir(empty_ws)
+os.makedirs(empty_dir, exist_ok=True)
+check("空目录已建立", os.path.isdir(empty_dir))
+agent._delete_workspace(empty_ws)
+check("删除空工作区后目录也没了", not os.path.isdir(empty_dir), empty_dir)
 
 print()
 shutil.rmtree(home, ignore_errors=True)

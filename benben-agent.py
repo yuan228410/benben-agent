@@ -495,7 +495,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.55.0"
+AGENT_VERSION = "0.55.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -9216,27 +9216,52 @@ def _register_workspace(workspace: str, name: str | None = None) -> dict[str, An
 
 
 def _delete_workspace(workspace: str) -> dict[str, Any]:
-    """Remove a workspace from the table, and nothing else.
+    """Remove a workspace from the table, and its transcripts with it.
 
     Deleting a workspace is an explicit act, so it happens here and nowhere
     else. Deleting sessions must never call this: a workspace that lost its
     last conversation still exists as a place the user chose.
 
-    The transcript directory is left alone. The sessions inside it are the
-    user's, and the directory name is reused if the same workspace comes
-    back later.
+    What goes with it: the whole transcript directory for this workspace,
+    including any session files still inside. That is what the user asked for
+    when they picked "delete workspace" over "delete session" -- leaving the
+    files behind meant a deleted workspace kept a directory nobody could see
+    or clean up from the UI. The caller shows a confirmation naming the count
+    first, so nothing here is silent.
+
+    A directory that is empty (every session already deleted) is removed too:
+    that is the "empty workspace leaves a folder behind" case.
     """
     key = _workspace_key(workspace)
     if not key:
         raise SessionError("workspace must not be empty")
 
+    # Count first, so the reply can say how many transcripts were destroyed.
+    directory = _session_workspace_dir(key)
+    removed = 0
+    try:
+        removed = len(glob_mod.glob(os.path.join(directory, "*.jsonl")))
+    except OSError:
+        removed = 0
+
     def mutate(rows: dict[str, Any]) -> dict[str, Any]:
         rows.pop(key, None)
-        return {"workspace": key}
+        return {"workspace": key, "removed_sessions": removed}
 
     result = _update_workspaces(mutate)
+    # 表已经更新；目录清理失败不该让整个删除算失败——工作区已经没了，
+    # 报错只会让用户以为没删掉，再点一次又找不到它。
+    leftover = 0
+    try:
+        if os.path.isdir(directory):
+            # 只删这个工作区自己的目录：会话按工作区分目录存放（见
+            # _session_workspace_dir），不会碰到别人的转录。
+            shutil.rmtree(directory)
+    except OSError:
+        leftover = removed
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
+    result["leftover_sessions"] = leftover
     return result
 
 
@@ -29268,13 +29293,8 @@ option { background: var(--surface); color: var(--text); }
   --thinking-line: #4e242c;
 }
 /* ---- 机器人 ---- */
-/* 放在会话分组下面：会话列表要占满剩余空间，所以这一组不参与伸缩，
-   自己按内容高度排，最多占侧栏的三分之一，多了就在组内滚。 */
-.bots-group {
-  flex: none; border-top: 1px solid var(--divider-soft);
-  padding-top: var(--sp-2); max-height: 32vh;
-}
-.bots-group #bots { overflow-y: auto; min-height: 0; }
+/* 机器人列表现在只出现在「设置 → 机器人」里，侧栏不再列一份。
+   侧栏的会话区因此可以占满整个高度。 */
 .bot-row {
   display: flex; align-items: center; gap: var(--sp-2);
   padding: 3px var(--sp-2); margin-left: var(--sp-2);
@@ -29354,12 +29374,6 @@ option { background: var(--surface); color: var(--text); }
         </label>
       </div>
       <div id="sessions"></div>
-    </section>
-    <section id="bots-group" class="sessions-group bots-group">
-      <div class="side-head">
-        <span class="side-title">机器人</span>
-      </div>
-      <div id="bots"></div>
     </section>
     <div class="side-toolbar">
       <button id="settings-open" class="toolbar-button" type="button" title="连接、模型、默认值、压缩、主题、帮助">设置</button>
@@ -32497,6 +32511,8 @@ let menuWorkspace = null;
 let menuWorkspaceArchived = 0;
 // 工作区路径 -> 该组里归档会话数，由 /api/sessions 带回。
 let workspaceArchivedCounts = {};
+// 每个工作区的会话总数（含归档）：删工作区会连带删掉它们，确认框要报数。
+let workspaceSessionCounts = {};
 // 工作区列表，独立于会话。删光一个工作区里的会话，工作区本身还在，
 // 侧栏照样要把它列出来——不然用户会以为删会话顺带删了工作区。
 let workspaceList = [];
@@ -32575,21 +32591,40 @@ async function renameWorkspaceFromGroupMenu() {
   }
 }
 
-// 删除工作区：只从工作区表里去掉这一条，会话文件不动。
-// 这是唯一能删掉工作区的地方——删会话不会连带删工作区。
+// 删除工作区：连带删掉这个工作区的全部会话（含归档），并从侧栏移除。
+// 这是唯一能删掉工作区的地方——删单个会话不会连带删工作区。
 async function deleteWorkspaceFromGroupMenu() {
   const group = menuWorkspace;
   hideWorkspaceMenu();
   if (!group || !group.workspace) return;
+  const count = Number(workspaceSessionCounts[group.workspace] || 0);
+  const archived = Number(workspaceArchivedCounts[group.workspace] || 0);
+  let body;
+  if (count > 0) {
+    body = "这个工作区里的 " + count + " 个会话"
+      + (archived > 0 ? "（含 " + archived + " 个归档会话）" : "")
+      + "会被一起永久删除，不进回收站，无法恢复。\n\n"
+      + "只删会话、保留工作区，请改用「删除全部会话」。";
+  } else {
+    body = "这个工作区目前没有会话，它只是从侧栏消失。";
+  }
   const confirmed = window.confirm(
-    "删除工作区「" + group.label + "」？\n\n"
-    + "这个工作区会从侧栏消失，它里面的会话不受影响。\n"
-    + "要删会话请用「删除全部会话」。"
+    "删除工作区「" + group.label + "」？\n\n" + body
   );
   if (!confirmed) return;
   try {
-    await api("/api/workspace/delete", { workspace: group.workspace });
-    setSessionStatus("工作区已删除: " + group.label);
+    const data = await api("/api/workspace/delete", { workspace: group.workspace });
+    const removed = Number(data.removed_sessions || 0);
+    setSessionStatus(
+      "工作区已删除: " + group.label
+      + (removed > 0 ? "（连同 " + removed + " 个会话）" : "")
+    );
+    if (Number(data.leftover_sessions || 0) > 0) {
+      setSessionStatus(
+        "工作区已删除，但有 " + data.leftover_sessions
+        + " 个会话文件未能清理，请手动检查"
+      );
+    }
     await loadSessions();
   } catch (err) {
     setSessionStatus(String(err));
@@ -33287,9 +33322,6 @@ const BOT_QUICK_GUIDES = [
   "不确定的地方先问我",
 ];
 
-const botsEl = document.getElementById("bots");
-// 机器人设置面板挂在「设置」弹窗里。用属性选择器取，元素缺失时（老页面、
-// 精简 DOM）要能安全跳过，不能让整个脚本崩在初始化阶段。
 const botPanelEl = document.querySelector('[data-panel="bots"]');
 const botListEl = document.getElementById("bot-list");
 const botSearchEl = document.getElementById("bot-search");
@@ -33322,22 +33354,29 @@ async function loadBots() {
     const data = await api("/api/bots");
     botRows = data.bots || [];
     renderBotList();
+    // 设置面板里的机器人列表是另一个容器，必须单独渲染：
+    // 只画侧栏那个的话，打开设置会看到空列表，直到新建/删除触发一次重绘。
+    renderBotFormList();
     renderBotPicker();
     renderSessionBots(sessionBotEl ? sessionBotEl.value : "default");
   } catch (err) {
-    botsEl.textContent = "";
-    const note = document.createElement("div");
-    note.className = "modal-note";
-    note.textContent = String(err);
-    botsEl.appendChild(note);
+    // 列表只剩设置面板这一个容器了，错误也只写这里。
+    if (botListEl) {
+      botListEl.textContent = "";
+      const formNote = document.createElement("div");
+      formNote.className = "modal-note";
+      formNote.textContent = String(err);
+      botListEl.appendChild(formNote);
+    }
   }
 }
 
-// 侧栏和设置面板里的列表都是同一套行，只差一个搜索过滤和点击行为，
-// 所以合成一个渲染器而不是各写一遍。
+// 机器人列表只有设置面板这一处。保留 target/options 参数是因为
+// renderBotFormList 用它们开搜索过滤和点击行为。
 function renderBotList(target, options) {
   const opts = options || {};
-  const el = target || botsEl;
+  const el = target || botListEl;
+  if (!el) return;
   const keyword = opts.filter ? (botSearchEl.value || "").trim().toLowerCase() : "";
   el.textContent = "";
   for (const bot of botRows) {
@@ -33377,12 +33416,11 @@ function botRowEl(bot, onPick) {
     openBotPanel(bot.id);
   };
   row.appendChild(gear);
-  // 侧栏里点名字是开聊；设置面板里点名字是切到那个机器人改。
-  row.onclick = onPick ? () => onPick(bot.id) : () => startChatWith(bot.id);
+  // 列表现在只出现在设置面板里，点名字就是切到那个机器人去编辑。
+  // 开聊走「新建会话」弹窗或会话里的机器人选择器，不在这里。
+  row.onclick = () => (onPick ? onPick(bot.id) : openBotPanel(bot.id));
   const first = (bot.persona || "").split("\n")[0];
-  row.title = onPick
-    ? (first || bot.name)
-    : (first || bot.name) + "\n点击开聊；点齿轮配置这个机器人";
+  row.title = (first || bot.name) + "\n点击编辑这个机器人";
   return row;
 }
 
@@ -33713,14 +33751,8 @@ async function resetDefaultBot() {
   }
 }
 
-// 建一个用指定机器人的会话。侧栏和设置面板都走这里，两边行为一致：
-// 先问工作空间，再看它开到哪。
-async function startChatWith(botId) {
-  // 不直接建会话：工作空间落在哪里得让用户看见并能改，
-  // 否则点一下就在“当前工作区”静默开了一个会话。
-  openNewSessionDialog(null, botId);
-}
-
+// 从现在正在编辑的机器人开一个新会话：先问工作空间，再建。
+// 不直接建会话，否则工作空间落在哪里用户既看不到也没法改。
 async function chatWithBot() {
   if (!botEditingId) {
     botStatusEl.textContent = "先保存这个机器人";
@@ -33840,6 +33872,7 @@ async function loadSessions(reset = true) {
     sessionTotal = Number(data.total) || sessionRows.length;
     // 每个工作区里有多少归档会话：决定右键菜单给"归档"还是"取消归档"。
     workspaceArchivedCounts = data.archived_by_workspace || {};
+    workspaceSessionCounts = data.sessions_by_workspace || {};
     // 工作区列表单独拿：会话删光之后，工作区还得留在侧栏里。
     if (Array.isArray(data.workspaces)) workspaceList = data.workspaces;
     sessionOffset = sessionRows.length;
@@ -40234,10 +40267,14 @@ def run_web(
                 # 按工作区统计归档了多少个：侧栏把归档会话过滤掉了，工作区组的
                 # 右键菜单需要知道能不能提供"取消归档"，否则整组归档后就没入口了。
                 archived_by_workspace: dict[str, int] = {}
+                # 每个工作区一共有多少会话（含归档）：删工作区会连带删掉它们，
+                # 确认框要把这个数字说清楚，否则用户不知道自己在删什么。
+                sessions_by_workspace: dict[str, int] = {}
                 for row in rows:
+                    ws = str(row.get("workspace") or "")
+                    sessions_by_workspace[ws] = sessions_by_workspace.get(ws, 0) + 1
                     if not row.get("archived"):
                         continue
-                    ws = str(row.get("workspace") or "")
                     archived_by_workspace[ws] = archived_by_workspace.get(ws, 0) + 1
                 if not include_archived:
                     rows = [row for row in rows if not row.get("archived")]
@@ -40285,6 +40322,7 @@ def run_web(
                     "offset": offset,
                     "limit": limit,
                     "archived_by_workspace": archived_by_workspace,
+                    "sessions_by_workspace": sessions_by_workspace,
                     # 工作区列表独立于会话：会话删光，工作区还在。
                     # 侧栏只按会话分组的话，最后一个会话一删，工作区就跟着没了。
                     "workspaces": workspace_listings(),
