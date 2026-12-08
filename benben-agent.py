@@ -31094,6 +31094,7 @@ option { background: var(--surface); color: var(--text); }
       <button id="connect-close" class="close" type="button" title="关闭">×</button>
     </div>
     <div id="connect-env" class="modal-warning" hidden></div>
+    <div id="conn-default" class="modal-note"></div>
     <div class="form-row">
       <label for="conn-list">已保存连接</label>
       <select id="conn-list"></select>
@@ -31596,6 +31597,7 @@ option { background: var(--surface); color: var(--text); }
         </section>
         <section class="settings-panel" data-panel="model" hidden>
           <div class="modal-note">这里设的是<b>新会话的默认</b>连接和模型。已经打开的会话各自保持自己的选择，想改某一个会话，用输入框上方的连接/模型下拉。</div>
+          <div id="settings-default" class="modal-note"></div>
           <div class="model-row">
             <label for="connection-select">连接</label>
             <select id="connection-select"></select>
@@ -31607,7 +31609,6 @@ option { background: var(--surface); color: var(--text); }
             <div class="side-actions">
               <button id="model-info-edit" class="link-button" type="button">模型能力</button>
               <button id="connect" class="link-button" type="button">连接设置</button>
-              <button id="set-default-model" class="link-button" type="button">设为默认</button>
             </div>
           </div>
         </section>
@@ -32348,6 +32349,7 @@ let streamThinkingBody = null;
 let autoScroll = true;
 let modelInfoProvider = "";
 let modelInfoModel = "";
+let modelInfoConnection = "";
 
 // 每个会话一个独立的日志 DOM 子树，切换会话只是切显示。
 //
@@ -33230,6 +33232,8 @@ const connectEl = document.getElementById("connect");
 const connectModalEl = document.getElementById("connect-modal");
 const connectCloseEl = document.getElementById("connect-close");
 const connectEnvEl = document.getElementById("connect-env");
+const connDefaultEl = document.getElementById("conn-default");
+const settingsDefaultEl = document.getElementById("settings-default");
 const connListEl = document.getElementById("conn-list");
 const connProviderEl = document.getElementById("conn-provider");
 const connFormatEl = document.getElementById("conn-format");
@@ -35776,10 +35780,13 @@ function renderModelInfo(info, context) {
   modelInfoEl.title = JSON.stringify(info, null, 2);
 }
 
-function openModelInfoModal(info, provider, model) {
+function openModelInfoModal(info, provider, model, connection) {
   modelInfoProvider = provider || "";
   modelInfoModel = model || "";
-  modelInfoTitleEl.textContent = "模型能力：" + modelInfoProvider + "/" + modelInfoModel;
+  modelInfoConnection = connection || "";
+  modelInfoTitleEl.textContent = "模型能力："
+    + (modelInfoConnection ? modelInfoConnection + " · " : "")
+    + modelInfoProvider + "/" + modelInfoModel;
   miContextEl.value = String(info.context_window || 256000);
   miMaxOutputEl.value = String(info.max_output_tokens || 8192);
   const inputs = new Set(info.input || ["text"]);
@@ -35806,7 +35813,21 @@ function closeModelInfoModal() {
 async function openCurrentModelInfo() {
   try {
     const data = await api("/api/model/info");
-    openModelInfoModal(data.info, data.provider, data.model);
+    openModelInfoModal(data.info, data.provider, data.model, data.connection || "");
+  } catch (err) {
+    statusEl.textContent = "模型能力读取失败: " + String(err);
+  }
+}
+
+// 设置面板里改的是"新会话默认"，所以模型能力也得按设置面板里选中的那条连接
+// 和那个模型来读。以前这里走的是当前会话，于是弹窗里配的是另一个模型，
+// 看着配好了，其实从来不生效。
+async function openModelInfoFor(connection, model) {
+  if (!connection || !model) return;
+  try {
+    const data = await api("/api/model/info?connection="
+      + encodeURIComponent(connection) + "&model=" + encodeURIComponent(model));
+    openModelInfoModal(data.info, data.provider, data.model, data.connection || connection);
   } catch (err) {
     statusEl.textContent = "模型能力读取失败: " + String(err);
   }
@@ -35833,7 +35854,7 @@ async function saveModelInfo() {
   modelInfoSaveEl.disabled = true;
   modelInfoStatusEl.textContent = "正在保存…";
   try {
-    const data = await api("/api/model/info", {
+    const payload = {
       model: modelInfoModel,
       context_window: context,
       max_output_tokens: maxOutput,
@@ -35843,7 +35864,11 @@ async function saveModelInfo() {
       supports_reasoning: miReasoningEl.value === "" ? null : miReasoningEl.value === "true",
       reasoning_providers: miProvidersEl.value.split(",").map(item => item.trim()).filter(Boolean),
       notes: miNotesEl.value,
-    });
+    };
+    // 能力要写在哪个 provider 名下，取决于这条模型属于哪个连接。不带上
+    // 的话服务端只能猜当前默认连接，给 minimax 配能力会写进 deepseek 那条。
+    if (modelInfoConnection) payload.connection = modelInfoConnection;
+    const data = await api("/api/model/info", payload);
     renderModelInfo(data.info, null);
     statusEl.textContent = "模型能力已保存: " + data.model;
     closeModelInfoModal();
@@ -36733,6 +36758,9 @@ async function openSettingsModal(tabName) {
   if (!document.querySelector('.settings-tab[data-tab="' + target + '"]')) target = "model";
   switchSettingsTab(target);
   await loadSettings();
+  // 打开设置面板时把模型列表刷新成全局默认连接的那一份。上次填的可能是
+  // 当前会话的模型，用户在这里选的却是全局默认，列表不对就选不到想要的。
+  await loadModels(defaultConnectionName());
 }
 
 function closeSettingsModal() {
@@ -36780,7 +36808,11 @@ function resetSettings() {
 }
 
 
-modelInfoEditEl.onclick = openCurrentModelInfo;
+modelInfoEditEl.onclick = () => {
+  // 设置面板的模型下拉是"新会话默认"，能力配置必须跟着它走，不能去动当前
+  // 会话那个模型的能力。
+  openModelInfoFor(connectionSelectEl.value, modelEl.value);
+};
 modelInfoCloseEl.onclick = closeModelInfoModal;
 modelInfoCancelEl.onclick = closeModelInfoModal;
 modelInfoSaveEl.onclick = saveModelInfo;
@@ -36810,22 +36842,32 @@ function setModelOptions(models, current) {
   if (current && !models.includes(current)) {
     const option = document.createElement("option");
     option.value = current;
-    option.textContent = current;
+    // 配置里的模型名不在网关列表里时必须标出来。这种组合多半是换了服务商
+    // 却忘了改模型名留下的残留，留着发请求会被网关直接拒掉（unknown model）。
+    option.textContent = current + "（不在当前列表）";
     modelEl.appendChild(option);
   }
   if (current) modelEl.value = current;
   updateSettingsSummary();
 }
 
-async function loadModels() {
+async function loadModels(connection) {
   try {
-    const data = await api("/api/models");
+    // 指定连接时按那条连接去取模型。设置面板里连接下拉和模型下拉必须讲同一
+    // 件事：连接改的是"新会话的默认连接"，模型列表如果还按当前会话去拿，
+    // 两个下拉框就会各说各的（连接是新的，模型是旧的）。
+    const path = connection
+      ? "/api/models?connection=" + encodeURIComponent(connection)
+      : "/api/models";
+    const data = await api(path);
     currentModel = data.current || currentModel;
     setModelOptions(data.models, currentModel);
     if (data.info) renderModelInfo(data.info, null);
+    return data;
   } catch (err) {
     setModelOptions(currentModel ? [currentModel] : [], currentModel);
     statusEl.textContent = "模型列表加载失败: " + String(err);
+    return null;
   }
 }
 
@@ -36856,14 +36898,33 @@ function renderSessionModels(models, current) {
   if (!sessionModelEl) return;
   sessionModelEl.textContent = "";
   const list = models && models.length ? models.slice() : (current ? [current] : []);
-  if (current && !list.includes(current)) list.unshift(current);
+  const missing = current && !list.includes(current);
+  if (missing) list.unshift(current);
   for (const name of list) {
     const option = document.createElement("option");
     option.value = name;
-    option.textContent = name;
+    // 不在列表里的那个多半是配置残留，直接用它发请求会被网关拒掉。
+    // 标出来，免得看起来像个正常可选项。
+    option.textContent = (name === current && missing) ? name + "（不在当前列表）" : name;
     sessionModelEl.appendChild(option);
   }
   if (current) sessionModelEl.value = current;
+}
+
+// 连接配的模型名在它自己的模型列表里不存在时（多半是换了服务商却忘了改
+// 模型名留下的残留），留着发请求必然被网关拒掉：unknown model。换成列表里
+// 真实存在的一个，并把连接配置一起修掉，免得下次进来还是错的。
+// 返回实际可用的模型名。
+async function pickUsableModel(name, configured, available) {
+  if (!available || !available.length) return configured;
+  if (!configured || available.includes(configured)) return configured;
+  const usable = available[0];
+  try {
+    await api("/api/connections/update-model", { name: name, model: usable });
+  } catch (err) {
+    // 配置写不进去也不能卡住：至少这一次用 usable 跑。
+  }
+  return usable;
 }
 
 // 切模型后如果这个模型还没有能力信息（来源是 fallback/remote），
@@ -36957,7 +37018,20 @@ async function switchSessionConnection(name) {
     const models = await fetchModelsForConnection(name);
     if (seq !== sessionPickerSeq) return;
     if (models && models.length) {
-      renderSessionModels(models, targetModel);
+      // 连接配的模型名可能在这个连接的模型列表里根本不存在，这种组合留着
+      // 发消息必然 400。换成列表里真实存在的，并把这个会话也切过去。
+      const usable = await pickUsableModel(name, targetModel, models);
+      if (usable !== targetModel) {
+        const session = activeSessionId();
+        if (session) {
+          await api("/api/model", { session, model: usable, connection: name });
+        } else {
+          pendingModelChoice = { connection: name, model: usable };
+        }
+        statusEl.textContent = "连接 " + name + " 的默认模型 " + targetModel
+          + " 不在该连接的模型列表里，已改为 " + usable;
+      }
+      renderSessionModels(models, usable);
     } else {
       renderSessionModels([targetModel], targetModel);
       statusEl.textContent = "连接已切换到 " + name + "，但没能拉到模型列表，先按保存的模型显示";
@@ -37333,6 +37407,32 @@ function renderConnectionSelect(data) {
   updateSettingsSummary();
 }
 
+// 全局默认 = config.json 里 active 的那条连接，以及它配的默认模型。
+// 运行时正在用的那个可能因为会话切换而不同，所以这里只报全局默认。
+function defaultConnectionInfo() {
+  const items = (connectionsData && connectionsData.connections) || [];
+  const active = items.find(item => item.active) || items.find(item => item.runtime);
+  if (!active) return null;
+  return { name: active.name, model: active.model || "" };
+}
+
+// 全局默认连接的名字。设置面板里的模型下拉管的就是"新会话默认"，它的
+// 列表必须来自这条连接，而不是当前会话那一套——否则看到的模型和保存到
+// config.json 里的连接对不上。
+function defaultConnectionName() {
+  const info = defaultConnectionInfo();
+  return info ? info.name : "";
+}
+
+function renderDefaultConnection() {
+  const info = defaultConnectionInfo();
+  const text = info
+    ? "全局默认：" + info.name + " · " + (info.model || "（还没设模型）")
+    : "全局默认：还没设置";
+  if (connDefaultEl) connDefaultEl.textContent = text;
+  if (settingsDefaultEl) settingsDefaultEl.textContent = text;
+}
+
 async function refreshConnections() {
   const data = await api("/api/connections");
   connectionsData = data;
@@ -37350,6 +37450,7 @@ async function refreshConnections() {
     if (runtime) editingConnection = runtime.name;
   }
   renderConnectionList();
+  renderDefaultConnection();
   loadConnectionForm(editingConnection);
 }
 
@@ -37460,9 +37561,10 @@ async function saveConnection() {
     if (data.reasoning_warning) message += "；" + data.reasoning_warning;
     await refreshConnections();
     connectStatusEl.textContent = message;
-    await loadModels();
+    await loadModels(editingConnection);
     await loadRuntimeSettings();
-    if (data.needs_model_info) openCurrentModelInfo();
+    // 能力配置属于这条连接的那个模型，不能按当前会话的来。
+    if (data.needs_model_info) openModelInfoFor(editingConnection, currentModel);
   } catch (err) {
     connectStatusEl.textContent = "保存失败: " + String(err);
   } finally {
@@ -37482,9 +37584,10 @@ async function useConnection() {
     if (data.reasoning_warning) message += "；" + data.reasoning_warning;
     await refreshConnections();
     connectStatusEl.textContent = message;
-    await loadModels();
+    await loadModels(editingConnection);
     await loadRuntimeSettings();
-    if (data.needs_model_info) openCurrentModelInfo();
+    // 能力配置属于这条连接的那个模型，不能按当前会话的来。
+    if (data.needs_model_info) openModelInfoFor(editingConnection, currentModel);
   } catch (err) {
     connectStatusEl.textContent = "切换失败: " + String(err);
   } finally {
@@ -37527,6 +37630,15 @@ connFormatEl.onchange = () => {
   // 同一家服务的不同协议也可能挂在不同的模型上，一并重置。
   applyConnectionEndpointChange();
 };
+connBaseEl.onchange = () => {
+  if (loadingConnectionForm) return;
+  // 手动换了地址，上一家服务的模型名多半已经作废，而换服务商/协议那两条路
+  // 都会重置模型，这里漏了就容易存下 provider=minimax、model=deepseek-flash
+  // 这种自相矛盾的组合。重新拉一次列表，至少让模型下拉反映新地址上真实
+  // 可用的模型。
+  resetFetchedModels();
+  fetchConnectionModels();
+};
 connFetchEl.onclick = () => fetchConnectionModels();
 connModelSelectEl.onchange = () => {
   if (connModelSelectEl.value) connModelEl.value = connModelSelectEl.value;
@@ -37553,11 +37665,26 @@ connectionSelectEl.onchange = async () => {
     const data = await api("/api/connections/use", { name: name });
     currentModel = data.model;
     setModelOptions([currentModel], currentModel);
-    statusEl.textContent = "连接已切换: " + name + " · " + data.model;
     await refreshConnections();
-    await loadModels();
+    // 模型列表按刚选中的那条连接取，不沿用会话那一套。设置面板里连接改的是
+    // "新会话的默认连接"，模型列表如果还按当前会话去拿，两个下拉框就串了：
+    // 刚切到 minimax，模型下拉里却还是 deepseek 的。
+    const listed = await loadModels(name);
     await loadRuntimeSettings();
-    if (data.needs_model_info) openCurrentModelInfo();
+    const available = (listed && listed.models) || [];
+    // 连接配的模型名不在网关列表里，留着必然被拒（unknown model）。自动换
+    // 一个，并写回连接配置，免得下次打开还是错的。
+    const usable = await pickUsableModel(name, data.model, available);
+    currentModel = usable;
+    setModelOptions(available, usable);
+    // 能力配置要按这条连接和这个模型来，不能按当前会话的。
+    if (data.needs_model_info) openModelInfoFor(name, usable);
+    if (usable !== data.model) {
+      statusEl.textContent = "连接已切换: " + name + " · 原默认模型 " + data.model
+        + " 不在该连接的模型列表里，已改为 " + usable;
+    } else {
+      statusEl.textContent = "连接已切换: " + name + " · " + data.model;
+    }
   } catch (err) {
     statusEl.textContent = String(err);
     await refreshConnections().catch(() => {});
@@ -37566,42 +37693,39 @@ connectionSelectEl.onchange = async () => {
 
 modelEl.onchange = async () => {
   const name = modelEl.value;
+  const connectionName = connectionSelectEl.value;
+  if (!connectionName) {
+    statusEl.textContent = "请先选择连接";
+    modelEl.value = currentModel;
+    return;
+  }
   try {
-    const data = await api("/api/model", { model: name });
-    currentModel = data.model;
-    if (data.info) renderModelInfo(data.info, null);
-    if (data.needs_model_info) openCurrentModelInfo();
-    statusEl.textContent = "模型已切换: " + data.model
-      + (data.reasoning_warning ? "；" + data.reasoning_warning : "");
-    await loadRuntimeSettings();
+    // 设置面板的模型是"新会话默认"，必须写回连接配置。写会话级的 /api/model
+    // 只会改当前这一格，换个会话又变回去，看起来就像模型和连接在串。
+    await api("/api/connections/update-model", {
+      name: connectionName,
+      model: name,
+    });
+    currentModel = name;
+    await loadModels(connectionName);
+    const info = await api("/api/model/info?connection="
+      + encodeURIComponent(connectionName) + "&model=" + encodeURIComponent(name));
+    if (info.info) renderModelInfo(info.info, null);
+    if (info.needs_model_info) {
+      openModelInfoModal(info.info, info.provider, info.model, connectionName);
+    }
+    statusEl.textContent = "默认模型已改为: " + connectionName + " · " + name;
+    await refreshConnections();
   } catch (err) {
     statusEl.textContent = String(err);
     modelEl.value = currentModel;
   }
 };
 
-const setDefaultModelEl = document.getElementById("set-default-model");
-if (setDefaultModelEl) {
-  setDefaultModelEl.onclick = async () => {
-    const connectionName = connectionSelectEl.value;
-    const modelName = modelEl.value;
-    if (!connectionName || !modelName) {
-      statusEl.textContent = "请先选择连接和模型";
-      return;
-    }
-    try {
-      await api("/api/connections/update-model", {
-        name: connectionName,
-        model: modelName,
-      });
-      statusEl.textContent = "已设为默认: " + connectionName + " · " + modelName;
-      // Refresh the connection list to show the updated model
-      await refreshConnections();
-    } catch (err) {
-      statusEl.textContent = "设置失败: " + String(err);
-    }
-  };
-}
+// 这里原本有个"设为默认"按钮，但它做的事就是"改模型 + 切连接"两步，
+// 而上面的两个下拉框各自已经做了其中一步（改模型调 update-model，切连接调
+// connections/use，两者都会立刻写进 config.json）。留着它只会让人以为
+// "下拉框改了还得再点一下才算数"，所以删掉了。
 
 async function openSession(uuid) {
   const seq = ++openSessionSeq;
@@ -40322,7 +40446,7 @@ inputEl.addEventListener("keydown", (event) => {
   }
   loadSessions();
   await refreshConnections().catch(() => {});
-  loadModels();
+  await loadModels(defaultConnectionName());
   // 机器人列表要先拿到：侧栏的机器人分组、会话行上的头像徽标、
   // 以及会话里的机器人选择器都靠它。
   loadBots();
@@ -40487,6 +40611,8 @@ class WebSession:
         "_connection_name",
         "_model",
         "_client",
+        # 和 _client 成对：client 是从哪条连接解析出来的。
+        "_client_connection",
         "_token_counter",
         "_lock",
         "_loaded",
@@ -40536,6 +40662,11 @@ class WebSession:
         self._connection_name = ""
         self._model = ""
         self._client: BaseChatClient | None = None
+        # client 和它是从哪条连接解析出来的必须成对缓存。client 是建好就不
+        # 动的，而连接如果每次重新解析，全局默认连接一换就会和缓存的 client
+        # 对不上——/api/state 于是报出"连接是新的、模型是旧的"这种自相矛盾的
+        # 一对，发消息时也就会拿新连接去配旧模型。
+        self._client_connection: "Connection | None" = None
         self._token_counter = IncrementalTokenCounter()
         self._lock = threading.RLock()
         self._loaded = False
@@ -40674,6 +40805,7 @@ class WebSession:
             if override is not None:
                 self._connection_name, self._model = override
                 self._client = None
+                self._client_connection = None
             self._bot = disk.bot
             self._refresh_bot_policy()
             # A bot can pin a connection+model. It sits between the global
@@ -40688,6 +40820,7 @@ class WebSession:
                         self._connection_name = wanted_connection
                         self._model = wanted_model
                         self._client = None
+                        self._client_connection = None
             # The transcript may belong to another bot than the one this slot
             # was created for, so the prompt is rebuilt for the bot it names.
             if self._system_builder is not None:
@@ -40819,11 +40952,30 @@ class WebSession:
             self._connection_name = connection_name
             self._model = model
             self._client = None
+            self._client_connection = None
         client = self.client()
         with self._lock:
             if self._disk_session is not None:
                 self._disk_session.set_model(connection_name, client.model)
         return probe, client
+
+    def follows_default(self) -> bool:
+        """这个会话是不是在跟着全局默认走（没有自己钉住连接和模型）。"""
+        with self._lock:
+            return self._connection_name == "" and self._model == ""
+
+    def follow_default(self) -> None:
+        """重新跟着全局默认走：丢掉钉住的模型和缓存的 client。
+
+        全局默认连接一换，这些会话必须重新跟着走。不清缓存的话，它们会拿着
+        旧连接的 client 去顶新默认连接的名字，于是 /api/state 报出"连接是新的、
+        模型是旧的"这种错配，发消息时也就会拿新连接去配旧模型。
+        """
+        with self._lock:
+            self._connection_name = ""
+            self._model = ""
+            self._client = None
+            self._client_connection = None
 
     def client(self) -> "BaseChatClient":
         """The client for this session, rebuilt when its model changes.
@@ -40849,12 +41001,17 @@ class WebSession:
             # 前面几百个 token 的公共前缀就白发了。
             fresh.cache_key = self.uuid or ""
             self._client = fresh
+            self._client_connection = connection
             return fresh
 
     def model_info(self, registry: "ModelRegistry") -> tuple["ModelInfo", "Connection", "BaseChatClient"]:
         client = self.client()
         with self._lock:
-            connection = self._conn_resolver(self._connection_name)
+            # 用 client 实际对应的那条连接，而不是重新解析：重新解析拿到的是
+            # 此刻的默认连接，碰上缓存的 client 就是两回事了。
+            connection = self._client_connection
+            if connection is None:
+                connection = self._conn_resolver(self._connection_name)
         info = registry.resolve(
             connection.provider,
             client.model,
@@ -41220,6 +41377,12 @@ class SessionRegistry:
         with self._lock:
             values = list(self._sessions.values())
         return any(entry.connection_name == name for entry in values)
+
+    def following_default(self) -> list[WebSession]:
+        """那些没自己选过连接的会话：它们本来就跟着全局默认走。"""
+        with self._lock:
+            values = list(self._sessions.values())
+        return [entry for entry in values if entry.follows_default()]
 
 
 def run_web(
@@ -42575,6 +42738,9 @@ def run_web(
                         self._error(400, str(exc))
                         return
                     active_client = defaults["client"]
+                    # 这条连接自己配的模型才是默认值，别拿全局默认连接的模型
+                    # 来凑——否则"这个连接的模型能力"问出来的是另一家的。
+                    default_model = active_connection.model
                 else:
                     info_state = registry.ensure(uuid)
                     if info_state is not None:
@@ -42583,10 +42749,11 @@ def run_web(
                     else:
                         active_client = defaults["client"]
                         active_connection = defaults["connection"]
-                target = requested.strip() or active_client.model
+                    default_model = active_client.model
+                target = requested.strip() or default_model
                 override = (
                     active_connection.model_info
-                    if target == active_client.model
+                    if target == default_model
                     and active_connection.name == defaults["connection"].name
                     else None
                 )
@@ -44020,6 +44187,7 @@ def run_web(
                 if not isinstance(model, str) or not model.strip():
                     self._error(400, "model must be a non-empty string")
                     return
+                wanted_connection = (payload.get("connection") or "").strip()
                 fields: dict[str, Any] = {}
                 for key, limit in (
                     ("context_window", 100_000_000),
@@ -44060,7 +44228,25 @@ def run_web(
                         return
                     fields["notes"] = value
                 with config_lock:
-                    active_connection = defaults["connection"]
+                    # 能力写在哪条 provider 名下，取决于这个模型属于哪个连接。
+                    # 以前这里硬用默认连接，于是给 minimax 的模型配能力会写进
+                    # deepseek 的条目里——看着像配好了，实际永远不生效。
+                    if wanted_connection:
+                        raw_profile = (
+                            config_state["config"].get("connections") or {}
+                        ).get(wanted_connection)
+                        if not isinstance(raw_profile, dict):
+                            self._error(404, f"unknown connection: {wanted_connection}")
+                            return
+                        try:
+                            active_connection = connection_from_profile(
+                                wanted_connection, raw_profile
+                            )
+                        except ConfigError as exc:
+                            self._error(400, str(exc))
+                            return
+                    else:
+                        active_connection = defaults["connection"]
                     if active_connection.model_info:
                         self._error(
                             400,
@@ -44393,6 +44579,12 @@ def run_web(
                         defaults["client"] = client_factory(saved_connection)
                         defaults["connection"] = saved_connection
                         apply_stream_timeouts(defaults["client"])
+                        # 跟着全局默认走的会话要重新跟着走。默认连接换了，它们
+                        # 不能还捧着旧连接的 client——不然 /api/state 会报出
+                        # "连接是新的、模型是旧的"这种错配。
+                        for entry in registry.following_default():
+                            if not entry.snapshot()["active"]:
+                                entry.follow_default()
                         if scheduler is not None:
                             scheduler.update_context(
                                 saved_connection, defaults["client"].model
@@ -44457,6 +44649,10 @@ def run_web(
                     defaults["client"] = client_factory(selected)
                     defaults["connection"] = selected
                     apply_stream_timeouts(defaults["client"])
+                    # 同上：跟着全局默认走的会话重新跟着走。
+                    for entry in registry.following_default():
+                        if not entry.snapshot()["active"]:
+                            entry.follow_default()
                     if scheduler is not None:
                         scheduler.update_context(selected, defaults["client"].model)
                     if workspace.memory is not None:
@@ -44528,6 +44724,10 @@ def run_web(
                         defaults["client"] = client_factory(selected)
                         defaults["connection"] = selected
                         apply_stream_timeouts(defaults["client"])
+                        # 默认模型也变了，跟着全局默认走的会话要重新跟一次。
+                        for entry in registry.following_default():
+                            if not entry.snapshot()["active"]:
+                                entry.follow_default()
                         if scheduler is not None:
                             scheduler.update_context(selected, defaults["client"].model)
                         if workspace.memory is not None:

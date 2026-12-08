@@ -80,7 +80,13 @@ if path:
     check("read_file 能读提示里的路径", not str(read).startswith("error"), str(read)[:80])
     # 搜一个不在首行前 80 字符内的位置：单行超长时命中行会被显示层截断。
     found = ws.search(pattern="TAILMARK", path=path, max_results=5)
-    check("search 能在该文件里搜到", str(path) in str(found), str(found)[:120])
+    # Windows 上 tempfile 目录可能是 8.3 短名（ADMINI~1），而 search 回的是
+    # realpath 展开的长名，直接比字符串必然不相等。规范化之后再比。
+    check(
+        "search 能在该文件里搜到",
+        os.path.normcase(os.path.realpath(path)) in os.path.normcase(str(found)),
+        str(found)[:120],
+    )
 
 # ---------------------------------------------------------------------------
 print("\n== 3. 落盘失败时退化，不谎报文件 ==")
@@ -102,10 +108,13 @@ print("\n== 4. 文件权限 0600 ==")
 path = ba._offload_output("token=secret", "perm")
 check("写入成功", bool(path))
 if path:
-    mode = os.stat(path).st_mode & 0o777
-    check("文件权限是 0600", mode == 0o600, oct(mode))
-    parent = os.stat(os.path.dirname(path)).st_mode & 0o777
-    check("父目录权限是 0700", parent == 0o700, oct(parent))
+    # Windows 没有 POSIX 权限位，stat 永远返回 0o666/0o777，这一项只在 POSIX
+    # 上有意义（和 test_config / test_memory 里那些权限检查一致）。
+    if os.name != "nt":
+        mode = os.stat(path).st_mode & 0o777
+        check("文件权限是 0600", mode == 0o600, oct(mode))
+        parent = os.stat(os.path.dirname(path)).st_mode & 0o777
+        check("父目录权限是 0700", parent == 0o700, oct(parent))
 
 # ---------------------------------------------------------------------------
 print("\n== 5. 落盘文件随会话删除而清理 ==")

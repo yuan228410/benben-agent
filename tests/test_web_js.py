@@ -142,6 +142,29 @@ if DOT_TEST.exists():
 else:
     check("dot state test harness present", False, str(DOT_TEST))
 
+# 设置面板里"连接"和"模型"两个下拉框必须讲同一件事：切连接后模型列表要跟着
+# 换成那条连接的，配置里那个在该连接上根本不存在的模型名要被自动换掉（留着
+# 发请求必然被网关拒成 unknown model），改模型下拉要写回连接配置。
+MODEL_SYNC_TEST = Path(__file__).resolve().with_name("web_js_model_sync_test.js")
+if MODEL_SYNC_TEST.exists():
+    sync_result = subprocess.run(
+        [node, str(MODEL_SYNC_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    sync_output = sync_result.stdout + sync_result.stderr
+    check(
+        "connection and model pickers stay in sync",
+        sync_result.returncode == 0
+        and "all model-sync checks passed" in sync_result.stdout,
+        sync_output[-2000:],
+    )
+else:
+    check("model sync test harness present", False, str(MODEL_SYNC_TEST))
+
 # 切会话时整块日志区消失的回归：syncEmptyState 不能拿「当前这一格还没渲染」
 # 当成空状态，把 #log-wrap 藏掉。那种情况下 renderHistory 一旦被跳过（这一格
 # 正在跑），日志区就永久空白，只有刷新才回来。
