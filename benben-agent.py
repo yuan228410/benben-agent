@@ -26519,27 +26519,6 @@ def run_turn(
                 run_serial()
 
             for _name, call_id, result_text, tool_image in results:
-                # generate_image 的返回值要补上实际文件路径：工具执行时图片还在
-                # pending 里没落盘，返回文案只能给模糊描述；等 tool 消息组装好
-                # 再补，这时消息位置已定，文件名能算出来。
-                if _name == "generate_image" and workspace.pending_images:
-                    count = len(workspace.pending_images)
-                    session_uuid = ""
-                    disk = getattr(session, "disk_session", None) if session else None
-                    if disk is not None:
-                        session_uuid = str(getattr(disk, "uuid", "") or "")
-                    if session_uuid:
-                        # 消息位置：当前 messages 长度（这条 tool 消息还没 append）。
-                        message_index = len(messages)
-                        refs = []
-                        for offset in range(count):
-                            slot = f"{message_index}-{offset}"
-                            # 扩展名按实际格式，先用 .png 占位（真实扩展名在
-                            # store_image 里按 mime 定，这里只是给模型一个提示）。
-                            refs.append(f"~/.benben-agent/images/{session_uuid}/{slot}.png")
-                        if refs:
-                            ref_list = ", ".join(refs) if len(refs) <= 3 else f"{refs[0]} 等 {len(refs)} 个文件"
-                            result_text += f"\n图片文件：{ref_list}"
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
                 if tool_image is not None:
                     pending_images.append((_name, tool_image))
