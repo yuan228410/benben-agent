@@ -30556,6 +30556,7 @@ option { background: var(--surface); color: var(--text); }
             <div class="side-actions">
               <button id="model-info-edit" class="link-button" type="button">模型能力</button>
               <button id="connect" class="link-button" type="button">连接设置</button>
+              <button id="set-default-model" class="link-button" type="button">设为默认</button>
             </div>
           </div>
         </section>
@@ -36183,6 +36184,29 @@ modelEl.onchange = async () => {
     modelEl.value = currentModel;
   }
 };
+
+const setDefaultModelEl = document.getElementById("set-default-model");
+if (setDefaultModelEl) {
+  setDefaultModelEl.onclick = async () => {
+    const connectionName = connectionSelectEl.value;
+    const modelName = modelEl.value;
+    if (!connectionName || !modelName) {
+      statusEl.textContent = "请先选择连接和模型";
+      return;
+    }
+    try {
+      await api("/api/connections/update-model", {
+        name: connectionName,
+        model: modelName,
+      });
+      statusEl.textContent = "已设为默认: " + connectionName + " · " + modelName;
+      // Refresh the connection list to show the updated model
+      await refreshConnections();
+    } catch (err) {
+      statusEl.textContent = "设置失败: " + String(err);
+    }
+  };
+}
 
 async function openSession(uuid) {
   const seq = ++openSessionSeq;
@@ -43022,6 +43046,59 @@ def run_web(
                         "reasoning_warning": warning,
                         "model_info": selected_info.to_dict(),
                         "needs_model_info": selected_info.source in ("fallback", "remote"),
+                    })
+                return
+
+            if parsed.path == "/api/connections/update-model":
+                # Update the default model for a connection. This changes the
+                # connection's config, not the current session's model.
+                name = payload.get("name")
+                model = payload.get("model")
+                if not isinstance(name, str) or not name:
+                    self._error(400, "name must be a non-empty string")
+                    return
+                if not isinstance(model, str) or not model:
+                    self._error(400, "model must be a non-empty string")
+                    return
+                with config_lock:
+                    cfg = config_state["config"]
+                    connections = cfg.get("connections") or {}
+                    if name not in connections:
+                        self._error(404, f"unknown connection: {name}")
+                        return
+                    profile = connections[name]
+                    if not isinstance(profile, dict):
+                        self._error(500, f"connection {name} is malformed")
+                        return
+                    # Update the model field
+                    profile["model"] = model
+                    draft = copy.deepcopy(cfg)
+                    try:
+                        save_config(draft, config_path)
+                    except ConfigError as exc:
+                        self._error(500, str(exc))
+                        return
+                    config_state["config"] = draft
+                    # If this is the active connection, update the default client
+                    if cfg.get("active") == name:
+                        try:
+                            selected = connection_from_profile(name, profile)
+                        except ConfigError as exc:
+                            self._error(400, str(exc))
+                            return
+                        defaults["client"] = client_factory(selected)
+                        defaults["connection"] = selected
+                        apply_stream_timeouts(defaults["client"])
+                        if scheduler is not None:
+                            scheduler.update_context(selected, defaults["client"].model)
+                        if workspace.memory is not None:
+                            workspace.memory.update_context(
+                                selected, defaults["client"].model
+                            )
+                    self._json(200, {
+                        "ok": True,
+                        "connection": name,
+                        "model": model,
                     })
                 return
 
