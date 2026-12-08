@@ -30999,9 +30999,26 @@ function switchToPane(key, options) {
   if (curPaneKey && curPaneKey !== key) {
     const old = sessionPanes.get(curPaneKey);
     if (old) collectGlobals(old);
+    // 上面刚把这一格的状态存回 pane，这里再收掉它挂着的节流帧。
+    // 顺序很重要：反过来先改全局再去 collectGlobals，会把被改空的全局值
+    // 又写回 pane，这一格攒着的文本就丢了。
+    //
+    // 定时器回调读的是全局 streamBubble / streamText，而下面的 applyGlobals
+    // 会换成目标会话的——旧定时器若在新会话上触发，就会拿 B 的文本去画
+    // 最后一帧，A 那一格攒着没画的内容丢掉，看起来像"回答缺了尾巴"。
+    if (old && old.streamRenderTimer !== null) {
+      clearTimeout(old.streamRenderTimer);
+      old.streamRenderTimer = null;
+    }
   }
   const pane = paneFor(key);
   if (settings.reset) {
+    // 这一格挂着的节流帧要一起收：定时器回调读全局 streamBubble，
+    // 留着它会在 reset 之后往新的空容器上画一帧旧内容。
+    if (pane.streamRenderTimer !== null) {
+      clearTimeout(pane.streamRenderTimer);
+      pane.streamRenderTimer = null;
+    }
     pane.el.textContent = "";
     pane.streamBubble = null;
     pane.streamText = "";
@@ -31014,6 +31031,10 @@ function switchToPane(key, options) {
     pane.autoScroll = true;
     pane.controller = null;
     pane.busy = false;
+    // DOM 清空了，"已经渲染过什么"这个记录必须一起清，否则 openSession
+    // 会以为这格还是最新状态而跳过渲染，留下一片空白。
+    pane.renderedMessages = null;
+    pane.renderedCount = null;
   }
   for (const [id, item] of sessionPanes) {
     item.el.hidden = id !== key;
@@ -32610,6 +32631,10 @@ function renderHistory(messages, inplaceCompact = false) {
   streamBubble = null;
   streamText = "";
   streamThinkingEl = null;
+  // 清空容器也把实时输出窗口和工具块的引用一起断开：它们指着刚被移除的节点，
+  // 不断开的话后续命令输出会继续写进一个不在文档里的 <pre>，界面上一个字都
+  // 看不到，像是"命令在跑但没有任何输出"。下一次 addToolDetail 会重新建。
+  resetLiveOutput();
   autoScroll = true;
   // 先在一张离屏 fragment 上把整个历史建完，最后一次性挂载。逐条 append 到
   // 已经挂在文档里的 logEl 会让每次插入都触发一次样式重算和排版，几百条下来
@@ -35752,13 +35777,27 @@ async function openSession(uuid) {
       pane.waiting = data.running === "waiting";
     }
     // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
-    // 但"这一格还没渲染过东西"时仍要渲染：服务端的 active 标志可能比实际
-    // 收尾慢一拍（SSE 的 done 到了、end_turn 还没跑完），这时跳过渲染会让
-    // 整格空白，只能刷新才恢复——就是那个偶发的"切会话显示空"。
-    const paneEmpty = !pane || !pane.el || pane.el.childNodes.length === 0;
-    if (!serverRunning || paneEmpty) {
+    // 但跳过渲染的条件必须严格：只有"这一格确实装着这个会话、条数没变、
+    // 而且 DOM 里真的有东西"三条同时成立，才敢保留现状。
+    //
+    // 三条缺一不可，因为 history_view 会丢掉空消息：消息条数不等于渲染出的
+    // 节点数。只用条数判断，就可能把 renderedCount 记成一个"已渲染"的值，
+    // 而 DOM 其实是空的——之后每次切回来都跳过渲染，永久空白，只有 F5
+    // （重建所有 pane）才恢复。这正是用户遇到的现象。
+    //
+    // pane.key 用来认出"这一格装的是别人的内容"：删掉别的会话时它的 pane
+    // 曾经不会被清，切过来时容易拿到一个对不上号的 pane。
+    const messageCount = (data.messages || []).length;
+    const paneHasContent = !!(pane && pane.el && pane.el.childNodes.length);
+    const sameSession = !!pane && pane.key === currentSession;
+    const unchanged = sameSession && pane.renderedCount === messageCount;
+    if (!serverRunning || !sameSession || !unchanged || !paneHasContent) {
       // 打开历史会话：压缩块回到它真实发生的位置。
       renderHistory(data.messages, true);
+      if (pane) {
+        pane.renderedCount = messageCount;
+        pane.renderedMessages = data.messages;
+      }
     }
     syncSessionControls();
     loadSessions();
@@ -35949,15 +35988,17 @@ async function removeSession(uuid, title, purge) {
   try {
     const wasCurrent = currentSession === uuid;
     const deleted = await api("/api/delete", { session: uuid, purge: !!purge });
+    // 删掉的会话不管是不是当前这一格，它的 DOM 和状态都不该留着：
+    // 留在 sessionPanes 里就成了孤儿，切到别的会话时可能拿到一个
+    // 对不上号的 pane，进而跳过历史渲染。
+    const stale = sessionPanes.get(uuid);
+    if (stale) {
+      stale.el.remove();
+      sessionPanes.delete(uuid);
+    }
     if (wasCurrent) {
       currentSession = null;
       rememberSession(null);
-      // 这一格的 DOM 也没用了，连状态一起丢掉。
-      const pane = sessionPanes.get(uuid);
-      if (pane) {
-        pane.el.remove();
-        sessionPanes.delete(uuid);
-      }
       curPaneKey = null;
       logEl = logRootEl;
       renderHistory([]);

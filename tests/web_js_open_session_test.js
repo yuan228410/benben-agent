@@ -289,6 +289,192 @@ try {
     waiting && waiting.busy === true && waiting.waiting === true,
     waiting ? "busy=" + waiting.busy + " waiting=" + waiting.waiting : "no pane");
 
+  // --- 场景：pane 属于别的会话，切过去必须重新渲染 ---
+  // 删掉一个会话后，它的 pane 曾经留在 sessionPanes 里（只有删当前会话才清）。
+  // 切到另一格时，旧判定看的是"这一格 DOM 有没有内容"，分不清"这是别人的内容"
+  // 和"这是本会话还没渲染"，于是跳过 renderHistory，整格空白——磁盘上明明有
+  // 消息，刷新才恢复。现在按 pane 记的 key 和消息条数判断。
+  run("sessionPanes.clear()");
+  // 先给 cccccccc 这一格渲染点东西，再把它当成别的会话的 pane 留着。
+  const orphan = run("paneFor")("cccccccc");
+  orphan.renderedCount = 3;
+  orphan.el.textContent = "这是别的会话的内容";
+  openResponse = {
+    session: "dddddddd",
+    uuid: "dddddddd",
+    messages: [{ role: "assistant", text: "这个会话的消息" }],
+    workspace: "/tmp",
+    model: "m",
+    connection: "c",
+    running: "running",
+  };
+  await run("openSession")("dddddddd");
+  await new Promise((r) => setTimeout(r, 20));
+
+  const fresh = run("sessionPanes").get("dddddddd");
+  check(
+    "a pane that belongs to another session is re-rendered",
+    fresh && fresh.el.textContent.indexOf("这个会话的消息") >= 0,
+    fresh ? JSON.stringify(fresh.el.textContent.slice(0, 120)) : "no pane",
+  );
+
+  // --- 场景：reset 过的 pane 必须重新渲染 ---
+  run("sessionPanes.clear()");
+  const resetPane = run("paneFor")("eeeeeeee");
+  resetPane.renderedCount = 5;
+  run("switchToPane")("eeeeeeee", { reset: true });
+  const afterReset = run("sessionPanes").get("eeeeeeee");
+  check(
+    "switchToPane(reset) clears the rendered record",
+    afterReset && afterReset.renderedCount === null,
+    afterReset ? "renderedCount=" + afterReset.renderedCount : "no pane",
+  );
+  openResponse = {
+    session: "eeeeeeee",
+    uuid: "eeeeeeee",
+    messages: [{ role: "assistant", text: "重置后的内容" }],
+    workspace: "/tmp",
+    model: "m",
+    connection: "c",
+    running: "running",
+  };
+  await run("openSession")("eeeeeeee");
+  await new Promise((r) => setTimeout(r, 20));
+  const reRendered = run("sessionPanes").get("eeeeeeee");
+  check(
+    "a reset pane renders again instead of staying blank",
+    reRendered && reRendered.el.textContent.indexOf("重置后的内容") >= 0,
+    reRendered ? JSON.stringify(reRendered.el.textContent.slice(0, 120)) : "no pane",
+  );
+
+  // --- 场景：同一会话、消息数没变、正在跑，不能清掉流式内容 ---
+  run("sessionPanes.clear()");
+  const live = run("paneFor")("ffffffff");
+  live.renderedCount = 2;
+  openResponse = {
+    session: "ffffffff",
+    uuid: "ffffffff",
+    messages: [{ role: "assistant", text: "流式写到一半" }],
+    workspace: "/tmp",
+    model: "m",
+    connection: "c",
+    running: "running",
+  };
+  live.el.textContent = "流式写到一半";
+  await run("openSession")("ffffffff");
+  await new Promise((r) => setTimeout(r, 20));
+  const kept = run("sessionPanes").get("ffffffff");
+  check(
+    "an unchanged running session keeps its streamed content",
+    kept && kept.el.textContent.indexOf("流式写到一半") >= 0,
+    kept ? JSON.stringify(kept.el.textContent.slice(0, 120)) : "no pane",
+  );
+
+  // --- 场景：DOM 空着但 renderedCount 有值，必须重新渲染 ---
+  // 这是"切过去永久空白、只有 F5 才恢复"的样子：history_view 会丢掉空消息，
+  // 所以消息条数不等于渲染出的节点数。只用条数判断的话，renderedCount 可能
+  // 记成一个"已渲染"的值而 DOM 其实是空的，之后每次切回来都跳过渲染。
+  // 现在跳过渲染还要求 DOM 里真的有节点。
+  run("sessionPanes.clear()");
+  const stale = run("paneFor")("55555555");
+  stale.renderedCount = 3;                       // 记着"渲染过 3 条"
+  stale.el.textContent = "";                     // 但 DOM 是空的
+  check(
+    "the pane starts out empty despite its record",
+    stale.el.childNodes.length === 0,
+    "childNodes=" + stale.el.childNodes.length,
+  );
+  openResponse = {
+    session: "55555555",
+    uuid: "55555555",
+    messages: [{ role: "assistant", text: "磁盘上真实的回答" }],
+    workspace: "/tmp",
+    model: "m",
+    connection: "c",
+    running: "idle",
+  };
+  await run("openSession")("55555555");
+  await new Promise((r) => setTimeout(r, 20));
+  const revived = run("sessionPanes").get("55555555");
+  check(
+    "an empty pane is re-rendered even when the record says otherwise",
+    revived && revived.el.textContent.indexOf("磁盘上真实的回答") >= 0,
+    revived ? JSON.stringify(revived.el.textContent.slice(0, 120)) : "no pane",
+  );
+
+  // 同一个场景，但服务端说还在跑：仍然要渲染，否则永远看不到内容。
+  run("sessionPanes.clear()");
+  const stale2 = run("paneFor")("66666666");
+  stale2.renderedCount = 3;
+  stale2.el.textContent = "";
+  openResponse = {
+    session: "66666666",
+    uuid: "66666666",
+    messages: [{ role: "assistant", text: "跑着也要看得见" }],
+    workspace: "/tmp",
+    model: "m",
+    connection: "c",
+    running: "running",
+  };
+  await run("openSession")("66666666");
+  await new Promise((r) => setTimeout(r, 20));
+  const revived2 = run("sessionPanes").get("66666666");
+  check(
+    "an empty pane is re-rendered while the session is running too",
+    revived2 && revived2.el.textContent.indexOf("跑着也要看得见") >= 0,
+    revived2 ? JSON.stringify(revived2.el.textContent.slice(0, 120)) : "no pane",
+  );
+
+  // --- 场景：切走时收掉旧节流帧，不串到新会话 ---
+  // 定时器回调读的是全局 streamBubble/streamText，而 switchToPane 会
+  // applyGlobals 换成目标会话的。旧定时器若在新会话上触发，就会拿 B 的文本
+  // 去画最后一帧，A 那格攒着没画的内容丢掉，看起来像"回答缺了尾巴"。
+  run("sessionPanes.clear()");
+  const aPane = run("paneFor")("aaa11111");
+  aPane.streamText = "已渲染";
+  aPane.streamRenderedText = "已渲染";
+  aPane.streamBubble = { innerHTML: "" };
+  run("curPaneKey = 'aaa11111'");
+  // 真实运行时全局和 pane 是同步的：流式往全局写，collectGlobals 再存回 pane。
+  // 假 DOM 里 collectGlobals 会把全局值搬走，所以这里两边一起设，
+  // 验的才是"切换会收掉这一格的帧、并留下它攒的文本"。
+  aPane.streamRenderTimer = setTimeout(function () {}, 5000);
+  aPane.streamText = "已渲染";
+  aPane.streamRenderedText = "已渲染";
+  run("streamText = '已渲染'");
+  run("streamRenderedText = '已渲染'");
+  run("switchToPane('bbb22222')");
+  check(
+    "switchToPane clears the outgoing pane's pending frame",
+    aPane.streamRenderTimer === null,
+    "timer=" + aPane.streamRenderTimer,
+  );
+  check(
+    "the outgoing pane keeps its accumulated text",
+    aPane.streamText === "已渲染" && aPane.streamRenderedText === "已渲染",
+    JSON.stringify({ t: aPane.streamText, r: aPane.streamRenderedText }),
+  );
+
+  // --- 场景：renderHistory 清空 DOM 时断开实时输出引用 ---
+  // liveOut.pre/detail 指着刚被移除的节点，不断开的话后续命令输出会继续
+  // 写进一个不在文档里的 <pre>，界面上一个字都看不到。
+  run("sessionPanes.clear()");
+  run("curPaneKey = null");
+  run("resetLiveOutput()");
+  // 直接放一个假节点进去，避开假 DOM 对 <details> 子节点的建模差异。
+  run("liveOut.pre = document.createElement('pre')");
+  check(
+    "live output has a node before the re-render",
+    run("liveOut.pre") !== null && run("liveOut.pre") !== undefined,
+  );
+  run("renderHistory([], false)");
+  const cleared = run("liveOut.pre");
+  check(
+    "renderHistory detaches the live-output node",
+    cleared === null || cleared === undefined,
+    "liveOut.pre still points at a removed node",
+  );
+
   console.log();
   if (failures) {
     console.log("FAILURES: " + failures);
