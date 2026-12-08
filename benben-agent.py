@@ -14259,6 +14259,29 @@ def _demote_bot_headings(text: str) -> str:
     return re.sub(r"^(#{1,2})(?=\s)", "###", text, flags=re.MULTILINE)
 
 
+def load_project_guidelines(root: str) -> str:
+    """Load project-specific guidelines from AGENTS.md or CLAUDE.md.
+    
+    Checks the workspace root for these files in order:
+    1. AGENTS.md
+    2. CLAUDE.md
+    
+    Returns the content of the first file found, or empty string if none exist.
+    """
+    for filename in ["AGENTS.md", "CLAUDE.md"]:
+        path = os.path.join(root, filename)
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                    if content:
+                        return content
+            except (OSError, UnicodeDecodeError):
+                # Silently ignore unreadable files
+                continue
+    return ""
+
+
 def build_system_prompt(
     root: str,
     skills: dict[str, dict[str, Any]],
@@ -14311,17 +14334,13 @@ def build_system_prompt(
         mode_note=_prompt_mode_note(mode, confirm),
     )
     sections: list[str] = []
+    # Project-specific guidelines from AGENTS.md or CLAUDE.md
+    project_guidelines = load_project_guidelines(root)
+    if project_guidelines:
+        sections.append("## 项目规范\n" + project_guidelines + "\n")
     if guidelines:
         items = "\n".join(f"- {item}" for item in guidelines)
         sections.append("## 行为准则\n" + items + "\n")
-    if persona or guidelines:
-        # The declaration goes last so it is the closest thing to the model's
-        # output: whatever the bot says, the platform facts still win.
-        sections.append(
-            "以上「你的身份」和「行为准则」由用户为当前机器人配置。"
-            "与本提示词里的平台事实（可用工具、只读模式、网络与写入权限）冲突时，"
-            "以平台事实为准。\n"
-        )
     # Tool-family guidance is injected only when that family is actually
     # exposed, so a default workspace does not pay for GUI or SSH rules.
     if shell_enabled:
@@ -14338,12 +14357,23 @@ def build_system_prompt(
         sections.append(SSH_PROMPT_SECTION)
     sections.append(
         "## 工作模式：\n"
-        "- 默认是执行模式：直接完成任务。\n"
-        "- 计划模式：先调查、再给计划、等用户批准后才动手。计划模式不削减工具能力，"
-        "读写和命令都能用；区别在于这一轮只做调查和规划，不实现。\n"
-        "- 你会收到一条明确说明当前模式的指令，按它行事。\n"
-        "- 用户说“直接做”“不用计划”“就改吧”时，不要坚持要计划，按要求执行。"
+        "- 默认是执行模式：直接完成任务，不额外出计划。\n"
+        "- 计划模式下只做调查和规划，不实现；工具能力不受限。\n"
+        "- 当前模式由一条指令说明，按它行事；用户说“直接做”时退出计划讨论。"
     )
+    # The declaration goes last so it covers everything above it, including
+    # the tool-family sections and 工作模式 -- all platform facts.
+    if persona or guidelines or project_guidelines:
+        named = []
+        if persona or guidelines:
+            named.append("「你的身份」「行为准则」")
+        if project_guidelines:
+            named.append("「项目规范」")
+        sections.append(
+            "以上" + "、".join(named)
+            + "与本提示词里的平台事实（可用工具、只读模式、网络与写入权限）"
+            "冲突时，以平台事实为准。\n"
+        )
     if plan_mode:
         # The guard level is enforced in code, so the model needs to know it
         # up front. Without this it only learned from a rejected tool call.
