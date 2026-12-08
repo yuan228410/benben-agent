@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -412,6 +413,159 @@ try:
 except subprocess.TimeoutExpired:
     web.kill()
 
+# ---------- 10. create_bot 工具：对话里建机器人 ----------
+print("== create_bot 工具 ==")
+# 模型可以自己建机器人：它只负责把参数整好交给 BotStore，
+# 校验、生成 id、原子写都在 store 里。
+_cb_home = tempfile.mkdtemp(prefix="benben-create-bot-")
+_cb_ws = agent.Workspace(tempfile.mkdtemp(prefix="benben-cb-ws-"))
+_cb_ws.allow_shell = False
+
+
+def _cb_names(store):
+    _cb_ws.bot_store = store
+    _cb_ws.invalidate_tool_schemas()
+    return {
+        tool["function"]["name"]
+        for tool in agent._build_tool_schemas(_cb_ws)
+    }
+
+
+_check_names = _cb_names(None)
+check("create_bot is absent without a store", "create_bot" not in _check_names)
+_check_names = _cb_names(agent.BotStore(os.path.join(_cb_home, "bots")))
+check("create_bot appears with a store", "create_bot" in _check_names)
+
+# 开关：defaults.create_bot 默认开，关掉就不进工具列表。
+check(
+    "create_bot defaults to enabled",
+    agent.default_settings()["create_bot"] is True,
+    agent.default_settings().get("create_bot"),
+)
+check(
+    "create_bot can be changed without a restart",
+    "create_bot" in agent.LIVE_DEFAULT_KEYS,
+)
+_cb_ws.create_bot_enabled = False
+check(
+    "the switch hides the tool",
+    "create_bot" not in _cb_names(agent.BotStore(os.path.join(_cb_home, "bots"))),
+)
+_cb_ws.create_bot_enabled = True
+check(
+    "the switch brings it back",
+    "create_bot" in _cb_names(agent.BotStore(os.path.join(_cb_home, "bots"))),
+)
+_a = _cb_ws.tool_schema_signature()
+_cb_ws.create_bot_enabled = False
+check(
+    "the signature tracks the switch, so the schema cache is invalidated",
+    _a != _cb_ws.tool_schema_signature(),
+)
+_cb_ws.create_bot_enabled = True
+
+_cb_ws.scheduled_run = True
+_cb_names(agent.BotStore(os.path.join(_cb_home, "bots")))
+check(
+    "create_bot is withheld inside a scheduled run",
+    "create_bot" not in _cb_names(agent.BotStore(os.path.join(_cb_home, "bots"))),
+)
+_cb_ws.scheduled_run = False
+_cb_ws.read_only = True
+_cb_names(agent.BotStore(os.path.join(_cb_home, "bots")))
+check(
+    "create_bot survives read-only (it writes bots/, not the workspace)",
+    "create_bot" in _cb_names(agent.BotStore(os.path.join(_cb_home, "bots"))),
+)
+_cb_ws.read_only = False
+
+_cb_schema = agent.CREATE_BOT_SCHEMA
+check(
+    "create_bot declares name as required",
+    _cb_schema["function"]["parameters"].get("required") == ["name"],
+    _cb_schema["function"]["parameters"],
+)
+check(
+    "create_bot accepts the fields the store validates",
+    set(_cb_schema["function"]["parameters"]["properties"])
+    >= {"name", "persona", "guidelines", "connection", "model", "read_only"},
+)
+
+_cb_ws.config_loader = lambda: {"connections": {"gwm": {"provider": "custom"}}}
+_saved = json.loads(_cb_ws.create_bot(
+    name="代码审阅",
+    persona="只看代码，不改文件。",
+    guidelines=["指出问题给出文件:行号", "不要动手改"],
+    avatar="🔍",
+    connection="gwm",
+    model="GLM-5.4",
+    read_only=True,
+))
+check("create_bot reports saved", _saved.get("status") == "saved", _saved)
+_cb_id = _saved.get("id")
+check("create_bot returns an id", bool(_cb_id), _saved)
+check(
+    "the bot file is on disk",
+    bool(_saved.get("path")) and os.path.isfile(_saved["path"]),
+    _saved,
+)
+_cb_back = agent.BotStore(os.path.join(_cb_home, "bots")).get(_cb_id)
+check("the bot reads back", _cb_back is not None)
+check("read_only round-trips", _cb_back["read_only"] is True, _cb_back)
+check("connection round-trips", _cb_back["connection"] == "gwm", _cb_back)
+check("model round-trips", _cb_back["model"] == "GLM-5.4", _cb_back)
+check("avatar round-trips", _cb_back["avatar"] == "🔍", _cb_back)
+check(
+    "guidelines round-trip",
+    len(_cb_back["guidelines"]) == 2,
+    _cb_back["guidelines"],
+)
+
+# 名字空、准则类型错：都要报 ToolError 而不是静默存个坏机器人
+for label, kwargs in (
+    ("empty name", {"name": "   "}),
+    ("bad guidelines", {"name": "x", "guidelines": ["ok", 3]}),
+    ("bad persona type", {"name": "x", "persona": 5}),
+):
+    try:
+        _cb_ws.create_bot(**kwargs)
+        _err = ""
+    except agent.ToolError as exc:
+        _err = str(exc)
+    check(f"create_bot rejects {label}", bool(_err), label)
+
+# 连接名必须是已保存的：存一个指向不存在连接的机器人，会话切过去就失败了
+try:
+    _cb_ws.create_bot(name="坏连接", connection="nope")
+    _err = ""
+except agent.ToolError as exc:
+    _err = str(exc)
+check("create_bot rejects an unknown connection", "unknown connection" in _err, _err)
+check(
+    "the error lists what is available",
+    "gwm" in _err,
+    _err,
+)
+
+# 传已有 id 是覆盖更新，不是新建一个
+_cb_ws.create_bot(name="代码审阅v2", id=_cb_id)
+_cb_again = agent.BotStore(os.path.join(_cb_home, "bots")).get(_cb_id)
+check("reusing an id updates in place", _cb_again["name"] == "代码审阅v2", _cb_again)
+check(
+    "the id does not change",
+    _cb_again["id"] == _cb_id,
+    _cb_again,
+)
+check(
+    "still only one bot was written",
+    len([
+        name for name in os.listdir(os.path.join(_cb_home, "bots"))
+        if name.endswith(".md")
+    ]) == 1,
+    os.listdir(os.path.join(_cb_home, "bots")),
+)
+
+shutil.rmtree(_cb_home, ignore_errors=True)
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))

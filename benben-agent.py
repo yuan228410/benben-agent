@@ -495,7 +495,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.55.1"
+AGENT_VERSION = "0.56.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -3708,6 +3708,8 @@ def default_settings() -> dict[str, Any]:
         "skills": False,
         "only_own_skills": False,
         "skill_scripts": True,
+        # 默认开启：让模型能自己建机器人。关掉后 create_bot 不进工具列表。
+        "create_bot": True,
         "schedule": False,
         "memory": False,
         "memory_daily": False,
@@ -3777,6 +3779,7 @@ LIVE_DEFAULT_KEYS = frozenset({
     "shell_enabled",
     "shell_fallback",
     "gui",
+    "create_bot",
     "stream_idle_timeout",
     "stream_connect_timeout",
     "ssh",
@@ -4123,6 +4126,7 @@ def _normalize_defaults(
         "debug_stream",
         "mcp",
         "ssh",
+        "create_bot",
         "ssh_allow_insecure",
         "ssh_multiplex",
         "gui_allow_sensitive",
@@ -5425,6 +5429,8 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.skills = bool(pick("skills", False))
     args.only_own_skills = bool(pick("only_own_skills", False))
     args.skill_scripts = bool(pick("skill_scripts", True))
+    # 默认开：模型可以自己建机器人，设置里能关。
+    args.create_bot = bool(pick("create_bot", True))
     args.schedule = bool(pick("schedule", False))
     args.memory = bool(pick("memory", False))
     args.memory_daily = bool(pick("memory_daily", False))
@@ -14155,6 +14161,70 @@ CREATE_SKILL_SCHEMA: dict[str, Any] = {
 }
 
 
+CREATE_BOT_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "create_bot",
+        "description": (
+            "创建或更新一个机器人（bot）。机器人是用户可切换的对话身份：名字、头像、"
+            "人设、行为准则，以及它固定的连接和模型。新建时 id 留空，系统会分配一个；"
+            "传已有 id 就是覆盖更新它。只影响机器人本身，不会把当前会话切换过去——"
+            "切换要用户在界面上做。写出来的是 ~/.benben-agent/bots 下的 Markdown 文件，"
+            "用户可以在「设置 → 机器人」里看到并继续编辑。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "显示名称，1-32 字符，不能为空。",
+                },
+                "persona": {
+                    "type": "string",
+                    "description": (
+                        "人设：这个机器人是谁、什么风格、怎么说话。最多 2000 字符。"
+                    ),
+                },
+                "guidelines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "行为准则，逐条列出。每条不超过 200 字符，最多 20 条。",
+                },
+                "avatar": {
+                    "type": "string",
+                    "description": "一个表情符号，默认 🤖。",
+                },
+                "connection": {
+                    "type": "string",
+                    "description": (
+                        "固定的连接名，必须是已保存的连接。留空表示跟随全局默认。"
+                    ),
+                },
+                "model": {
+                    "type": "string",
+                    "description": "该连接下的模型名。留空表示跟随全局默认。",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "description": (
+                        "true 表示这个机器人的会话只能读、不能改文件。默认 false。"
+                    ),
+                },
+                "greeting": {
+                    "type": "string",
+                    "description": "开场白，新会话开头显示。",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "已有机器人的 id，留空表示新建。",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+
+
 INSTALL_SKILL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -14844,6 +14914,15 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 tools.append(CREATE_SKILL_SCHEMA)
                 tools.append(INSTALL_SKILL_SCHEMA)
                 tools.append(REMOVE_SKILL_SCHEMA)
+    # 建机器人是配置变更，和技能无关，所以不挂在 skills 那个块里；
+    # 定时任务里不给——一次配置改动不该由定时任务顺手做掉。
+    # create_bot_enabled 由入口按 defaults.create_bot 设置，关掉就不暴露。
+    if (
+        workspace.bot_store is not None
+        and workspace.create_bot_enabled
+        and not workspace.scheduled_run
+    ):
+        tools.append(copy.deepcopy(CREATE_BOT_SCHEMA))
     if workspace.scheduler is not None and not workspace.scheduled_run:
         tools.extend(SCHEDULE_SCHEMAS)
     if workspace.plan_mode:
@@ -19218,6 +19297,12 @@ class Workspace:
         self.skills_enabled = False
         self.only_own_skills = False
         self.skill_manager: "SkillManager | None" = None
+        # create_bot 要写机器人文件。BotStore 自己管加锁、校验和原子写，
+        # 工具只负责把它接进工具循环。
+        self.bot_store: "BotStore | None" = None
+        # defaults.create_bot 的当前值。默认开：建机器人是低风险配置变更，
+        # 关掉之后工具根本不进列表。
+        self.create_bot_enabled = True
         self.allow_skill_scripts = allow_skill_scripts
         self.shell_state = shell_state or detect_shell_state()
         self.shell_fallback = shell_fallback
@@ -19387,6 +19472,8 @@ class Workspace:
             self.memory is not None,
             self.scheduler is not None,
             self.skill_manager is not None,
+            self.bot_store is not None,
+            self.create_bot_enabled,
             self.max_command_timeout,
             tuple(sorted(skills)),
             tuple(
@@ -20296,6 +20383,89 @@ class Workspace:
         if not self.skills_enabled or self.skill_manager is None:
             raise ToolError("skills are disabled")
         return self.skill_manager
+
+    def create_bot(
+        self,
+        name: str,
+        persona: str = "",
+        guidelines: list[str] | None = None,
+        avatar: str = "",
+        connection: str = "",
+        model: str = "",
+        read_only: bool = False,
+        greeting: str = "",
+        id: str = "",
+    ) -> str:
+        """Create or update a bot through conversation.
+
+        Validation, id generation and the atomic write all live in BotStore, so
+        this only has to shape the input and explain the result.
+        """
+        if self.bot_store is None:
+            raise ToolError("bots are unavailable")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("name must be a non-empty string")
+        if guidelines is None:
+            guidelines = []
+        if not isinstance(guidelines, list) or any(
+            not isinstance(item, str) for item in guidelines
+        ):
+            raise ToolError("guidelines must be a list of strings")
+        for key, value in (
+            ("persona", persona),
+            ("avatar", avatar),
+            ("connection", connection),
+            ("model", model),
+            ("greeting", greeting),
+            ("id", id),
+        ):
+            if not isinstance(value, str):
+                raise ToolError(f"{key} must be a string")
+        # connection 得真的存在，否则机器人存下来也是坏的：它固定的那条连接
+        # 找不到，会话切过去会直接失败。
+        connection = connection.strip()
+        if connection:
+            store = getattr(self, "config_loader", None)
+            known: set[str] = set()
+            if store is not None:
+                try:
+                    fresh = store()
+                except Exception:  # noqa: BLE001 - a broken reload must not kill the turn
+                    fresh = None
+                if isinstance(fresh, dict):
+                    known = set((fresh.get("connections") or {}).keys())
+            if known and connection not in known:
+                others = ", ".join(sorted(known))
+                raise ToolError(
+                    f"unknown connection {connection!r}; "
+                    f"saved connections: {others or '(none)'}"
+                )
+        try:
+            saved = self.bot_store.save({
+                "id": id.strip(),
+                "name": name,
+                "avatar": avatar,
+                "connection": connection,
+                "model": model,
+                "read_only": bool(read_only),
+                "greeting": greeting,
+                "persona": persona,
+                "guidelines": guidelines,
+            })
+        except BotError as exc:
+            raise ToolError(str(exc)) from exc
+        return json.dumps({
+            "status": "saved",
+            "id": saved.get("id"),
+            "name": saved.get("name"),
+            "avatar": saved.get("avatar"),
+            "path": saved.get("path"),
+            "message": (
+                f"机器人「{saved.get('name')}」已保存。告诉用户可以在"
+                "「设置 → 机器人」里查看和继续编辑，用界面上的机器人选择器切过去；"
+                "不要说当前会话已经切换了。"
+            ),
+        }, ensure_ascii=False, indent=2)
 
     def create_skill(
         self,
@@ -21973,6 +22143,8 @@ class Workspace:
             handlers["create_skill"] = self.create_skill
             handlers["install_skill"] = self.install_skill
             handlers["remove_skill"] = self.remove_skill
+        if self.bot_store is not None:
+            handlers["create_bot"] = self.create_bot
         handler = handlers.get(name)
         if handler is None:
             raise ToolError(f"unknown tool: {name}")
@@ -29909,6 +30081,15 @@ option { background: var(--surface); color: var(--text); }
       <div class="settings-panels">
         <section class="settings-panel" data-panel="bots" hidden>
           <div class="modal-note">机器人决定这段对话用什么身份说话、按什么准则做事。每个会话都绑定一个机器人，默认是内置的「笨笨」。</div>
+          <div class="form-row">
+            <label class="toggle" title="关闭后模型不再看到 create_bot 工具，只能在这里手动管理">
+              <input id="set-create-bot" type="checkbox"> 允许模型自己创建机器人（create_bot）
+            </label>
+          </div>
+          <div class="modal-note">
+            开启后，你可以在对话里直接说「帮我建一个叫 X 的机器人」，模型会调 create_bot 把人设、准则写到这里。
+            它只创建，不会把当前会话切换过去——切换要你自己选。
+          </div>
           <div class="bot-layout">
             <div class="bot-side">
               <input id="bot-search" type="search" placeholder="搜索机器人" autocomplete="off">
@@ -34366,6 +34547,7 @@ function populateSettings(defaults) {
   settingsSet("live-max-lines", d.live_max_lines);
   settingsSet("live-tick-seconds", d.live_tick_seconds);
   settingsSet("skills", d.skills);
+  settingsSet("create-bot", d.create_bot);
   settingsSet("only-own-skills", d.only_own_skills);
   settingsSet("skill-scripts", d.skill_scripts);
   settingsSet("schedule", d.schedule);
@@ -34422,6 +34604,7 @@ function collectSettings() {
     live_max_lines: settingsNumber("live-max-lines"),
     live_tick_seconds: settingsNumber("live-tick-seconds"),
     skills: settingsBool("skills"),
+    create_bot: settingsBool("create-bot"),
     only_own_skills: settingsBool("only-own-skills"),
     skill_scripts: settingsBool("skill-scripts"),
     schedule: settingsBool("schedule"),
@@ -39208,6 +39391,8 @@ def run_web(
     # config_state，所以不在启动时把 subagents 拷成一份死的快照。
     workspace.subagents = _normalize_subagents(config.get("subagents"))
     workspace.config_loader = lambda: config_state["config"]
+    # create_bot 工具要写机器人文件，走同一个 store（共享那把锁）。
+    workspace.bot_store = bot_store
 
     def apply_stream_timeouts(target: Any) -> None:
         """套用已保存的流式超时到（可能刚建好的）client 上。"""
@@ -39474,6 +39659,12 @@ def run_web(
         if "gui" in values:
             workspace.allow_gui = bool(values["gui"])
             applied.append("gui")
+            prompt_inputs_changed = True
+        if "create_bot" in values:
+            workspace.create_bot_enabled = bool(values["create_bot"])
+            applied.append("create_bot")
+            # 工具列表按 signature 缓存，改了开关必须让缓存失效，否则
+            # 模型还会看到（或看不到）这个工具，直到下一次刷新提示词。
             prompt_inputs_changed = True
         if "ssh" in values:
             workspace.ssh_enabled = bool(values["ssh"])
@@ -43471,6 +43662,9 @@ def main(argv: list[str] | None = None) -> int:
     workspace.plan_guard = str(args.plan_guard or "off")
     # 机器人：每个会话都绑定一个 bot，默认是内置的那个。
     bot_store = BotStore()
+    workspace.bot_store = bot_store
+    # 建机器人工具按 defaults.create_bot 开关，默认开。
+    workspace.create_bot_enabled = bool(getattr(args, "create_bot", True))
     current_bot_id = DEFAULT_BOT_ID
     if args.bot:
         found_bot = bot_store.find(args.bot)
