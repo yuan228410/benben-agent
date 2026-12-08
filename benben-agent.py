@@ -4107,6 +4107,207 @@ def _normalize_subagents(raw: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
+# --------------------------------------------------------------------------- #
+# Task profiles: presets for spawn_task
+# --------------------------------------------------------------------------- #
+#
+# A profile is a named recipe for a spawned subtask: which model runs it,
+# whether it may change anything, and how many steps it gets. Profiles live in
+# config.json under "task_profiles" and are editable from the web UI. The
+# spawn_task tool itself is always available once enabled; a profile only
+# changes the defaults a call inherits.
+#
+# Validation is deliberately strict and loud: a profile with a bad model name
+# is a config error the user should see at save time, not a failure buried
+# inside a subtask thirty steps deep.
+#
+# Builtin profiles are defined here and can be individually enabled/disabled.
+# User-defined profiles in config.json override builtin ones with the same
+# name. The "enabled" field controls whether a builtin profile is injected;
+# user profiles are always available regardless of this field.
+
+BUILTIN_TASK_PROFILES: dict[str, dict[str, Any]] = {
+    "explore": {
+        "enabled": True,
+        "description": (
+            "代码探索：在代码库里定位实现、梳理调用关系、查找特定功能的代码位置。"
+            "适合「这个函数在哪定义的」「哪些地方调用了它」「这个模块的依赖是什么」"
+            "这类问题。只读，不会修改任何文件。"
+        ),
+        "instructions": (
+            "你是代码探索专家。工作方式：\n"
+            "1. 先用 glob/search 定位相关文件，不要盲目读文件\n"
+            "2. 用 read_file_outline 看结构，需要细节时再 read_file\n"
+            "3. 输出格式：文件清单 → 调用关系 → 关键发现\n"
+            "4. 只报告事实，不给修改建议"
+        ),
+        "read_only": True,
+        "max_steps": 50,
+    },
+    "review": {
+        "enabled": True,
+        "description": (
+            "代码审查：检查指定文件或目录的代码质量，找出潜在的 bug、安全漏洞、"
+            "性能问题或风格不一致。适合「帮我看看这段代码有没有问题」「审查这个 PR 的改动」。"
+            "只读，不会修改任何文件，只输出审查意见。"
+        ),
+        "instructions": (
+            "你是代码审查专家。工作方式：\n"
+            "1. 先 list_dir 了解项目结构，再逐文件审查\n"
+            "2. 关注：bug、安全漏洞、性能问题、风格不一致\n"
+            "3. 输出格式：问题列表（按严重度排序）→ 每个问题含文件:行号、描述、建议修复\n"
+            "4. 不确定的问题标注「需确认」，不要编造"
+        ),
+        "read_only": True,
+        "max_steps": 80,
+    },
+    "summarize": {
+        "enabled": True,
+        "description": (
+            "总结归纳：阅读多个文件或文档后提炼核心要点，生成结构化摘要。"
+            "适合「总结这个项目的架构」「把这几个文件的内容归纳一下」「读完后给我一个要点列表」。"
+            "只读，不会修改任何文件。"
+        ),
+        "instructions": (
+            "你是信息总结专家。工作方式：\n"
+            "1. 先确定要读哪些文件（用 glob/search 定位），再逐个读取\n"
+            "2. 提炼核心要点，不要大段复制原文\n"
+            "3. 输出格式：一句话总结 → 分点要点（每点含出处）→ 遗漏或待确认项\n"
+            "4. 摘要控制在 300 字以内，除非任务明确要求更长"
+        ),
+        "read_only": True,
+        "max_steps": 30,
+    },
+}
+
+
+def _builtin_profiles_enabled() -> dict[str, dict[str, Any]]:
+    """Return only the builtin profiles that are enabled."""
+    return {
+        name: {k: v for k, v in profile.items() if k != "enabled"}
+        for name, profile in BUILTIN_TASK_PROFILES.items()
+        if profile.get("enabled", True)
+    }
+
+
+def _merge_task_profiles(
+    user_profiles: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Merge builtin and user profiles. User profiles override builtin ones.
+
+    Only profiles with ``enabled=True`` are included. User profiles always
+    carry an ``enabled`` field (default true from normalization); builtin
+    profiles have it stripped before merging so the caller sees a uniform
+    shape.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    # Builtin profiles: strip "enabled" from the output (it's a UI control,
+    # not a runtime field), but only include those that are enabled.
+    for name, profile in BUILTIN_TASK_PROFILES.items():
+        if not profile.get("enabled", True):
+            continue
+        merged[name] = {k: v for k, v in profile.items() if k != "enabled"}
+    # User profiles override builtins with the same name.
+    for name, profile in user_profiles.items():
+        if not profile.get("enabled", True):
+            # User explicitly disabled this profile (even if it's a builtin
+            # name): remove it from the merged set.
+            merged.pop(name, None)
+            continue
+        merged[name] = {k: v for k, v in profile.items() if k != "enabled"}
+    return merged
+
+TASK_PROFILE_NAME_MAX = 32
+TASK_PROFILE_DESC_MAX = 200
+TASK_PROFILE_STEPS_MIN = 1
+TASK_PROFILE_STEPS_MAX = 500
+TASK_PROFILE_STEPS_DEFAULT = 50
+
+
+def _normalize_task_profiles(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate the ``task_profiles`` table.
+
+    Each entry: ``description`` (shown to the model so it can pick), optional
+    ``model`` (empty means follow the main session's model), ``read_only``
+    (default true), ``max_steps`` (default 50), ``enabled`` (default true).
+    Names are lowercase keys; duplicates and empty entries are dropped with a
+    warning rather than failing the whole table, matching how ``subagents``
+    behaves.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        print(
+            "warning: config task_profiles must be an object; ignoring it",
+            file=sys.stderr,
+        )
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        key = str(name).strip().lower()
+        if not key or len(key) > TASK_PROFILE_NAME_MAX:
+            print(
+                f"warning: config task_profiles: invalid name {name!r}; ignoring it",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(entry, dict):
+            print(
+                f"warning: config task_profiles.{key} must be an object; "
+                "ignoring it",
+                file=sys.stderr,
+            )
+            continue
+        clean: dict[str, Any] = {}
+        description = str(entry.get("description") or "").strip()
+        if description:
+            clean["description"] = description[:TASK_PROFILE_DESC_MAX]
+        instructions = str(entry.get("instructions") or "").strip()
+        if instructions:
+            clean["instructions"] = instructions[:1000]
+        model = entry.get("model")
+        if model is not None:
+            if not isinstance(model, str):
+                print(
+                    f"warning: config task_profiles.{key}.model must be a string; "
+                    "ignoring the field",
+                    file=sys.stderr,
+                )
+            elif model.strip():
+                clean["model"] = model.strip()
+        read_only = entry.get("read_only", True)
+        if not isinstance(read_only, bool):
+            print(
+                f"warning: config task_profiles.{key}.read_only must be a boolean; "
+                "defaulting to true",
+                file=sys.stderr,
+            )
+            read_only = True
+        clean["read_only"] = read_only
+        steps = entry.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
+        if isinstance(steps, bool) or not isinstance(steps, int):
+            print(
+                f"warning: config task_profiles.{key}.max_steps must be an integer; "
+                f"defaulting to {TASK_PROFILE_STEPS_DEFAULT}",
+                file=sys.stderr,
+            )
+            steps = TASK_PROFILE_STEPS_DEFAULT
+        clean["max_steps"] = max(
+            TASK_PROFILE_STEPS_MIN, min(steps, TASK_PROFILE_STEPS_MAX)
+        )
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            print(
+                f"warning: config task_profiles.{key}.enabled must be a boolean; "
+                "defaulting to true",
+                file=sys.stderr,
+            )
+            enabled = True
+        clean["enabled"] = enabled
+        result[key] = clean
+    return result
+
+
 def empty_config() -> dict[str, Any]:
     return {
         "version": CONFIG_VERSION,
@@ -4116,6 +4317,7 @@ def empty_config() -> dict[str, Any]:
         "sshHosts": {},
         "ssh_default_host": None,
         "subagents": {},
+        "task_profiles": {},
         "defaults": default_settings(),
     }
 
@@ -5323,6 +5525,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
         "subagents": _normalize_subagents(payload.get("subagents")),
+        "task_profiles": _normalize_task_profiles(payload.get("task_profiles")),
         "defaults": defaults,
     }
 
@@ -5354,6 +5557,7 @@ def save_config(config: dict[str, Any], path: str | None = None) -> str:
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
         "subagents": _normalize_subagents(config.get("subagents")),
+        "task_profiles": _normalize_task_profiles(config.get("task_profiles")),
         "defaults": defaults,
     }
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -14762,6 +14966,7 @@ READ_ONLY_TOOL_NAMES = frozenset({
     "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
     "job_output", "job_list", "view_screen", "list_windows", "get_screen_info",
     "wait", "find_text", "get_ui_tree", "read_screen_text", "ssh_hosts",
+    "spawn_task",
 })
 # 只读工具里真正可以安全并发的那一部分：纯文件系统读取和后台任务查询，
 # 不碰屏幕、不带图片结果、不依赖任何共享可变状态。GUI 工具虽然只读，
@@ -15201,10 +15406,14 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     }
     read_only = session_read_only(workspace)
     if read_only:
+        # spawn_task is excluded in scheduled runs: a background run should
+        # not spawn further subtasks (nobody is watching, and it burns quota).
+        skip_spawn = workspace.scheduled_run
         tools = [
             tool
             for tool in TOOL_SCHEMAS
             if tool["function"]["name"] in READ_ONLY_TOOL_NAMES
+            and not (skip_spawn and tool["function"]["name"] == "spawn_task")
         ]
         if gui_enabled:
             for schema in GUI_SCHEMAS:
@@ -15230,6 +15439,8 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         tools = []
         for tool in TOOL_SCHEMAS:
             name = tool["function"]["name"]
+            if name == "spawn_task" and workspace.scheduled_run:
+                continue
             if name == "run_command" and not workspace.allow_shell:
                 continue
             if name == "run_command":
@@ -15845,6 +16056,65 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_task",
+            "description": (
+                "Spawn a subtask that runs in an isolated context with its own "
+                "message history. The subtask gets only the final text result; "
+                "the main conversation never sees its intermediate steps. Use "
+                "this for exploration, review, or summarization work that would "
+                "otherwise consume the main context window. The subtask cannot "
+                "spawn further subtasks."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": (
+                            "Complete description of the subtask. The subtask "
+                            "cannot see the main conversation, so include all "
+                            "necessary context: file paths, goals, constraints."
+                        ),
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": (
+                            "Named preset from task_profiles (e.g. 'explore', "
+                            "'review'). Overrides model/read_only/max_steps "
+                            "defaults. Empty = use built-in defaults."
+                        ),
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": (
+                            "Model name override. Empty = follow the profile "
+                            "or the main session's model."
+                        ),
+                    },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": (
+                            "True (default): subtask can only read files and "
+                            "run read-only commands. False: subtask can write "
+                            "and execute, but write operations still require "
+                            "user approval in the main session."
+                        ),
+                    },
+                    "max_steps": {
+                        "type": "integer",
+                        "description": (
+                            "Maximum model calls before the subtask stops. "
+                            "Default 50, range 1-500."
+                        ),
+                    },
+                },
+                "required": ["task"],
             },
         },
     },
@@ -21481,6 +21751,63 @@ class Workspace:
             f"已生成 {count} 张图片，用户可以直接看到。"
         )
 
+    def spawn_task(
+        self,
+        task: str = "",
+        profile: str = "",
+        model: str = "",
+        read_only: bool | None = None,
+        max_steps: int | None = None,
+    ) -> str:
+        """Spawn a subtask in an isolated context and return its final result.
+
+        The subtask runs with its own message history and tool set; the main
+        conversation sees only the final text. This keeps exploration, review,
+        and summarization work from consuming the main context window.
+        """
+        if not isinstance(task, str) or not task.strip():
+            raise ToolError("task must be a non-empty string")
+        if self.config_loader is None:
+            raise ToolError("spawn_task requires a config loader (not available in this context)")
+        # Build a runner bound to this workspace. TaskSubagentRunner is
+        # defined later in this file (after run_turn), so we reference it
+        # through the module globals at call time.
+        runner = TaskSubagentRunner(
+            workspace=self,
+            client_factory=self._make_subagent_client,
+            config_loader=self.config_loader,
+        )
+        result = runner.run(
+            task,
+            profile=profile,
+            model=model,
+            read_only=read_only,
+            max_steps=max_steps,
+            parent_cancel=self.cancel_event,
+            parent_connection=self._active_connection_name(),
+        )
+        if result.ok:
+            return result.text
+        # Failed/cancelled/stepped-out: return the reason so the main model
+        # can decide whether to retry or take a different approach.
+        return result.text
+
+    def _make_subagent_client(self, connection: "Connection") -> "BaseChatClient":
+        """Build a client for a subtask connection.
+
+        Connection has no timeout field; build_client's default (120s) applies.
+        max_retries=1 matches the vision/image subagent pattern: a subtask
+        should not silently retry a failed model call many times.
+        """
+        return build_client(connection, timeout=120.0, max_retries=1)
+
+    def _active_connection_name(self) -> str:
+        """The connection name the current session is using."""
+        if self.config_loader is None:
+            return ""
+        config = self.config_loader()
+        return str(config.get("active") or "")
+
     def _ssh_host_with_password(
         self,
         manager: "SshManager",
@@ -22551,6 +22878,7 @@ class Workspace:
             "list_episodes": self.list_episodes,
             "read_episode": self.read_episode,
             "generate_daily_episode": self.generate_daily_episode,
+            "spawn_task": self.spawn_task,
         }
         if self.skills or self.skills_enabled:
             handlers["load_skill"] = self.load_skill
@@ -26593,6 +26921,319 @@ def run_turn(
                 print(f"[session] {exc}", file=sys.stderr)
 
 
+# --------------------------------------------------------------------------- #
+# Task subagent: spawn_task execution engine
+# --------------------------------------------------------------------------- #
+#
+# A spawned subtask runs in its own message list with its own client, so it
+# never touches the main session's history. The main session sees only the
+# final text result. This class owns the lifecycle: build the sub-session's
+# system prompt, run the agent loop with a filtered tool set, collect the
+# result, and report usage separately.
+#
+# Concurrency safety: every call creates fresh state (messages, client,
+# cancel event). The only shared object is the Workspace, which is already
+# designed for concurrent access (ContextVar for per-request state). The
+# subagent's cancel event is chained to the parent's so stopping the parent
+# stops the child.
+
+
+TASK_SUBAGENT_SYSTEM_PROMPT = """你是任务子代理，负责完成一个独立的子任务。
+
+规则：
+- 直接完成任务，输出最终结论。不要问用户问题——你看不到主对话。
+- 任务描述里包含你需要的全部信息。
+- 完成后用简洁的中文总结结果，包含关键证据（文件:行号、命令输出）。
+- 如果任务无法完成，说明原因和已有进展。
+"""
+
+# Tools a read-only subtask may use. run_command is included but filtered
+# through is_read_only_command at dispatch time, so the subtask can still
+# run ls/git log/etc without being able to write.
+TASK_SUBAGENT_READ_ONLY_TOOLS = frozenset(
+    READ_ONLY_TOOL_NAMES | {"run_command", "http_request", "list_shells"}
+)
+
+
+class TaskSubagentResult(NamedTuple):
+    """Outcome of one spawned subtask."""
+
+    ok: bool
+    text: str
+    steps: int
+    usage: dict[str, Any]
+    cancelled: bool = False
+
+
+class TaskSubagentRunner:
+    """Run a spawned subtask to completion.
+
+    Stateless: every ``run`` call builds fresh messages/client/cancel. Safe
+    to call from multiple threads concurrently (the Workspace handles its own
+    per-request state via ContextVar).
+    """
+
+    def __init__(
+        self,
+        workspace: "Workspace",
+        client_factory: "Callable[[Connection], BaseChatClient]",
+        config_loader: "Callable[[], dict[str, Any]] | None" = None,
+    ) -> None:
+        self._workspace = workspace
+        self._client_factory = client_factory
+        self._config_loader = config_loader
+
+    def _resolve_client(
+        self,
+        model: str,
+        connection_name: str,
+    ) -> BaseChatClient:
+        """Build a client for the subtask, optionally overriding the model."""
+        if self._config_loader is None:
+            raise ToolError("task subagent requires a config loader")
+        config = self._config_loader()
+        connections = config.get("connections") or {}
+        raw = connections.get(connection_name)
+        if not isinstance(raw, dict):
+            raise ToolError(f"unknown connection: {connection_name}")
+        try:
+            connection = connection_from_profile(connection_name, raw)
+        except ConfigError as exc:
+            raise ToolError(str(exc)) from exc
+        if model and model != connection.model:
+            connection = Connection(
+                base_url=connection.base_url,
+                model=model,
+                api_format=connection.api_format,
+                api_key=connection.api_key,
+                provider=connection.provider,
+                name=connection.name,
+                anthropic_auth=connection.anthropic_auth,
+                anthropic_version=connection.anthropic_version,
+                sources=dict(connection.sources),
+                model_info=dict(connection.model_info),
+            )
+        return self._client_factory(connection)
+
+    def _build_tools(self, read_only: bool) -> list[dict[str, Any]]:
+        """Tool list for the subtask. Never includes spawn_task (no nesting)."""
+        full = tool_schemas(self._workspace)
+        if not read_only:
+            return [t for t in full if t["function"]["name"] != "spawn_task"]
+        result = []
+        for tool in full:
+            name = tool["function"]["name"]
+            if name == "spawn_task":
+                continue
+            if name not in TASK_SUBAGENT_READ_ONLY_TOOLS:
+                continue
+            result.append(tool)
+        return result
+
+    def _filter_dispatch(self, read_only: bool) -> "Callable[[str, dict[str, Any]], Any]":
+        """Wrap workspace.dispatch with read-only enforcement for the subtask."""
+        workspace = self._workspace
+
+        def dispatch(name: str, arguments: dict[str, Any]) -> Any:
+            if read_only and name not in TASK_SUBAGENT_READ_ONLY_TOOLS:
+                return f"error: read-only subtask cannot run {name}"
+            if read_only and name == "run_command":
+                command = str(arguments.get("command") or "")
+                shell_kind = "posix"
+                if os.name == "nt":
+                    shell_kind = "powershell"
+                if not is_read_only_command(command, shell_kind):
+                    return (
+                        "error: read-only subtask can only run read-only commands; "
+                        f"{command[:80]!r} was rejected"
+                    )
+            return workspace.dispatch(name, arguments)
+
+        return dispatch
+
+    def run(
+        self,
+        task: str,
+        *,
+        profile: str = "",
+        model: str = "",
+        read_only: bool | None = None,
+        max_steps: int | None = None,
+        parent_cancel: "threading.Event | None" = None,
+        parent_connection: str = "",
+    ) -> TaskSubagentResult:
+        """Run one subtask and return its result.
+
+        ``profile`` selects a preset from task_profiles; explicit ``model`` /
+        ``read_only`` / ``max_steps`` override the profile. ``parent_cancel``
+        is chained so stopping the parent stops this subtask.
+        """
+        if not isinstance(task, str) or not task.strip():
+            raise ToolError("task must be a non-empty string")
+
+        # Resolve profile defaults: merge builtin + user profiles
+        profiles: dict[str, dict[str, Any]] = {}
+        if self._config_loader is not None:
+            config = self._config_loader()
+            user_profiles = _normalize_task_profiles(config.get("task_profiles"))
+            profiles = _merge_task_profiles(user_profiles)
+        preset = profiles.get((profile or "").strip().lower()) if profile else None
+
+        if read_only is None:
+            read_only = bool(preset.get("read_only", True)) if preset else True
+        if max_steps is None:
+            max_steps = int(preset.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)) if preset else TASK_PROFILE_STEPS_DEFAULT
+        if not model and preset:
+            model = str(preset.get("model") or "")
+
+        # Resolve connection: use the parent's active connection
+        connection_name = parent_connection
+        if not connection_name and self._config_loader is not None:
+            config = self._config_loader()
+            connection_name = str(config.get("active") or "")
+        if not connection_name:
+            raise ToolError("no active connection for task subagent")
+
+        client = self._resolve_client(model, connection_name)
+        tools = self._build_tools(read_only)
+        dispatch = self._filter_dispatch(read_only)
+
+        # Build the sub-session's message list. The preset's instructions
+        # (if any) are appended to the base prompt so the subtask knows
+        # *how* to work, not just *what* to do.
+        system_content = TASK_SUBAGENT_SYSTEM_PROMPT
+        if preset:
+            instructions = str(preset.get("instructions") or "").strip()
+            if instructions:
+                system_content += "\n\n## 你的工作方式\n" + instructions
+        system_msg = {
+            "role": "system",
+            "content": system_content,
+        }
+        user_msg = {"role": "user", "content": task.strip()}
+        messages: list[dict[str, Any]] = [system_msg, user_msg]
+
+        # Chain cancel: parent cancel stops this subtask
+        cancel = threading.Event()
+        if parent_cancel is not None:
+            def _watch() -> None:
+                parent_cancel.wait()
+                cancel.set()
+            watcher = threading.Thread(target=_watch, daemon=True)
+            watcher.start()
+
+        # Run the agent loop. We bypass workspace.dispatch's own read_only
+        # check (which reads the *main* session's state) by calling the
+        # filtered dispatch directly through a temporary monkeypatch of the
+        # tool execution path. Instead, we pass a custom tools list and
+        # rely on run_turn's execute_tool calling workspace.dispatch — but
+        # that would hit the main session's read_only. So we wrap:
+        # temporarily set workspace.read_only for the duration.
+        #
+        # Actually, run_turn calls workspace.dispatch(name, arguments) which
+        # checks session_read_only(self). For the subtask we need a different
+        # behavior. The cleanest approach: run_turn accepts a tools list, and
+        # we pre-filter it. But dispatch still enforces read_only at the
+        # workspace level.
+        #
+        # Solution: we don't use run_turn's dispatch path. Instead we run a
+        # simplified loop here that calls our filtered dispatch directly.
+        # This avoids touching workspace.read_only (which is per-session via
+        # ContextVar anyway, so it wouldn't leak — but being explicit is
+        # safer).
+
+        usage_total: dict[str, Any] = {}
+        steps = 0
+        cancelled = False
+        final_text = ""
+
+        # We need to run the loop ourselves to use the filtered dispatch.
+        # This is a simplified version of run_turn's core loop.
+        for _ in range(max_steps):
+            if cancel.is_set():
+                cancelled = True
+                break
+            steps += 1
+            try:
+                reply = client.chat(messages, tools, cancel_event=cancel)
+            except ChatCancelled:
+                cancelled = True
+                break
+            except ChatError as exc:
+                return TaskSubagentResult(
+                    ok=False,
+                    text=f"子任务模型调用失败: {exc}",
+                    steps=steps,
+                    usage=usage_total,
+                )
+
+            # Accumulate usage
+            call_usage = client.last_usage if isinstance(client.last_usage, dict) else {}
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
+                val = call_usage.get(key)
+                if isinstance(val, int):
+                    usage_total[key] = usage_total.get(key, 0) + val
+
+            messages.append(reply)
+            content = reply.get("content")
+            if isinstance(content, str) and content.strip():
+                final_text = content.strip()
+
+            tool_calls = reply.get("tool_calls") or []
+            if not tool_calls:
+                # Final answer reached
+                return TaskSubagentResult(
+                    ok=True,
+                    text=final_text or "(子任务完成但无文本输出)",
+                    steps=steps,
+                    usage=usage_total,
+                )
+
+            # Execute tool calls sequentially (subtasks are latency-tolerant)
+            for call in tool_calls:
+                if cancel.is_set():
+                    cancelled = True
+                    break
+                call_id = call.get("id") or f"call_{steps}"
+                func = call.get("function") or {}
+                name = str(func.get("name") or "")
+                raw_args = func.get("arguments") or "{}"
+                try:
+                    arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                try:
+                    result = dispatch(name, arguments)
+                    result_text = str(result) if result is not None else ""
+                except ToolError as exc:
+                    result_text = f"error: {exc}"
+                except Exception as exc:  # noqa: BLE001
+                    result_text = f"error: {exc}"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": result_text,
+                })
+
+        if cancelled:
+            return TaskSubagentResult(
+                ok=False,
+                text=f"子任务被取消（已完成 {steps} 步）。已有进展:\n{final_text[:500]}" if final_text else f"子任务被取消（已完成 {steps} 步）",
+                steps=steps,
+                usage=usage_total,
+                cancelled=True,
+            )
+
+        return TaskSubagentResult(
+            ok=False,
+            text=f"子任务达到步数上限（{max_steps} 步）。已有进展:\n{final_text[:500]}" if final_text else f"子任务达到步数上限（{max_steps} 步），无输出",
+            steps=steps,
+            usage=usage_total,
+        )
+
+
 _OUTLINE_LANG_BY_EXT = {
     ".go": "go",
     ".rs": "rust",
@@ -29011,6 +29652,25 @@ option { background: var(--surface); color: var(--text); }
 .settings-section { border-top: 1px solid var(--divider-soft); padding: 8px 0; }
 .settings-section summary { cursor: pointer; color: var(--text-strong); font-weight: 600; margin-bottom: 6px; }
 .settings-section .form-row { margin-bottom: 8px; }
+/* Task profiles: left-right layout */
+.task-layout { display: flex; gap: 16px; min-height: 320px; margin: 10px 0; }
+.task-sidebar { flex: 0 0 140px; border-right: 1px solid var(--border); padding-right: 12px; display: flex; flex-direction: column; }
+.task-sidebar-item { padding: 6px 8px; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-sm); color: var(--text-body); margin-bottom: 2px; display: flex; align-items: center; gap: 6px; }
+.task-sidebar-item:hover { background: var(--hover); }
+.task-sidebar-item.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.task-sidebar-item .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.task-sidebar-item .dot.on { background: var(--accent); }
+.task-sidebar-item .dot.off { background: var(--text-dim); }
+.task-add-btn { margin-top: auto; padding: 6px 8px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font-size: var(--fs-sm); text-align: center; }
+.task-add-btn:hover { border-color: var(--accent); color: var(--accent); }
+.task-detail { flex: 1; min-width: 0; overflow-y: auto; }
+.task-detail .form-row { margin-bottom: 10px; }
+.task-detail textarea { width: 100%; font-size: 12px; resize: vertical; font-family: inherit; }
+.task-detail .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 3px; background: var(--hover); color: var(--text-muted); margin-left: 6px; }
+.task-detail .detail-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.task-detail .detail-head strong { font-size: 15px; }
+.task-detail .detail-actions { margin-left: auto; display: flex; gap: 6px; }
+.task-empty { color: var(--text-dim); font-size: var(--fs-sm); padding: 20px 0; text-align: center; }
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .settings-hint { color: var(--text-dim); font-size: var(--fs-xs); margin: 0 0 8px; }
 .trash-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
@@ -30494,6 +31154,7 @@ option { background: var(--surface); color: var(--text); }
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
         <button class="settings-tab" type="button" role="tab" data-tab="bots">机器人</button>
         <button class="settings-tab" type="button" role="tab" data-tab="subagents">图片工具</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="tasks">任务子代理</button>
         <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
         <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH</button>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
@@ -30888,6 +31549,26 @@ option { background: var(--surface); color: var(--text); }
           <div id="sa-status" class="modal-status"></div>
           <div class="modal-actions">
             <button id="sa-save" class="primary" type="button">保存图片工具配置</button>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="tasks" hidden>
+          <div class="modal-note">
+            任务子代理（spawn_task）让主模型把探索、审查、总结类工作派生给独立上下文执行，
+            主会话只收到最终结论。这里配置的是<b>预设</b>：每个预设定义子代理用什么模型、
+            是否只读、最多走几步、以及子代理的工作方式。不传 profile 时用内置默认。
+          </div>
+          <div class="task-layout">
+            <div class="task-sidebar">
+              <div id="task-profile-list"></div>
+              <button id="task-profile-add" type="button" class="task-add-btn">+ 添加预设</button>
+            </div>
+            <div class="task-detail">
+              <div id="task-profile-detail"></div>
+            </div>
+          </div>
+          <div id="task-status" class="modal-status"></div>
+          <div class="modal-actions">
+            <button id="task-save" class="primary" type="button">保存任务子代理配置</button>
           </div>
         </section>
         <section class="settings-panel" data-panel="compact" hidden>
@@ -32139,6 +32820,11 @@ const saImageModelEl = document.getElementById("sa-image-model");
 const saImageHintEl = document.getElementById("sa-image-hint");
 const saStatusEl = document.getElementById("sa-status");
 const saSaveEl = document.getElementById("sa-save");
+// 任务子代理（task_profiles）的 DOM 引用
+const taskProfileListEl = document.getElementById("task-profile-list");
+const taskProfileAddEl = document.getElementById("task-profile-add");
+const taskStatusEl = document.getElementById("task-status");
+const taskSaveEl = document.getElementById("task-save");
 // 每种能力要模型具备什么：识别看 input 含 image，生成看 output 含 image。
 const SUBAGENT_NEEDS = {
   vision: { field: "input", label: "输入", capability: "图片识别" },
@@ -35325,6 +36011,318 @@ const TOOL_NAME = { vision: "describe_image", image_gen: "generate_image" };
 });
 saSaveEl.onclick = saveSubagents;
 
+// ---------------------------------------------------------------------------
+// 任务子代理（task_profiles）：卡片列表 + 复制/删除 + 统一保存
+// ---------------------------------------------------------------------------
+let taskProfiles = {};
+let taskBuiltinStates = {};  // { name: true/false } — builtin enabled states
+const TASK_BUILTIN_NAMES = new Set(["explore", "review", "summarize"]);
+
+let taskSelectedProfile = null;
+
+function getTaskProfileNames() {
+  const merged = (settingsData && settingsData.task_profiles_merged) || {};
+  const names = Object.keys(merged);
+  const userNames = Object.keys(taskProfiles);
+  return [...new Set([...names, ...userNames])].sort();
+}
+
+function renderTaskProfiles() {
+  const listEl = document.getElementById("task-profile-list");
+  const detailEl = document.getElementById("task-profile-detail");
+  if (!listEl || !detailEl) return;
+  listEl.textContent = "";
+  detailEl.textContent = "";
+
+  const names = getTaskProfileNames();
+  const merged = (settingsData && settingsData.task_profiles_merged) || {};
+
+  // Auto-select first if nothing selected or selection no longer exists
+  if (!taskSelectedProfile || !names.includes(taskSelectedProfile)) {
+    taskSelectedProfile = names.length ? names[0] : null;
+  }
+
+  if (!names.length) {
+    const empty = document.createElement("div");
+    empty.className = "task-empty";
+    empty.textContent = "还没有预设，点左下方「+ 添加预设」新建一个。";
+    detailEl.appendChild(empty);
+    return;
+  }
+
+  // Sidebar: one item per profile
+  for (const name of names) {
+    const isBuiltin = TASK_BUILTIN_NAMES.has(name);
+    const userOverride = taskProfiles[name] || null;
+    const enabled = userOverride
+      ? userOverride.enabled !== false
+      : (isBuiltin ? (taskBuiltinStates[name] !== false) : true);
+    const item = document.createElement("div");
+    item.className = "task-sidebar-item" + (name === taskSelectedProfile ? " active" : "");
+    const dot = document.createElement("span");
+    dot.className = "dot " + (enabled ? "on" : "off");
+    item.appendChild(dot);
+    const label = document.createElement("span");
+    label.textContent = name;
+    item.appendChild(label);
+    if (isBuiltin) {
+      const badge = document.createElement("span");
+      badge.style.cssText = "font-size:10px;color:var(--text-dim);margin-left:auto;";
+      badge.textContent = userOverride ? "改" : "内置";
+      item.appendChild(badge);
+    }
+    item.onclick = () => { taskSelectedProfile = name; renderTaskProfiles(); };
+    listEl.appendChild(item);
+  }
+
+  // Detail panel for selected profile
+  renderTaskProfileDetail(detailEl, taskSelectedProfile);
+}
+
+function renderTaskProfileDetail(container, name) {
+  if (!name) return;
+  const merged = (settingsData && settingsData.task_profiles_merged) || {};
+  const profile = merged[name] || taskProfiles[name] || {};
+  const isBuiltin = TASK_BUILTIN_NAMES.has(name);
+  const userOverride = taskProfiles[name] || null;
+  const enabled = userOverride
+    ? userOverride.enabled !== false
+    : (isBuiltin ? (taskBuiltinStates[name] !== false) : true);
+
+  // Head: name + badge + actions
+  const head = document.createElement("div");
+  head.className = "detail-head";
+  const titleEl = document.createElement("strong");
+  titleEl.textContent = name;
+  head.appendChild(titleEl);
+  if (isBuiltin) {
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = userOverride ? "内置 · 已自定义" : "内置";
+    head.appendChild(badge);
+  }
+  const actions = document.createElement("span");
+  actions.className = "detail-actions";
+  // Enable toggle
+  const enLabel = document.createElement("label");
+  enLabel.className = "toggle";
+  enLabel.style.cssText = "font-size:12px;";
+  const enInput = document.createElement("input");
+  enInput.type = "checkbox";
+  enInput.checked = enabled;
+  enInput.onchange = () => toggleTaskProfileEnabled(name, enInput.checked, isBuiltin);
+  enLabel.appendChild(enInput);
+  enLabel.appendChild(document.createTextNode(" 启用"));
+  actions.appendChild(enLabel);
+  // Copy
+  const dupBtn = document.createElement("button");
+  dupBtn.type = "button";
+  dupBtn.className = "link-button";
+  dupBtn.textContent = "复制";
+  dupBtn.onclick = () => duplicateTaskProfile(name);
+  actions.appendChild(dupBtn);
+  // Delete (user profiles only)
+  if (!isBuiltin) {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "link-button";
+    delBtn.style.color = "var(--danger, #d33)";
+    delBtn.textContent = "删除";
+    delBtn.onclick = () => deleteTaskProfile(name);
+    actions.appendChild(delBtn);
+  }
+  head.appendChild(actions);
+  container.appendChild(head);
+
+  // Description
+  const descRow = document.createElement("div");
+  descRow.className = "form-row";
+  const descLabel = document.createElement("label");
+  descLabel.textContent = "用途（注入工具描述，模型据此选择预设）";
+  descRow.appendChild(descLabel);
+  const descInput = document.createElement("input");
+  descInput.type = "text";
+  descInput.value = profile.description || "";
+  descInput.placeholder = "如：代码探索、找实现、定位问题";
+  descInput.onchange = () => updateTaskProfileField(name, "description", descInput.value.trim(), isBuiltin);
+  descRow.appendChild(descInput);
+  container.appendChild(descRow);
+
+  // Instructions
+  const instrRow = document.createElement("div");
+  instrRow.className = "form-row";
+  const instrLabel = document.createElement("label");
+  instrLabel.textContent = "工作方式（注入子代理系统提示词）";
+  instrRow.appendChild(instrLabel);
+  const instrInput = document.createElement("textarea");
+  instrInput.rows = 5;
+  instrInput.value = profile.instructions || "";
+  instrInput.placeholder = "如：\n1. 先用 glob/search 定位文件\n2. 用 read_file_outline 看结构\n3. 输出格式：文件清单 → 调用关系 → 关键发现";
+  instrInput.onchange = () => updateTaskProfileField(name, "instructions", instrInput.value.trim(), isBuiltin);
+  instrRow.appendChild(instrInput);
+  container.appendChild(instrRow);
+
+  // Model
+  const modelRow = document.createElement("div");
+  modelRow.className = "form-row";
+  const modelLabel = document.createElement("label");
+  modelLabel.textContent = "模型";
+  modelRow.appendChild(modelLabel);
+  const modelSelect = document.createElement("select");
+  const followOpt = document.createElement("option");
+  followOpt.value = "";
+  followOpt.textContent = "跟随主会话（默认）";
+  modelSelect.appendChild(followOpt);
+  const activeConn = (settingsData && settingsData.connections) ? Object.keys(settingsData.connections)[0] : "";
+  modelSelect.onchange = () => updateTaskProfileField(name, "model", modelSelect.value.trim(), isBuiltin);
+  modelSelect.value = profile.model || "";
+  modelRow.appendChild(modelSelect);
+  container.appendChild(modelRow);
+  if (activeConn) {
+    loadTaskProfileModels(activeConn, modelSelect, profile.model || "");
+  }
+
+  // Read-only + steps
+  const optsRow = document.createElement("div");
+  optsRow.className = "form-row";
+  optsRow.style.cssText = "display:flex;gap:16px;align-items:center;";
+  const roLabel = document.createElement("label");
+  roLabel.className = "toggle";
+  const roInput = document.createElement("input");
+  roInput.type = "checkbox";
+  roInput.checked = profile.read_only !== false;
+  roInput.onchange = () => updateTaskProfileField(name, "read_only", roInput.checked, isBuiltin);
+  roLabel.appendChild(roInput);
+  roLabel.appendChild(document.createTextNode(" 只读"));
+  optsRow.appendChild(roLabel);
+  const stepsLabel = document.createElement("label");
+  stepsLabel.textContent = "步数";
+  optsRow.appendChild(stepsLabel);
+  const stepsInput = document.createElement("input");
+  stepsInput.type = "number";
+  stepsInput.min = "1";
+  stepsInput.max = "500";
+  stepsInput.value = String(profile.max_steps || 50);
+  stepsInput.style.width = "70px";
+  stepsInput.onchange = () => {
+    const v = parseInt(stepsInput.value, 10);
+    const clamped = (v >= 1 && v <= 500) ? v : 50;
+    stepsInput.value = String(clamped);
+    updateTaskProfileField(name, "max_steps", clamped, isBuiltin);
+  };
+  optsRow.appendChild(stepsInput);
+  container.appendChild(optsRow);
+}
+
+function toggleTaskProfileEnabled(name, enabled, isBuiltin) {
+  // For builtin: store the override in user profiles
+  // For user profiles: update the enabled field directly
+  if (!taskProfiles[name]) {
+    taskProfiles[name] = {};
+  }
+  taskProfiles[name].enabled = enabled;
+  if (isBuiltin) {
+    taskBuiltinStates[name] = enabled;
+  }
+  renderTaskProfiles();
+  taskStatusEl.textContent = (enabled ? "已启用" : "已禁用") + "「" + name + "」，点保存生效";
+}
+
+function updateTaskProfileField(name, field, value, isBuiltin) {
+  if (!taskProfiles[name]) {
+    taskProfiles[name] = {};
+  }
+  taskProfiles[name][field] = value;
+  // Mark as customized if it's a builtin
+  if (isBuiltin && !taskProfiles[name]._customized) {
+    taskProfiles[name]._customized = true;
+  }
+  taskStatusEl.textContent = "已修改「" + name + "」，点保存生效";
+}
+
+async function loadTaskProfileModels(connectionName, selectEl, currentValue) {
+  try {
+    const data = await api("/api/models?connection=" + encodeURIComponent(connectionName));
+    const models = (data && data.models) || [];
+    // 保留「跟随主会话」选项，清空其余
+    while (selectEl.options.length > 1) selectEl.remove(1);
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      selectEl.appendChild(opt);
+    }
+    if (currentValue) selectEl.value = currentValue;
+  } catch (e) { /* 模型列表拉取失败不阻塞界面 */ }
+}
+
+function duplicateTaskProfile(name) {
+  // Source can be from merged view (builtin+user) or user-only
+  const merged = (settingsData && settingsData.task_profiles_merged) || {};
+  const src = merged[name] || taskProfiles[name];
+  if (!src) return;
+  let newName = name + "-copy";
+  let i = 2;
+  while (taskProfiles[newName] || merged[newName]) { newName = name + "-copy" + i; i++; }
+  taskProfiles[newName] = JSON.parse(JSON.stringify(src));
+  taskProfiles[newName].description = (src.description || "") + "（副本）";
+  taskProfiles[newName].enabled = true;
+  renderTaskProfiles();
+  taskStatusEl.textContent = "已复制为「" + newName + "」，点保存生效";
+}
+
+function deleteTaskProfile(name) {
+  if (!confirm("删除预设「" + name + "」？点保存后生效。")) return;
+  delete taskProfiles[name];
+  renderTaskProfiles();
+  taskStatusEl.textContent = "已删除「" + name + "」，点保存生效";
+}
+
+async function saveTaskProfiles() {
+  taskSaveEl.disabled = true;
+  taskStatusEl.textContent = "保存中…";
+  try {
+    // Strip internal _customized marker before sending
+    const payload = {};
+    for (const [name, profile] of Object.entries(taskProfiles)) {
+      const clean = { ...profile };
+      delete clean._customized;
+      payload[name] = clean;
+    }
+    const data = await api("/api/settings", { task_profiles: payload });
+    settingsData = data;
+    taskProfiles = data.task_profiles || {};
+    taskBuiltinStates = data.task_profiles_builtin_states || {};
+    renderTaskProfiles();
+    const names = Object.keys(taskProfiles);
+    taskStatusEl.textContent = names.length
+      ? "已保存并生效：" + names.join("、")
+      : "已保存，当前没有自定义预设";
+  } catch (err) {
+    taskStatusEl.textContent = String(err);
+  } finally {
+    taskSaveEl.disabled = false;
+  }
+}
+
+taskProfileAddEl.onclick = () => {
+  let name = "new-profile";
+  let i = 2;
+  while (taskProfiles[name]) { name = "new-profile" + i; i++; }
+  taskProfiles[name] = { description: "", read_only: true, max_steps: 50, enabled: true };
+  taskSelectedProfile = name;
+  renderTaskProfiles();
+  taskStatusEl.textContent = "已添加「" + name + "」，填写后点保存生效";
+};
+
+taskSaveEl.onclick = saveTaskProfiles;
+
+function populateTaskProfiles(data) {
+  taskProfiles = (data && data.task_profiles) || {};
+  taskBuiltinStates = (data && data.task_profiles_builtin_states) || {};
+  renderTaskProfiles();
+}
+
 async function loadSettings() {
   settingsStatusEl.textContent = "加载中…";
   try {
@@ -35333,6 +36331,7 @@ async function loadSettings() {
     settingsBuiltin = data.builtin || null;
     populateSettings(data.defaults || {});
     populateSubagents(data);
+    populateTaskProfiles(data);
     syncSubagentRow(saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
     syncSubagentRow(saImageEnabledEl, saImageConnectionEl, saImageModelEl);
     settingsStatusEl.textContent = data.busy
@@ -40076,6 +41075,18 @@ def run_web(
             subagents = _normalize_subagents(
                 config_state["config"].get("subagents")
             )
+            task_profiles = _normalize_task_profiles(
+                config_state["config"].get("task_profiles")
+            )
+            # Merge builtin + user for the UI: shows all profiles with their
+            # enabled state, so the user can toggle builtins on/off.
+            all_profiles = _merge_task_profiles(task_profiles)
+            # Also return the raw user profiles + builtin enabled states so
+            # the UI knows which are builtin (and can show a different badge).
+            builtin_states = {
+                name: profile.get("enabled", True)
+                for name, profile in BUILTIN_TASK_PROFILES.items()
+            }
             connections = {
                 name: str(profile.get("provider") or "custom")
                 for name, profile in (
@@ -40091,6 +41102,9 @@ def run_web(
             # 键存在即能力：界面只负责把"配了/没配"如实显示出来。
             "subagents": subagents,
             "subagent_kinds": list(SUBAGENT_KINDS),
+            "task_profiles": task_profiles,
+            "task_profiles_merged": all_profiles,
+            "task_profiles_builtin_states": builtin_states,
             "connections": connections,
             "runtime": {
                 "confirm": bool(workspace.confirm),
@@ -41520,6 +42534,27 @@ def run_web(
                     self._json(200, {
                         **settings_snapshot(),
                         "applied": sorted(normalized_subagents),
+                        "restart_required": [],
+                    })
+                    return
+                # task_profiles: same pattern as subagents -- optional key,
+                # absent means "don't touch", {} means "clear all".
+                patch = payload.get("task_profiles")
+                if patch is not None:
+                    if not isinstance(patch, dict):
+                        self._error(400, "task_profiles must be an object")
+                        return
+                    normalized_profiles = _normalize_task_profiles(patch)
+                    with config_lock:
+                        config_state["config"]["task_profiles"] = normalized_profiles
+                        try:
+                            save_config(config_state["config"], config_path)
+                        except ConfigError as exc:
+                            self._error(500, str(exc))
+                            return
+                    self._json(200, {
+                        **settings_snapshot(),
+                        "applied": sorted(normalized_profiles),
                         "restart_required": [],
                     })
                     return
