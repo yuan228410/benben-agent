@@ -20,6 +20,7 @@ Completions 外壳，但把图放在 content part 里：
 
 Run: python tests/test_generated_images.py
 """
+import base64
 import importlib.util
 import inspect
 import json
@@ -212,9 +213,37 @@ check(
     len(assistant_rows[0].get("_generated_images") or []) == 1,
     assistant_rows[0] if assistant_rows else None,
 )
+# 会话文件里存的是引用，不是 base64：一张图几 MB，写进 .jsonl 会让会话
+# 文件迅速膨胀，而且每次读会话都要把这些字符串搬进内存。
+stored = (assistant_rows[0].get("_generated_images") or [{}])[0]
+check("会话文件里存的是引用", bool(stored.get("ref")), stored)
 check(
-    "读回来的图 URL 一致",
-    assistant_rows[0]["_generated_images"][0]["image_url"]["url"] == PNG,
+    "会话文件里没有 base64",
+    "image_url" not in stored and "_data_url" not in stored,
+    stored,
+)
+ref = stored.get("ref") or ""
+check(
+    "引用的图片文件真的存在",
+    os.path.isfile(agent.image_path_for(ref)) if ref else False,
+    ref,
+)
+check(
+    "文件里的字节和原图一致",
+    agent.read_image_ref(ref) == base64.b64decode(PNG.split(",", 1)[1])
+    if ref and "," in PNG else False,
+    ref,
+)
+
+# 读回内存后必须还原成 base64，否则模型看不到这张图。
+reloaded: list = []
+agent.load_session(disk.uuid, reloaded)
+reloaded_assistant = [m for m in reloaded if m.get("role") == "assistant"]
+check(
+    "重新加载后图还原成可用形式",
+    len(reloaded_assistant) == 1
+    and bool((reloaded_assistant[0].get("_generated_images") or [{}])[0].get("_data_url")),
+    reloaded_assistant[0] if reloaded_assistant else None,
 )
 
 # ------------------------------------------------------ 渲染索引一致

@@ -422,6 +422,10 @@ MAX_GLOB_SECONDS = 10.0
 SESSION_DIR = _expand_user("~/.benben-agent")
 SESSIONS_DIR = os.path.join(SESSION_DIR, "sessions")
 TRASH_DIR = os.path.join(SESSIONS_DIR, "trash")
+# 图片本体存在这里，会话文件只留引用（见 image_ref_for / image_path_for）。
+# 以前 base64 直接写进 .jsonl，一张 PNG 几 MB，会话文件几轮就涨到几十 MB，
+# 而且每次读会话都要把这些字符串搬进内存。
+IMAGES_DIR = os.path.join(SESSION_DIR, "images")
 SCHEDULES_DIR = os.path.join(SESSION_DIR, "schedules")
 SCHEDULE_TASKS_FILE = os.path.join(SCHEDULES_DIR, "tasks.json")
 SCHEDULE_RUNS_DIR = os.path.join(SCHEDULES_DIR, "runs")
@@ -2588,6 +2592,10 @@ def _split_generated_images(message: dict[str, Any]) -> dict[str, Any]:
     Images are deliberately not left in ``content``: this project resends the
     transcript every turn, and a base64 PNG is hundreds of thousands of tokens
     of context that no text model can use.
+
+    The bytes themselves are written to disk by the caller (it knows the session
+    uuid and the message position); what lands here is a reference. See the
+    image storage section near ``store_image``.
     """
     content = message.get("content")
     images = _generated_image_parts(content)
@@ -2605,6 +2613,27 @@ def _split_generated_images(message: dict[str, Any]) -> dict[str, Any]:
     else:
         message["_generated_images"] = images
     return message
+
+
+def _image_ref_entry(ref: str, name: str = "") -> dict[str, Any]:
+    """One image as it is kept in a message and written to the transcript.
+
+    ``ref`` points at a file under IMAGES_DIR; the transcript never carries the
+    pixels. ``name`` is what the UI labels it, kept here so a reloaded session
+    names pictures exactly as the live one did.
+    """
+    entry: dict[str, Any] = {"ref": ref}
+    if name:
+        entry["name"] = name
+    return entry
+
+
+def _image_refs(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """The image references on a message, in order. Tolerates malformed input."""
+    generated = message.get("_generated_images")
+    if not isinstance(generated, list):
+        return []
+    return [entry for entry in generated if isinstance(entry, dict) and entry.get("ref")]
 
 
 def _attach_generated_images(
@@ -6923,6 +6952,145 @@ def load_images(paths: list[str]) -> list[tuple[str, str]]:
 
 
 # --------------------------------------------------------------------------- #
+# Image storage: files on disk, references in the transcript
+# --------------------------------------------------------------------------- #
+#
+# Images used to live inside the session file as base64 data URLs. A single PNG
+# is a few megabytes, so a conversation with a handful of pictures produced a
+# transcript tens of megabytes wide, and every load pulled all of that into
+# memory. The bytes now live under ~/.benben-agent/images/<session uuid>/ and
+# the transcript carries only a reference.
+#
+# A reference looks like "<session uuid>/<message index>-<image index>.png".
+# Storing it relative to IMAGES_DIR (instead of an absolute path) keeps the
+# transcript portable: move the whole ~/.benben-agent directory and the pictures
+# come with it.
+#
+# Files are named by position rather than by a random id so that a picture can
+# be found again from the transcript alone, and so reloading a session resolves
+# to the same path it was written to.
+
+_IMAGE_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+
+
+def _image_extension(mime: str) -> str:
+    return _IMAGE_EXTENSIONS.get(mime, ".png")
+
+
+def image_dir_for(session_uuid: str) -> str:
+    """Directory holding one session's images. Created on demand."""
+    safe = re.sub(r"[^0-9a-f]", "", (session_uuid or "").lower())
+    if not safe:
+        raise ImageError(f"invalid session id for image storage: {session_uuid!r}")
+    return os.path.join(IMAGES_DIR, safe)
+
+
+def store_image(
+    session_uuid: str,
+    data: bytes,
+    *,
+    slot: str,
+) -> str:
+    """Write one image and return its transcript reference.
+
+    ``slot`` is the "<message index>-<image index>" part of the file name; the
+    caller knows the position, this function only writes bytes.
+    """
+    mime = _image_mime(data)
+    if mime is None:
+        raise ImageError("unsupported image format (use PNG, JPEG, GIF, WEBP or BMP)")
+    directory = image_dir_for(session_uuid)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        path = os.path.join(directory, slot + _image_extension(mime))
+        # Atomic: a half-written file would read back as a corrupt image, and
+        # the transcript would already point at it.
+        temp_path = path + ".part"
+        with open(temp_path, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_path, path)
+    except OSError as exc:
+        raise ImageError(f"cannot store image: {exc}") from exc
+    return f"{os.path.basename(directory)}/{os.path.basename(path)}"
+
+
+def image_path_for(ref: str) -> str:
+    """Resolve a transcript reference to an absolute path.
+
+    Rejects anything that would escape IMAGES_DIR: the reference comes out of a
+    session file, which a user can edit by hand.
+    """
+    if not isinstance(ref, str) or not ref or ".." in ref:
+        raise ImageError(f"invalid image reference: {ref!r}")
+    root = os.path.realpath(IMAGES_DIR)
+    path = os.path.realpath(os.path.join(IMAGES_DIR, ref))
+    if path != root and not path.startswith(root + os.sep):
+        raise ImageError(f"image reference escapes the image directory: {ref!r}")
+    return path
+
+
+def read_image_ref(ref: str) -> bytes:
+    """Read the bytes behind a reference. Raises ImageError when absent."""
+    path = image_path_for(ref)
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise ImageError(f"image is missing: {ref}") from exc
+
+
+def image_ref_exists(ref: str) -> bool:
+    try:
+        return os.path.isfile(image_path_for(ref))
+    except ImageError:
+        return False
+
+
+def image_data_url(ref: str) -> str:
+    """The reference as a data URL, for callers that still need one."""
+    data = read_image_ref(ref)
+    mime = _image_mime(data)
+    if mime is None:
+        raise ImageError(f"unsupported image format in {ref}")
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def remove_session_images(session_uuid: str) -> int:
+    """Drop every image belonging to a session. Returns how many were removed.
+
+    Called when a session is permanently deleted, and when it is purged from the
+    trash. Moving a session to the trash keeps its images: that is what makes
+    restoring it bring the pictures back.
+    """
+    safe = re.sub(r"[^0-9a-f]", "", (session_uuid or "").lower())
+    if not safe:
+        return 0
+    directory = os.path.join(IMAGES_DIR, safe)
+    removed = 0
+    try:
+        for name in os.listdir(directory):
+            if name.endswith(".part"):
+                try:
+                    os.unlink(os.path.join(directory, name))
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        return 0
+    try:
+        shutil.rmtree(directory)
+    except OSError:
+        return removed
+    return removed + 1
+
+
+# --------------------------------------------------------------------------- #
 # Screen capture and GUI control
 # --------------------------------------------------------------------------- #
 
@@ -9250,6 +9418,17 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
     except OSError:
         removed = 0
 
+    # 图片按会话 uuid 存，不按工作区分目录，所以要照着这个工作区里的会话
+    # 逐个清。必须在删目录之前收集名单：目录一没就查不到了。
+    doomed_uuids = [
+        match.group(3)
+        for match in (
+            _SESSION_FILE_RE.search(os.path.basename(path))
+            for path in glob_mod.glob(os.path.join(directory, "*.jsonl"))
+        )
+        if match
+    ]
+
     def mutate(rows: dict[str, Any]) -> dict[str, Any]:
         rows.pop(key, None)
         return {"workspace": key, "removed_sessions": removed}
@@ -9265,6 +9444,8 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
             shutil.rmtree(directory)
     except OSError:
         leftover = removed
+    for uuid in doomed_uuids:
+        remove_session_images(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -9627,7 +9808,12 @@ def restore_session(uuid: str) -> str:
 
 
 def delete_trashed_session(uuid: str) -> str:
-    """Permanently remove one session from trash."""
+    """Permanently remove one session from trash.
+
+    Its images go with it. Moving a session to the trash keeps them, which is
+    what makes restoring bring the pictures back; purging it is the point of no
+    return, so the bytes go here rather than lingering under images/ forever.
+    """
     if not re.fullmatch(r"[0-9a-f]{8}", uuid):
         raise SessionError("session id must be 8 lowercase hex characters")
     matches = glob_mod.glob(os.path.join(TRASH_DIR, f"*-{uuid}.jsonl"))
@@ -9640,6 +9826,7 @@ def delete_trashed_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
+    remove_session_images(uuid)
     return path
 
 
@@ -9657,6 +9844,10 @@ def purge_trash(days: int | None = None) -> list[str]:
             os.remove(path)
         except OSError:
             continue
+        # 会话文件没了，它的图片也留着就是孤儿。
+        match = _SESSION_FILE_RE.search(os.path.basename(path))
+        if match:
+            remove_session_images(match.group(3))
         removed.append(path)
     return removed
 
@@ -9851,11 +10042,9 @@ def history_view(
         generated = message.get("_generated_images")
         if not isinstance(generated, list):
             generated = []
-        generated_urls = [
-            (part.get("image_url") or {}).get("url")
-            for part in generated
-            if isinstance(part, dict) and part.get("type") == "image_url"
-        ]
+        # 生成图存在这里，不回传给模型。落盘后是引用（{"ref": ...}），指向
+        # IMAGES_DIR 下的文件；本轮刚生成还没写盘时仍是 base64 part。两种都
+        # 要认，文件不在时把 missing 报给前端，让它显示引用而不是报错。
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
@@ -9864,6 +10053,30 @@ def history_view(
                     continue
                 if part.get("type") == "text":
                     texts.append(part.get("text") or "")
+                elif part.get("type") == "image_ref":
+                    # 重新加载后用户上传的图是这个形状：字节在 IMAGES_DIR 下，
+                    # 会话文件里只有引用。名字沿用 _images 里的原顺序。
+                    image_index = len(images)
+                    ref = str(part.get("ref") or "")
+                    name = (
+                        image_names[image_index]
+                        if image_index < len(image_names)
+                        else f"图片 {image_index + 1}"
+                    )
+                    if not isinstance(name, str) or not name:
+                        name = f"图片 {image_index + 1}"
+                    if not lazy_images:
+                        try:
+                            images.append(image_data_url(ref))
+                        except ImageError:
+                            continue
+                        continue
+                    images.append({
+                        "id": f"{message_index}:{image_index}",
+                        "name": name,
+                        "ref": ref,
+                        "missing": not image_ref_exists(ref),
+                    })
                 elif part.get("type") == "image_url":
                     url = (part.get("image_url") or {}).get("url")
                     if isinstance(url, str):
@@ -9879,12 +10092,37 @@ def history_view(
                             images.append({"id": f"{message_index}:{image_index}", "name": name})
                         else:
                             images.append(url)
-        for url in generated_urls:
+        for part in generated:
+            # 两种形状都要认：刚落盘的图是引用（{"ref": ...}），本轮刚生成
+            # 还没写盘的还是 base64 part。只认一种，另一种就会在界面上消失。
+            ref = part.get("ref") if isinstance(part, dict) else None
+            if isinstance(ref, str) and ref:
+                if not lazy_images:
+                    try:
+                        images.append(image_data_url(ref))
+                    except ImageError:
+                        continue
+                    continue
+                image_index = len(images)
+                name = part.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    name = f"生成的图片 {image_index + 1}"
+                images.append({
+                    "id": f"{message_index}:{image_index}",
+                    "name": name,
+                    "ref": ref,
+                    "missing": not image_ref_exists(ref),
+                })
+                continue
+            url = ((part.get("image_url") or {}).get("url")
+                   if isinstance(part, dict) else None)
             if not isinstance(url, str) or not url:
                 continue
             if lazy_images:
                 image_index = len(images)
-                name = f"生成的图片 {image_index + 1}"
+                name = part.get("name") if isinstance(part.get("name"), str) else ""
+                if not name.strip():
+                    name = f"生成的图片 {image_index + 1}"
                 images.append({"id": f"{message_index}:{image_index}", "name": name})
             else:
                 images.append(url)
@@ -10080,12 +10318,98 @@ def _session_model_override(path: str) -> tuple[str, str] | None:
     return None
 
 
-def _session_message_record(message: dict[str, Any]) -> dict[str, Any]:
-    """Copy a message and add a local timestamp without changing memory state."""
+def _session_message_record(
+    message: dict[str, Any],
+    *,
+    session_uuid: str = "",
+    message_index: int = 0,
+) -> dict[str, Any]:
+    """Copy a message for the transcript without changing memory state.
+
+    Images are the one thing that does not survive the copy untouched: their
+    bytes go to IMAGES_DIR and the file keeps a reference. In memory the
+    message still carries the base64, because the next request needs the
+    pixels; only what is written to disk points at files.
+    """
     record = dict(message)
     if not record.get("_ts"):
         record["_ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if session_uuid:
+        _detach_message_images(record, session_uuid, message_index)
     return record
+
+
+def _detach_message_images(
+    record: dict[str, Any],
+    session_uuid: str,
+    message_index: int,
+) -> None:
+    """Swap base64 images in *record* for references, writing the bytes out.
+
+    Covers both kinds: pictures the user uploaded live in ``content`` as
+    ``image_url`` parts, pictures the model drew live in ``_generated_images``.
+    A part that is already a reference, or that holds a remote URL, is left
+    alone. A part whose bytes cannot be written keeps its base64 -- a picture
+    that stays visible beats a transcript that silently lost it.
+    """
+    content = record.get("content")
+    if isinstance(content, list):
+        kept_content: list[Any] = []
+        offset = 0
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                kept_content.append(part)
+                continue
+            url = (part.get("image_url") or {}).get("url")
+            if not isinstance(url, str) or not url.startswith("data:image/") \
+                    or ";base64," not in url:
+                kept_content.append(part)
+                continue
+            ref = _write_data_url(session_uuid, url, f"{message_index}-{offset}")
+            if ref is None:
+                kept_content.append(part)
+            else:
+                kept_content.append({"type": "image_ref", "ref": ref})
+            offset += 1
+        record["content"] = kept_content
+
+    generated = record.get("_generated_images")
+    if isinstance(generated, list) and generated:
+        kept: list[Any] = []
+        for offset, part in enumerate(generated):
+            if not isinstance(part, dict):
+                continue
+            if part.get("ref"):
+                kept.append(part)
+                continue
+            url = (part.get("image_url") or {}).get("url")
+            if not isinstance(url, str) or not url.startswith("data:image/") \
+                    or ";base64," not in url:
+                kept.append(part)
+                continue
+            ref = _write_data_url(session_uuid, url, f"{message_index}-{offset}")
+            if ref is None:
+                kept.append(part)
+                continue
+            entry = _image_ref_entry(ref)
+            name = part.get("name")
+            if isinstance(name, str) and name.strip():
+                entry["name"] = name.strip()
+            kept.append(entry)
+        record["_generated_images"] = kept
+
+
+def _write_data_url(session_uuid: str, url: str, slot: str) -> "str | None":
+    """Decode one data URL into IMAGES_DIR. Returns the reference, or None."""
+    _prefix, _separator, payload = url.partition(";base64,")
+    try:
+        data = base64.b64decode(payload, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    try:
+        return store_image(session_uuid, data, slot=slot)
+    except ImageError:
+        return None
 
 
 class Session:
@@ -10124,14 +10448,22 @@ class Session:
             return
         try:
             with open(self.path, "a", encoding="utf-8") as handle:
+                # 序号按消息在整条 transcript 里的位置算，图片文件名要用它，
+                # 这样重新加载时同一张图还能按位置找到。
+                index = self.saved
                 for message in pending:
                     handle.write(
                         json.dumps(
-                            _session_message_record(message),
+                            _session_message_record(
+                                message,
+                                session_uuid=self.uuid,
+                                message_index=index,
+                            ),
                             ensure_ascii=False,
                         )
                         + "\n"
                     )
+                    index += 1
         except OSError as exc:
             raise SessionError(str(exc)) from exc
         self.saved = len(messages)
@@ -10139,10 +10471,19 @@ class Session:
     def append_compact(self, record: dict[str, Any], tail: list[dict[str, Any]]) -> None:
         """Append a compact marker followed by the retained tail (one write)."""
         lines = [json.dumps(record, ensure_ascii=False)]
-        lines.extend(
-            json.dumps(_session_message_record(message), ensure_ascii=False)
-            for message in tail
-        )
+        # tail 是消息列表的一段，起始位置由已写条数推出来。
+        start = self.saved
+        for offset, message in enumerate(tail):
+            lines.append(
+                json.dumps(
+                    _session_message_record(
+                        message,
+                        session_uuid=self.uuid,
+                        message_index=start + offset,
+                    ),
+                    ensure_ascii=False,
+                )
+            )
         try:
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write("\n".join(lines) + "\n")
@@ -10248,6 +10589,48 @@ def _iter_session_records(handle: Any) -> Any:
             yield record
 
 
+def _reattach_images(message: dict[str, Any]) -> dict[str, Any]:
+    """Turn stored image references back into data URLs, in place.
+
+    The transcript stores references so a picture costs a few bytes of JSON
+    instead of megabytes of base64. Everything downstream — the three protocol
+    converters, the UI, /api/image — expects the pixels to be in the message,
+    so they are put back here, once, at load time.
+
+    A reference whose file is gone leaves the part as it is. Showing "this
+    picture is no longer on disk" beats dropping it silently: the user asked
+    for it, and a hole they can see is better than one they cannot.
+    """
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_ref":
+                continue
+            ref = part.get("ref")
+            if not isinstance(ref, str) or not ref:
+                continue
+            try:
+                part.clear()
+                part["type"] = "image_url"
+                part["image_url"] = {"url": image_data_url(ref)}
+            except ImageError:
+                part["missing"] = True
+
+    generated = message.get("_generated_images")
+    if isinstance(generated, list):
+        for part in generated:
+            if not isinstance(part, dict):
+                continue
+            ref = part.get("ref")
+            if not isinstance(ref, str) or not ref:
+                continue
+            try:
+                part["_data_url"] = image_data_url(ref)
+            except ImageError:
+                part["missing"] = True
+    return message
+
+
 def _replay_session_records(
     records: Any, expand_compact: bool = False
 ) -> list[dict[str, Any]]:
@@ -10267,7 +10650,7 @@ def _replay_session_records(
                 loaded = [_summary_message(record)]
             continue
         if record.get("role"):
-            loaded.append(record)
+            loaded.append(_reattach_images(record))
     return loaded
 
 
@@ -10443,6 +10826,8 @@ def destroy_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
+    # 不经过回收站就没有恢复的机会，图片留在这里只会变成孤儿。
+    remove_session_images(uuid)
     return path
 
 
@@ -15912,7 +16297,9 @@ SUBAGENT_SCHEMAS: dict[str, dict[str, Any]] = {
                 "Draw an image from a text prompt with a separate image model. "
                 "The generated picture is saved into this conversation and "
                 "shown to the user; you get a short confirmation, not the "
-                "pixels. Write the prompt as a full visual description: "
+                "pixels. The bytes live under ~/.benben-agent/images/ keyed by "
+                "session, and the transcript keeps only a reference to them. "
+                "Write the prompt as a full visual description: "
                 "subject, style, composition, colours, and any text that must "
                 "appear in the image."
             ),
@@ -21057,10 +21444,11 @@ class Workspace:
         pending.extend(images)
         self.pending_images = pending
         count = len(images)
+        # 只说数量和可见性，不说文件位置：此时图片还在 pending 里，没落盘，
+        # 告诉模型路径它会去查，但查不到（文件还没写）。落盘是 run_turn
+        # 结束时才做的，模型不需要参与。
         return (
-            f"已生成 {count} 张图片，保存在当前会话里，用户可以直接看到。"
-            if count > 1
-            else "已生成图片，保存在当前会话里，用户可以直接看到。"
+            f"已生成 {count} 张图片，用户可以直接看到。"
         )
 
     def _ssh_host_with_password(
@@ -26131,6 +26519,27 @@ def run_turn(
                 run_serial()
 
             for _name, call_id, result_text, tool_image in results:
+                # generate_image 的返回值要补上实际文件路径：工具执行时图片还在
+                # pending 里没落盘，返回文案只能给模糊描述；等 tool 消息组装好
+                # 再补，这时消息位置已定，文件名能算出来。
+                if _name == "generate_image" and workspace.pending_images:
+                    count = len(workspace.pending_images)
+                    session_uuid = ""
+                    disk = getattr(session, "disk_session", None) if session else None
+                    if disk is not None:
+                        session_uuid = str(getattr(disk, "uuid", "") or "")
+                    if session_uuid:
+                        # 消息位置：当前 messages 长度（这条 tool 消息还没 append）。
+                        message_index = len(messages)
+                        refs = []
+                        for offset in range(count):
+                            slot = f"{message_index}-{offset}"
+                            # 扩展名按实际格式，先用 .png 占位（真实扩展名在
+                            # store_image 里按 mime 定，这里只是给模型一个提示）。
+                            refs.append(f"~/.benben-agent/images/{session_uuid}/{slot}.png")
+                        if refs:
+                            ref_list = ", ".join(refs) if len(refs) <= 3 else f"{refs[0]} 等 {len(refs)} 个文件"
+                            result_text += f"\n图片文件：{ref_list}"
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
                 if tool_image is not None:
                     pending_images.append((_name, tool_image))
@@ -28449,6 +28858,9 @@ option { background: var(--surface); color: var(--text); }
 .msg-images { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
 .msg-images img.generated { display: block; max-width: 100%; max-height: 420px; border-radius: var(--r-md); border: 1px solid var(--border-strong); background: var(--surface-3); cursor: zoom-in; }
 .lazy-image:hover { background: var(--hover); }
+/* 图片文件已经不在了：会话里还留着引用，显示出来而不是假装没事。 */
+.missing-image { border-style: solid; color: var(--text-muted); cursor: default; }
+.missing-image:hover { background: var(--surface-3); }
 .previews { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .previews img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--border-strong); }
 .msg img, .previews img { cursor: zoom-in; }
@@ -31860,6 +32272,16 @@ function addAssistantImages(images, parent) {
   wrap.className = "msg-images";
   for (const image of images) {
     if (!image || !image.id) continue;
+    // 图片文件已经不在了：显示引用信息，而不是让加载失败的红字占在那里。
+    // 会话里记着它曾经存在，用户需要知道去哪找、或者知道它被删了。
+    if (image.missing) {
+      const gone = document.createElement("div");
+      gone.className = "lazy-image missing-image";
+      gone.textContent = "🖼 图片已不存在：" + (image.ref || image.id);
+      gone.title = "会话记录还在，但图片文件已从 " + (image.ref || image.id) + " 删除";
+      wrap.appendChild(gone);
+      continue;
+    }
     const img = document.createElement("img");
     img.className = "generated";
     img.alt = image.name || "生成的图片";
@@ -40450,37 +40872,62 @@ def run_web(
                     return
                 message_index, image_index = int(match.group(1)), int(match.group(2))
                 data_url = None
+                image_ref = ""
                 image_session = (parse_qs(parsed.query).get("session") or [""])[0].strip()
                 image_state = registry.ensure(image_session)
                 if image_state is None:
                     self._error(404, "session is not open")
                     return
-                if True:
-                    messages = image_state.message_list()
-                    if message_index < len(messages):
-                        message = messages[message_index]
-                        content = message.get("content")
-                        urls: list[Any] = []
-                        if isinstance(content, list):
-                            urls = [
-                                (part.get("image_url") or {}).get("url")
-                                for part in content
-                                if isinstance(part, dict) and part.get("type") == "image_url"
-                            ]
-                            if image_index < len(urls) and isinstance(urls[image_index], str):
-                                data_url = urls[image_index]
-                        if data_url is None:
-                            # 生成的图存在 _generated_images，索引排在用户上传的
-                            # 图之后，顺序必须和 history_view 完全一致。
-                            generated = message.get("_generated_images")
-                            if isinstance(generated, list):
-                                offset = image_index - len(urls)
-                                if 0 <= offset < len(generated):
-                                    part = generated[offset]
-                                    if isinstance(part, dict):
+                messages = image_state.message_list()
+                if message_index < len(messages):
+                    message = messages[message_index]
+                    content = message.get("content")
+                    urls: list[Any] = []
+                    refs: list[str] = []
+                    if isinstance(content, list):
+                        for part in content:
+                            if not isinstance(part, dict):
+                                continue
+                            if part.get("type") == "image_url":
+                                url = (part.get("image_url") or {}).get("url")
+                                urls.append(url if isinstance(url, str) else None)
+                            elif part.get("type") == "image_ref":
+                                # 重新加载后的形状：字节在文件里。
+                                ref = part.get("ref")
+                                refs.append(ref if isinstance(ref, str) else None)
+                        if image_index < len(urls) and isinstance(urls[image_index], str):
+                            data_url = urls[image_index]
+                        if data_url is None and image_index < len(refs) and refs[image_index]:
+                            image_ref = str(refs[image_index])
+                    if data_url is None and not image_ref:
+                        # 生成的图存在 _generated_images，索引排在用户上传的
+                        # 图之后，顺序必须和 history_view 完全一致。
+                        generated = message.get("_generated_images")
+                        if isinstance(generated, list):
+                            offset = image_index - len(urls)
+                            if 0 <= offset < len(generated):
+                                part = generated[offset]
+                                if isinstance(part, dict):
+                                    ref = part.get("ref")
+                                    if isinstance(ref, str) and ref:
+                                        image_ref = ref
+                                    else:
                                         candidate = (part.get("image_url") or {}).get("url")
                                         if isinstance(candidate, str):
                                             data_url = candidate
+                if image_ref:
+                    # 引用形式：字节在 IMAGES_DIR 下，不在会话文件里。
+                    try:
+                        data = read_image_ref(image_ref)
+                    except ImageError:
+                        self._error(404, f"image is missing: {image_ref}")
+                        return
+                    mime = _image_mime(data)
+                    if mime is None:
+                        self._error(400, "invalid image data")
+                        return
+                    self._send_bytes(200, data, mime, "private, max-age=3600")
+                    return
                 if data_url is None:
                     self._error(404, "image not found")
                     return
