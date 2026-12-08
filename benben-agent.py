@@ -30934,6 +30934,17 @@ function paneKey() {
   return currentSession || "__pending__";
 }
 
+// 除了 "__pending__" 这个兜底 key，还有没有别的会话格子。
+// 懒建的 pane 只在「用户真的打开过这一格」时存在，所以启动流程建出当前
+// 那一格不算数——它自己就是 curPaneKey。这个判断用来回答「除了现在这一格，
+// 还有没有别的会话」，不拿它单独当「有没有会话」。
+function sessionPanesHasOtherSession() {
+  for (const key of sessionPanes.keys()) {
+    if (key && key !== "__pending__" && key !== curPaneKey) return true;
+  }
+  return false;
+}
+
 function collectGlobals(pane) {
   pane.streamBubble = streamBubble;
   pane.streamText = streamText;
@@ -31341,7 +31352,17 @@ function syncEmptyState() {
   // 填进来。按空 pane 判断会把 #log-wrap 藏掉，而 renderHistory 又被
   // MutationObserver 放回来——绝大多数时候只闪一下看不出来，可一旦调用方
   // 因为「这一格正在跑」跳过 renderHistory，日志区就永久空白，刷新才恢复。
-  const hasSession = !!(curPaneKey && curPaneKey !== "__pending__");
+  //
+  // 同理，也不能按「当前这一格是不是占位会话」判断：现在新建会话一进来就有
+  // 自己的最终 id，"__pending__" 只是「还没选任何会话」时的兜底 key。把它
+  // 当成没有任何会话，就会在「删掉刚新建的那个会话」时藏掉整块日志区——
+  // #log 装着所有会话格子，藏了之后侧栏里那些有内容的会话也看不见，切回
+  // 去时格子里没有消息不会重建容器，于是空白一直留到刷新。
+  // 侧栏还有行、或已经有会话格子，都说明会话是存在的。不能只看 sessionRows：
+  // 它要等 loadSessions 回来才更新，删完那一瞬还是旧的。
+  const hasSession = !!(curPaneKey && curPaneKey !== "__pending__")
+    || sessionRows.length > 0
+    || sessionPanesHasOtherSession();
   emptyStateEl.hidden = hasSession;
   // 藏的是外层的 #log-wrap（它和空状态都占 flex:1，同时可见会各占一半），
   // 绝不能藏 #log 本身：#log 装着所有会话格子，藏了就是每一格都看不见，
@@ -32624,7 +32645,15 @@ function appendCompactBlock(message, parent) {
 }
 
 function renderHistory(messages, inplaceCompact = false) {
-  logEl.textContent = "";
+  // 只清「某一格会话」的容器，绝不清根容器 #log。
+  // #log 装着所有会话格子，一旦被清空，sessionPanes 里的条目还在，paneFor
+  // 看 Map 有值就不再重建 DOM，其它会话于是永久空白，只有刷新才恢复。
+  // 这类事故已经发生过一次（删掉当前会话时 logEl 被指回根容器），
+  // 这里再加一道防线：调用方把 logEl 指错了也不至于牵连别的会话。
+  // 真正要清的是某一格时，调用方会先 switchToPane，logEl 就是那一格。
+  if (logEl !== logRootEl) {
+    logEl.textContent = "";
+  }
   lastToolDetail = null;
   toolDetailIndex = new Map();
   cancelStreamRender();
@@ -36000,10 +36029,12 @@ async function removeSession(uuid, title, purge) {
       currentSession = null;
       rememberSession(null);
       curPaneKey = null;
+      // logEl 指回根容器是初始状态，安全：renderHistory 只在目标是某一格时
+      // 才清（见它自己的那道判断），不会连带清掉别的会话格子。
+      // 删掉当前会话后本来也没有"当前格"可言，不需要额外的落点。
       logEl = logRootEl;
-      renderHistory([]);
-      // 删掉当前会话后不自动新建：会话只在用户点"新建"时产生。
-      // 页面落回空状态，下次发消息时会按需创建（send 里有兜底）。
+      // 删掉当前会话后不自动新建：会话只在用户点"新建"时产生。工作区里还有
+      // 别的会话时不能落回空状态，否则整块日志区被藏掉，切回去也是一片空白。
       syncSessionControls();
       syncEmptyState();
     }
@@ -38110,7 +38141,11 @@ async function send(explicitText) {
       const fresh = await api("/api/new", {});
       currentSession = fresh.session || null;
       sendSession = currentSession;
-      renderHistory([], false);
+      // 这里以前还有一句 renderHistory([], false)，用来清掉占位内容。它是个
+      // bug：页面停在空状态时 logEl 指着根容器 #log，那一句会把同工作区其它
+      // 会话的格子一起清空。现在不需要它——下面 runKey 就是这个会话 id，
+      // paneFor(runKey) 会给它建一个新格子，switchToPane(runKey) 切过去，
+      // 新格子本来就是空的。
     } catch (err) {
       statusEl.textContent = String(err);
       return;

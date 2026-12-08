@@ -278,19 +278,25 @@ check(
   "log-wrap.hidden=" + logWrap.hidden
 );
 
-// 另一半：真的没有会话时，空状态必须照常出现，日志区要藏起来。
+// 另一半：真的一个会话都不剩时，空状态必须照常出现，日志区要藏起来。
 // 修空白问题不能把这个反向行为弄丢。
 // 注意：curPaneKey 是脚本作用域里的 let，沙箱外改不到，只能走真实入口。
-// switchToPane("__pending__") 就是「新建会话但还没发消息」的状态。
+// switchToPane("__pending__") 就是「还没选任何会话」的状态。
+//
+// 上面那两格会话必须先真的删掉——removeSession 会把它们的 pane 一起清掉。
+// 只切到 "__pending__" 而把格子留着，工作区里其实还有会话，那时藏掉日志区
+// 才是 bug（切回去就是空白）。这里模拟的是「最后一个会话也被删了」。
+// sessionPanes 是脚本作用域的 const，得在脚本上下文里才碰得到。
+vm.runInNewContext("sessionPanes.clear()", sandbox);
 paneFor("__pending__");
 switchToPane("__pending__");
 check(
-  "占位会话显示空状态",
+  "没有任何会话时显示空状态",
   emptyState.hidden === false,
   "empty-state.hidden=" + emptyState.hidden
 );
 check(
-  "占位会话藏起日志区",
+  "没有任何会话时藏起日志区",
   logWrap.hidden === true,
   "log-wrap.hidden=" + logWrap.hidden
 );

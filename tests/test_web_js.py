@@ -165,6 +165,54 @@ if BLANK_TEST.exists():
 else:
     check("blank pane test harness present", False, str(BLANK_TEST))
 
+# 删掉刚新建的会话之后，同工作区其它会话的消息区空白：removeSession 删掉
+# 当前这一格后会切到 "__pending__"，syncEmptyState 把它当成"没有任何会话"，
+# 于是藏掉整个 #log-wrap。而 #log 装着所有会话格子，藏了就是每一格都看不见，
+# 并且没有回调把它放回来（观察器只盯 #log 的子节点），刷新才恢复。
+DELETE_NEW_SESSION_TEST = Path(__file__).resolve().with_name("web_js_delete_new_session_test.js")
+if DELETE_NEW_SESSION_TEST.exists():
+    delete_result = subprocess.run(
+        [node, str(DELETE_NEW_SESSION_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    delete_output = delete_result.stdout + delete_result.stderr
+    check(
+        "deleting a freshly created session keeps other sessions visible",
+        delete_result.returncode == 0
+        and "JS_RUNTIME_OK" in delete_result.stdout,
+        delete_output[-2000:],
+    )
+else:
+    check("delete-new-session test harness present", False, str(DELETE_NEW_SESSION_TEST))
+
+# renderHistory 的清空目标不能是根容器 #log。#log 装着所有会话格子，
+# 哪次调用时 logEl 还指着它，一句 textContent = "" 就把工作区里其它会话的
+# 格子一起抹掉；sessionPanes 里的条目还在，paneFor 看 Map 有值就不再重建 DOM，
+# 于是切回去永久空白，只有刷新才恢复。已修过两处调用方，这里守住防线本身。
+RENDER_HISTORY_TEST = Path(__file__).resolve().with_name("web_js_render_history_guard_test.js")
+if RENDER_HISTORY_TEST.exists():
+    history_result = subprocess.run(
+        [node, str(RENDER_HISTORY_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+    )
+    history_output = history_result.stdout + history_result.stderr
+    check(
+        "renderHistory never clears the shared session container",
+        history_result.returncode == 0
+        and "JS_RUNTIME_OK" in history_result.stdout,
+        history_output[-2000:],
+    )
+else:
+    check("render-history guard test harness present", False, str(RENDER_HISTORY_TEST))
+
 # 点开会话时消息区空白：以前 openSession 只看本地的 pane.busy，审批超时后
 # 那个标志卡在 true，就跳过 renderHistory，消息区一直空着，刷新才恢复。
 # 现在以 /api/open 返回的 running 为准。
@@ -248,8 +296,9 @@ check(
 )
 check(
     "empty state keys off having a session, not a non-empty pane",
-    "const hasSession = !!(curPaneKey && curPaneKey !== \"__pending__\");" in text
-    and "childElementCount > 0" not in text,
+    "const hasSession = !!(curPaneKey && curPaneKey !== \"__pending__\")" in text
+    and "childElementCount > 0" not in text
+    and "sessionRows.length > 0" in text,
 )
 
 print()
