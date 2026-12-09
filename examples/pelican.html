@@ -1,0 +1,1661 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鹈鹕骑车 · Three.js</title>
+<style>
+  :root{ --panel:rgba(16,22,30,.84); --line:rgba(255,255,255,.10);
+         --text:#dde7f2; --dim:#8496a8; --accent:#5ec8ff; }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:#0d1117;color:var(--text);overflow:hidden;
+    font:13px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  canvas{display:block}
+  #ui{position:fixed;top:16px;left:16px;width:236px;padding:14px 16px 12px;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    backdrop-filter:blur(10px);user-select:none;z-index:10}
+  #ui h1{margin:0 0 2px;font-size:14px;font-weight:600;letter-spacing:.3px}
+  #ui .sub{color:var(--dim);font-size:11px;margin-bottom:12px}
+  .row{margin:9px 0}
+  .row .lab{display:flex;justify-content:space-between;font-size:12px;color:var(--dim)}
+  .row .lab b{color:var(--text);font-weight:500;font-variant-numeric:tabular-nums}
+  input[type=range]{-webkit-appearance:none;width:100%;height:3px;margin:6px 0 0;
+    background:rgba(255,255,255,.14);border-radius:2px;outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;
+    border-radius:50%;background:var(--accent);cursor:pointer;
+    box-shadow:0 0 0 3px rgba(94,200,255,.16)}
+  input[type=range]::-moz-range-thumb{width:13px;height:13px;border:0;border-radius:50%;
+    background:var(--accent);cursor:pointer}
+  .btns{display:flex;gap:6px;margin-top:12px}
+  button{flex:1;padding:7px 0;font-size:12px;color:var(--text);cursor:pointer;
+    background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:7px;transition:.15s}
+  button:hover{background:rgba(94,200,255,.16);border-color:rgba(94,200,255,.5)}
+  button.on{background:rgba(94,200,255,.22);border-color:rgba(94,200,255,.6);color:#fff}
+  #diag{position:fixed;right:12px;bottom:10px;font-size:11px;color:var(--dim);
+    font-variant-numeric:tabular-nums;text-align:right;pointer-events:none;z-index:10}
+  #hint{position:fixed;bottom:10px;left:16px;font-size:11px;color:var(--dim);z-index:10}
+  #glerr{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+    width:min(560px,90vw);max-height:86vh;overflow:auto;padding:26px 30px;
+    background:rgba(24,20,20,.96);border:1px solid rgba(255,120,120,.35);
+    border-radius:14px;z-index:100;box-shadow:0 18px 60px rgba(0,0,0,.6)}
+  #glerr h2{margin:0 0 10px;font-size:17px;color:#ff9b9b;font-weight:600}
+  #glerr h3{margin:18px 0 8px;font-size:13px;color:var(--accent);font-weight:600}
+  #glerr p{margin:8px 0;font-size:12.5px;line-height:1.75;color:#c3cedb}
+  #glerr ol{margin:6px 0 0;padding-left:20px}
+  #glerr li{margin:9px 0;font-size:12.5px;line-height:1.8;color:#c3cedb}
+  #glerr code{padding:1px 6px;margin:0 2px;border-radius:4px;font-size:11.5px;
+    background:rgba(94,200,255,.12);color:#8fd6ff;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  #glerr .env{color:#e8c07a;font-size:11.5px;word-break:break-all}
+  #glerr .tip{margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08);
+    color:var(--dim);font-size:11.5px}
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <h1>鹈鹕骑车</h1>
+  <div class="sub">Two-bone IK · 程序化建模</div>
+  <div class="row">
+    <div class="lab"><span>蹬车速度</span><b data-out="speed"></b></div>
+    <input type="range" data-key="speed" min="0" max="2.6" step="0.05" value="1">
+  </div>
+  <div class="btns">
+    <button id="btnPause">暂停</button>
+    <button id="btnSpin" class="on">绕看</button>
+  </div>
+  <div class="btns">
+    <button id="btnSide">侧面</button>
+    <button id="btnFront">正面</button>
+    <button id="btnReset">复位</button>
+  </div>
+</div>
+
+<div id="diag">loading…</div>
+<div id="hint">左键旋转 · 滚轮缩放 · 右键平移</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.180.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const diagEl = document.getElementById('diag');
+const setDiag = (m) => { diagEl.textContent = m; };
+window.addEventListener('error', e => setDiag('ERROR: ' + (e.message || e.type)));
+
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const Y_AXIS = V(0, 1, 0);
+const { clamp, lerp } = THREE.MathUtils;
+
+/* ============================================================
+   1. 尺寸与坐标（世界单位：车轮半径 = 1）
+   ============================================================ */
+const wheelR  = 1.00;
+const rearAxle  = V(-1.30, 1.00, 0);
+const frontAxle = V( 1.30, 1.00, 0);
+const bb        = V(-0.12, 1.00, 0);   // 中轴（曲柄中心）
+const seatTop   = V(-0.62, 2.06, 0);
+const headTop   = V( 0.95, 2.10, 0);   // 车头管顶（抬高，让车把离前轮远一些）
+const crankR    = 0.28;
+const PEDAL_HALF = 0.0175;              // 踏板半厚（与踏板 BoxGeometry 高度对应）
+const gearRatio = 2.2;                  // 曲柄转 1 圈，轮子转 2.2 圈
+
+// 鹈鹕骨架关键点
+// 身体底部 2.210，座垫顶面 2.222 → 身体轻轻压在座垫上（压入 0.012）
+const bodyC  = V(-0.48, 2.65, 0);
+const hipL   = V(-0.46, 2.45, -0.17);
+const hipR   = V(-0.46, 2.45,  0.17);
+// 腿长按「最低踏板时伸展率 94%」反算，留出弯曲余量，避免蹬直发僵
+const L1 = 0.953, L2 = 0.880;           // 大腿 / 小腿
+const headP  = V(0.44, 3.62, 0);
+const beakRoot = V(0.56, 3.59, 0);
+const BEAM_LEN = 1.05;
+const barGrip  = V(1.02, 2.38, 0);     // 车把握把：比前轮顶(y=2.085)高 0.295，比座垫顶(2.222)高 0.158
+
+/* ============================================================
+   2. 材质
+   ============================================================ */
+const S = (o) => new THREE.MeshStandardMaterial(o);
+const mat = {
+  feather:    S({ color: 0xf7f2e7, roughness: 0.93, metalness: 0.0 }),
+  featherDim: S({ color: 0xe3dac9, roughness: 0.95 }),
+  featherWarm:S({ color: 0xfaf2e2, roughness: 0.9 }),
+  beak:       S({ color: 0xefa63a, roughness: 0.42 }),
+  beakTip:    S({ color: 0xd97d24, roughness: 0.40 }),
+  pouch:      S({ color: 0xf6c268, roughness: 0.72 }),
+  pouchEdge:  S({ color: 0xe9a94e, roughness: 0.68 }),
+  leg:        S({ color: 0xdd8a33, roughness: 0.62 }),
+  legDark:    S({ color: 0xc2742a, roughness: 0.62 }),
+  frame:      S({ color: 0x2e4356, roughness: 0.38, metalness: 0.68 }),
+  frameLight: S({ color: 0x46708c, roughness: 0.32, metalness: 0.72 }),
+  tire:       S({ color: 0x161a1f, roughness: 0.96 }),
+  rim:        S({ color: 0xc2cbd4, roughness: 0.28, metalness: 0.86 }),
+  saddle:     S({ color: 0x3d2f28, roughness: 0.85 }),
+  eye:        S({ color: 0x0d1117, roughness: 0.22, metalness: 0.2 }),
+  eyeRing:    S({ color: 0xf6ddc9, roughness: 0.7 }),
+  cheek:      S({ color: 0xf7ddb4, roughness: 0.85 }),
+  // —— 新增 ——
+  chrome:     S({ color: 0xdfe7ef, roughness: 0.12, metalness: 0.95 }),
+  brass:      S({ color: 0xd9a441, roughness: 0.30, metalness: 0.88 }),
+  wicker:     S({ color: 0xb98a52, roughness: 0.86, metalness: 0.0 }),
+  wickerDark: S({ color: 0x9a6f3e, roughness: 0.88 }),
+  fish:       S({ color: 0x8fb6c9, roughness: 0.38, metalness: 0.25 }),
+  fishBelly:  S({ color: 0xd8e8ef, roughness: 0.5 }),
+  scarf:      S({ color: 0xd94f4f, roughness: 0.88 }),
+  scarfDark:  S({ color: 0xb63c3c, roughness: 0.88 }),
+  glass:      S({ color: 0x9fc4d8, roughness: 0.05, metalness: 0.3,
+                  transparent: true, opacity: 0.45 }),
+  leather:    S({ color: 0x53392c, roughness: 0.7 }),
+  redLamp:    S({ color: 0xff4d4d, roughness: 0.3, emissive: 0xaa1111,
+                  emissiveIntensity: 1.4 }),
+  grass:      S({ color: 0x4a7c4e, roughness: 0.92 }),
+  grassDark:  S({ color: 0x3a6340, roughness: 0.94 }),
+  rock:       S({ color: 0x4a5560, roughness: 0.95 }),
+  mountain:   S({ color: 0x2a3f56, roughness: 1.0 }),
+  mountain2:  S({ color: 0x1e3048, roughness: 1.0 }),
+};
+
+/* ============================================================
+   3. 几何工具
+   ============================================================ */
+const unitCyl = new THREE.CylinderGeometry(1, 1, 1, 8);   // 半径1 高1，用 scale 控制
+
+const _p = new THREE.Vector3(), _d = new THREE.Vector3();
+
+/** 把「半径1、高1」的圆柱摆到 a→b 之间，粗细 r */
+function tube(a, b, r, m) {
+  const mesh = new THREE.Mesh(unitCyl, m);
+  _d.subVectors(b, a);
+  const len = _d.length() || 1e-6;
+  mesh.position.addVectors(a, b).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(Y_AXIS, _d.divideScalar(len));
+  mesh.scale.set(r, len, r);
+  return mesh;
+}
+
+/** 半径已内置在几何体里的圆柱：只缩放长度 */
+const _segDir = new THREE.Vector3();   // 独立临时变量：避免与文件级 _d 冲突
+
+function setSeg(mesh, a, b) {
+  _segDir.subVectors(b, a);
+  const len = _segDir.length() || 1e-6;
+  mesh.position.addVectors(a, b).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(Y_AXIS, _segDir.divideScalar(len));
+  mesh.scale.set(1, len, 1);
+}
+
+/* ============================================================
+   4. 场景
+   ============================================================ */
+const scene = new THREE.Scene();
+
+// 夕阳渐变背景。
+// 相机俯视 10.3°，地平线落在屏幕纵向 25% 处 → 天空只占上方 1/4。
+// 因此暖色带必须集中在纹理的上半段（y=0.10~0.30），否则会被地面完全遮住。
+(function makeBG() {
+  const c = document.createElement('canvas');
+  c.width = 4; c.height = 512;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 512);
+  g.addColorStop(0.00, '#182a45');   // 天顶：深蓝
+  g.addColorStop(0.06, '#20395a');
+  g.addColorStop(0.12, '#2f4f6e');
+  g.addColorStop(0.18, '#4d6478');
+  g.addColorStop(0.23, '#8a7568');
+  g.addColorStop(0.27, '#c88a5c');   // 地平线附近：暖橙
+  g.addColorStop(0.32, '#e8a86e');
+  g.addColorStop(0.40, '#f3c88f');
+  g.addColorStop(0.55, '#f7dcb4');
+  g.addColorStop(1.00, '#fbeccd');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 4, 512);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  scene.background = t;
+})();
+scene.fog = new THREE.Fog(0xd9b48c, 26, 62);
+
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 200);
+// 相机距离按 1.12 倍拉远，让主体在画面中略小一些（视线方向不变）
+camera.position.set(5.82, 3.68, 7.17);
+
+// 调试：?view=side / front 用正交相机固定角度，便于客观核对几何关系
+const dbgView = new URLSearchParams(location.search).get('view');
+let renderCam = camera;
+if (dbgView === 'side' || dbgView === 'front') {
+  const halfH = 2.6, halfW = halfH * (innerWidth / innerHeight);
+  const ortho = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 0.1, 100);
+  const c = V(0, 2.0, 0);
+  if (dbgView === 'side') ortho.position.set(c.x, c.y, 12);        // 从 +Z 看
+  else ortho.position.set(12, c.y, c.z);                          // 从 +X 看
+  ortho.lookAt(c);
+  renderCam = ortho;
+}
+
+// WebGL 可用性检查
+function showWebGLError() {
+  const box = document.createElement('div');
+  box.id = 'glerr';
+  box.innerHTML = `
+    <h2>无法创建 WebGL 上下文</h2>
+    <p>这个浏览器/显卡环境被 Chrome 的 GPU 黑名单拦截了，与页面代码无关。</p>
+    <p class="env" id="glenv"></p>
+    <h3>解决办法（任选其一）</h3>
+    <ol>
+      <li><b>用 Chrome/Edge 加启动参数</b>（最有效）：<br>
+        <code>google-chrome --ignore-gpu-blocklist</code><br>
+        仍失败再加：<code>--enable-unsafe-swiftshader</code></li>
+      <li><b>确认不是虚拟机限制</b>：若显卡是 QEMU / llvmpipe 等虚拟设备，
+        说明没有真实 GPU，软件渲染能力有限。</li>
+    </ol>
+    <p class="tip">诊断：地址栏打开 <code>chrome://gpu</code>，看 WebGL / WebGL2 状态。</p>`;
+  document.body.appendChild(box);
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    const env = document.getElementById('glenv');
+    env.textContent = gl
+      ? '当前可用：' + gl.getParameter(gl.VERSION)
+      : '探测结果：webgl / webgl2 均无法创建。';
+  } catch (e) {}
+  setDiag('WebGL 上下文创建失败 — 见页面中部说明');
+}
+
+// 先探测是否在用软件渲染（llvmpipe / swiftshader / 无 GPU 的虚拟桌面）。
+// 软件渲染的瓶颈是像素填充，帧率几乎与分辨率成反比，
+// 所以这种环境下降低像素比、关掉抗锯齿，收益远大于任何脚本层优化。
+let isSoftwareRenderer = false;
+(function detectSoftwareRenderer() {
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return;
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const r = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '';
+    isSoftwareRenderer = /llvmpipe|swiftshader|software|softpipe/i.test(r);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();   // 立刻释放这个探测上下文
+  } catch (e) { /* 探测失败就按硬件渲染处理 */ }
+})();
+
+let renderer;
+try {
+  // 抗锯齿保持开启：关掉后细辐条和轮廓锯齿太明显，观感损失大于帧率收益。
+  // 软件渲染下改为「渲染到低分辨率再放大」，即超采样，边缘依然平滑。
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (e) {
+  showWebGLError();
+  throw e;
+}
+
+// 软件渲染：像素比降到 0.75，帧率明显提升；靠着上采样让边缘保持平顺。
+// 硬件渲染：保持高清晰度。
+renderer.setPixelRatio(isSoftwareRenderer ? 0.75 : Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+// 只有切到正交调试相机（side/front）时才禁用交互，
+// 否则像 ?view=hero 这种仅调整机位的参数也会误伤拖动。
+const useOrtho = (dbgView === 'side' || dbgView === 'front');
+controls.enabled = !useOrtho;
+controls.enableDamping = true;
+controls.dampingFactor = 0.07;
+controls.target.set(0, 2.0, 0);
+controls.minDistance = 3;
+controls.maxDistance = 40;   // 视角拉远后放宽上限，留出继续缩小的余地
+controls.maxPolarAngle = Math.PI * 0.52;
+
+/* ============================================================
+   5. 灯光
+   ============================================================ */
+scene.add(new THREE.HemisphereLight(0xffe8cc, 0x3a4450, 1.15));
+// 主光方向与太阳位置 (-12, 4, -14) 一致，让受光面和太阳对得上
+const key = new THREE.DirectionalLight(0xffd9a8, 2.6);
+key.position.set(-12, 4, -14);
+scene.add(key);
+const fill = new THREE.DirectionalLight(0x9ec4ff, 0.9);
+fill.position.set(-7, 3, -5);
+scene.add(fill);
+const rim = new THREE.DirectionalLight(0xffb877, 1.2);
+rim.position.set(-4, 2.5, -9);
+scene.add(rim);
+
+/* ============================================================
+   6. 地面 + 接触阴影
+   ============================================================ */
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(16, 48),
+  new THREE.MeshStandardMaterial({ color: 0x3a4550, roughness: 0.96, metalness: 0 })
+);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+const grid = new THREE.GridHelper(30, 30, 0x4a5a6a, 0x35424f);
+grid.position.y = 0.004;
+scene.add(grid);
+if (dbgView === 'side' || dbgView === 'front') { grid.visible = false; ground.visible = false; }
+
+/* ---------- 夕阳（位置与主光方向一致，让光照看起来来自太阳） ---------- */
+// 主光在 (7, 4.5, 6) 方向，太阳放在同一方位、贴近地平线。
+(function makeSun() {
+  const sunGroup = new THREE.Group();
+
+  // 光晕贴图：中心亮、向外逐渐衰减
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0.00, 'rgba(255, 252, 240, 1.00)');
+  g.addColorStop(0.12, 'rgba(255, 240, 205, 0.98)');
+  g.addColorStop(0.26, 'rgba(255, 214, 150, 0.62)');
+  g.addColorStop(0.45, 'rgba(255, 178, 110, 0.28)');
+  g.addColorStop(0.68, 'rgba(248, 150, 90, 0.10)');
+  g.addColorStop(1.00, 'rgba(240, 130, 80, 0.00)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,        // 太阳在最远处，不参与深度测试，避免被山挡住边缘
+    blending: THREE.AdditiveBlending,
+    opacity: 0.55,
+    color: 0xffcf9a,        // 暖橘色，与黄昏天空协调
+  }));
+  sprite.scale.setScalar(16.0);   // 光晕范围大，形成弥漫的暖光
+  sunGroup.add(sprite);
+
+  // 太阳本体：一个更亮更小的实心圆
+  const core = new THREE.Sprite(new THREE.SpriteMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: THREE.AdditiveBlending,
+    opacity: 0.75,
+    color: 0xffe0b0,        // 暖白而非纯白
+  }));
+  const cc = document.createElement('canvas');
+  cc.width = cc.height = 64;
+  const cx = cc.getContext('2d');
+  const cg = cx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  cg.addColorStop(0, 'rgba(255,248,228,1)');
+  cg.addColorStop(0.45, 'rgba(255,226,170,0.92)');
+  cg.addColorStop(0.80, 'rgba(255,196,132,0.45)');
+  cg.addColorStop(1, 'rgba(255,180,120,0)');
+  cx.fillStyle = cg;
+  cx.fillRect(0, 0, 64, 64);
+  const coreTex = new THREE.CanvasTexture(cc);
+  coreTex.colorSpace = THREE.SRGBColorSpace;
+  core.material.map = coreTex;
+  core.scale.setScalar(2.0);   // 核心缩小，光晕主导观感
+  sunGroup.add(core);
+
+  // 放在相机前方偏左的天空（已核验与初始视线夹角 11.4°，落在画面内）。
+  // 注意：不能简单沿主光方向放置，那样会落到相机背后而看不见。
+  sunGroup.position.set(-12, 4, -14);
+  sunGroup.renderOrder = -100;   // 先画，作为最远背景
+
+  scene.add(sunGroup);
+})();
+
+/* ---------- 远景：层叠山峦 ---------- */
+const backdrop = new THREE.Group();
+scene.add(backdrop);
+
+function makeRidge(zPos, radius, height, color, segs) {
+  const g = new THREE.Group();
+  const geo = new THREE.ConeGeometry(1, 1, 4, 1);
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2 + Math.random() * 0.35;
+    const r = radius * (0.86 + Math.random() * 0.3);
+    const h = height * (0.55 + Math.random() * 0.75);
+    const w = radius * (0.30 + Math.random() * 0.28);
+    const m = new THREE.Mesh(geo, color);
+    m.position.set(Math.cos(a) * r, h / 2 - 0.6, Math.sin(a) * r + zPos);
+    m.scale.set(w, h, w);
+    m.rotation.y = Math.random() * Math.PI;
+    g.add(m);
+  }
+  return g;
+}
+backdrop.add(makeRidge(-2, 13.5, 4.2, mat.mountain2, 11));
+backdrop.add(makeRidge(0, 10.5, 3.0, mat.mountain, 10));
+
+/* ---------- 云 ---------- */
+// 用球体堆叠会露出每颗球的独立明暗，怎么调都像一串鸡蛋。
+// 改用柔边贴图精灵（Sprite）：边缘自然虚化，且始终朝向相机。
+function makeCloudTexture() {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+
+  // 中心亮、边缘透明的柔和光斑
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0.00, 'rgba(255, 248, 238, 0.95)');
+  g.addColorStop(0.35, 'rgba(252, 240, 226, 0.80)');
+  g.addColorStop(0.62, 'rgba(246, 228, 210, 0.42)');
+  g.addColorStop(0.82, 'rgba(238, 214, 194, 0.14)');
+  g.addColorStop(1.00, 'rgba(232, 205, 185, 0.00)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const cloudTex = makeCloudTexture();
+
+const clouds = new THREE.Group();
+scene.add(clouds);
+
+/** 造一朵云：一簇相互重叠的柔边精灵，整体呈扁平团状 */
+function makeCloud() {
+  const cl = new THREE.Group();
+
+  // 精灵分布：中间大、两侧小、上方略隆、下方收拢，堆出积云的轮廓
+  const puffs = [
+    { x:  0.00, y:  0.00, s: 2.30 },
+    { x: -1.05, y: -0.12, s: 1.55 },
+    { x:  1.05, y: -0.10, s: 1.62 },
+    { x:  0.30, y:  0.52, s: 1.48 },
+    { x: -0.55, y:  0.44, s: 1.25 },
+    { x: -1.60, y: -0.20, s: 1.05 },
+    { x:  1.65, y: -0.18, s: 1.08 },
+    { x:  0.00, y:  0.22, s: 1.75 },
+  ];
+
+  for (const p of puffs) {
+    const mat = new THREE.SpriteMaterial({
+      map: cloudTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.62 + Math.random() * 0.16,
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.position.set(p.x, p.y, (Math.random() - 0.5) * 0.5);
+    sp.scale.set(p.s, p.s * 0.78, 1);
+    cl.add(sp);
+  }
+
+  return cl;
+}
+
+for (let i = 0; i < 7; i++) {
+  const cl = makeCloud();
+  const ang = Math.random() * Math.PI * 2;
+  const rad = 11 + Math.random() * 5;
+  cl.position.set(
+    Math.cos(ang) * rad,
+    6.0 + Math.random() * 2.6,
+    Math.sin(ang) * rad - 2);
+  cl.scale.setScalar(0.85 + Math.random() * 0.8);
+  cl.userData.drift = 0.02 + Math.random() * 0.03;
+  clouds.add(cl);
+}
+if (dbgView) backdrop.visible = clouds.visible = false;
+
+/* ---------- 路旁植被与石头（沿 X 循环滚动，制造行进感） ---------- */
+// 草原本是 4 段圆锥（ConeGeometry），又粗又直，看着像竹笋。
+// 改成：贴图平面 + 细长弯曲的草叶轮廓，边缘自然收尖。
+// 每丛用 3 个交叉平面拼成，从任何角度看都有体积，不会像纸片。
+
+const scrollingProps = [];
+
+function makeGrassTexture() {
+  const W = 128, H = 128;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  // 画 5 根高低不一的草叶，每根用二次曲线做出弯曲
+  const blades = [
+    { x0: 0.30, len: 0.72, bend: 0.16, w: 0.038, shade: '#4e8352' },
+    { x0: 0.42, len: 0.95, bend: -0.10, w: 0.042, shade: '#5c9a5f' },
+    { x0: 0.52, len: 0.62, bend: 0.20, w: 0.034, shade: '#457a4a' },
+    { x0: 0.63, len: 0.86, bend: -0.18, w: 0.040, shade: '#57925b' },
+    { x0: 0.73, len: 0.55, bend: 0.12, w: 0.032, shade: '#4a814f' },
+  ];
+
+  for (const b of blades) {
+    const baseX = W * b.x0;
+    const baseY = H;
+    const tipX = W * (b.x0 + b.bend);
+    const tipY = H * (1 - b.len);
+    const ctrlX = W * (b.x0 + b.bend * 0.35);
+    const ctrlY = H * (1 - b.len * 0.55);
+    const halfW = W * b.w;
+
+    // 叶身：两侧贝塞尔曲线收拢成尖
+    ctx.beginPath();
+    ctx.moveTo(baseX - halfW, baseY);
+    ctx.quadraticCurveTo(ctrlX - halfW * 0.5, ctrlY, tipX, tipY);
+    ctx.quadraticCurveTo(ctrlX + halfW * 0.5, ctrlY, baseX + halfW, baseY);
+    ctx.closePath();
+    ctx.fillStyle = b.shade;
+    ctx.fill();
+  }
+
+  // 根部加深，增加接地感
+  const g = ctx.createLinearGradient(0, H * 0.72, 0, H);
+  g.addColorStop(0, 'rgba(30,55,34,0)');
+  g.addColorStop(1, 'rgba(28,50,32,0.55)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, H * 0.72, W, H * 0.28);
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const grassTex = makeGrassTexture();
+const grassMat = new THREE.MeshBasicMaterial({
+  map: grassTex,
+  transparent: true,
+  side: THREE.DoubleSide,
+  depthWrite: false,
+  alphaTest: 0.45,          // 草叶是硬边，用 alphaTest 可避免透明排序问题
+});
+
+(function scatter() {
+  const g = new THREE.Group();
+  g.name = 'props';
+
+  // 一丛草 = 3 个交叉平面，绕 Y 轴各隔 60°，从任何角度都有实体感
+  const TUFTS = 46;
+  for (let i = 0; i < TUFTS; i++) {
+    const side = Math.random() > 0.5 ? 1 : -1;
+    const z = side * (1.6 + Math.random() * 7);
+    const x = (Math.random() - 0.5) * 24;
+
+    const tuft = new THREE.Group();
+    const size = 0.34 + Math.random() * 0.30;   // 整丛尺寸
+    tuft.position.set(x, 0, z);
+    tuft.scale.setScalar(size);
+
+    const planes = 3;
+    for (let k = 0; k < planes; k++) {
+      const bladePlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), grassMat);
+      bladePlane.position.y = 0.5;                    // 底部贴地
+      bladePlane.rotation.y = (k / planes) * Math.PI;  // 交叉排列
+      tuft.add(bladePlane);
+    }
+
+    g.add(tuft);
+    scrollingProps.push(tuft);
+  }
+
+  // 石头
+  for (let i = 0; i < 16; i++) {
+    const side = Math.random() > 0.5 ? 1 : -1;
+    const z = side * (1.8 + Math.random() * 6);
+    const x = (Math.random() - 0.5) * 24;
+    const rk = new THREE.Mesh(new THREE.DodecahedronGeometry(1, 0), mat.rock);
+    const s = 0.11 + Math.random() * 0.20;
+    rk.scale.set(s * 1.3, s * 0.8, s);
+    rk.position.set(x, s * 0.55, z);
+    rk.rotation.set(Math.random(), Math.random(), Math.random());
+    g.add(rk);
+    scrollingProps.push(rk);
+  }
+
+  scene.add(g);
+})();
+
+const PROP_WRAP = 24;   // 景物带总长，超出后从另一侧绕回
+
+/** 道旁景物滚动：dist 为本次前进距离 */
+function updateScrollingProps(dist) {
+  for (const p of scrollingProps) {
+    p.position.x -= dist;
+    if (p.position.x < -PROP_WRAP / 2) {
+      p.position.x += PROP_WRAP;
+      // 绕回时换一个随机横向位置，避免看出重复规律
+      const side = Math.random() > 0.5 ? 1 : -1;
+      p.position.z = side * (1.6 + Math.random() * 7);
+    }
+  }
+}
+
+// 柔和接触阴影（比实时阴影便宜，软件渲染友好）
+(function addContactShadow() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, 'rgba(0,0,0,.42)');
+  g.addColorStop(0.55, 'rgba(0,0,0,.16)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  const sh = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.4, 2.6),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })
+  );
+  sh.rotation.x = -Math.PI / 2;
+  sh.position.set(0, 0.008, 0);
+  scene.add(sh);
+})();
+
+/* ============================================================
+   7. 自行车
+   ============================================================ */
+const root = new THREE.Group();
+scene.add(root);
+
+function makeWheel(R) {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.TorusGeometry(R, R * 0.085, 8, 30), mat.tire));
+  g.add(new THREE.Mesh(new THREE.TorusGeometry(R * 0.88, R * 0.032, 6, 30), mat.rim));
+
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(R * 0.07, R * 0.07, R * 0.17, 10), mat.rim);
+  hub.rotation.x = Math.PI / 2;
+  g.add(hub);
+
+  // 辐条半径从 0.011 加粗到 0.020：
+  // 原半径在当前分辨率下不足 1 像素，会持续闪烁/摩尔纹，是最刺眼的锯齿来源。
+  // 数量从 8 减到 6，保证视觉密度不变但更省绘制。
+  const spokeLen = R * 0.88;
+  const spokeGeo = new THREE.CylinderGeometry(R * 0.020, R * 0.020, spokeLen, 4);
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3;
+    const s = new THREE.Mesh(spokeGeo, mat.rim);
+    s.position.set(Math.cos(a) * spokeLen / 2, Math.sin(a) * spokeLen / 2, 0);
+    s.rotation.z = a - Math.PI / 2;
+    g.add(s);
+  }
+  return g;
+}
+
+const rearWheel = makeWheel(wheelR);
+rearWheel.position.copy(rearAxle);
+root.add(rearWheel);
+
+const frontWheel = makeWheel(wheelR);
+frontWheel.position.copy(frontAxle);
+root.add(frontWheel);
+
+// 车架
+const frameTubes = [
+  [rearAxle, bb, 0.042],          // 后下叉
+  [rearAxle, seatTop, 0.034],     // 后上叉
+  [bb, seatTop, 0.046],           // 立管
+  [bb, headTop, 0.048],           // 下管
+  [seatTop, headTop, 0.042],      // 上管
+  [headTop, frontAxle, 0.036],    // 前叉
+];
+for (const [a, b, r] of frameTubes) root.add(tube(a, b, r, mat.frame));
+
+// 前叉略微加亮
+root.add(tube(headTop, frontAxle, 0.040, mat.frameLight));
+
+// 车头立管 + 车把（位置统一跟随 barGrip，避免硬编码不同步）
+const stemTop = V(barGrip.x, barGrip.y, 0);
+root.add(tube(headTop, stemTop, 0.038, mat.frameLight));
+
+// 车把横杆
+root.add(tube(
+  V(barGrip.x, barGrip.y, -0.42),
+  V(barGrip.x, barGrip.y, 0.42),
+  0.033, mat.frameLight));
+
+// 把套
+for (const s of [-1, 1]) {
+  root.add(tube(
+    V(barGrip.x, barGrip.y, s * 0.34),
+    V(barGrip.x, barGrip.y, s * 0.44),
+    0.048, mat.saddle));
+}
+
+// 座垫
+const saddle = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12), mat.saddle);
+saddle.scale.set(0.30, 0.062, 0.135);
+saddle.position.copy(seatTop).add(V(-0.01, 0.10, 0));
+root.add(saddle);
+// 座弓
+root.add(tube(seatTop, saddle.position, 0.020, mat.rim));
+// 座垫后缘的皮革缝线装饰
+const saddleTrim = new THREE.Mesh(new THREE.TorusGeometry(0.10, 0.011, 5, 14), mat.leather);
+saddleTrim.scale.set(2.4, 1, 1.1);
+saddleTrim.position.copy(saddle.position).add(V(0, -0.042, 0));
+root.add(saddleTrim);
+
+// 曲柄 + 踏板
+const crankGeo = new THREE.CylinderGeometry(0.028, 0.028, 1, 6);
+const crankArmR = new THREE.Mesh(crankGeo, mat.chrome);
+const crankArmL = new THREE.Mesh(crankGeo, mat.chrome);
+root.add(crankArmR, crankArmL);
+
+const pedalGeo = new THREE.BoxGeometry(0.20, 0.035, 0.145);
+const pedalR = new THREE.Mesh(pedalGeo, mat.tire);
+const pedalL = new THREE.Mesh(pedalGeo, mat.tire);
+root.add(pedalR, pedalL);
+// 踏板反光片
+for (const pd of [pedalR, pedalL]) {
+  const ref = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.006, 0.05), mat.redLamp);
+  ref.position.set(0, 0.024, 0);
+  pd.add(ref);
+}
+
+/* ---------- 牙盘（带齿） ---------- */
+const chainringR = 0.17;
+const chainring = new THREE.Group();
+chainring.position.copy(bb).add(V(0, 0, 0.095));
+root.add(chainring);
+
+chainring.add(new THREE.Mesh(
+  new THREE.TorusGeometry(chainringR, 0.022, 6, 26), mat.chrome));
+
+// 齿：沿外圈均匀分布
+for (let i = 0; i < 26; i++) {
+  const a = (i / 26) * Math.PI * 2;
+  const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.030, 0.022), mat.rim);
+  tooth.position.set(Math.cos(a) * (chainringR + 0.018), Math.sin(a) * (chainringR + 0.018), 0);
+  tooth.rotation.z = a;
+  chainring.add(tooth);
+}
+// 五爪
+for (let i = 0; i < 5; i++) {
+  const a = (i / 5) * Math.PI * 2 + 0.3;
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(chainringR * 0.9, 0.026, 0.016), mat.chrome);
+  arm.position.set(Math.cos(a) * chainringR * 0.45, Math.sin(a) * chainringR * 0.45, 0);
+  arm.rotation.z = a;
+  chainring.add(arm);
+}
+chainring.add(new THREE.Mesh(
+  new THREE.CylinderGeometry(0.040, 0.040, 0.05, 10), mat.chrome));
+
+/* ---------- 链条：两条直线段 + 后飞轮 ---------- */
+const cogR = 0.072;
+const cog = new THREE.Mesh(new THREE.CylinderGeometry(cogR, cogR, 0.038, 12), mat.chrome);
+cog.rotation.x = Math.PI / 2;
+cog.position.copy(rearAxle).add(V(0, 0, 0.095));
+root.add(cog);
+
+const chainZ = 0.095;
+// 上段：牙盘顶 → 飞轮顶
+root.add(tube(
+  V(bb.x, bb.y + chainringR, chainZ),
+  V(rearAxle.x, rearAxle.y + cogR, chainZ),
+  0.012, mat.rim));
+// 下段：飞轮底 → 牙盘底
+root.add(tube(
+  V(rearAxle.x, rearAxle.y - cogR, chainZ),
+  V(bb.x, bb.y - chainringR, chainZ),
+  0.012, mat.rim));
+
+/* ---------- 车铃 ---------- */
+(function makeBell() {
+  const bell = new THREE.Group();
+  // 车铃装在车把横杆上，位置跟随 barGrip
+  bell.position.set(barGrip.x - 0.14, barGrip.y + 0.035, 0.20);
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(0.062, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+    mat.brass);
+  bell.add(dome);
+  bell.add(new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.045, 8), mat.chrome));
+  const lever = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.010, 0.016), mat.chrome);
+  lever.position.set(-0.055, 0.012, 0);
+  bell.add(lever);
+  root.add(bell);
+})();
+
+/* ---------- 前车篮 + 里面的鱼 ---------- */
+(function makeBasket() {
+  const basket = new THREE.Group();
+  // 篮底必须高于前轮顶部（轮顶 y=2.085，bx 处轮面略高）。
+  // 取 by=2.26 → 篮底 2.09；bx=1.40 让篮子在 x 上避开竖着的车把（x=1.02）。
+  const bx = 1.40, by = 2.32, bz = 0;
+
+  // 篮底
+  const bottom = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.035, 0.40), mat.wickerDark);
+  bottom.position.set(bx, by - 0.17, bz);
+  basket.add(bottom);
+
+  // 四壁：用细杆编出「藤编」感
+  const wallH = 0.30;
+  for (const [dx, dz, horiz] of [[-0.21, 0, false], [0.21, 0, false],
+                                  [0, -0.19, true], [0, 0.19, true]]) {
+    for (let i = 0; i < 6; i++) {
+      const t = i / 5;
+      const vertical = new THREE.Mesh(new THREE.BoxGeometry(0.018, wallH, 0.018), mat.wicker);
+      if (horiz) vertical.position.set(bx + (t - 0.5) * 0.40, by, bz + dz);
+      else vertical.position.set(bx + dx, by, bz + (t - 0.5) * 0.36);
+      basket.add(vertical);
+    }
+    // 横向竹圈
+    for (let lv = 0; lv < 3; lv++) {
+      const y = by - wallH / 2 + 0.05 + lv * 0.10;
+      const ring = new THREE.Mesh(
+        horiz ? new THREE.BoxGeometry(0.42, 0.014, 0.014)
+              : new THREE.BoxGeometry(0.014, 0.014, 0.38), mat.wickerDark);
+      ring.position.set(bx + dx, y, bz + dz);
+      basket.add(ring);
+    }
+  }
+
+  // 篮口加厚
+  const rimMesh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.032, 0.42), mat.wickerDark);
+  rimMesh.position.set(bx, by + wallH / 2, bz);
+  basket.add(rimMesh);
+  const rimCut = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.05, 0.36), mat.frame);
+  rimCut.position.set(bx, by + wallH / 2, bz);
+  rimCut.visible = false;
+  basket.add(rimCut);
+
+  // 篮里的鱼（两条，头和尾翘出篮口）
+  for (let k = 0; k < 2; k++) {
+    const fish = new THREE.Group();
+    const sgn = k === 0 ? 1 : -1;
+    // 抬高到篮口之上，让鱼身露出篮沿（篮口在 by+0.15）
+    fish.position.set(bx + sgn * 0.07, by + 0.205, bz + sgn * 0.055);
+    fish.rotation.set(sgn * 0.42, sgn * 0.55, sgn * 0.30);
+
+    const bodyF = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 9), mat.fish);
+    bodyF.scale.set(0.165, 0.062, 0.046);
+    fish.add(bodyF);
+    const belly = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 8), mat.fishBelly);
+    belly.scale.set(0.140, 0.030, 0.038);
+    belly.position.y = -0.026;
+    fish.add(belly);
+
+    // 背鳍
+    const dorsal = new THREE.Mesh(new THREE.ConeGeometry(0.030, 0.055, 4), mat.fish);
+    dorsal.scale.set(1, 1, 0.35);
+    dorsal.position.set(-0.02, 0.055, 0);
+    fish.add(dorsal);
+
+    // 尾鳍：向上翘出篮口
+    const tailFin = new THREE.Mesh(new THREE.ConeGeometry(0.062, 0.10, 4), mat.fish);
+    tailFin.rotation.z = Math.PI / 2;
+    tailFin.scale.set(1, 1, 0.35);
+    tailFin.position.x = -0.185;
+    fish.add(tailFin);
+
+    const eyeF = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 6), mat.eye);
+    eyeF.position.set(0.118, 0.014, 0.032);
+    fish.add(eyeF);
+
+    basket.add(fish);
+  }
+
+  // 车篮支架
+  basket.add(tube(V(bx, by - 0.19, bz), V(frontAxle.x, frontAxle.y, 0), 0.014, mat.chrome));
+
+  root.add(basket);
+})();
+
+/* ---------- 水壶 + 壶架 ---------- */
+(function makeBottle() {
+  const pos = V(-0.24, 1.55, 0);
+  const bottle = new THREE.Group();
+  const bodyB = new THREE.Mesh(new THREE.CylinderGeometry(0.070, 0.078, 0.24, 12), mat.scarf);
+  bottle.add(bodyB);
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.040, 0.052, 0.055, 10), mat.saddle);
+  cap.position.y = 0.145;
+  bottle.add(cap);
+  const band = new THREE.Mesh(new THREE.TorusGeometry(0.073, 0.010, 5, 14), mat.chrome);
+  band.rotation.x = Math.PI / 2;
+  band.position.y = 0.04;
+  bottle.add(band);
+  bottle.position.copy(pos);
+  bottle.rotation.z = 0.22;
+  root.add(bottle);
+
+  // 壶架（贴合下管）
+  const dirDown = headTop.clone().sub(bb).normalize();
+  for (let i = 0; i < 2; i++) {
+    const c = pos.clone().addScaledVector(dirDown, -0.09 + i * 0.18);
+    const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.010, 5, 12, Math.PI * 1.25), mat.chrome);
+    hoop.position.copy(c);
+    hoop.rotation.set(Math.PI / 2, 0, 0);
+    hoop.rotation.z = 0.9;
+    root.add(hoop);
+  }
+})();
+
+/* ---------- 后尾灯 ---------- */
+(function makeTailLight() {
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), mat.redLamp);
+  lamp.scale.set(1, 0.8, 0.6);
+  lamp.position.copy(seatTop).add(V(-0.10, -0.20, 0));
+  root.add(lamp);
+
+  const base = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.045, 0.055), mat.chrome);
+  base.position.copy(lamp.position).add(V(0.03, 0, 0));
+  root.add(base);
+})();
+
+/* ============================================================
+   8. 鹈鹕 —— 躯干（会被整体做起伏）
+   ============================================================ */
+// 用 pivot 绕「身体中心」旋转：若直接转 torso，会绕世界原点旋转，
+// 身体横移好几厘米，和固定在踏板上的腿错开。
+// torso 仍用世界坐标，pivot 只负责旋转和起伏。
+const torsoPivot = new THREE.Group();
+root.add(torsoPivot);
+
+const torso = new THREE.Group();
+torsoPivot.add(torso);
+
+/** pivot 绕身体中心的旋转 + 起伏（rotation 需要手动换算到世界空间） */
+// 复用的临时对象：避免每帧 new（GC 压力的主要来源之一）
+const _q = new THREE.Quaternion();
+const _euler = new THREE.Euler();
+const _cVec = new THREE.Vector3();
+const _cRot = new THREE.Vector3();
+
+function setTorsoMotion(lift, sway, rotZ, rotX) {
+  // 绕 bodyC 的旋转：R*(p - c) + c = R*p + (c - R*c)
+  _euler.set(rotX, 0, rotZ);
+  _q.setFromEuler(_euler);
+
+  _cVec.set(bodyC.x, bodyC.y + lift, bodyC.z + sway);
+  torsoPivot.quaternion.copy(_q);
+  _cRot.copy(_cVec).applyQuaternion(_q);
+  torsoPivot.position.copy(_cVec).sub(_cRot);
+}
+
+// 身体
+const body = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), mat.feather);
+body.scale.set(0.62, 0.44, 0.40);
+body.position.copy(bodyC);
+torso.add(body);
+
+// 胸部略亮
+const chest = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mat.featherWarm);
+chest.scale.set(0.30, 0.30, 0.31);
+chest.position.copy(bodyC).add(V(0.26, -0.08, 0));
+torso.add(chest);
+
+// 尾巴：向后上翘的扁锥
+const tail = new THREE.Mesh(new THREE.ConeGeometry(0.20, 0.52, 8), mat.featherDim);
+tail.scale.set(1, 1, 0.42);
+tail.position.copy(bodyC).add(V(-0.62, 0.20, 0));
+tail.rotation.z = Math.PI / 2 + 0.42;
+torso.add(tail);
+
+// 脖子（S 形曲线）
+// 脖子不放进 headGroup：它连接身体与头，两端位置不同，
+// 放在 torso 里、让中段随头轻微摆动更自然。
+const neckCurve = new THREE.CatmullRomCurve3([
+  V(-0.06, 2.86, 0),
+  V( 0.17, 3.12, 0),
+  V( 0.13, 3.40, 0),
+  V( 0.34, 3.58, 0),
+]);
+const neckMesh = new THREE.Mesh(
+  new THREE.TubeGeometry(neckCurve, 18, 0.112, 8, false), mat.feather
+);
+torso.add(neckMesh);
+
+// 头（整体分组：转动时眼睛、喙、冠羽一起跟随）
+const headGroup = new THREE.Group();
+headGroup.position.copy(headP);
+torso.add(headGroup);
+
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.19, 18, 14), mat.feather);
+head.scale.set(1.06, 1.0, 0.96);
+headGroup.add(head);
+
+// 头顶小冠羽
+for (let i = 0; i < 3; i++) {
+  const c = new THREE.Mesh(new THREE.ConeGeometry(0.033, 0.15, 5), mat.featherWarm);
+  const a = (i - 1) * 0.34;
+  c.position.set(-0.10 + i * 0.02, 0.16, Math.sin(a) * 0.06);
+  c.rotation.z = 0.5 + a * 0.5;
+  headGroup.add(c);
+}
+
+// 眼睛（两侧）
+for (const s of [-1, 1]) {
+  const ring = new THREE.Mesh(new THREE.SphereGeometry(0.062, 12, 10), mat.eyeRing);
+  ring.position.set(0.075, 0.035, s * 0.145);
+  ring.scale.set(1, 1, 0.65);
+  headGroup.add(ring);
+
+  const eye = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 10), mat.eye);
+  eye.position.set(0.088, 0.038, s * 0.175);
+  headGroup.add(eye);
+}
+
+// 脸颊淡黄
+for (const s of [-1, 1]) {
+  const ch = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), mat.cheek);
+  ch.scale.set(0.9, 0.75, 0.5);
+  ch.position.set(0.03, -0.05, s * 0.155);
+  headGroup.add(ch);
+}
+
+/* ---------- 飞行风镜（推到额头上，飞行员经典戴法） ----------
+   头中心 (0.44, 3.62)，半径≈0.20。
+   架在额头上方：y 抬高到 +0.17，x 略靠前，这样不遮挡眼睛（眼睛在 y=+0.035）。 */
+(function makeGoggles() {
+  const goggles = new THREE.Group();
+  goggles.position.set(0, 0.175, 0);     // 整体上移到额头
+  goggles.rotation.z = 0.42;             // 顺着额头斜面倾斜
+
+  // 头带：绕头一圈
+  const strap = new THREE.Mesh(new THREE.TorusGeometry(0.184, 0.020, 6, 26), mat.leather);
+  strap.rotation.y = Math.PI / 2;
+  strap.position.set(-0.02, -0.02, 0);
+  strap.scale.set(1, 0.94, 1.0);
+  goggles.add(strap);
+
+  for (const s of [-1, 1]) {
+    // 镜框：贴在额前表面（球面 x≈0.64，此处取 0.148 相对偏移后正好浮出）
+    const rimG = new THREE.Mesh(new THREE.TorusGeometry(0.058, 0.016, 6, 18), mat.brass);
+    rimG.position.set(0.132, 0.010, s * 0.088);
+    rimG.rotation.y = Math.PI / 2;
+    rimG.scale.set(1, 0.9, 1);
+    goggles.add(rimG);
+
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.049, 18), mat.glass);
+    lens.position.set(0.142, 0.010, s * 0.088);
+    lens.rotation.y = Math.PI / 2;
+    lens.scale.set(1, 0.9, 1);
+    goggles.add(lens);
+  }
+
+  // 鼻梁
+  const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.020, 0.015, 0.085), mat.brass);
+  bridge.position.set(0.138, 0.010, 0);
+  goggles.add(bridge);
+
+  headGroup.add(goggles);
+})();
+
+/* ---------- 围巾（连续曲面，不是方块拼接） ---------- */
+const scarfGroup = new THREE.Group();
+torso.add(scarfGroup);
+
+// 脖子根部（世界坐标）
+const SCARF_NECK = V(0.02, 2.98, 0);
+
+// 绕脖子的一圈：略扁的环，贴合颈部
+const scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.128, 0.042, 10, 24), mat.scarf);
+scarfRing.rotation.x = Math.PI / 2;
+scarfRing.rotation.z = 0.08;
+scarfRing.position.copy(SCARF_NECK);
+scarfRing.scale.set(1.12, 1.0, 1.04);
+scarfGroup.add(scarfRing);
+
+// 结：偏一侧的球，做出系住的感觉
+const knot = new THREE.Mesh(new THREE.SphereGeometry(0.062, 12, 10), mat.scarfDark);
+knot.scale.set(1, 0.9, 0.85);
+knot.position.copy(SCARF_NECK).add(V(-0.075, 0.005, 0.108));
+scarfGroup.add(knot);
+
+/* 飘带：一条连续的管状曲面（不是方块拼接）。
+   性能考虑：每帧重建 TubeGeometry 会产生大量临时对象，
+   所以这里一次性建好几何，之后只更新顶点位置。 */
+const SCARF_SEGS = 18;           // 沿曲线的段数（原26，降低以减少每帧计算量）
+const SCARF_RADIAL = 5;          // 截面细分（原6）
+const SCARF_VERTS_PER_RING = SCARF_RADIAL + 1;
+
+function makeScarfTail(radius, zOff, phase) {
+  const ringCount = SCARF_SEGS + 1;
+  const vertCount = ringCount * SCARF_VERTS_PER_RING;
+
+  const geo = new THREE.BufferGeometry();
+  const posArr = new Float32Array(vertCount * 3);
+  const nrmArr = new Float32Array(vertCount * 3);
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrmArr, 3));
+
+  // 索引：把相邻两圈连成四边形
+  const idx = [];
+  for (let i = 0; i < SCARF_SEGS; i++) {
+    for (let j = 0; j < SCARF_RADIAL; j++) {
+      const a = i * SCARF_VERTS_PER_RING + j;
+      const b = a + SCARF_VERTS_PER_RING;
+      idx.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  geo.setIndex(idx);
+
+  const mesh = new THREE.Mesh(geo, mat.scarf);
+  mesh.frustumCulled = false;      // 顶点每帧变化，避免包围球失效被裁剪
+  scarfGroup.add(mesh);
+
+  return { mesh, geo, posArr, nrmArr, radius, zOff, phase,
+           pts: Array.from({ length: ringCount }, () => new THREE.Vector3()) };
+}
+
+const scarfTails = [
+  makeScarfTail(0.034, 0.085, 0.0),
+  makeScarfTail(0.027, 0.030, 1.4),
+];
+
+// 复用的临时向量
+const _tan = new THREE.Vector3();
+const _nrm = new THREE.Vector3();
+const _bin = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+
+/** 围巾飘动：只更新顶点位置，不重建几何 */
+function updateScarf(ph) {
+  for (const tail of scarfTails) {
+    const baseX = SCARF_NECK.x - 0.06;
+    const baseY = SCARF_NECK.y + 0.01;
+
+    // 1) 计算中心曲线上的采样点
+    for (let i = 0; i <= SCARF_SEGS; i++) {
+      const t = i / SCARF_SEGS;
+      const x = baseX - t * 0.78;
+      const y = baseY + t * 0.30
+              + Math.sin(ph * 3.0 - t * 4.2 + tail.phase) * (0.035 + t * 0.075);
+      const z = tail.zOff
+              + Math.sin(ph * 2.2 - t * 3.0 + tail.phase) * t * 0.115;
+      tail.pts[i].set(x, y, z);
+    }
+
+    // 2) 沿曲线扫出管状截面
+    const arr = tail.posArr;
+    let k = 0;
+    for (let i = 0; i <= SCARF_SEGS; i++) {
+      const p = tail.pts[i];
+      const pPrev = tail.pts[Math.max(0, i - 1)];
+      const pNext = tail.pts[Math.min(SCARF_SEGS, i + 1)];
+
+      _tan.subVectors(pNext, pPrev);
+      if (_tan.lengthSq() < 1e-10) _tan.set(-1, 0, 0);
+      _tan.normalize();
+
+      // 构造正交基（法线、副法线）
+      _nrm.crossVectors(_tan, _up);
+      if (_nrm.lengthSq() < 1e-8) _nrm.set(0, 0, 1);
+      _nrm.normalize();
+      _bin.crossVectors(_tan, _nrm).normalize();
+
+      // 布带末端收窄，做出飘带渐渐变细的感觉
+      const t = i / SCARF_SEGS;
+      const r = tail.radius * (1 - t * 0.45);
+      // 布是扁的：法线方向窄、副法线方向宽
+      const rN = r * 0.42, rB = r * 1.35;
+
+      for (let j = 0; j <= SCARF_RADIAL; j++) {
+        const a = (j / SCARF_RADIAL) * Math.PI * 2;
+        const ca = Math.cos(a) * rN, sa = Math.sin(a) * rB;
+        arr[k++] = p.x + _nrm.x * ca + _bin.x * sa;
+        arr[k++] = p.y + _nrm.y * ca + _bin.y * sa;
+        arr[k++] = p.z + _nrm.z * ca + _bin.z * sa;
+      }
+    }
+
+    // 手算法线：管状曲面的法线就是截面径向方向，可直接由正交基得出，
+    // 无需每帧调用 computeVertexNormals（它会遍历所有面做累加，开销大）。
+    let n = 0;
+    for (let i = 0; i <= SCARF_SEGS; i++) {
+      // 重新取该环的法线基（与上面循环一致，但只需基于切线重建一次）
+      const p = tail.pts[i];
+      const pPrev = tail.pts[Math.max(0, i - 1)];
+      const pNext = tail.pts[Math.min(SCARF_SEGS, i + 1)];
+
+      _tan.subVectors(pNext, pPrev);
+      if (_tan.lengthSq() < 1e-10) _tan.set(-1, 0, 0);
+      _tan.normalize();
+
+      _nrm.crossVectors(_tan, _up);
+      if (_nrm.lengthSq() < 1e-8) _nrm.set(0, 0, 1);
+      _nrm.normalize();
+      _bin.crossVectors(_tan, _nrm).normalize();
+
+      const rB_ = tail.radius * (1 - (i / SCARF_SEGS) * 0.45) * 1.35;
+      const rN_ = tail.radius * (1 - (i / SCARF_SEGS) * 0.45) * 0.42;
+
+      for (let j = 0; j <= SCARF_RADIAL; j++) {
+        const a = (j / SCARF_RADIAL) * Math.PI * 2;
+        const ca = Math.cos(a) / (rN_ || 1), sa = Math.sin(a) / (rB_ || 1);
+        // 椭圆截面的法线 ≈ 归一化的 (ca/rN, sa/rB) 组合
+        const nx = _nrm.x * ca + _bin.x * sa;
+        const ny = _nrm.y * ca + _bin.y * sa;
+        const nz = _nrm.z * ca + _bin.z * sa;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        tail.nrmArr[n++] = nx / len;
+        tail.nrmArr[n++] = ny / len;
+        tail.nrmArr[n++] = nz / len;
+      }
+    }
+
+    tail.geo.attributes.position.needsUpdate = true;
+    tail.geo.attributes.normal.needsUpdate = true;
+  }
+}
+
+updateScarf(0);   // 先建一次，避免首帧无几何
+
+/* ============================================================
+   9. 喙 + 喉囊（鹈鹕的灵魂）
+   ============================================================ */
+const beakGroup = new THREE.Group();
+// 喙根相对头中心的位置
+beakGroup.position.copy(beakRoot).sub(headP);
+beakGroup.rotation.z = -0.11;          // 略微下垂
+headGroup.add(beakGroup);
+
+// 上喙：锥形圆柱，上下压扁
+const upperBeak = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.030, 0.112, BEAM_LEN, 12), mat.beak
+);
+upperBeak.rotation.z = -Math.PI / 2;   // 轴线转到 +X
+upperBeak.scale.set(0.56, 1, 1);       // 局部 X → 世界 Y，压扁上下
+upperBeak.position.x = BEAM_LEN / 2;
+beakGroup.add(upperBeak);
+
+// 喙尖小钩
+const beakHook = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), mat.beakTip);
+beakHook.scale.set(1, 0.9, 0.85);
+beakHook.position.set(BEAM_LEN + 0.01, -0.008, 0);
+beakGroup.add(beakHook);
+
+// 喙脊（上缘的一道棱，增加立体感）
+const ridge = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.012, 0.040, BEAM_LEN * 0.92, 6), mat.beakTip
+);
+ridge.rotation.z = -Math.PI / 2;
+ridge.position.set(BEAM_LEN * 0.48, 0.044, 0);
+beakGroup.add(ridge);
+
+// 喉囊：下垂的椭球，中间最鼓
+const pouch = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 14), mat.pouch);
+pouch.scale.set(BEAM_LEN * 0.50, 0.165, 0.105);
+pouch.position.set(BEAM_LEN * 0.46, -0.135, 0);
+beakGroup.add(pouch);
+
+// 囊边（喙与囊的接缝）
+const pouchEdge = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.014, 0.030, BEAM_LEN * 0.94, 6), mat.pouchEdge
+);
+pouchEdge.rotation.z = -Math.PI / 2;
+pouchEdge.scale.set(1, 1, 1.4);
+pouchEdge.position.set(BEAM_LEN * 0.47, -0.052, 0);
+beakGroup.add(pouchEdge);
+
+/* ============================================================
+   10. 翅膀：从肩伸到车把
+   注意：Object3D.lookAt 对非相机对象是「+Z 轴」指向目标
+   （相机是 -Z），所以身体沿 +Z 铺开。
+   ============================================================ */
+const shoulderBase = (side) => V(-0.10, 2.84, side * 0.30);
+const wristOf = (side) => V(barGrip.x - 0.06, barGrip.y + 0.04, side * 0.40);
+const WING_LEN = shoulderBase(1).distanceTo(wristOf(1));
+
+const wings = [];
+
+function makeWing(side) {
+  const g = new THREE.Group();          // 位置/朝向每帧更新
+
+  // 翅膀主体：扁椭球，沿 +Z 铺开
+  const wing = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12), mat.feather);
+  wing.scale.set(0.135, 0.062, WING_LEN * 0.50);
+  wing.position.z = WING_LEN * 0.48;
+  g.add(wing);
+
+  // 肩部覆盖羽
+  const cover = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), mat.featherDim);
+  cover.scale.set(0.16, 0.105, WING_LEN * 0.22);
+  cover.position.z = WING_LEN * 0.13;
+  g.add(cover);
+
+  // 末端几根飞羽（朝手腕方向）
+  for (let i = 0; i < 4; i++) {
+    const t = i / 3;
+    const f = new THREE.Mesh(new THREE.ConeGeometry(0.038, WING_LEN * 0.30, 5), mat.featherDim);
+    f.scale.set(1, 1, 0.5);
+    f.position.set((t - 0.5) * 0.15, -0.025, WING_LEN * (0.80 + 0.05 * Math.sin(t * Math.PI)));
+    f.rotation.x = Math.PI / 2;         // 锥尖朝 +Z
+    f.rotation.z = (t - 0.5) * 0.5;
+    g.add(f);
+  }
+
+  root.add(g);
+  const hand = new THREE.Mesh(new THREE.SphereGeometry(0.078, 10, 8), mat.featherWarm);
+  hand.scale.set(1, 0.72, 1.15);
+  root.add(hand);
+
+  const w = { g, hand, side };
+  wings.push(w);
+  return w;
+}
+makeWing(-1);
+makeWing(1);
+
+/** 每帧把翅膀从肩瞄向车把，手精确贴在把套上 */
+function updateWings(lift, sway) {
+  for (const w of wings) {
+    const sh = shoulderBase(w.side).add(V(0, lift, sway));
+    const wr = wristOf(w.side);
+    w.g.position.copy(sh);
+    w.g.lookAt(wr);                     // +Z 指向手腕
+    w.hand.position.copy(wr);
+  }
+}
+
+/* ============================================================
+   11. 腿（每帧 IK）
+   ============================================================ */
+function makeLeg(side) {
+  // 半径内置在几何体里：上粗下细
+  const thighGeo = new THREE.CylinderGeometry(0.082, 0.062, 1, 8);
+  const shinGeo  = new THREE.CylinderGeometry(0.060, 0.042, 1, 8);
+
+  const thigh = new THREE.Mesh(thighGeo, mat.leg);
+  const shin  = new THREE.Mesh(shinGeo,  mat.legDark);
+
+  // 蹼足：扁椭球 + 三趾
+  const foot = new THREE.Group();
+  const sole = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 9), mat.leg);
+  sole.scale.set(0.13, 0.030, 0.10);
+  foot.add(sole);
+  for (let i = -1; i <= 1; i++) {
+    const toe = new THREE.Mesh(new THREE.ConeGeometry(0.030, 0.14, 5), mat.legDark);
+    toe.scale.set(1, 1, 0.55);
+    toe.rotation.z = -Math.PI / 2;
+    toe.rotation.y = i * 0.42;
+    toe.position.set(0.075, -0.005, i * 0.045);
+    foot.add(toe);
+  }
+
+  const knee = new THREE.Mesh(new THREE.SphereGeometry(0.090, 12, 10), mat.legDark);
+  const ankle = new THREE.Mesh(new THREE.SphereGeometry(0.056, 12, 10), mat.legDark);
+
+  root.add(thigh, shin, foot, knee, ankle);
+  return { thigh, shin, foot, knee, ankle, side };
+}
+
+const legL = makeLeg(-1);
+const legR = makeLeg(1);
+
+/* ============================================================
+   12. 两段 IK
+   ============================================================ */
+const _toT = new THREE.Vector3();
+const _perp = new THREE.Vector3();
+
+/**
+ * 已知髋点与目标点，求膝位置（膝盖朝 poleDir 方向弯）
+ */
+const _ikOut = new THREE.Vector3();
+
+/** 求解两段 IK：把膝点写入 out（不分配新对象） */
+function solveIK(hip, target, l1, l2, poleDir, out) {
+  _toT.subVectors(target, hip);
+  const rawD = _toT.length();
+  const maxD = (l1 + l2) * 0.999;
+  // 注意：先算有效距离，再用单位方向，顺序不能错
+  const d = Math.min(Math.max(rawD, 1e-4), maxD);
+  _toT.divideScalar(rawD || 1);
+
+  // 余弦定理求髋关节处夹角
+  const cosA = (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d);
+  const a = Math.acos(clamp(cosA, -1, 1));
+
+  // 把 poleDir 投影到垂直于 toT 的平面，作为弯曲平面
+  _perp.copy(poleDir).addScaledVector(_toT, -poleDir.dot(_toT));
+  if (_perp.lengthSq() < 1e-8) _perp.set(1, 0, 0);
+  _perp.normalize();
+
+  return (out || _ikOut)
+    .copy(hip)
+    .addScaledVector(_toT, l1 * Math.cos(a))
+    .addScaledVector(_perp, l1 * Math.sin(a));
+}
+
+/** 把一条腿摆到踏板位置 */
+const JOINT_OVERLAP = 0.055;   // 两段在关节处互相穿插，避免弯折时露出空隙
+
+// poseLeg 复用的临时向量（串行使用，互不覆盖）
+const _legHip = new THREE.Vector3();
+const _legAnkle = new THREE.Vector3();
+const _legKnee = new THREE.Vector3();
+const _legDir1 = new THREE.Vector3();
+const _legDir2 = new THREE.Vector3();
+const _legTmp = new THREE.Vector3();
+const _POLE_DIR = new THREE.Vector3(1, 0, 0);
+const ANKLE_LIFT = PEDAL_HALF + 0.030;
+
+function poseLeg(leg, hip, pedal, torsoLift) {
+  // 髋点随躯干起伏，IK 必须用抬高后的髋点，否则膝盖与髋部脱节
+  _legHip.copy(hip).y += torsoLift;
+
+  // 脚掌中心放在踏板顶面之上（踏板顶面 = 中心 + 半厚）
+  _legAnkle.copy(pedal).y += ANKLE_LIFT;
+
+  solveIK(_legHip, _legAnkle, L1, L2, _POLE_DIR, _legKnee);
+
+  // 沿各自轴线朝关节方向多伸出一段，遮住弯折产生的 V 形缺口
+  _legDir1.subVectors(_legKnee, _legHip).normalize();
+  _legDir2.subVectors(_legAnkle, _legKnee).normalize();
+
+  _legTmp.copy(_legKnee).addScaledVector(_legDir1, JOINT_OVERLAP);
+  setSeg(leg.thigh, _legHip, _legTmp);
+
+  _legTmp.copy(_legKnee).addScaledVector(_legDir2, -JOINT_OVERLAP);
+  setSeg(leg.shin, _legTmp, _legAnkle);
+
+  leg.knee.position.copy(_legKnee);
+  leg.ankle.position.copy(_legAnkle);
+  leg.foot.position.copy(_legAnkle);
+  leg.foot.position.x += 0.012;
+  leg.foot.position.y += 0.004;
+}
+
+/* ============================================================
+   13. 动画
+   ============================================================ */
+const P = { speed: 1.0, paused: false, spin: true };
+let phase = 0;
+
+const clampV = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// updateRig 复用的临时向量
+const _pedalR = new THREE.Vector3();
+const _pedalL = new THREE.Vector3();
+const _bbR = new THREE.Vector3();
+const _bbL = new THREE.Vector3();
+
+function updateRig(ph) {
+  // --- 轮子：曲柄转 ph，轮子转 ph*gearRatio（向前 = 绕 Z 负向） ---
+  const wheelAngle = -ph * gearRatio;
+  rearWheel.rotation.z = wheelAngle;
+  frontWheel.rotation.z = wheelAngle;
+
+  // --- 曲柄与踏板 ---
+  // 车轮前进时顺时针（rotation.z 减小），曲柄必须同向，否则踩踏方向与车轮相反。
+  // 因此踏板角度取 -ph（顺时针），而不是 +ph。
+  const pr = _pedalR.set(
+    bb.x + Math.cos(-ph) * crankR,
+    bb.y + Math.sin(-ph) * crankR,
+    0.185);
+  const pl = _pedalL.set(
+    bb.x + Math.cos(-ph + Math.PI) * crankR,
+    bb.y + Math.sin(-ph + Math.PI) * crankR,
+    -0.185);
+
+  setSeg(crankArmR, _bbR.set(bb.x, bb.y, 0.185), pr);
+  setSeg(crankArmL, _bbL.set(bb.x, bb.y, -0.185), pl);
+
+  pedalR.position.copy(pr);
+  pedalL.position.copy(pl);
+  // 踏板保持水平：不随曲柄转
+
+  // --- 躯干起伏（每圈两次），绕身体中心旋转 ---
+  const lift = Math.sin(ph * 2) * 0.022;
+  const sway = Math.sin(ph) * 0.012;
+  setTorsoMotion(
+    lift, sway,
+    Math.sin(ph * 2 + 0.6) * 0.018,
+    Math.sin(ph) * 0.012,
+  );
+
+  // --- 腿 ---
+  poseLeg(legR, hipR, pr, lift);
+  poseLeg(legL, hipL, pl, lift);
+
+  // --- 翅膀（跟着躯干起伏） ---
+  updateWings(lift, sway);
+
+  // --- 头部轻微点头（headGroup 已定位在 headP，这里只做局部偏移） ---
+  headGroup.rotation.z = Math.sin(ph * 2 + 0.4) * 0.035;
+  headGroup.position.y = headP.y + Math.sin(ph * 2) * 0.008;
+
+  // --- 围巾飘动 ---
+  updateScarf(ph);
+
+  // --- 喉囊晃动（有弹性感） ---
+  const wob = Math.sin(ph * 2 + 1.2) * 0.06;
+  pouch.scale.y = 0.165 * (1 + wob * 0.5);
+  pouch.position.y = -0.135 + wob * 0.012;
+}
+
+/* ============================================================
+   14. UI
+   ============================================================ */
+function syncLabels() {
+  const el = document.querySelector('[data-out="speed"]');
+  if (el) el.textContent = P.speed.toFixed(2);
+}
+document.querySelectorAll('input[type=range]').forEach(el => {
+  el.addEventListener('input', () => {
+    P[el.dataset.key] = parseFloat(el.value);
+    syncLabels();
+  });
+});
+
+const btnPause = document.getElementById('btnPause');
+btnPause.onclick = () => {
+  P.paused = !P.paused;
+  btnPause.textContent = P.paused ? '继续' : '暂停';
+  btnPause.classList.toggle('on', P.paused);
+};
+
+const btnSpin = document.getElementById('btnSpin');
+btnSpin.onclick = () => {
+  P.spin = !P.spin;
+  controls.autoRotate = P.spin;
+  btnSpin.classList.toggle('on', P.spin);
+};
+
+function setView(pos) {
+  P.spin = false;
+  controls.autoRotate = false;
+  btnSpin.classList.remove('on');
+  camera.position.copy(pos);
+  controls.target.set(0, 2.0, 0);
+  controls.update();
+}
+document.getElementById('btnSide').onclick  = () => setView(V(0.4, 2.4, 8.6));
+document.getElementById('btnFront').onclick = () => setView(V(8.4, 2.9, 1.6));
+document.getElementById('btnReset').onclick = () => {
+  setView(V(5.2, 3.5, 6.4));
+  P.spin = true;
+  controls.autoRotate = true;
+  btnSpin.classList.add('on');
+};
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ============================================================
+   15. 启动
+   ============================================================ */
+syncLabels();
+controls.autoRotate = !dbgView;
+controls.autoRotateSpeed = 0.55;
+
+// URL 参数控制初始视角，便于截图验证：?view=side|front|rear|top|hero&spin=0&crank=1.2
+(function applyUrlView() {
+  const q = new URLSearchParams(location.search);
+  const views = {
+    // 与初始视角保持一致，都按 1.12 倍拉远
+    side:  V(0.02, 2.39, 10.30),
+    front: V(10.53, 2.78, 0.02),
+    rear:  V(-10.53, 2.78, 0.02),
+    top:   V(0.02, 12.64, 0.67),
+    hero:  V(5.82, 3.68, 7.17),
+  };
+  if (q.has('view') && views[q.get('view')]) {
+    camera.position.copy(views[q.get('view')]);
+    controls.target.set(0, 2.0, 0);
+    controls.update();
+  }
+  if (q.get('spin') === '0') {
+    P.spin = false;
+    controls.autoRotate = false;
+    btnSpin.classList.remove('on');
+  }
+  if (q.has('crank')) phase = parseFloat(q.get('crank')) || 0;
+})();
+
+updateRig(0);
+updateRig(0.6);   // 先跑两帧确认 IK 不炸
+
+const clock = new THREE.Clock();
+let frames = 0;
+
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  let dPhase = 0;
+  if (!P.paused) {
+    dPhase = dt * P.speed * 2.5;
+    phase += dPhase;
+    if (phase > Math.PI * 2 * 1000) phase -= Math.PI * 2 * 1000;  // 防止精度衰减
+  }
+  updateRig(phase);
+
+  // 道旁景物向后滚动：车轮转 dPhase 弧度 → 车子前进 wheelR*dPhase
+  if (!P.paused) updateScrollingProps(wheelR * dPhase);
+
+  // 云朵缓慢飘移
+  for (const cl of clouds.children) {
+    cl.position.x += cl.userData.drift * dt;
+    if (cl.position.x > 13) cl.position.x = -13;
+  }
+
+  controls.update();
+  renderer.render(scene, renderCam);
+
+  frames++;
+  if (frames === 4) {
+    const info = renderer.info.render;
+    diagEl.dataset.frames = String(frames);
+    diagEl.dataset.triangles = String(info.triangles);
+    diagEl.dataset.calls = String(info.calls);
+    diagEl.dataset.webgl = renderer.getContext().getParameter(renderer.getContext().VERSION);
+    console.log('[diag]', { frames, triangles: info.triangles, calls: info.calls });
+    setDiag(`三角形 ${info.triangles.toLocaleString()} · draw call ${info.calls} · 曲柄 ${(phase % (Math.PI * 2)).toFixed(2)} rad`);
+  } else if (frames > 4) {
+    // 状态行偶尔更新，避免每帧写 DOM
+    if (frames % 20 === 0) {
+      const info = renderer.info.render;
+      setDiag(`三角形 ${info.triangles.toLocaleString()} · draw call ${info.calls} · 曲柄 ${(phase % (Math.PI * 2)).toFixed(2)} rad`);
+    }
+  }
+}
+animate();
+</script>
+</body>
+</html>
