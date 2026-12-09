@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.58.1"
+AGENT_VERSION = "0.59.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -6213,19 +6213,38 @@ def run_image_gen_tool(
     config: dict[str, Any],
     prompt: str,
     size: str | None = None,
+    image_urls: list[str] | None = None,
     cancel_event: "threading.Event | None" = None,
 ) -> list[dict[str, Any]]:
-    """Ask the configured image model to draw something; return image parts."""
+    """Ask the configured image model to draw something; return image parts.
+
+    ``image_urls`` turns this into an edit or a reference-guided generation:
+    the pictures go into the same user message as the prompt, which is what
+    image models that accept input look at. Passing them changes nothing for a
+    text-only image model -- it ignores the parts and draws from the prompt
+    alone, so the caller cannot tell the difference from the response. The
+    tool description says so instead of probing, for the same reason
+    ``image_tool_settings`` does not probe: a wrong guess either disables a
+    capability the user paid for or offers one that silently does nothing.
+    """
     client = build_image_tool_client(config, IMAGE_TOOL_IMAGE_GEN, cancel_event)
     text = (prompt or "").strip()
     if not text:
         raise ImageToolError("prompt must not be empty")
-    messages = [{"role": "user", "content": text}]
+    pictures = [url for url in (image_urls or []) if url]
+    if pictures:
+        content: Any = [{"type": "text", "text": text}]
+        content.extend(
+            {"type": "image_url", "image_url": {"url": url}} for url in pictures
+        )
+        messages = [{"role": "user", "content": content}]
+    else:
+        messages = [{"role": "user", "content": text}]
     try:
         reply = client.chat(messages, [], cancel_event=cancel_event)
     except ChatCancelled:
         raise
-    except ChatError as exc:
+    except (ChatError, ImageError) as exc:
         raise ImageToolError(str(exc)) from exc
     images = reply.get("_generated_images")
     if not isinstance(images, list) or not images:
@@ -7298,6 +7317,44 @@ def image_data_url(ref: str) -> str:
     mime = _image_mime(data)
     if mime is None:
         raise ImageError(f"unsupported image format in {ref}")
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def image_path_to_data_url(path: str, base: str | None = None) -> str:
+    """Turn a file path into a data URL for an image model.
+
+    ``base`` is the directory relative paths resolve against -- the current
+    conversation's workspace when a tool calls this. Any other path (absolute,
+    ``~``, or relative-with-``..``) is used as given: the model may legitimately
+    want to edit a picture the user has open somewhere else, and the tool layer
+    already runs behind the same approval rules as the other file tools.
+    """
+    raw = (path or "").strip()
+    if not raw:
+        raise ImageError("image path must not be empty")
+    expanded = _expand_user(raw)
+    if os.path.isabs(expanded):
+        target = os.path.abspath(expanded)
+    elif base:
+        # 相对路径按会话工作区解析，和 read_file / glob 一致。
+        target = os.path.abspath(os.path.join(base, expanded))
+    else:
+        target = os.path.abspath(expanded)
+    if not os.path.isfile(target):
+        raise ImageError(f"image not found: {path}")
+    try:
+        with open(target, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise ImageError(f"cannot read image {path}: {exc}") from exc
+    if not data:
+        raise ImageError(f"image is empty: {path}")
+    mime = _image_mime(data)
+    if mime is None:
+        raise ImageError(
+            f"not a supported image file: {path} "
+            "(png, jpeg, gif, webp and bmp are accepted)"
+        )
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
@@ -17058,7 +17115,14 @@ IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "session, and the transcript keeps only a reference to them. "
                 "Write the prompt as a full visual description: "
                 "subject, style, composition, colours, and any text that must "
-                "appear in the image."
+                "appear in the image.\n\n"
+                "Pass `images` to work from existing pictures: one image plus an "
+                "instruction edits it (change this colour, remove that object), "
+                "and several images are treated as references to combine. When "
+                "editing, say what must stay the same as well as what changes -- "
+                "otherwise the model may redraw the whole scene. Only image "
+                "models that accept image input support this; a text-only image "
+                "model ignores the pictures and just draws from the prompt."
             ),
             "parameters": {
                 "type": "object",
@@ -17067,7 +17131,17 @@ IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         "type": "string",
                         "description": (
                             "What to draw. Be specific about subject, style and "
-                            "layout; put literal text to render in quotes."
+                            "layout; put literal text to render in quotes. When "
+                            "editing, state what changes and what stays the same."
+                        ),
+                    },
+                    "images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Input pictures to edit or use as references. Each is "
+                            "a path: relative paths resolve against the current "
+                            "workspace. Omit for plain text-to-image."
                         ),
                     },
                 },
@@ -22584,8 +22658,17 @@ class Workspace:
         except ImageToolError as exc:
             raise ToolError(f"describe_image failed: {exc}") from exc
 
-    def generate_image(self, prompt: str = "") -> str:
+    def generate_image(
+        self,
+        prompt: str = "",
+        images: Any = None,
+    ) -> str:
         """Draw an image with the configured image model and store it in the turn.
+
+        ``images`` turns this into an edit: each entry is a path to an existing
+        picture, which is sent to the image model alongside the prompt. Only
+        models that accept image input act on them; a text-only image model
+        ignores the pictures and draws from the prompt alone.
 
         The picture has to end up on the assistant message, which the tool
         method cannot reach on its own, so it is parked on the workspace and
@@ -22593,29 +22676,92 @@ class Workspace:
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ToolError("prompt must be a non-empty string")
+        # 工具参数经 JSON 进来，可能是字符串、列表或 null；统一成路径列表。
+        if images is None:
+            wanted: list[str] = []
+        elif isinstance(images, str):
+            wanted = [images] if images.strip() else []
+        elif isinstance(images, (list, tuple)):
+            wanted = []
+            for item in images:
+                if not isinstance(item, str) or not item.strip():
+                    raise ToolError("images must contain non-empty path strings")
+                wanted.append(item.strip())
+        else:
+            raise ToolError("images must be a list of paths")
         config = self._image_tool_config()
         if image_tool_settings(config, IMAGE_TOOL_IMAGE_GEN) is None:
             raise ToolError(
                 "图片生成工具未配置；在 config.json 的 image_tools.image_gen 里加上连接和模型即可启用"
             )
+        image_urls: list[str] = []
+        if wanted:
+            if len(wanted) > MAX_IMAGES:
+                raise ToolError(
+                    f"too many input images: {len(wanted)} (max {MAX_IMAGES})"
+                )
+            # 把本地图片发给外部模型，和 describe_image、http_request 的 POST
+            # 是同一件事：图像内容会离开这台机器。所以按同样的规则征求同意。
+            if not self._approve(
+                "generate_image",
+                "把本地图片发给图片模型: " + ", ".join(wanted),
+                read_only=True,
+            ):
+                raise ToolError("permission denied by user")
+            for item in wanted:
+                try:
+                    image_urls.append(image_path_to_data_url(item, self.root))
+                except ImageError as exc:
+                    raise ToolError(str(exc)) from exc
         try:
-            images = run_image_gen_tool(
-                config, prompt.strip(), cancel_event=self.cancel_event
+            images_out = run_image_gen_tool(
+                config,
+                prompt.strip(),
+                image_urls=image_urls,
+                cancel_event=self.cancel_event,
             )
         except ImageToolError as exc:
             raise ToolError(f"generate_image failed: {exc}") from exc
         # 挂到本轮作用域上，由工具循环在拿到结果后并进这条 assistant 消息。
         # 直接返回图片会让几十万 token 的 base64 进入上下文。
         pending = self.pending_images
-        pending.extend(images)
+        pending.extend(images_out)
         self.pending_images = pending
-        count = len(images)
-        # 只说数量和可见性，不说文件位置：此时图片还在 pending 里，没落盘，
-        # 告诉模型路径它会去查，但查不到（文件还没写）。落盘是 run_turn
-        # 结束时才做的，模型不需要参与。
-        return (
-            f"已生成 {count} 张图片，用户可以直接看到。"
-        )
+        count = len(images_out)
+        # 立即落盘并把路径交回模型：下一轮想再编辑这张图时，模型得能引用它。
+        # 落盘用的是 store_image 的 ref（相对 IMAGES_DIR），绝对路径由
+        # image_path_for 换算——这样移动整个 ~/.benben-agent 也不会失效。
+        # 已经写了 ref 的 part 会被 _detach_message_images 跳过，不会重复写。
+        paths: list[str] = []
+        session_uuid = self.session_uuid or ""
+        if session_uuid:
+            for index, part in enumerate(images_out):
+                if not isinstance(part, dict) or part.get("ref"):
+                    continue
+                url = (part.get("image_url") or {}).get("url")
+                if not isinstance(url, str) or ";base64," not in url:
+                    continue
+                ref = _write_data_url(
+                    session_uuid,
+                    url,
+                    f"tool-{int(time.monotonic() * 1000)}-{index}",
+                )
+                if not ref:
+                    continue
+                part.clear()
+                part.update(_image_ref_entry(ref))
+                try:
+                    paths.append(image_path_for(ref))
+                except ImageError:
+                    continue
+        note = f"已生成 {count} 张图片，用户可以直接看到。"
+        if paths:
+            note += (
+                "\n文件：" + "、".join(paths)
+                + "\n要再改这些图（换风格、改细节、当参考图）时，把上面的路径"
+                "传给 generate_image 的 images 参数即可。"
+            )
+        return note
 
     def spawn_task(
         self,

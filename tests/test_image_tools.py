@@ -426,6 +426,173 @@ finally:
             server_proc.kill()
     shutil.rmtree(home, ignore_errors=True)
 
+# 后面几节还要建临时目录，临时 home 已经被上面清掉了，重新建一个。
+os.makedirs(home, exist_ok=True)
+
+
+# ------------------------------------------------------------ 输入图（编辑 / 图生图 / 多参考）
+#
+# generate_image 以前只能文生图：schema 只有 prompt，底层只发纯文本。支持
+# 输入图的模型（如 MiniMax-H3-Image-N）因此用不上编辑能力。这些检查盯两件事：
+# 图片路径能被正确读成 data URL，以及传图时请求真的带上了 image_url 部分。
+
+print("\n== 输入图：路径解析 ==")
+
+
+def _tiny_png(width=8, height=8, rgb=(200, 30, 40)):
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+
+    def chunk(tag, data):
+        body = struct.pack(">I", len(data)) + tag + data
+        return body + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+img_ws = tempfile.mkdtemp(prefix="img-ws-")
+png_path = os.path.join(img_ws, "pic.png")
+with open(png_path, "wb") as handle:
+    handle.write(_tiny_png())
+txt_path = os.path.join(img_ws, "note.txt")
+with open(txt_path, "w", encoding="utf-8") as handle:
+    handle.write("not an image")
+
+check(
+    "相对路径按给定基准解析",
+    agent.image_path_to_data_url("pic.png", img_ws).startswith("data:image/png;base64,"),
+)
+check(
+    "绝对路径直接使用",
+    agent.image_path_to_data_url(png_path).startswith("data:image/png;base64,"),
+)
+for bad_name, bad_arg, label in [
+    ("空路径", "", "image path must not be empty"),
+    ("文件不存在", "missing.png", "image not found"),
+    ("不是图片", "note.txt", "not a supported image file"),
+]:
+    try:
+        agent.image_path_to_data_url(bad_arg, img_ws)
+        check(f"{bad_name}要报错", False, "没有抛出 ImageError")
+    except agent.ImageError as exc:
+        check(f"{bad_name}要报错", label in str(exc), str(exc))
+
+print("\n== 输入图：schema ==")
+gen_schema = agent.IMAGE_TOOL_SCHEMAS[agent.IMAGE_TOOL_IMAGE_GEN]["function"]
+gen_props = gen_schema["parameters"]["properties"]
+check("schema 暴露 images 参数", "images" in gen_props, list(gen_props))
+check("images 是字符串数组", gen_props["images"].get("type") == "array", gen_props["images"])
+check(
+    "images 不是必填（纯文生图仍可用）",
+    gen_schema["parameters"]["required"] == ["prompt"],
+    gen_schema["parameters"]["required"],
+)
+check(
+    "描述里说明有些模型会忽略输入图",
+    "ignores the pictures" in gen_schema["description"],
+    gen_schema["description"][:120],
+)
+
+print("\n== 输入图：请求真的带上了图 ==")
+
+captured: list = []
+
+
+class _CaptureClient:
+    """替身客户端：记下发出去的 messages，回一张假图。"""
+
+    model = "fake-image-model"
+    base_url = "http://127.0.0.1:9/v1"
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def chat(self, messages, tools=None, cancel_event=None, **kwargs):
+        captured.append(messages)
+        return {
+            "_generated_images": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ],
+            "content": "",
+        }
+
+
+_orig_build = agent.build_image_tool_client
+_orig_loader = agent.Workspace._image_tool_config
+agent.build_image_tool_client = lambda *a, **kw: _CaptureClient()
+agent.Workspace._image_tool_config = lambda self: {
+    "image_tools": {agent.IMAGE_TOOL_IMAGE_GEN: {"connection": "c", "model": "m"}},
+    "connections": {"c": {}},
+}
+try:
+    edit_ws = make_workspace()
+    edit_ws.root = img_ws
+
+    captured.clear()
+    agent.run_image_gen_tool(
+        {"image_tools": {}}, "把背景改成蓝色", image_urls=[agent.image_path_to_data_url(png_path)]
+    )
+    sent = captured[-1][0]["content"]
+    check("传图时 content 是数组", isinstance(sent, list), type(sent).__name__)
+    check(
+        "数组里有文字和图片两部分",
+        isinstance(sent, list)
+        and [part["type"] for part in sent] == ["text", "image_url"],
+        sent if not isinstance(sent, list) else [p.get("type") for p in sent],
+    )
+    check(
+        "文字就是 prompt",
+        isinstance(sent, list) and sent[0]["text"] == "把背景改成蓝色",
+        sent,
+    )
+
+    captured.clear()
+    agent.run_image_gen_tool({"image_tools": {}}, "画一只猫")
+    plain = captured[-1][0]["content"]
+    check("不传图时 content 仍是纯字符串", isinstance(plain, str) and plain == "画一只猫", plain)
+
+    captured.clear()
+    two = [
+        agent.image_path_to_data_url(png_path),
+        agent.image_path_to_data_url(png_path),
+    ]
+    agent.run_image_gen_tool({"image_tools": {}}, "把两张图合起来", image_urls=two)
+    sent_two = captured[-1][0]["content"]
+    check(
+        "多张图按顺序全部送出",
+        isinstance(sent_two, list)
+        and sum(1 for p in sent_two if p.get("type") == "image_url") == 2,
+        sent_two if not isinstance(sent_two, list) else len(sent_two),
+    )
+
+    print("\n== 工具层：参数校验 ==")
+    for bad, label in [
+        (123, "images must be a list of paths"),
+        ({"a": 1}, "images must be a list of paths"),
+        ([1, 2], "images must contain non-empty path strings"),
+        (["  "], "images must contain non-empty path strings"),
+    ]:
+        try:
+            edit_ws.generate_image("x", bad)
+            check(f"{bad!r} 要报错", False, "没有抛出 ToolError")
+        except agent.ToolError as exc:
+            check(f"{bad!r} 要报错", label in str(exc), str(exc))
+
+    try:
+        edit_ws.generate_image("x", ["a.png"] * (agent.MAX_IMAGES + 1))
+        check("超过 MAX_IMAGES 要报错", False, "没有抛出 ToolError")
+    except agent.ToolError as exc:
+        check("超过 MAX_IMAGES 要报错", "too many input images" in str(exc), str(exc))
+finally:
+    agent.build_image_tool_client = _orig_build
+    agent.Workspace._image_tool_config = _orig_loader
+
 print()
 if failures:
     print(f"FAILURES: {len(failures)}")

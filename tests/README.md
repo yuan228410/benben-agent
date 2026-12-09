@@ -14,6 +14,7 @@ python3 tests/run_all.py
 ```bash
 BENBEN_LIVE_LLM=1 python3 tests/manual_workspace_concurrent_llm.py   # 多会话并发不串台
 BENBEN_LIVE_LLM=1 python3 tests/manual_workspace_schedule_llm.py     # 定时任务跑在自己的工作区
+BENBEN_LIVE_LLM=1 python3 tests/manual_image_edit_llm.py             # 用输入图做图片编辑
 ```
 
 也可以单独运行：
@@ -127,7 +128,7 @@ python3 tests/test_bots.py
 | `test_web_images.py` | 图片懒加载、`/api/image`、token 校验 |
 | `test_http_request_cancel.py` | `http_request` 能被停止：连接阶段挂起（本地黑洞 socket，不依赖外网）和读 body 阶段挂起（慢速吐 body）时，停止后 5 秒内退出并说明是用户取消；不取消时正常请求照常返回；无 `cancel_event` 时退回同步路径；连接被拒绝时立刻报错不挂住 |
 | `test_generated_images.py` | 图像生成模型的输出不丢：从 `content` part 提取图（三种协议各自的块形状、拒绝 `file://` 和 `javascript:`、数量上限）、拆成占位文字 + 本地 `_generated_images`、不回传给模型、`clean_assistant_message` 和落盘都保留、`history_view` 索引与 `/api/image` 反查一致、流式拿到空回复时回退非流式（假网关复现百炼中转的真实行为）、`/models` 的 `image-generation` 标签识别；另含 Anthropic `image` 块与 Responses `output_image`/`image_generation_call` 的非流式与流式端到端 |
-| `test_image_tools.py` | 图片识别/生成工具（内部用另一个模型实现，非 agent）按"配置即能力"工作：配置规范化（未知种类、缺字段、空白、超时、大小写）、`image_tool_settings` 的键即能力判定、**四种配置组合下工具列表的差异**（不配就没有工具，只配一个就只有那一个）、只读模式保留 `describe_image` 去掉 `generate_image`、定时任务两个都去掉、工具签名随配置变化、客户端沿用连接但换模型名、按种类给默认超时、连接名不存在时报错列出已知连接；Web 端 GET/POST、立刻生效、写盘、未知连接/种类/缺字段/类型错误的 400 校验且不污染配置 |
+| `test_image_tools.py` | 图片识别/生成工具（内部用另一个模型实现，非 agent）按"配置即能力"工作：配置规范化（未知种类、缺字段、空白、超时、大小写）、`image_tool_settings` 的键即能力判定、**四种配置组合下工具列表的差异**（不配就没有工具，只配一个就只有那一个）、只读模式保留 `describe_image` 去掉 `generate_image`、定时任务两个都去掉、工具签名随配置变化、客户端沿用连接但换模型名、按种类给默认超时、连接名不存在时报错列出已知连接；Web 端 GET/POST、立刻生效、写盘、未知连接/种类/缺字段/类型错误的 400 校验且不污染配置；**输入图（编辑/图生图/多参考）**：路径解析（相对按工作区、绝对直用、`~` 展开）、空路径/不存在/非图片的错误、schema 暴露可选 `images` 且非必填、传图时请求 content 变成文字+image_url 数组、不传图仍是纯字符串、多图按序全部送出、参数类型与超 `MAX_IMAGES` 的拒绝 |
 | `test_robustness.py` | 协议响应容错、畸形工具调用容错 |
 | `test_config.py` | 配置读写、权限、校验、优先级、模型解析、client 工厂 |
 | `test_connect.py` | `/connect` 向导、预设、切换/删除、`--profile`、`--no-env` |
