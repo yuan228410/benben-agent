@@ -800,19 +800,19 @@ _loaded = [(_png_url, "a.png")]
 try:
     agent.transcribe_images_for_text_model({}, _loaded, "这是什么")
     _no_sub_error = ""
-except agent.SubagentError as exc:
+except agent.ImageToolError as exc:
     _no_sub_error = str(exc)
-check("没配 vision 时报错而不是丢图", "no vision subagent" in _no_sub_error, _no_sub_error)
+check("没配 vision 时报错而不是丢图", "图片识别工具" in _no_sub_error, _no_sub_error)
 
 check(
     "没有图片时原样返回",
     agent.transcribe_images_for_text_model({}, [], "你好") == "你好",
 )
 
-_original_vision = agent.run_vision_subagent
+_original_vision = agent.run_vision_image_tool
 try:
-    agent.run_vision_subagent = lambda cfg, url, q, cancel_event=None: "一只橘猫。"
-    _cfg = {"subagents": {"vision": {"connection": "c", "model": "v"}}}
+    agent.run_vision_image_tool = lambda cfg, url, q, cancel_event=None: "一只橘猫。"
+    _cfg = {"image_tools": {"vision": {"connection": "c", "model": "v"}}}
     _converted = agent.transcribe_images_for_text_model(_cfg, _loaded, "这是什么")
     check("转换结果包含原问题", "这是什么" in _converted, _converted[:120])
     check("转换结果包含视觉描述", "一只橘猫" in _converted, _converted[:120])
@@ -830,18 +830,18 @@ try:
     check("多图分别成段", "【a.png】" in _two and "【b.png】" in _two, _two[:200])
 
     def _boom(cfg, url, q, cancel_event=None):
-        raise agent.SubagentError("网关超时")
+        raise agent.ImageToolError("网关超时")
 
-    agent.run_vision_subagent = _boom
+    agent.run_vision_image_tool = _boom
     try:
         agent.transcribe_images_for_text_model(_cfg, _loaded, "x")
         _fail_msg = ""
-    except agent.SubagentError as exc:
+    except agent.ImageToolError as exc:
         _fail_msg = str(exc)
     check("视觉模型失败时带出原因", "网关超时" in _fail_msg, _fail_msg)
     check("失败信息指出是哪张图", "a.png" in _fail_msg, _fail_msg)
 finally:
-    agent.run_vision_subagent = _original_vision
+    agent.run_vision_image_tool = _original_vision
 
 # 代码里三个入口都应该走降级，而不是直接拒绝
 _source = Path(ROOT / "benben-agent.py").read_text(encoding="utf-8")

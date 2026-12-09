@@ -114,7 +114,7 @@ python3 tests/test_bots.py
 | `test_web_images.py` | 图片懒加载、`/api/image`、token 校验 |
 | `test_http_request_cancel.py` | `http_request` 能被停止：连接阶段挂起（本地黑洞 socket，不依赖外网）和读 body 阶段挂起（慢速吐 body）时，停止后 5 秒内退出并说明是用户取消；不取消时正常请求照常返回；无 `cancel_event` 时退回同步路径；连接被拒绝时立刻报错不挂住 |
 | `test_generated_images.py` | 图像生成模型的输出不丢：从 `content` part 提取图（三种协议各自的块形状、拒绝 `file://` 和 `javascript:`、数量上限）、拆成占位文字 + 本地 `_generated_images`、不回传给模型、`clean_assistant_message` 和落盘都保留、`history_view` 索引与 `/api/image` 反查一致、流式拿到空回复时回退非流式（假网关复现百炼中转的真实行为）、`/models` 的 `image-generation` 标签识别；另含 Anthropic `image` 块与 Responses `output_image`/`image_generation_call` 的非流式与流式端到端 |
-| `test_subagents.py` | 图片识别/生成工具（内部用另一个模型实现，非 agent）按"配置即能力"工作：配置规范化（未知种类、缺字段、空白、超时、大小写）、`subagent_settings` 的键即能力判定、**四种配置组合下工具列表的差异**（不配就没有工具，只配一个就只有那一个）、只读模式保留 `describe_image` 去掉 `generate_image`、定时任务两个都去掉、工具签名随配置变化、客户端沿用连接但换模型名、按种类给默认超时、连接名不存在时报错列出已知连接；Web 端 GET/POST、立刻生效、写盘、未知连接/种类/缺字段/类型错误的 400 校验且不污染配置 |
+| `test_image_tools.py` | 图片识别/生成工具（内部用另一个模型实现，非 agent）按"配置即能力"工作：配置规范化（未知种类、缺字段、空白、超时、大小写）、`image_tool_settings` 的键即能力判定、**四种配置组合下工具列表的差异**（不配就没有工具，只配一个就只有那一个）、只读模式保留 `describe_image` 去掉 `generate_image`、定时任务两个都去掉、工具签名随配置变化、客户端沿用连接但换模型名、按种类给默认超时、连接名不存在时报错列出已知连接；Web 端 GET/POST、立刻生效、写盘、未知连接/种类/缺字段/类型错误的 400 校验且不污染配置 |
 | `test_robustness.py` | 协议响应容错、畸形工具调用容错 |
 | `test_config.py` | 配置读写、权限、校验、优先级、模型解析、client 工厂 |
 | `test_connect.py` | `/connect` 向导、预设、切换/删除、`--profile`、`--no-env` |
@@ -162,7 +162,7 @@ python3 tests/test_bots.py
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
 | `test_output_offload.py` | 大输出落盘：阈值边界（恰到阈值原样返回、超一字符即落盘）、文件内容与原输出一致且提示里的路径能 `read_file`/`search` 续读、落盘失败退化成截断提示而不谎报文件、文件 0600 与目录 0700、落盘文件随会话删除清理（彻底删除与清空回收站会删、仅移入回收站则保留、多文件全部清掉且不影响其他会话、重复删除与空 uuid 不报错、三条删除路径都挂了清理）、10 MB 硬上限时明确告知文件也缺这一段（不再用「完整输出」措辞）、无空档（超预算一律落盘且声称长度与实际一致）、报错在尾部时仍可见且给模型的长度不超预算、`job_output` 的尾部提示只在真被截断时出现、常量不变量（阈值≥HEAD+TAIL、阈值==MAX_TOOL_OUTPUT、TAIL>0、硬上限>阈值）、调参失当时 head/tail 仍不重叠且省略数不为负 |
-| `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与用户预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、配置校验、`scheduled_run` 下不提供 `spawn_task` |
+| `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与磁盘预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、Markdown 往返与非法名拒绝、`save` 与 `all_merged` 形状一致、大小写文件名被跳过且不互相覆盖、未知预设名报错并列出可用名、`scheduled_run` 下不提供 `spawn_task` |
 | `test_registry_concurrency.py` | `ModelRegistry` 并发安全：`resolve()` 走兜底遍历时用快照而非活字典（防止另一个会话 `merge_remote()` 扩容时抛 `dictionary changed size during iteration`）、写操作持锁、`_sse` 的写入在锁内（命令的 stdout/stderr 两个线程会同时写同一个 SSE 流） |
 | `test_tool_cache_isolation.py` | 工具列表缓存按会话隔离：缓存键含会话级的 `plan_mode`，缓存在绑定会话上（CLI 无会话时回落 workspace）、`WebSession` 的 `__slots__` 含缓存字段与失效方法、并发下两种计划模式互不串味、同一状态第二次调用命中缓存 |
 | `test_compact_single_request.py` | 压缩改单次请求：只发一次模型调用、超窗口时丢最早的消息、承接旧摘要、预算计算与截断 |

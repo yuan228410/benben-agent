@@ -739,6 +739,20 @@ notes
 - 流式下如果拿到的回复是空的（没有文本、没有图、没有工具调用），三个协议都会自动改用非流式重试一次。百炼中转在 `stream=true` 时只回一个空 usage chunk，`choices` 是空数组，图完全不出现；不重试的话 `--stream` 或 Web 默认的流式路径会静默丢图。
 - `http_request` 工具读响应有 100000 字符上限，图像响应通常两三 MB，会被截断成半截 JSON。截断时会明确标注「JSON is incomplete」，避免模型把半个 base64 当成完整数据去解析。
 
+## 任务子代理的预设
+
+预设（`spawn_task` 的 `profile` 参数）存在 `~/.benben-agent/task_profiles/<名字>.md`，一个预设一个文件：frontmatter 放 `description`/`model`/`read_only`/`max_steps`/`enabled`，正文（`## 工作方式` 之下）是注入子代理系统提示词的 `instructions`，上限 8000 字。
+
+以前这些存在 `config.json` 的 `task_profiles` 键里，`instructions` 限 1000 字、换行要转义；搬成 Markdown 之后能直接编辑、能拷走分享、能进版本库，`config.json` 里不再有这一项（破坏性变更，不读旧键）。
+
+- 内置的 `explore`/`review`/`summarize` 不需要文件存在，写一个同名文件就是覆盖，删掉文件就回到内置值。
+- 文件名必须全小写：`AA.md` 和 `aa.md` 会归一到同一个名字，后读到的那个随机覆盖另一个、而磁盘上留两份。不规范的文件名在读取时跳过并打警告，改个名就能用。
+- 覆盖是**按字段**的：只写 `enabled: false` 不会抹掉 `description` 和 `instructions`。
+- `spawn_task` 的 `profile` 参数描述里会列出可用预设的名字和用途。只列这一句，`instructions` 不进主模型上下文——那是子代理自己的提示词。超过约 1200 字符时折成「… and N more」而不是丢掉，模型得知道还有别的才会去问。
+- 传了不存在的 `profile` 会**报错并列出可用名字**，不再静默忽略。以前模型以为自己要了 `audit`（只读、80 步），实际拿到的是默认值，而且无从察觉。
+- 子代理的系统提示词 = 固定基础规则（不要问用户、要给证据、失败要说进展）+ 运行时信息（工作目录、步数预算、只读限制）+ 预设的 `## 工作方式`。后两段都是运行时拼的：以前只给基础规则，只读子代理会先去试 `write_file` 白花一轮，也不知道自己还剩几步。
+- 预设名只能用 `a-z0-9_-`，且必须以字母或数字开头；读写两边同一条规则，手写的怪文件名在读的时候就被拒掉，而不是等第一次写回才失败。
+
 ## 图片识别与生成：用另一个模型实现的工具
 
 有些模型只看文字，有些只会画图。这一节的功能是**让主模型借用另一个模型**做这两件事。
@@ -747,12 +761,12 @@ notes
 
 - 主模型只看到两个普通函数定义（`describe_image`、`generate_image`），和 `read_file`、`run_command` 走同一条 function calling 通道；
 - 工具内部拿另一个模型跑**一次单轮请求**：不传工具（`client.chat(messages, [])`）、没有循环、没有自己的会话历史、不落盘；
-- 「子 agent」这个配置名是沿用下来的叫法，实际是「用另一个模型实现的工具」。真要加能多轮自主干活的 agent，得另起一套东西。
+- 配置项叫 `image_tools`（代码里对应 `IMAGE_TOOL_*`），旧名 `subagents` 已经改掉了。它只是历史叫法遗留下来的误名——真正能多轮自主干活的子代理是 `spawn_task`，它有独立的消息历史、过滤后的工具集和 `max_steps` 上限。
 
 两种能力都在 `config.json` 里单独配：
 
 ```jsonc
-"subagents": {
+"image_tools": {
   "vision":    { "connection": "gwm", "model": "GLM-4.6V" },
   "image_gen": { "connection": "gwm", "model": "Qwen-Image-2.1-N" }
 }

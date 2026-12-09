@@ -96,7 +96,7 @@ def start_server(responses, delay=0.0):
     return server, model, port
 
 
-def make_config_loader(port, task_profiles=None):
+def make_config_loader(port):
     config = {
         "active": "test",
         "connections": {
@@ -108,7 +108,6 @@ def make_config_loader(port, task_profiles=None):
                 "api_key": "test-key",
             }
         },
-        "task_profiles": task_profiles or {},
     }
     return lambda: config
 
@@ -116,14 +115,23 @@ def make_config_loader(port, task_profiles=None):
 def make_workspace():
     ws = ba.Workspace(tempfile.mkdtemp(prefix="ws-"))
     ws.allow_shell = True
+    # 预设现在是 Markdown 文件，不再是 config.json 的一个键。测试用临时目录，
+    # 不碰真实的 ~/.benben-agent/task_profiles/。
+    ws.task_profile_store = ba.TaskProfileStore(
+        tempfile.mkdtemp(prefix="profiles-")
+    )
     return ws
 
 
 def make_runner(ws, port, task_profiles=None):
+    """Build a runner; ``task_profiles`` are written as Markdown files."""
+    for name, entry in (task_profiles or {}).items():
+        ws.task_profile_store.save(dict(entry, name=name))
     return ba.TaskSubagentRunner(
         workspace=ws,
         client_factory=lambda conn: ba.build_client(conn, timeout=10.0, max_retries=1),
-        config_loader=make_config_loader(port, task_profiles),
+        config_loader=make_config_loader(port),
+        profile_store=ws.task_profile_store,
     )
 
 
@@ -350,6 +358,48 @@ check("spawn 5 次后无残留线程", leaked <= 0, "残留 %d 个线程" % leak
 server.shutdown()
 
 # ---------------------------------------------------------------------------
+print("\n== 7f. 子代理提示词里的运行信息 ==")
+# 基础提示词只讲不变量；工作目录、步数、只读这三样每次调用不同，
+# 不写进去子代理就只能靠猜（试写文件白花一轮、不知还剩几步、不知道自己在哪）。
+server, model, port = start_server([{"content": "完成。", "tool_calls": []}])
+ws = make_workspace()
+runner = make_runner(ws, port)
+runner.run("看看结构", read_only=True, max_steps=5)
+sysm = model.calls[0]["messages"][0]["content"]
+check("提示词含工作目录", ws.root in sysm, sysm[:200])
+check("提示词含步数预算", "5 次模型调用" in sysm, sysm[-200:])
+check("只读子代理被告知只能读", "只读" in sysm, sysm[-200:])
+check("只读子代理拿到替代方案", "写进你的最终结论" in sysm, sysm[-200:])
+check("提示词无三连空行", "\n\n\n" not in sysm)
+server.shutdown()
+
+# 可写子代理不该看到"你只有只读工具"
+server, model, port = start_server([{"content": "完成。", "tool_calls": []}])
+ws = make_workspace()
+runner = make_runner(ws, port)
+runner.run("看看结构", read_only=False, max_steps=8)
+sysm = model.calls[0]["messages"][0]["content"]
+check("可写子代理不出现只读限制", "只读工具" not in sysm, sysm[-200:])
+check("可写子代理仍有工作目录", ws.root in sysm)
+check("可写子代理步数正确", "8 次模型调用" in sysm, sysm[-160:])
+server.shutdown()
+
+# 预设的 instructions 排在运行信息之后，两者都在
+server, model, port = start_server([{"content": "完成。", "tool_calls": []}])
+ws = make_workspace()
+runner = make_runner(ws, port, task_profiles={
+    "note-p": {"instructions": "独特的工作方式标记", "read_only": True, "max_steps": 7}
+})
+runner.run("测试", profile="note-p")
+sysm = model.calls[0]["messages"][0]["content"]
+check("运行信息与预设工作方式共存",
+      "运行信息" in sysm and "独特的工作方式标记" in sysm, sysm[-260:])
+check("运行信息在预设工作方式之前",
+      sysm.index("运行信息") < sysm.index("独特的工作方式标记"))
+check("预设的步数进了运行信息", "7 次模型调用" in sysm, sysm[-200:])
+server.shutdown()
+
+# ---------------------------------------------------------------------------
 print("\n== 8. 预设合并/覆盖/禁用 ==")
 # 内置预设存在
 for name in ("explore", "review", "summarize"):
@@ -375,37 +425,159 @@ merged3 = ba._merge_task_profiles({"explore": {"enabled": False}})
 check("用户禁用内置名后 explore 不在", "explore" not in merged3)
 
 # 开关可逆：只写 enabled 的记录不应抹掉内置的 description / instructions
-shell_only = ba._normalize_task_profiles({"explore": {"enabled": False}})
-check("禁用后 enabled=False 记录保留", "explore" in shell_only)
-reenabled = ba._normalize_task_profiles({"explore": {"enabled": True}})
-merged_re = ba._merge_task_profiles(reenabled)
+shell_only = ba._normalize_task_profile("explore", {"enabled": False})
+check("禁用后 enabled=False 记录保留", shell_only is not None and shell_only["enabled"] is False)
+reenabled = ba._normalize_task_profile("explore", {"enabled": True})
+merged_re = ba._merge_task_profiles({"explore": reenabled})
 check("重新启用后内置描述仍在", "description" in merged_re.get("explore", {}),
       str(sorted(merged_re.get("explore", {}))))
 check("重新启用后内置工作方式仍在", "instructions" in merged_re.get("explore", {}))
 # 部分覆盖：用户只改步数，描述仍来自内置
-partial = ba._merge_task_profiles(ba._normalize_task_profiles({"explore": {"max_steps": 9}}))
+partial = ba._merge_task_profiles({"explore": ba._normalize_task_profile("explore", {"max_steps": 9})})
 check("部分覆盖保留内置描述", "description" in partial["explore"])
 check("部分覆盖用了用户步数", partial["explore"]["max_steps"] == 9)
+
+# ---------------------------------------------------------------------------
+print("\n== 11. Markdown 文件往返与非法名 ==")
+import tempfile as _tf
+_store = ba.TaskProfileStore(_tf.mkdtemp(prefix="mdstore-"))
+_saved = _store.save({
+    "name": "myprof", "description": "自定义预设",
+    "instructions": "1. 先搜\n2. 再读\n\n## 注意\n\n不要提交",
+    "read_only": False, "max_steps": 42, "enabled": True,
+})
+check("文件已写入", os.path.isfile(_saved["path"]), _saved.get("path", ""))
+_back = _store.get("myprof")
+check("instructions 往返一致",
+      _back and _back["instructions"] == "1. 先搜\n2. 再读\n\n## 注意\n\n不要提交",
+      repr((_back or {}).get("instructions")))
+check("read_only 往返一致", _back and _back["read_only"] is False)
+check("max_steps 往返是整数 42", _back and _back["max_steps"] == 42, str((_back or {}).get("max_steps")))
+check("source 是 file", _back and _back["source"] if "source" in _back else _back and _back.get("builtin") is False)
+_merged = _store.all_merged()
+check("合并后含内置和自定义", "myprof" in _merged and "explore" in _merged)
+check("自定义的 source=file", _merged["myprof"]["source"] == "file")
+check("内置的 source=builtin", _merged["explore"]["source"] == "builtin")
+# 非法名被拒
+for bad in ("Bad Name", "", "-lead", "a" * 40, "带中文"):
+    try:
+        _store.save({"name": bad})
+        check(f"非法名 {bad!r} 被拒", False)
+    except ba.TaskProfileError:
+        check(f"非法名 {bad!r} 被拒", True)
+# 删文件后回到内置
+_store.save({"name": "explore", "description": "我改过的", "max_steps": 7})
+check("覆盖后 source=file", _store.all_merged()["explore"]["source"] == "file")
+_store.delete("explore")
+check("删掉后回到内置", _store.all_merged()["explore"]["source"] == "builtin")
+check("删掉后描述回到内置值",
+      "代码探索" in _store.all_merged()["explore"].get("instructions", "")
+      or "代码探索" in _store.all_merged()["explore"].get("description", ""))
+# 只有正文、没 frontmatter 的文件也能读
+_plain = os.path.join(_store.root, "plain.md")
+with open(_plain, "w", encoding="utf-8") as fh:
+    fh.write("就一段工作方式，没有 frontmatter。\n")
+check("无 frontmatter 也能读",
+      _store.get("plain") and "一段工作方式" in _store.get("plain")["instructions"])
+
+# save() 的返回值要与 all_merged() 同一套形状（前端拿它直接刷新视图）
+_saved = _store.save({"name": "shape", "description": "d", "max_steps": 5})
+check("save 返回 source", _saved.get("source") == "file", str(_saved.get("source")))
+check("save 与 all_merged 形状一致",
+      _saved.get("source") == _store.all_merged()["shape"]["source"])
+_store.delete("shape")
+
+# 大小写不同的文件名不能归一到同一个 key（否则随机覆盖、磁盘留两份）
+_upper = os.path.join(_store.root, "PLAIN.md")
+with open(_upper, "w", encoding="utf-8") as fh:
+    fh.write("---\ndescription: 大写文件名\n---\n")
+import io as _io, contextlib as _ctx
+_err = _io.StringIO()
+with _ctx.redirect_stderr(_err):
+    _names = [p["name"] for p in _store.list()]
+check("大小写文件被跳过", _names.count("plain") == 1, str(_names))
+check("大小写文件有警告", "lowercase" in _err.getvalue(), _err.getvalue()[:120])
+check("小写文件未被大写覆盖",
+      "一段工作方式" in (_store.get("plain") or {}).get("instructions", ""))
+os.unlink(_upper)
+# 预设清单要不分只读/非只读都发布（只读会话也提供 spawn_task）
+_ws_ro = make_workspace()
+_ws_ro.task_profile_store = _store
+_store.save({"name": "ro-check", "description": "只读也看得到", "read_only": True, "max_steps": 5})
+
+def _profile_desc(ws):
+    for _t in ba._build_tool_schemas(ws):
+        if _t["function"]["name"] == "spawn_task":
+            return _t["function"]["parameters"]["properties"]["profile"]["description"]
+    return None
+
+_ws_rw = make_workspace()
+_ws_rw.task_profile_store = _store
+check("非只读会话发布预设清单",
+      "ro-check" in (_profile_desc(_ws_rw) or ""), str(_profile_desc(_ws_rw))[:80])
+_ws_ro.read_only = True
+check("只读会话也发布预设清单",
+      "ro-check" in (_profile_desc(_ws_ro) or ""), str(_profile_desc(_ws_ro))[:80])
+_ws_ro.scheduled_run = True
+check("定时任务不给 spawn_task", _profile_desc(_ws_ro) is None)
+_ws_ro.scheduled_run = False
+_store.delete("ro-check")
+
+# 禁用的预设不注入提示词，也不出现在 all_merged 里（等于不存在，但文件留着）
+_store.save({"name": "off-p", "description": "关着的预设", "read_only": True,
+             "max_steps": 5, "enabled": False})
+check("禁用的自定义预设不进 all_merged", "off-p" not in _store.all_merged())
+check("禁用的自定义预设不进提示词",
+      "off-p" not in ba.task_profile_hint(_ws_rw))
+check("禁用后文件仍在磁盘上", os.path.exists(os.path.join(_store.root, "off-p.md")))
+# 内置的也能禁：写一份 enabled:false 的覆盖文件就把它从名单里去掉
+_before = ba.task_profile_hint(_ws_rw)
+check("禁用前 review 在提示词里", "review" in _before, _before[:80])
+_store.save({"name": "review", "description": "审查", "read_only": True,
+             "max_steps": 80, "enabled": False})
+check("禁用内置后不进 all_merged", "review" not in _store.all_merged())
+check("禁用内置后不进提示词",
+      "review" not in ba.task_profile_hint(_ws_rw))
+_store.save({"name": "review", "description": "审查", "read_only": True,
+             "max_steps": 80, "enabled": True})
+check("重新启用后回到提示词",
+      "review" in ba.task_profile_hint(_ws_rw))
+_store.delete("review")
+_store.delete("off-p")
+
+# 未知预设名报错并列出可用的
+_server, _model, _port = start_server([{"content": "完成。", "tool_calls": []}])
+_ws = make_workspace()
+_runner = make_runner(_ws, _port)
+try:
+    _runner.run("测试", profile="does-not-exist", max_steps=2)
+    check("未知预设名报错", False)
+except ba.ToolError as exc:
+    check("未知预设名报错", "unknown profile" in str(exc), str(exc))
+    check("错误里列出可用预设", "explore" in str(exc), str(exc))
+_server.shutdown()
 check("部分覆盖结果不含 enabled", "enabled" not in partial["explore"])
 # 用户自定义新预设不受影响
-custom = ba._merge_task_profiles(ba._normalize_task_profiles({"mine": {"description": "我的"}}))
+custom = ba._merge_task_profiles({"mine": ba._normalize_task_profile("mine", {"description": "我的"})})
 check("自定义预设可用", custom["mine"]["description"] == "我的")
 
 # ---------------------------------------------------------------------------
-print("\n== 9. _normalize_task_profiles 校验 ==")
-r = ba._normalize_task_profiles({"a": {"max_steps": "bad", "read_only": "yes", "model": 123}})
-check("非法 max_steps 回退 50", r["a"]["max_steps"] == 50)
-check("非法 read_only 回退 True", r["a"]["read_only"] is True)
-check("非法 model 被忽略", "model" not in r["a"])
+print("\n== 9. _normalize_task_profile 校验 ==")
+r = ba._normalize_task_profile("a", {"max_steps": "bad", "read_only": "yes", "model": 123})
+check("非法 max_steps 回退 50", r["max_steps"] == 50)
+check("非法 read_only 回退 True", r["read_only"] is True)
+check("非法 model 被忽略", "model" not in r)
 
-r2 = ba._normalize_task_profiles({"a": {"instructions": "  做这做那  "}})
-check("instructions 被 trim", r2["a"]["instructions"] == "做这做那")
+r2 = ba._normalize_task_profile("a", {"instructions": "  做这做那  "})
+check("instructions 被 trim", r2["instructions"] == "做这做那")
 
-r3 = ba._normalize_task_profiles({"a": {"instructions": "x" * 2000}})
-check("instructions 截断到 1000", len(r3["a"]["instructions"]) == 1000)
+r3 = ba._normalize_task_profile("a", {"instructions": "x" * 20000})
+check("instructions 截断到上限",
+      len(r3["instructions"]) == ba.TASK_PROFILE_INSTRUCTIONS_MAX,
+      str(len(r3["instructions"])))
 
-check("None 返回空", ba._normalize_task_profiles(None) == {})
-check("非 dict 返回空", ba._normalize_task_profiles([1, 2]) == {})
+check("非法名返回 None", ba._normalize_task_profile("Bad Name", {}) is None)
+check("非 dict 返回 None", ba._normalize_task_profile("a", [1, 2]) is None)
 
 # ---------------------------------------------------------------------------
 print("\n== 10. scheduled_run 排除 spawn_task ==")

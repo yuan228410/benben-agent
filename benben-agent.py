@@ -430,14 +430,17 @@ IMAGE_GENERATION_ENDPOINTS = frozenset({
 # 一次回复最多保留几张生成的图。图像模型一次能出 1-6 张，全存下来会让
 # 会话文件暴涨（每张 base64 PNG 通常几 MB），这里只留前几张。
 MAX_GENERATED_IMAGES = 6
-# 子 agent 的种类。键存在即能力存在：没有 vision 就没有 describe_image，
+# 图片工具的种类。这两个都是**普通工具**（describe_image / generate_image），
+# 只是内部借用另一个模型跑一次单轮请求，不是能独立干活的子代理——真子代理
+# 是 spawn_task，它有独立的消息历史、工具集和步数上限。
+# 键存在即能力存在：没有 vision 就没有 describe_image，
 # 没有 image_gen 就没有 generate_image，不做任何探测或猜测。
-SUBAGENT_VISION = "vision"
-SUBAGENT_IMAGE_GEN = "image_gen"
-SUBAGENT_KINDS = (SUBAGENT_VISION, SUBAGENT_IMAGE_GEN)
-# 子 agent 的默认超时（秒）。出图模型实测一次 11-12 秒，还给 5xx 留重试余量。
-SUBAGENT_VISION_TIMEOUT = 120.0
-SUBAGENT_IMAGE_TIMEOUT = 300.0
+IMAGE_TOOL_VISION = "vision"
+IMAGE_TOOL_IMAGE_GEN = "image_gen"
+IMAGE_TOOL_KINDS = (IMAGE_TOOL_VISION, IMAGE_TOOL_IMAGE_GEN)
+# 图片工具的默认超时（秒）。出图模型实测一次 11-12 秒，还给 5xx 留重试余量。
+IMAGE_TOOL_VISION_TIMEOUT = 120.0
+IMAGE_TOOL_GEN_TIMEOUT = 300.0
 MAX_SEARCH_FILE = 2_000_000
 MAX_GLOB_RESULTS = 500
 MAX_GLOB_SECONDS = 10.0
@@ -4071,8 +4074,8 @@ def public_ssh_host(alias: str, config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalize_subagents(raw: Any) -> dict[str, dict[str, Any]]:
-    """Validate the ``subagents`` table.
+def _normalize_image_tools(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate the ``image_tools`` table.
 
     Presence is the whole point: a ``vision`` entry means "this setup can look
     at images", a ``image_gen`` entry means "this setup can draw them". There
@@ -4085,37 +4088,37 @@ def _normalize_subagents(raw: Any) -> dict[str, dict[str, Any]]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        print("warning: config subagents must be an object; ignoring it", file=sys.stderr)
+        print("warning: config image_tools must be an object; ignoring it", file=sys.stderr)
         return {}
     result: dict[str, dict[str, Any]] = {}
     for name, entry in raw.items():
         kind = str(name).strip().lower()
-        if kind not in SUBAGENT_KINDS:
+        if kind not in IMAGE_TOOL_KINDS:
             print(
-                f"warning: config subagents: unknown kind {name!r}; "
-                f"expected one of {', '.join(SUBAGENT_KINDS)}",
+                f"warning: config image_tools: unknown kind {name!r}; "
+                f"expected one of {', '.join(IMAGE_TOOL_KINDS)}",
                 file=sys.stderr,
             )
             continue
         if not isinstance(entry, dict):
             print(
-                f"warning: config subagents.{kind} must be an object; ignoring it",
+                f"warning: config image_tools.{kind} must be an object; ignoring it",
                 file=sys.stderr,
             )
             continue
         connection = entry.get("connection")
         if not isinstance(connection, str) or not connection.strip():
             print(
-                f"warning: config subagents.{kind}.connection is required; "
-                "ignoring this subagent",
+                f"warning: config image_tools.{kind}.connection is required; "
+                "ignoring this image tool",
                 file=sys.stderr,
             )
             continue
         model = entry.get("model")
         if not isinstance(model, str) or not model.strip():
             print(
-                f"warning: config subagents.{kind}.model is required; "
-                "ignoring this subagent",
+                f"warning: config image_tools.{kind}.model is required; "
+                "ignoring this image tool",
                 file=sys.stderr,
             )
             continue
@@ -4239,90 +4242,98 @@ TASK_PROFILE_DESC_MAX = 200
 TASK_PROFILE_STEPS_MIN = 1
 TASK_PROFILE_STEPS_MAX = 500
 TASK_PROFILE_STEPS_DEFAULT = 50
+# 预设清单写进工具描述时的总长度上限。超出的部分折成「… and N more」，
+# 而不是直接丢掉——模型得知道还有别的，才会去问或者试。
+TASK_PROFILE_HINT_MAX = 1200
+# 预设名的合法形式。存和读两边用同一条规则：存的时候拦住，读的时候也拦，
+# 否则一个手写的怪文件名能读进来，但第一次想写回去就失败。
+TASK_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# instructions 是子代理自己的系统提示词补充，可以是一整页指引。以前 config.json
+# 时代限 1000 字是为了迁就 JSON 里的换行转义；Markdown 正文没有这个问题，这个
+# 上限只用来防止手滑把整个文件贴进来。
+TASK_PROFILE_INSTRUCTIONS_MAX = 8_000
 
 
-def _normalize_task_profiles(raw: Any) -> dict[str, dict[str, Any]]:
-    """Validate the ``task_profiles`` table.
+def _normalize_task_profile(name: str, entry: Any) -> dict[str, Any] | None:
+    """Validate one profile; ``None`` means drop it with a warning.
 
-    Each entry: ``description`` (shown to the model so it can pick), optional
+    Fields: ``description`` (shown to the model so it can pick), optional
     ``model`` (empty means follow the main session's model), ``read_only``
-    (default true), ``max_steps`` (default 50), ``enabled`` (default true).
-    Names are lowercase keys; duplicates and empty entries are dropped with a
-    warning rather than failing the whole table, matching how ``subagents``
-    behaves.
+    (default true), ``max_steps`` (default 50), ``enabled`` (default true),
+    and ``instructions`` (the subtask's own working style).
+
+    A bad entry is dropped rather than failing the whole set: one typo in one
+    file should not take away every other profile, which is what a table in
+    config.json used to do.
     """
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
+    key = str(name or "").strip().lower()
+    # The same rule the store enforces on save. Checking it here too means a
+    # hand-written file whose name does not match (an underscore-heavy name, a
+    # stray space) is rejected on read with a warning instead of being loaded
+    # and then failing the first time something tries to write it back.
+    if not key or len(key) > TASK_PROFILE_NAME_MAX or not TASK_PROFILE_NAME_RE.fullmatch(key):
         print(
-            "warning: config task_profiles must be an object; ignoring it",
+            f"warning: task profile: invalid name {name!r}; ignoring it",
             file=sys.stderr,
         )
-        return {}
-    result: dict[str, dict[str, Any]] = {}
-    for name, entry in raw.items():
-        key = str(name).strip().lower()
-        if not key or len(key) > TASK_PROFILE_NAME_MAX:
-            print(
-                f"warning: config task_profiles: invalid name {name!r}; ignoring it",
-                file=sys.stderr,
-            )
-            continue
-        if not isinstance(entry, dict):
-            print(
-                f"warning: config task_profiles.{key} must be an object; "
-                "ignoring it",
-                file=sys.stderr,
-            )
-            continue
-        clean: dict[str, Any] = {}
-        description = str(entry.get("description") or "").strip()
-        if description:
-            clean["description"] = description[:TASK_PROFILE_DESC_MAX]
-        instructions = str(entry.get("instructions") or "").strip()
-        if instructions:
-            clean["instructions"] = instructions[:1000]
-        model = entry.get("model")
-        if model is not None:
-            if not isinstance(model, str):
-                print(
-                    f"warning: config task_profiles.{key}.model must be a string; "
-                    "ignoring the field",
-                    file=sys.stderr,
-                )
-            elif model.strip():
-                clean["model"] = model.strip()
-        read_only = entry.get("read_only", True)
-        if not isinstance(read_only, bool):
-            print(
-                f"warning: config task_profiles.{key}.read_only must be a boolean; "
-                "defaulting to true",
-                file=sys.stderr,
-            )
-            read_only = True
-        clean["read_only"] = read_only
-        steps = entry.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
-        if isinstance(steps, bool) or not isinstance(steps, int):
-            print(
-                f"warning: config task_profiles.{key}.max_steps must be an integer; "
-                f"defaulting to {TASK_PROFILE_STEPS_DEFAULT}",
-                file=sys.stderr,
-            )
-            steps = TASK_PROFILE_STEPS_DEFAULT
-        clean["max_steps"] = max(
-            TASK_PROFILE_STEPS_MIN, min(steps, TASK_PROFILE_STEPS_MAX)
+        return None
+    if not isinstance(entry, dict):
+        print(
+            f"warning: task profile {key!r} must be an object; ignoring it",
+            file=sys.stderr,
         )
-        enabled = entry.get("enabled", True)
-        if not isinstance(enabled, bool):
+        return None
+    clean: dict[str, Any] = {}
+    description = str(entry.get("description") or "").strip()
+    if description:
+        clean["description"] = description[:TASK_PROFILE_DESC_MAX]
+    # instructions is the subtask's own system-prompt addition, so it may be a
+    # full page of guidance. The old config.json cap of 1000 characters was a
+    # compromise for escaping newlines inside JSON; a Markdown body has no such
+    # problem, so this only guards against pasting a whole file in by accident.
+    instructions = str(entry.get("instructions") or "").strip()
+    if instructions:
+        clean["instructions"] = instructions[:TASK_PROFILE_INSTRUCTIONS_MAX]
+    model = entry.get("model")
+    if model is not None:
+        if not isinstance(model, str):
             print(
-                f"warning: config task_profiles.{key}.enabled must be a boolean; "
-                "defaulting to true",
+                f"warning: task profile {key!r}: model must be a string; "
+                "ignoring the field",
                 file=sys.stderr,
             )
-            enabled = True
-        clean["enabled"] = enabled
-        result[key] = clean
-    return result
+        elif model.strip():
+            clean["model"] = model.strip()
+    read_only = entry.get("read_only", True)
+    if not isinstance(read_only, bool):
+        print(
+            f"warning: task profile {key!r}: read_only must be a boolean; "
+            "defaulting to true",
+            file=sys.stderr,
+        )
+        read_only = True
+    clean["read_only"] = read_only
+    steps = entry.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
+    if isinstance(steps, bool) or not isinstance(steps, int):
+        print(
+            f"warning: task profile {key!r}: max_steps must be an integer; "
+            f"defaulting to {TASK_PROFILE_STEPS_DEFAULT}",
+            file=sys.stderr,
+        )
+        steps = TASK_PROFILE_STEPS_DEFAULT
+    clean["max_steps"] = max(
+        TASK_PROFILE_STEPS_MIN, min(steps, TASK_PROFILE_STEPS_MAX)
+    )
+    enabled = entry.get("enabled", True)
+    if not isinstance(enabled, bool):
+        print(
+            f"warning: task profile {key!r}: enabled must be a boolean; "
+            "defaulting to true",
+            file=sys.stderr,
+        )
+        enabled = True
+    clean["enabled"] = enabled
+    return clean
 
 
 def empty_config() -> dict[str, Any]:
@@ -4333,8 +4344,7 @@ def empty_config() -> dict[str, Any]:
         "mcpServers": {},
         "sshHosts": {},
         "ssh_default_host": None,
-        "subagents": {},
-        "task_profiles": {},
+        "image_tools": {},
         "defaults": default_settings(),
     }
 
@@ -5541,8 +5551,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         "mcpServers": _normalize_mcp_servers(payload.get("mcpServers")),
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
-        "subagents": _normalize_subagents(payload.get("subagents")),
-        "task_profiles": _normalize_task_profiles(payload.get("task_profiles")),
+        "image_tools": _normalize_image_tools(payload.get("image_tools")),
         "defaults": defaults,
     }
 
@@ -5573,8 +5582,7 @@ def save_config(config: dict[str, Any], path: str | None = None) -> str:
         "mcpServers": _normalize_mcp_servers(config.get("mcpServers")),
         "sshHosts": ssh_hosts,
         "ssh_default_host": ssh_default,
-        "subagents": _normalize_subagents(config.get("subagents")),
-        "task_profiles": _normalize_task_profiles(config.get("task_profiles")),
+        "image_tools": _normalize_image_tools(config.get("image_tools")),
         "defaults": defaults,
     }
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -6077,19 +6085,19 @@ def build_client(
 # --------------------------------------------------------------------------- #
 
 
-class SubagentError(Exception):
-    """A subagent could not run: not configured, bad input, or the call failed."""
+class ImageToolError(Exception):
+    """An image tool could not run: not configured, bad input, or the call failed."""
 
 
-def subagent_settings(config: dict[str, Any], kind: str) -> dict[str, Any] | None:
-    """Return the configured subagent entry, or None when the capability is off.
+def image_tool_settings(config: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    """Return the configured image-tool entry, or None when the capability is off.
 
     Presence is capability. There is no model probing here on purpose: guessing
     "this model probably cannot see" from a name or from /models metadata gets
     it wrong in both directions, and a wrong guess means either a tool that
     always fails or a capability the user paid for and never gets offered.
     """
-    table = config.get("subagents")
+    table = config.get("image_tools")
     if not isinstance(table, dict):
         return None
     entry = table.get(kind)
@@ -6108,32 +6116,32 @@ def subagent_settings(config: dict[str, Any], kind: str) -> dict[str, Any] | Non
     }
 
 
-def build_subagent_client(
+def build_image_tool_client(
     config: dict[str, Any],
     kind: str,
     cancel_event: "threading.Event | None" = None,
 ) -> BaseChatClient:
-    """Build a client for a subagent, reusing the named connection's settings.
+    """Build a client for an image tool, reusing the named connection's settings.
 
-    The connection supplies base_url/api_format/key, the subagent supplies the
+    The connection supplies base_url/api_format/key, the image-tool entry supplies the
     model. That way a vision model on the same gateway only needs a model name
     here, not a duplicated block of credentials.
     """
-    settings = subagent_settings(config, kind)
+    settings = image_tool_settings(config, kind)
     if settings is None:
-        raise SubagentError(f"subagent {kind} is not configured")
+        raise ImageToolError(f"image tool {kind} is not configured")
     connections = config.get("connections") or {}
     raw = connections.get(settings["connection"])
     if not isinstance(raw, dict):
         known = ", ".join(sorted(connections)) or "(none)"
-        raise SubagentError(
-            f"subagent {kind} points at unknown connection "
+        raise ImageToolError(
+            f"image tool {kind} points at unknown connection "
             f"{settings['connection']!r}; saved connections: {known}"
         )
     try:
         connection = connection_from_profile(settings["connection"], raw)
     except ConfigError as exc:
-        raise SubagentError(f"subagent {kind}: {exc}") from exc
+        raise ImageToolError(f"image tool {kind}: {exc}") from exc
     # Connection 不是 dataclass，只换模型名就手搓一个新实例：其余字段
     # （base_url / 协议 / key / 认证方式）全部沿用那条 connection。
     connection = Connection(
@@ -6152,7 +6160,7 @@ def build_subagent_client(
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
         # 出图模型通常比对话模型慢得多：实测 Qwen-Image 一次 11-12 秒，
         # 5xx 时还要重试。给足余量，别用对话模型的默认超时。
-        timeout = SUBAGENT_IMAGE_TIMEOUT if kind == SUBAGENT_IMAGE_GEN else SUBAGENT_VISION_TIMEOUT
+        timeout = IMAGE_TOOL_GEN_TIMEOUT if kind == IMAGE_TOOL_IMAGE_GEN else IMAGE_TOOL_VISION_TIMEOUT
     return build_client(
         connection,
         timeout=float(timeout),
@@ -6160,14 +6168,14 @@ def build_subagent_client(
     )
 
 
-def run_vision_subagent(
+def run_vision_image_tool(
     config: dict[str, Any],
     image_url: str,
     question: str,
     cancel_event: "threading.Event | None" = None,
 ) -> str:
     """Ask the configured vision model about one image; return its text answer."""
-    client = build_subagent_client(config, SUBAGENT_VISION, cancel_event)
+    client = build_image_tool_client(config, IMAGE_TOOL_VISION, cancel_event)
     prompt = (question or "").strip() or "请详细描述这张图片的内容。"
     messages = [
         {
@@ -6183,34 +6191,34 @@ def run_vision_subagent(
     except ChatCancelled:
         raise
     except (ChatError, ImageError) as exc:
-        raise SubagentError(str(exc)) from exc
+        raise ImageToolError(str(exc)) from exc
     text = reply.get("content")
     if not isinstance(text, str) or not text.strip():
-        raise SubagentError("vision model returned an empty answer")
+        raise ImageToolError("vision model returned an empty answer")
     return text.strip()
 
 
-def run_image_subagent(
+def run_image_gen_tool(
     config: dict[str, Any],
     prompt: str,
     size: str | None = None,
     cancel_event: "threading.Event | None" = None,
 ) -> list[dict[str, Any]]:
     """Ask the configured image model to draw something; return image parts."""
-    client = build_subagent_client(config, SUBAGENT_IMAGE_GEN, cancel_event)
+    client = build_image_tool_client(config, IMAGE_TOOL_IMAGE_GEN, cancel_event)
     text = (prompt or "").strip()
     if not text:
-        raise SubagentError("prompt must not be empty")
+        raise ImageToolError("prompt must not be empty")
     messages = [{"role": "user", "content": text}]
     try:
         reply = client.chat(messages, [], cancel_event=cancel_event)
     except ChatCancelled:
         raise
     except ChatError as exc:
-        raise SubagentError(str(exc)) from exc
+        raise ImageToolError(str(exc)) from exc
     images = reply.get("_generated_images")
     if not isinstance(images, list) or not images:
-        raise SubagentError(
+        raise ImageToolError(
             "image model returned no image"
             + (f" (it said: {str(reply.get('content'))[:200]})" if reply.get("content") else "")
         )
@@ -6227,7 +6235,7 @@ def transcribe_images_for_text_model(
 
     The main model cannot accept image parts at all, and the API rejects them
     with a 400. Rather than refusing the upload, hand the pictures to the
-    configured vision subagent and fold its description into the message. The
+    configured vision image tool and fold its description into the message. The
     turn then proceeds normally: the main model reads words, the user still
     gets an answer about their picture.
 
@@ -6236,24 +6244,24 @@ def transcribe_images_for_text_model(
     """
     if not loaded:
         return message
-    if subagent_settings(config, SUBAGENT_VISION) is None:
-        raise SubagentError(
-            "the current model cannot read images and no vision subagent is "
-            "configured; add subagents.vision to config.json to enable this"
+    if image_tool_settings(config, IMAGE_TOOL_VISION) is None:
+        raise ImageToolError(
+            "当前模型不能读图，也没有配置图片识别工具；"
+            "在 config.json 的 image_tools.vision 里加上连接和模型即可启用"
         )
     sections: list[str] = []
     for index, (data_url, name) in enumerate(loaded, start=1):
         label = name or f"图片 {index}"
         try:
-            described = run_vision_subagent(
+            described = run_vision_image_tool(
                 config,
                 data_url,
                 "请详细描述这张图片：图中有什么、关键文字（如有）原样写出、"
                 "界面上有哪些可操作的元素。用简洁的中文分点说明。",
                 cancel_event=cancel_event,
             )
-        except SubagentError as exc:
-            raise SubagentError(f"无法识别 {label}: {exc}") from exc
+        except ImageToolError as exc:
+            raise ImageToolError(f"无法识别 {label}: {exc}") from exc
         sections.append(f"【{label}】\n{described}")
     body = "\n\n".join(sections)
     note = (
@@ -14441,6 +14449,244 @@ class BotStore:
             return self._default_bot()
 
 
+# --------------------------------------------------------------------------- #
+# Task profiles: spawn_task presets, stored as Markdown
+# --------------------------------------------------------------------------- #
+#
+# 每个预设是 ~/.benben-agent/task_profiles/ 下的一个 Markdown 文件，形态和 bot
+# 文件一致：frontmatter 放要参与代码判断的字段，正文是子代理的工作方式。
+#
+# 为什么从 config.json 搬出来：instructions 是一整页中文指引，塞在 JSON 里要
+# 处理换行转义，手改很难受；而且十个预设就能把 config.json 撑到几十 KB，把连接、
+# MCP、SSH 那些真正重要的配置埋掉。搬出来之后每个预设一个文件，能直接编辑、
+# 能拷走分享、能进版本库。
+# ---------------------------------------------------------------------------
+
+TASK_PROFILES_DIR = os.path.join(SESSION_DIR, "task_profiles")
+TASK_PROFILE_MARKER_INSTRUCTIONS = "## 工作方式"
+
+
+class TaskProfileError(Exception):
+    """Raised when a task profile cannot be read, created or saved."""
+
+
+def render_task_profile_md(profile: dict[str, Any]) -> str:
+    """Render one profile as the Markdown file the user sees on disk."""
+    lines = [
+        "---",
+        f"description: {_yaml_quote(profile.get('description') or '')}",
+        f"model: {_yaml_quote(profile.get('model') or '')}",
+        f"read_only: {'true' if profile.get('read_only') else 'false'}",
+        f"max_steps: {int(profile.get('max_steps') or TASK_PROFILE_STEPS_DEFAULT)}",
+        f"enabled: {'true' if profile.get('enabled', True) else 'false'}",
+        "---",
+        "",
+    ]
+    instructions = str(profile.get("instructions") or "").strip()
+    if instructions:
+        lines.extend([TASK_PROFILE_MARKER_INSTRUCTIONS, "", instructions, ""])
+    return "\n".join(lines)
+
+
+def parse_task_profile_md(text: str, name: str = "") -> dict[str, Any]:
+    """Parse a profile file into the dict the rest of the program uses.
+
+    A missing frontmatter is not fatal: a file with only a body still works as
+    an instructions-only profile, which is the simplest thing someone might
+    hand-write. The name falls back to the file name so the caller always has
+    something to key on.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    meta = _parse_frontmatter(normalized) or {}
+    lines = normalized.split("\n")
+    body_start = 0
+    if lines and lines[0].strip() == "---":
+        for index in range(1, len(lines)):
+            if lines[index].strip() == "---":
+                body_start = index + 1
+                break
+    body = "\n".join(lines[body_start:]).strip()
+    instructions = ""
+    if body:
+        # Split on the marker so the body may contain its own ### sub-headings
+        # without those being mistaken for the instructions header.
+        parts = re.split(
+            rf"^{re.escape(TASK_PROFILE_MARKER_INSTRUCTIONS)}\s*$",
+            body,
+            maxsplit=1,
+            flags=re.MULTILINE,
+        )
+        instructions = (parts[1] if len(parts) > 1 else body).strip()
+    # The frontmatter parser hands back every scalar as a string, so max_steps
+    # has to be coerced here. A hand-written "50" is the normal case; junk that
+    # will not parse falls back to the default instead of failing the file.
+    raw_steps = str(meta.get("max_steps", "")).strip()
+    try:
+        steps: Any = int(raw_steps) if raw_steps else TASK_PROFILE_STEPS_DEFAULT
+    except ValueError:
+        steps = TASK_PROFILE_STEPS_DEFAULT
+    key = str(name or meta.get("name") or "").strip().lower()
+    return {
+        "name": key,
+        "description": str(meta.get("description") or "").strip(),
+        "instructions": instructions,
+        "model": str(meta.get("model") or "").strip(),
+        "read_only": str(meta.get("read_only") or "true").strip().lower()
+        in ("true", "1", "yes", "on"),
+        "max_steps": steps,
+        "enabled": str(meta.get("enabled") or "true").strip().lower()
+        in ("true", "1", "yes", "on"),
+    }
+
+
+class TaskProfileStore:
+    """Read and write profile files under ~/.benben-agent/task_profiles/.
+
+    Builtin profiles are not required to exist on disk: their values live in
+    BUILTIN_TASK_PROFILES, and a file with the same name is only an override.
+    So "restore a builtin" is just deleting that file.
+    """
+
+    def __init__(self, root: str | None = None) -> None:
+        self.root = root or TASK_PROFILES_DIR
+        self._lock = threading.RLock()
+
+    def _entries(self) -> list[str]:
+        try:
+            return sorted(os.listdir(self.root))
+        except OSError:
+            return []
+
+    def _read_file(self, path: str, name: str) -> dict[str, Any] | None:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            return None
+        profile = parse_task_profile_md(text, name)
+        clean = _normalize_task_profile(name, profile)
+        if clean is None:
+            return None
+        clean["name"] = str(name).strip().lower()
+        clean["path"] = path
+        clean["builtin"] = clean["name"] in BUILTIN_TASK_PROFILES
+        clean["on_disk"] = True
+        # Same key ``all_merged`` publishes, so a caller refreshing its view
+        # from save()'s return value sees the same shape as from list().
+        clean["source"] = "file"
+        return clean
+
+    def list(self) -> list[dict[str, Any]]:
+        """Every profile file on disk, invalid ones skipped with a warning.
+
+        Two files whose names differ only in case (``AA.md`` and ``aa.md``)
+        would both normalise to ``aa`` and land in the same slot, so whichever
+        happened to be read last would win -- non-deterministically, and with
+        two files left on disk that the UI can only show as one row. Only the
+        exact lowercase spelling is accepted; anything else is reported and
+        skipped, which makes the fix obvious (rename the file).
+        """
+        with self._lock:
+            profiles: list[dict[str, Any]] = []
+            for entry in self._entries():
+                if not entry.endswith(".md"):
+                    continue
+                name = entry[:-3]
+                if name != name.strip().lower():
+                    print(
+                        f"warning: task profile {entry!r}: file name must be "
+                        "lowercase; rename it to use this profile",
+                        file=sys.stderr,
+                    )
+                    continue
+                profile = self._read_file(
+                    os.path.join(self.root, entry), name
+                )
+                if profile is not None:
+                    profiles.append(profile)
+            return profiles
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        """Read one profile file by name."""
+        key = str(name or "").strip().lower()
+        if not key:
+            return None
+        with self._lock:
+            path = os.path.join(self.root, f"{key}.md")
+            if not os.path.isfile(path):
+                return None
+            return self._read_file(path, key)
+
+    def all_merged(self) -> dict[str, dict[str, Any]]:
+        """Builtin + on-disk, what a ``spawn_task`` call actually sees.
+
+        Each entry carries ``source`` so the UI can tell "builtin, no file"
+        from "overridden by a file", and ``path`` so it can offer to edit it.
+        """
+        with self._lock:
+            on_disk = {p["name"]: p for p in self.list()}
+            merged = _merge_task_profiles(on_disk)
+            for name, profile in merged.items():
+                record = on_disk.get(name)
+                profile["source"] = "file" if record else "builtin"
+                profile["path"] = (record or {}).get("path", "")
+            return merged
+
+    def save(self, profile: dict[str, Any]) -> dict[str, Any]:
+        """Create or update one profile file and return the stored version."""
+        name = str(profile.get("name") or "").strip().lower()
+        if not name or not TASK_PROFILE_NAME_RE.fullmatch(name):
+            raise TaskProfileError(
+                "预设名只能用 lowercase 字母、数字、- 和 _，且必须以字母或数字开头"
+            )
+        if len(name) > TASK_PROFILE_NAME_MAX:
+            raise TaskProfileError(
+                f"预设名过长（最多 {TASK_PROFILE_NAME_MAX} 字符）"
+            )
+        clean = _normalize_task_profile(name, profile)
+        if clean is None:
+            raise TaskProfileError("预设内容不合法")
+        with self._lock:
+            _ensure_private_dir(self.root)
+            path = os.path.join(self.root, f"{name}.md")
+            self._write(path, render_task_profile_md(clean))
+            stored = self.get(name)
+            if stored is None:
+                raise TaskProfileError("写入后读不回来，检查磁盘权限")
+            return stored
+
+    def _write(self, path: str, text: str) -> None:
+        """Atomically replace the file so an interrupted save leaves no half."""
+        descriptor, temp_path = tempfile.mkstemp(
+            prefix=".benben-profile-", dir=self.root, text=True
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temp_path, path)
+        except OSError as exc:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise TaskProfileError(str(exc)) from exc
+
+    def delete(self, name: str) -> bool:
+        """Remove a profile file. Builtin values survive; they come back."""
+        key = str(name or "").strip().lower()
+        if not key:
+            raise TaskProfileError("预设名不能为空")
+        with self._lock:
+            path = os.path.join(self.root, f"{key}.md")
+            if not os.path.isfile(path):
+                return False
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                raise TaskProfileError(str(exc)) from exc
+            return True
+
+
 def _public_bot(bot: dict[str, Any]) -> dict[str, Any]:
     """The bot fields the browser needs. The on-disk path stays local."""
     return {
@@ -14552,6 +14798,41 @@ def load_project_guidelines(root: str) -> str:
                 # Silently ignore unreadable files
                 continue
     return ""
+
+
+def task_profile_hint(workspace: "Workspace") -> str:
+    """Names + purposes of the available presets, for the ``profile`` argument.
+
+    Only the name and one-line purpose go into the schema. The instructions
+    are the subtask's own system prompt and never reach the main model, which
+    is what keeps this cheap: ten presets cost a few hundred characters, not
+    ten pages.
+
+    A very long list is truncated with a count rather than silently dropped,
+    so the model knows there is more and can ask.
+    """
+    try:
+        profiles = workspace.task_profile_store.all_merged()
+    except Exception:  # noqa: BLE001 - a bad profile file must not break the tool list
+        return ""
+    if not profiles:
+        return ""
+    parts: list[str] = []
+    total = 0
+    for name in sorted(profiles):
+        purpose = str(profiles[name].get("description") or "").strip()
+        piece = f"{name} ({purpose})" if purpose else name
+        if total + len(piece) > TASK_PROFILE_HINT_MAX:
+            parts.append(f"… and {len(profiles) - len(parts)} more")
+            break
+        parts.append(piece)
+        total += len(piece) + 2
+    return (
+        "Named preset. Available: " + "; ".join(parts)
+        + ". Each one sets the model, read-only flag, step limit and working "
+        "style of the subtask. Omit it to describe the work freely in task, "
+        "which creates an ad-hoc subtask."
+    )
 
 
 def build_system_prompt(
@@ -15436,6 +15717,22 @@ def session_read_only(workspace: "Workspace") -> bool:
     return bool(getattr(session, "read_only", False))
 
 
+def _with_profile_hint(tool: dict[str, Any], workspace: "Workspace") -> dict[str, Any]:
+    """Copy ``spawn_task``'s schema with the live preset list in its argument.
+
+    Both the read-only and the full tool branch offer ``spawn_task``, so both
+    have to publish the same list: otherwise a read-only bot tells the model
+    that only the builtin names exist, and every preset the user wrote is
+    invisible to it.
+    """
+    hint = task_profile_hint(workspace)
+    if not hint:
+        return tool
+    tool = copy.deepcopy(tool)
+    tool["function"]["parameters"]["properties"]["profile"]["description"] = hint
+    return tool
+
+
 def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     if workspace.memory_only:
         if workspace.memory is None:
@@ -15477,12 +15774,16 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         # spawn_task is excluded in scheduled runs: a background run should
         # not spawn further subtasks (nobody is watching, and it burns quota).
         skip_spawn = workspace.scheduled_run
-        tools = [
-            tool
-            for tool in TOOL_SCHEMAS
-            if tool["function"]["name"] in READ_ONLY_TOOL_NAMES
-            and not (skip_spawn and tool["function"]["name"] == "spawn_task")
-        ]
+        tools = []
+        for tool in TOOL_SCHEMAS:
+            name = tool["function"]["name"]
+            if name not in READ_ONLY_TOOL_NAMES:
+                continue
+            if skip_spawn and name == "spawn_task":
+                continue
+            if name == "spawn_task":
+                tool = _with_profile_hint(tool, workspace)
+            tools.append(tool)
         if gui_enabled:
             for schema in GUI_SCHEMAS:
                 name = schema["function"]["name"]
@@ -15497,18 +15798,23 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 if tool["function"]["name"] in MEMORY_READ_TOOL_NAMES
             )
         # 看图是只读操作，生成图片会落盘，所以只读模式下只给 describe_image。
-        for kind in SUBAGENT_KINDS:
-            if kind not in workspace.subagents:
+        for kind in IMAGE_TOOL_KINDS:
+            if kind not in workspace.image_tools:
                 continue
-            if kind == SUBAGENT_IMAGE_GEN:
+            if kind == IMAGE_TOOL_IMAGE_GEN:
                 continue
-            tools.append(copy.deepcopy(SUBAGENT_SCHEMAS[kind]))
+            tools.append(copy.deepcopy(IMAGE_TOOL_SCHEMAS[kind]))
     else:
         tools = []
         for tool in TOOL_SCHEMAS:
             name = tool["function"]["name"]
             if name == "spawn_task" and workspace.scheduled_run:
                 continue
+            if name == "spawn_task":
+                # 预设清单是运行时才知道的，写死在 TOOL_SCHEMAS 里就只能看到
+                # 两个例子；用户在 md 文件里加的预设模型永远不知道存在。
+                # 注意这里只改写、不 continue：追加在循环末尾统一做。
+                tool = _with_profile_hint(tool, workspace)
             if name == "run_command" and not workspace.allow_shell:
                 continue
             if name == "run_command":
@@ -15576,11 +15882,11 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             tools.extend(SSH_SCHEMAS)
         if workspace.memory is not None:
             tools.extend(MEMORY_SCHEMAS)
-        # 定时任务里不给子 agent：一次出图要十几秒，还可能花配额。
+        # 定时任务里不给图片工具：一次出图要十几秒，还可能花配额。
         if not workspace.scheduled_run:
-            for kind in SUBAGENT_KINDS:
-                if kind in workspace.subagents:
-                    tools.append(copy.deepcopy(SUBAGENT_SCHEMAS[kind]))
+            for kind in IMAGE_TOOL_KINDS:
+                if kind in workspace.image_tools:
+                    tools.append(copy.deepcopy(IMAGE_TOOL_SCHEMAS[kind]))
     if workspace.skills or workspace.skills_enabled:
         tools.append(LOAD_SKILL_SCHEMA)
         if any(skill["has_resources"] for skill in workspace.skills.values()):
@@ -16621,8 +16927,8 @@ SSH_SCHEMAS: list[dict[str, Any]] = [
 
 SSH_TOOL_NAMES = frozenset({"ssh_hosts", "ssh_exec", "sftp"})
 
-SUBAGENT_SCHEMAS: dict[str, dict[str, Any]] = {
-    SUBAGENT_VISION: {
+IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    IMAGE_TOOL_VISION: {
         "type": "function",
         "function": {
             "name": "describe_image",
@@ -16657,7 +16963,7 @@ SUBAGENT_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
-    SUBAGENT_IMAGE_GEN: {
+    IMAGE_TOOL_IMAGE_GEN: {
         "type": "function",
         "function": {
             "name": "generate_image",
@@ -20176,6 +20482,10 @@ class Workspace:
         # create_bot 要写机器人文件。BotStore 自己管加锁、校验和原子写，
         # 工具只负责把它接进工具循环。
         self.bot_store: "BotStore | None" = None
+        # 预设存在 Markdown 文件里，不在 config.json。入口建一份共享的，
+        # 多个会话读同一批文件、共用一把锁。没注入时 runner 自己建一个，
+        # 所以 CLI 和 Web 两条路径都能读到真实文件。
+        self.task_profile_store: "TaskProfileStore" = TaskProfileStore()
         # defaults.create_bot 的当前值。默认开：建机器人是低风险配置变更，
         # 关掉之后工具根本不进列表。
         self.create_bot_enabled = True
@@ -20214,11 +20524,11 @@ class Workspace:
         self.mcp: "McpManager | None" = None
         self.ssh: "SshManager | None" = None
         self.ssh_enabled = False
-        # 子 agent 配置（config.json 的 subagents）。键存在即能力存在：
+        # 图片工具配置（config.json 的 image_tools）。键存在即能力存在：
         # 没有 vision 就不给 describe_image，没有 image_gen 就不给
         # generate_image。不做任何"这个模型看起来能不能看图"的猜测。
-        self.subagents: dict[str, dict[str, Any]] = {}
-        # 读取当前 config 的回调，由入口注入。子 agent 每次调用都重新取一次，
+        self.image_tools: dict[str, dict[str, Any]] = {}
+        # 读取当前 config 的回调，由入口注入。图片工具每次调用都重新取一次，
         # 这样在设置界面改完立刻生效，不用重启进程。
         self.config_loader: "Callable[[], dict[str, Any]] | None" = None
         # Injected by the entry point (CLI or web): persists one host entry to
@@ -20369,9 +20679,12 @@ class Workspace:
             # GUI 能力依赖外部工具是否安装，开启时每次重新探测，保证
             # 刚装好的截图/输入工具能立刻出现在工具列表里。
             tuple(sorted(gui_capabilities().items())) if self.allow_gui and not self.scheduled_run else (),
-            # 子 agent 只按"配了哪些"决定工具在不在，所以签名里放种类名即可；
+            # 图片工具只按"配了哪些"决定工具在不在，所以签名里放种类名即可；
             # 设置界面改完会 invalidate，这里也跟着变。
-            tuple(sorted(self.subagents)),
+            tuple(sorted(self.image_tools)),
+            # 预设的名字会写进 spawn_task 的 profile 参数描述，所以签名要跟着变，
+            # 否则新建一个 md 文件后模型看到的描述还是旧的。
+            tuple(sorted(self.task_profile_store.all_merged())),
         )
 
     def invalidate_tool_schemas(self) -> None:
@@ -21899,27 +22212,27 @@ class Workspace:
             raise ToolError("SSH tools are disabled inside a scheduled run")
         return self.ssh
 
-    # ---- 子 agent ------------------------------------------------------- #
+    # ---- 图片工具 ------------------------------------------------------- #
 
-    def _subagent_config(self) -> dict[str, Any]:
+    def _image_tool_config(self) -> dict[str, Any]:
         """Current config, re-read so settings changes apply without a restart.
 
-        ``subagents`` is global config, not per-session state, so storing it on
+        ``image_tools`` is global config, not per-session state, so storing it on
         the shared Workspace is fine. The write is guarded by a compare first:
         every session reading the same config would otherwise keep invalidating
         the shared tool-schema cache for changes that did not happen.
         """
         if self.config_loader is None:
-            return {"subagents": self.subagents, "connections": {}}
+            return {"image_tools": self.image_tools, "connections": {}}
         try:
             fresh = self.config_loader()
         except Exception:  # noqa: BLE001 - a broken reload must not kill the turn
-            return {"subagents": self.subagents, "connections": {}}
+            return {"image_tools": self.image_tools, "connections": {}}
         if not isinstance(fresh, dict):
-            return {"subagents": self.subagents, "connections": {}}
-        table = _normalize_subagents(fresh.get("subagents"))
-        if table != self.subagents:
-            self.subagents = table
+            return {"image_tools": self.image_tools, "connections": {}}
+        table = _normalize_image_tools(fresh.get("image_tools"))
+        if table != self.image_tools:
+            self.image_tools = table
             self.invalidate_tool_schemas()
         return fresh
 
@@ -21939,10 +22252,10 @@ class Workspace:
                 image_url, _name = load_image(raw)
             except ImageError as exc:
                 raise ToolError(str(exc)) from exc
-        config = self._subagent_config()
-        if subagent_settings(config, SUBAGENT_VISION) is None:
+        config = self._image_tool_config()
+        if image_tool_settings(config, IMAGE_TOOL_VISION) is None:
             raise ToolError(
-                "vision subagent is not configured; add subagents.vision to config.json"
+                "图片识别工具未配置；在 config.json 的 image_tools.vision 里加上连接和模型即可启用"
             )
         # 本地图片会把内容发到外部 API，和 http_request 的 POST 同一个性质：
         # 链接是模型自己写出来的，本地文件却是用户的数据。远端 URL 不额外
@@ -21951,10 +22264,10 @@ class Workspace:
             if not self._approve("describe_image", f"把本地图片发给视觉模型: {raw}"):
                 raise ToolError("permission denied by user")
         try:
-            return run_vision_subagent(
+            return run_vision_image_tool(
                 config, image_url, question, cancel_event=self.cancel_event
             )
-        except SubagentError as exc:
+        except ImageToolError as exc:
             raise ToolError(f"describe_image failed: {exc}") from exc
 
     def generate_image(self, prompt: str = "") -> str:
@@ -21966,16 +22279,16 @@ class Workspace:
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ToolError("prompt must be a non-empty string")
-        config = self._subagent_config()
-        if subagent_settings(config, SUBAGENT_IMAGE_GEN) is None:
+        config = self._image_tool_config()
+        if image_tool_settings(config, IMAGE_TOOL_IMAGE_GEN) is None:
             raise ToolError(
-                "image subagent is not configured; add subagents.image_gen to config.json"
+                "图片生成工具未配置；在 config.json 的 image_tools.image_gen 里加上连接和模型即可启用"
             )
         try:
-            images = run_image_subagent(
+            images = run_image_gen_tool(
                 config, prompt.strip(), cancel_event=self.cancel_event
             )
-        except SubagentError as exc:
+        except ImageToolError as exc:
             raise ToolError(f"generate_image failed: {exc}") from exc
         # 挂到本轮作用域上，由工具循环在拿到结果后并进这条 assistant 消息。
         # 直接返回图片会让几十万 token 的 base64 进入上下文。
@@ -22015,6 +22328,7 @@ class Workspace:
             workspace=self,
             client_factory=self._make_subagent_client,
             config_loader=self.config_loader,
+            profile_store=self.task_profile_store,
         )
         result = runner.run(
             task,
@@ -22051,7 +22365,7 @@ class Workspace:
         """Build a client for a subtask connection.
 
         Connection has no timeout field; build_client's default (120s) applies.
-        max_retries=1 matches the vision/image subagent pattern: a subtask
+        max_retries=1 matches the image-tool pattern: a subtask
         should not silently retry a failed model call many times.
         """
         return build_client(connection, timeout=120.0, max_retries=1)
@@ -27294,6 +27608,43 @@ TASK_SUBAGENT_SYSTEM_PROMPT = """你是任务子代理，负责完成一个独�
 - 如果任务无法完成，说明原因和已有进展。
 """
 
+
+def _subagent_runtime_notes(
+    workspace: "Workspace", *, read_only: bool, steps_limit: int
+) -> str:
+    """Facts only known at run time, appended to the base prompt.
+
+    The base prompt states the invariants; these three change per call and
+    only the caller knows them.
+
+    * The workspace root: the tool descriptions talk about "the workspace
+      root" without naming it, so a subtask that starts in some other cwd has
+      to discover the directory by guessing with ``list_dir('.')``.
+
+    * The step budget: without it the subtask cannot pace itself and only
+      finds out when the loop cuts it off, mid-investigation, with nothing to
+      show for the last steps.
+
+    * The read-only restriction: the write tools are filtered out of the tool
+      list, but a model that never learned it is read-only will ask for one
+      anyway, burn a round trip, and get a bare "cannot run write_file". The
+      note says what to do instead, or the model still has nowhere to put the
+      result it was asked to produce.
+    """
+    lines = [
+        "运行信息：",
+        f"- 工作目录：{workspace.root}",
+        f"- 步数预算：最多 {steps_limit} 次模型调用（含本轮）",
+    ]
+    if read_only:
+        lines.append(
+            "- 你只有只读工具：不能写文件，也不能执行会改变状态的命令。\n"
+            "  需要把结果交给主会话时，直接写进你的最终结论里，不要找写入途径。"
+        )
+    # The base prompt already ends with a newline, so one more gives the blank
+    # line between the two sections without leaving a triple break.
+    return "\n" + "\n".join(lines)
+
 # Tools a read-only subtask may use. run_command is included but filtered
 # through is_read_only_command at dispatch time, so the subtask can still
 # run ls/git log/etc without being able to write.
@@ -27325,10 +27676,14 @@ class TaskSubagentRunner:
         workspace: "Workspace",
         client_factory: "Callable[[Connection], BaseChatClient]",
         config_loader: "Callable[[], dict[str, Any]] | None" = None,
+        profile_store: "TaskProfileStore | None" = None,
     ) -> None:
         self._workspace = workspace
         self._client_factory = client_factory
         self._config_loader = config_loader
+        # Falls back to a store on the default directory when the caller did
+        # not inject one, so a bare TaskSubagentRunner still reads real files.
+        self._profile_store = profile_store or TaskProfileStore()
 
     def _resolve_client(
         self,
@@ -27439,13 +27794,21 @@ class TaskSubagentRunner:
         if not isinstance(task, str) or not task.strip():
             raise ToolError("task must be a non-empty string")
 
-        # Resolve profile defaults: merge builtin + user profiles
+        # Resolve profile defaults: builtin + the Markdown files on disk.
         profiles: dict[str, dict[str, Any]] = {}
-        if self._config_loader is not None:
-            config = self._config_loader()
-            user_profiles = _normalize_task_profiles(config.get("task_profiles"))
-            profiles = _merge_task_profiles(user_profiles)
-        preset = profiles.get((profile or "").strip().lower()) if profile else None
+        if self._profile_store is not None:
+            profiles = self._profile_store.all_merged()
+        wanted = (profile or "").strip().lower()
+        preset = profiles.get(wanted) if wanted else None
+        if wanted and preset is None:
+            # An unknown name used to be ignored silently, so a model that
+            # thought it asked for "audit" (read-only, 80 steps) got the plain
+            # defaults instead and had no way to notice. Say so, and list what
+            # does exist so the next call can pick a real one.
+            known = ", ".join(sorted(profiles)) or "(none)"
+            raise ToolError(
+                f"unknown profile {profile!r}; available: {known}"
+            )
 
         if read_only is None:
             read_only = bool(preset.get("read_only", True)) if preset else True
@@ -27469,6 +27832,11 @@ class TaskSubagentRunner:
         # (if any) are appended to the base prompt so the subtask knows
         # *how* to work, not just *what* to do.
         system_content = TASK_SUBAGENT_SYSTEM_PROMPT
+        system_content += _subagent_runtime_notes(
+            workspace=self._workspace,
+            read_only=read_only,
+            steps_limit=steps_limit,
+        )
         if preset:
             instructions = str(preset.get("instructions") or "").strip()
             if instructions:
@@ -31514,7 +31882,7 @@ option { background: var(--surface); color: var(--text); }
         <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
         <button class="settings-tab" type="button" role="tab" data-tab="bots">机器人</button>
-        <button class="settings-tab" type="button" role="tab" data-tab="subagents">图片工具</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="image-tools">图片工具</button>
         <button class="settings-tab" type="button" role="tab" data-tab="tasks">任务子代理</button>
         <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
         <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH</button>
@@ -31874,49 +32242,50 @@ option { background: var(--surface); color: var(--text); }
             </div>
           </div>
         </section>
-        <section class="settings-panel" data-panel="subagents" hidden>
+        <section class="settings-panel" data-panel="image-tools" hidden>
           <div class="modal-note">
             这里配的是两个工具：图片识别和图片生成。它们是普通工具，内部借用另一个模型跑一次单轮请求。
             配了哪一项，主模型就多出对应的工具；没配就没有——不做任何猜测。
           </div>
           <h3 style="margin:14px 0 6px;">图片识别</h3>
           <div class="form-row">
-            <label class="toggle"><input id="sa-vision-enabled" type="checkbox"> 启用 describe_image</label>
+            <label class="toggle"><input id="it-vision-enabled" type="checkbox"> 启用 describe_image</label>
           </div>
           <div class="modal-note">开启后主模型可以让你"看"图片：它把图交给这个视觉模型，拿回文字。</div>
           <div class="form-row">
-            <label for="sa-vision-connection">连接</label>
-            <select id="sa-vision-connection"></select>
+            <label for="it-vision-connection">连接</label>
+            <select id="it-vision-connection"></select>
           </div>
           <div class="form-row">
-            <label for="sa-vision-model">模型</label>
-            <select id="sa-vision-model"></select>
+            <label for="it-vision-model">模型</label>
+            <select id="it-vision-model"></select>
           </div>
-          <div id="sa-vision-hint" class="modal-note"></div>
+          <div id="it-vision-hint" class="modal-note"></div>
           <h3 style="margin:14px 0 6px;">图片生成</h3>
           <div class="form-row">
-            <label class="toggle"><input id="sa-image-enabled" type="checkbox"> 启用 generate_image</label>
+            <label class="toggle"><input id="it-image-enabled" type="checkbox"> 启用 generate_image</label>
           </div>
           <div class="modal-note">开启后主模型可以画图；生成的图存进当前会话，可以直接看到。</div>
           <div class="form-row">
-            <label for="sa-image-connection">连接</label>
-            <select id="sa-image-connection"></select>
+            <label for="it-image-connection">连接</label>
+            <select id="it-image-connection"></select>
           </div>
           <div class="form-row">
-            <label for="sa-image-model">模型</label>
-            <select id="sa-image-model"></select>
+            <label for="it-image-model">模型</label>
+            <select id="it-image-model"></select>
           </div>
-          <div id="sa-image-hint" class="modal-note"></div>
-          <div id="sa-status" class="modal-status"></div>
+          <div id="it-image-hint" class="modal-note"></div>
+          <div id="it-status" class="modal-status"></div>
           <div class="modal-actions">
-            <button id="sa-save" class="primary" type="button">保存图片工具配置</button>
+            <button id="it-save" class="primary" type="button">保存图片工具配置</button>
           </div>
         </section>
         <section class="settings-panel" data-panel="tasks" hidden>
           <div class="modal-note">
             任务子代理（spawn_task）让主模型把探索、审查、总结类工作派生给独立上下文执行，
-            主会话只收到最终结论。这里配置的是<b>预设</b>：每个预设定义子代理用什么模型、
-            是否只读、最多走几步、以及子代理的工作方式。不传 profile 时用内置默认。
+            主会话只收到最终结论。每个预设是 <code>~/.benben-agent/task_profiles/</code>
+            下的一个 Markdown 文件，<b>改完即写盘</b>，不需要点保存。内置预设不需要文件存在，
+            保存一次就生成覆盖文件；删掉文件就回到内置值。
           </div>
           <div class="task-layout">
             <div class="task-sidebar">
@@ -31929,7 +32298,7 @@ option { background: var(--surface); color: var(--text); }
           </div>
           <div id="task-status" class="modal-status"></div>
           <div class="modal-actions">
-            <button id="task-save" class="primary" type="button">保存任务子代理配置</button>
+            <button id="task-save" class="primary" type="button">重新载入</button>
           </div>
         </section>
         <section class="settings-panel" data-panel="compact" hidden>
@@ -33172,28 +33541,28 @@ const settingsResetEl = document.getElementById("settings-reset");
 const settingsStatusEl = document.getElementById("settings-status");
 let settingsBuiltin = null;
 let settingsData = null;
-const saVisionEnabledEl = document.getElementById("sa-vision-enabled");
-const saVisionConnectionEl = document.getElementById("sa-vision-connection");
-const saVisionModelEl = document.getElementById("sa-vision-model");
-const saVisionHintEl = document.getElementById("sa-vision-hint");
-const saImageEnabledEl = document.getElementById("sa-image-enabled");
-const saImageConnectionEl = document.getElementById("sa-image-connection");
-const saImageModelEl = document.getElementById("sa-image-model");
-const saImageHintEl = document.getElementById("sa-image-hint");
-const saStatusEl = document.getElementById("sa-status");
-const saSaveEl = document.getElementById("sa-save");
+const itVisionEnabledEl = document.getElementById("it-vision-enabled");
+const itVisionConnectionEl = document.getElementById("it-vision-connection");
+const itVisionModelEl = document.getElementById("it-vision-model");
+const itVisionHintEl = document.getElementById("it-vision-hint");
+const itImageEnabledEl = document.getElementById("it-image-enabled");
+const itImageConnectionEl = document.getElementById("it-image-connection");
+const itImageModelEl = document.getElementById("it-image-model");
+const itImageHintEl = document.getElementById("it-image-hint");
+const itStatusEl = document.getElementById("it-status");
+const itSaveEl = document.getElementById("it-save");
 // 任务子代理（task_profiles）的 DOM 引用
 const taskProfileListEl = document.getElementById("task-profile-list");
 const taskProfileAddEl = document.getElementById("task-profile-add");
 const taskStatusEl = document.getElementById("task-status");
 const taskSaveEl = document.getElementById("task-save");
 // 每种能力要模型具备什么：识别看 input 含 image，生成看 output 含 image。
-const SUBAGENT_NEEDS = {
+const IMAGE_TOOL_NEEDS = {
   vision: { field: "input", label: "输入", capability: "图片识别" },
   image_gen: { field: "output", label: "输出", capability: "图片生成" },
 };
 // 每个连接的模型列表缓存：切换连接时不用反复请求网关。
-const saModelCache = {};
+const itModelCache = {};
 const compactConfigSaveEl = document.getElementById("compact-config-save");
 const compactConfigResetEl = document.getElementById("compact-config-reset");
 const compactConfigStatusEl = document.getElementById("compact-config-status");
@@ -36191,8 +36560,8 @@ function collectSettings() {
 }
 
 // 拉某个连接的模型列表（带缓存），并把当前值填进下拉框。
-async function loadSubagentModels(kind, connection, current) {
-  const modelEl = kind === "vision" ? saVisionModelEl : saImageModelEl;
+async function loadImageToolModels(kind, connection, current) {
+  const modelEl = kind === "vision" ? itVisionModelEl : itImageModelEl;
   if (!connection) {
     modelEl.textContent = "";
     const blank = document.createElement("option");
@@ -36201,7 +36570,7 @@ async function loadSubagentModels(kind, connection, current) {
     modelEl.appendChild(blank);
     return;
   }
-  let models = saModelCache[connection];
+  let models = itModelCache[connection];
   if (!models) {
     modelEl.textContent = "";
     const loading = document.createElement("option");
@@ -36212,7 +36581,7 @@ async function loadSubagentModels(kind, connection, current) {
       const data = await api(
         "/api/models?connection=" + encodeURIComponent(connection));
       models = data.models || [];
-      saModelCache[connection] = models;
+      itModelCache[connection] = models;
     } catch (err) {
       modelEl.textContent = "";
       const failed = document.createElement("option");
@@ -36221,7 +36590,7 @@ async function loadSubagentModels(kind, connection, current) {
       modelEl.appendChild(failed);
       // 网关不通时不锁死：退回可输入，让人手填模型名。
       modelEl.contentEditable = "true";
-      setSubagentHint(kind, "无法读取模型列表：" + String(err)
+      setImageToolHint(kind, "无法读取模型列表：" + String(err)
         + "。可以直接在上面填模型名。", "warn");
       return;
     }
@@ -36250,8 +36619,8 @@ async function loadSubagentModels(kind, connection, current) {
   }
 }
 
-function setSubagentHint(kind, text, level) {
-  const el = kind === "vision" ? saVisionHintEl : saImageHintEl;
+function setImageToolHint(kind, text, level) {
+  const el = kind === "vision" ? itVisionHintEl : itImageHintEl;
   if (!el) return;
   el.textContent = text || "";
   el.style.color = level === "warn" ? "var(--warn, #b45309)"
@@ -36259,40 +36628,40 @@ function setSubagentHint(kind, text, level) {
 }
 
 // 问后端这个模型的能力，按 input/output 判断是否符合这个子 agent 的用途。
-async function checkSubagentModel(kind, connection, model) {
+async function checkImageToolModel(kind, connection, model) {
   if (!connection || !model) {
-    setSubagentHint(kind, "");
+    setImageToolHint(kind, "");
     return null;
   }
   try {
     const data = await api(
       "/api/model/info?connection=" + encodeURIComponent(connection)
       + "&model=" + encodeURIComponent(model));
-    const need = SUBAGENT_NEEDS[kind];
+    const need = IMAGE_TOOL_NEEDS[kind];
     const info = data.info || {};
     if (data.needs_model_info) {
-      setSubagentHint(kind,
+      setImageToolHint(kind,
         "这个模型还没配置能力信息，无法确认能否" + need.capability
         + "。请到「模型能力」里配置：" + need.label + "勾选「图像」。", "warn");
       return { unknown: true, data };
     }
     const capable = need.field === "input" ? data.input_image : data.output_image;
     if (capable === true) {
-      setSubagentHint(kind, "✓ 已配置为支持" + need.capability, "ok");
+      setImageToolHint(kind, "✓ 已配置为支持" + need.capability, "ok");
       return { capable: true, data };
     }
     if (capable === false) {
-      setSubagentHint(kind,
+      setImageToolHint(kind,
         "这个模型的" + need.label + "能力里没有「图像」，用来做"
         + need.capability + "会失败。请到「模型能力」里勾上"
         + need.label + "的「图像」，或换一个模型。", "warn");
       return { capable: false, data };
     }
-    setSubagentHint(kind,
+    setImageToolHint(kind,
       "能力信息不完整（" + need.label + "未知）。建议到「模型能力」里补齐。", "warn");
     return { unknown: true, data };
   } catch (err) {
-    setSubagentHint(kind, String(err), "warn");
+    setImageToolHint(kind, String(err), "warn");
     return null;
   }
 }
@@ -36303,7 +36672,7 @@ function syncSubagentRow(enabledEl, selectEl, modelEl) {
   modelEl.disabled = !on;
 }
 
-function populateSubagents(data) {
+function populateImageTools(data) {
   const connections = data.connections || {};
   const names = Object.keys(connections).sort();
   const fill = (select, current) => {
@@ -36320,23 +36689,23 @@ function populateSubagents(data) {
       select.appendChild(option);
     }
   };
-  const subagents = data.subagents || {};
-  const vision = subagents.vision || {};
-  const image = subagents.image_gen || {};
+  const imageTools = data.image_tools || {};
+  const vision = imageTools.vision || {};
+  const image = imageTools.image_gen || {};
   // 开关状态 = 这个键在不在配置里。勾上才算"配了"，工具才会出现。
-  saVisionEnabledEl.checked = Boolean(subagents.vision);
-  saImageEnabledEl.checked = Boolean(subagents.image_gen);
-  fill(saVisionConnectionEl, vision.connection || "");
-  fill(saImageConnectionEl, image.connection || "");
+  itVisionEnabledEl.checked = Boolean(imageTools.vision);
+  itImageEnabledEl.checked = Boolean(imageTools.image_gen);
+  fill(itVisionConnectionEl, vision.connection || "");
+  fill(itImageConnectionEl, image.connection || "");
   // 模型是下拉：按连接拉列表，然后回填已配的模型并检查能力。
-  loadSubagentModels("vision", vision.connection || "", vision.model || "")
-    .then(() => checkSubagentModel("vision", vision.connection || "", vision.model || ""));
-  loadSubagentModels("image_gen", image.connection || "", image.model || "")
-    .then(() => checkSubagentModel("image_gen", image.connection || "", image.model || ""));
-  saStatusEl.textContent = "";
+  loadImageToolModels("vision", vision.connection || "", vision.model || "")
+    .then(() => checkImageToolModel("vision", vision.connection || "", vision.model || ""));
+  loadImageToolModels("image_gen", image.connection || "", image.model || "")
+    .then(() => checkImageToolModel("image_gen", image.connection || "", image.model || ""));
+  itStatusEl.textContent = "";
 }
 
-async function saveSubagents() {
+async function saveImageTools() {
   const payload = {};
   const collect = (kind, enabledEl, selectEl, modelEl) => {
     if (!enabledEl.checked) return;
@@ -36346,70 +36715,70 @@ async function saveSubagents() {
     if (!model) throw new Error(kind + "：请选择模型名");
     payload[kind] = { connection, model };
   };
-  saSaveEl.disabled = true;
-  saStatusEl.textContent = "保存中…";
+  itSaveEl.disabled = true;
+  itStatusEl.textContent = "保存中…";
   try {
-    collect("vision", saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
-    collect("image_gen", saImageEnabledEl, saImageConnectionEl, saImageModelEl);
+    collect("vision", itVisionEnabledEl, itVisionConnectionEl, itVisionModelEl);
+    collect("image_gen", itImageEnabledEl, itImageConnectionEl, itImageModelEl);
     // 传 {} 表示两个都关：服务端按"传了就整体替换"处理。
-    const data = await api("/api/settings", { subagents: payload });
+    const data = await api("/api/settings", { image_tools: payload });
     settingsData = data;
-    populateSubagents(data);
+    populateImageTools(data);
     const on = Object.keys(payload);
-    saStatusEl.textContent = on.length
+    itStatusEl.textContent = on.length
       ? "已保存并生效：" + on.map(k => TOOL_NAME[k] || k).join("、")
       : "已关闭，两个工具都不再暴露给模型";
   } catch (err) {
-    saStatusEl.textContent = String(err);
+    itStatusEl.textContent = String(err);
   } finally {
-    saSaveEl.disabled = false;
+    itSaveEl.disabled = false;
   }
 }
 
 const TOOL_NAME = { vision: "describe_image", image_gen: "generate_image" };
 
 // 切换连接 -> 重新拉模型列表 -> 清掉旧提示。
-[saVisionConnectionEl, saImageConnectionEl].forEach((selectEl, index) => {
+[itVisionConnectionEl, itImageConnectionEl].forEach((selectEl, index) => {
   const kind = index === 0 ? "vision" : "image_gen";
   selectEl.addEventListener("change", () => {
-    loadSubagentModels(kind, selectEl.value.trim(), "").then(() => {
-      setSubagentHint(kind, "");
+    loadImageToolModels(kind, selectEl.value.trim(), "").then(() => {
+      setImageToolHint(kind, "");
     });
   });
 });
 
 // 选了模型 -> 立刻检查能力，符合就绿、不符合就提示去补配置。
-[saVisionModelEl, saImageModelEl].forEach((modelEl, index) => {
+[itVisionModelEl, itImageModelEl].forEach((modelEl, index) => {
   const kind = index === 0 ? "vision" : "image_gen";
   modelEl.addEventListener("change", () => {
     const connection = (kind === "vision"
-      ? saVisionConnectionEl : saImageConnectionEl).value.trim();
-    checkSubagentModel(kind, connection, modelEl.value.trim());
+      ? itVisionConnectionEl : itImageConnectionEl).value.trim();
+    checkImageToolModel(kind, connection, modelEl.value.trim());
   });
 });
 
-[saVisionEnabledEl, saImageEnabledEl].forEach(el => {
+[itVisionEnabledEl, itImageEnabledEl].forEach(el => {
   el.addEventListener("change", () => {
-    syncSubagentRow(saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
-    syncSubagentRow(saImageEnabledEl, saImageConnectionEl, saImageModelEl);
+    syncSubagentRow(itVisionEnabledEl, itVisionConnectionEl, itVisionModelEl);
+    syncSubagentRow(itImageEnabledEl, itImageConnectionEl, itImageModelEl);
   });
 });
-saSaveEl.onclick = saveSubagents;
+itSaveEl.onclick = saveImageTools;
 
 // ---------------------------------------------------------------------------
-// 任务子代理（task_profiles）：卡片列表 + 复制/删除 + 统一保存
+// 任务子代理（预设）：每个预设是一个 Markdown 文件，改一个存一个
 // ---------------------------------------------------------------------------
+//
+// 和以前不一样：预设不再攒在内存里等一次「统一保存」，而是改完即写盘。
+// 原因是它们现在是 ~/.benben-agent/task_profiles/ 下的独立文件，后端按名字
+// 收，没有「一次性提交整张表」这个概念了。内置预设不需要文件存在，所以
+// 每条都带 source（builtin/file）标明它从哪来。
 let taskProfiles = {};
-let taskBuiltinStates = {};  // { name: true/false } — builtin enabled states
-const TASK_BUILTIN_NAMES = new Set(["explore", "review", "summarize"]);
 
 let taskSelectedProfile = null;
 
 function getTaskProfileNames() {
-  const merged = (settingsData && settingsData.task_profiles_merged) || {};
-  const names = Object.keys(merged);
-  const userNames = Object.keys(taskProfiles);
-  return [...new Set([...names, ...userNames])].sort();
+  return Object.keys(taskProfiles).sort();
 }
 
 function renderTaskProfiles() {
@@ -36420,7 +36789,6 @@ function renderTaskProfiles() {
   detailEl.textContent = "";
 
   const names = getTaskProfileNames();
-  const merged = (settingsData && settingsData.task_profiles_merged) || {};
 
   // Auto-select first if nothing selected or selection no longer exists
   if (!taskSelectedProfile || !names.includes(taskSelectedProfile)) {
@@ -36437,15 +36805,12 @@ function renderTaskProfiles() {
 
   // Sidebar: one item per profile
   for (const name of names) {
-    const isBuiltin = TASK_BUILTIN_NAMES.has(name);
-    const userOverride = taskProfiles[name] || null;
-    const enabled = userOverride
-      ? userOverride.enabled !== false
-      : (isBuiltin ? (taskBuiltinStates[name] !== false) : true);
+    const profile = taskProfiles[name] || {};
+    const isBuiltin = profile.source === "builtin";
     const item = document.createElement("div");
     item.className = "task-sidebar-item" + (name === taskSelectedProfile ? " active" : "");
     const dot = document.createElement("span");
-    dot.className = "dot " + (enabled ? "on" : "off");
+    dot.className = "dot " + (profile.enabled !== false ? "on" : "off");
     item.appendChild(dot);
     const label = document.createElement("span");
     label.textContent = name;
@@ -36453,7 +36818,7 @@ function renderTaskProfiles() {
     if (isBuiltin) {
       const badge = document.createElement("span");
       badge.style.cssText = "font-size:10px;color:var(--text-dim);margin-left:auto;";
-      badge.textContent = userOverride ? "改" : "内置";
+      badge.textContent = "内置";
       item.appendChild(badge);
     }
     item.onclick = () => { taskSelectedProfile = name; renderTaskProfiles(); };
@@ -36466,17 +36831,9 @@ function renderTaskProfiles() {
 
 function renderTaskProfileDetail(container, name) {
   if (!name) return;
-  const merged = (settingsData && settingsData.task_profiles_merged) || {};
-  const userProfile = taskProfiles[name] || null;
-  const base = merged[name] || {};
-  // 编辑中的值优先：merged 是上次提交的快照，而 taskProfiles 里是用户刚改的。
-  // 后端按字段合并，所以未改的字段回落到 merged 里的内置值。
-  const profile = Object.assign({}, base, userProfile || {});
-  const isBuiltin = TASK_BUILTIN_NAMES.has(name);
-  const userOverride = userProfile;
-  const enabled = userOverride && userOverride.enabled !== undefined
-    ? userOverride.enabled !== false
-    : (isBuiltin ? (taskBuiltinStates[name] !== false) : true);
+  const profile = taskProfiles[name] || {};
+  const isBuiltin = profile.source === "builtin";
+  const enabled = profile.enabled !== false;
 
   // Head: name + badge + actions
   const head = document.createElement("div");
@@ -36487,7 +36844,7 @@ function renderTaskProfileDetail(container, name) {
   if (isBuiltin) {
     const badge = document.createElement("span");
     badge.className = "badge";
-    badge.textContent = userOverride ? "内置 · 已自定义" : "内置";
+    badge.textContent = "内置 · 保存后生成覆盖文件";
     head.appendChild(badge);
   }
   const actions = document.createElement("span");
@@ -36499,7 +36856,7 @@ function renderTaskProfileDetail(container, name) {
   const enInput = document.createElement("input");
   enInput.type = "checkbox";
   enInput.checked = enabled;
-  enInput.onchange = () => toggleTaskProfileEnabled(name, enInput.checked, isBuiltin);
+  enInput.onchange = () => saveTaskProfile(name, { enabled: enInput.checked });
   enLabel.appendChild(enInput);
   enLabel.appendChild(document.createTextNode(" 启用"));
   actions.appendChild(enLabel);
@@ -36510,7 +36867,7 @@ function renderTaskProfileDetail(container, name) {
   dupBtn.textContent = "复制";
   dupBtn.onclick = () => duplicateTaskProfile(name);
   actions.appendChild(dupBtn);
-  // Delete (user profiles only)
+  // Delete: a builtin only has something to delete when a file overrides it.
   if (!isBuiltin) {
     const delBtn = document.createElement("button");
     delBtn.type = "button";
@@ -36533,7 +36890,7 @@ function renderTaskProfileDetail(container, name) {
   descInput.type = "text";
   descInput.value = profile.description || "";
   descInput.placeholder = "如：代码探索、找实现、定位问题";
-  descInput.onchange = () => updateTaskProfileField(name, "description", descInput.value.trim(), isBuiltin);
+  descInput.onchange = () => saveTaskProfile(name, { description: descInput.value.trim() });
   descRow.appendChild(descInput);
   container.appendChild(descRow);
 
@@ -36547,7 +36904,7 @@ function renderTaskProfileDetail(container, name) {
   instrInput.rows = 5;
   instrInput.value = profile.instructions || "";
   instrInput.placeholder = "如：\n1. 先用 glob/search 定位文件\n2. 用 read_file_outline 看结构\n3. 输出格式：文件清单 → 调用关系 → 关键发现";
-  instrInput.onchange = () => updateTaskProfileField(name, "instructions", instrInput.value.trim(), isBuiltin);
+  instrInput.onchange = () => saveTaskProfile(name, { instructions: instrInput.value.trim() });
   instrRow.appendChild(instrInput);
   container.appendChild(instrRow);
 
@@ -36565,7 +36922,7 @@ function renderTaskProfileDetail(container, name) {
   // 模型列表要从主会话实际使用的连接拉，否则候选项跟当前会话对不上。
   const activeConn = (settingsData && settingsData.active_connection)
     || ((settingsData && settingsData.connections) ? Object.keys(settingsData.connections)[0] : "");
-  modelSelect.onchange = () => updateTaskProfileField(name, "model", modelSelect.value.trim(), isBuiltin);
+  modelSelect.onchange = () => saveTaskProfile(name, { model: modelSelect.value.trim() });
   modelSelect.value = profile.model || "";
   modelRow.appendChild(modelSelect);
   container.appendChild(modelRow);
@@ -36582,7 +36939,7 @@ function renderTaskProfileDetail(container, name) {
   const roInput = document.createElement("input");
   roInput.type = "checkbox";
   roInput.checked = profile.read_only !== false;
-  roInput.onchange = () => updateTaskProfileField(name, "read_only", roInput.checked, isBuiltin);
+  roInput.onchange = () => saveTaskProfile(name, { read_only: roInput.checked });
   roLabel.appendChild(roInput);
   roLabel.appendChild(document.createTextNode(" 只读"));
   optsRow.appendChild(roLabel);
@@ -36599,36 +36956,32 @@ function renderTaskProfileDetail(container, name) {
     const v = parseInt(stepsInput.value, 10);
     const clamped = (v >= 1 && v <= 500) ? v : 50;
     stepsInput.value = String(clamped);
-    updateTaskProfileField(name, "max_steps", clamped, isBuiltin);
+    saveTaskProfile(name, { max_steps: clamped });
   };
   optsRow.appendChild(stepsInput);
   container.appendChild(optsRow);
 }
 
-function toggleTaskProfileEnabled(name, enabled, isBuiltin) {
-  // 只写 enabled，不动其他字段：后端按字段合并，内置预设的描述和
-  // 工作方式不会被这次开关覆盖掉。
-  if (!taskProfiles[name]) {
-    taskProfiles[name] = {};
+async function saveTaskProfile(name, changes) {
+  // 合并当前值再提交：后端按整条覆盖写文件，只发变化的字段会把其余的清空。
+  const current = taskProfiles[name] || {};
+  const payload = Object.assign({}, current, changes);
+  delete payload.source;
+  delete payload.path;
+  delete payload.builtin;
+  delete payload.on_disk;
+  payload.name = name;
+  taskStatusEl.textContent = "保存中…";
+  try {
+    const data = await api("/api/task-profiles/save", payload);
+    taskProfiles = (data && data.task_profiles) || {};
+    renderTaskProfiles();
+    taskStatusEl.textContent = "已保存「" + name + "」";
+  } catch (err) {
+    taskStatusEl.textContent = "保存失败：" + String(err);
+    // 失败时把内存值拉回来，否则界面上显示的是没存进去的值。
+    loadTaskProfiles();
   }
-  taskProfiles[name].enabled = enabled;
-  if (isBuiltin) {
-    taskBuiltinStates[name] = enabled;
-  }
-  renderTaskProfiles();
-  taskStatusEl.textContent = (enabled ? "已启用" : "已禁用") + "「" + name + "」，点保存生效";
-}
-
-function updateTaskProfileField(name, field, value, isBuiltin) {
-  if (!taskProfiles[name]) {
-    taskProfiles[name] = {};
-  }
-  taskProfiles[name][field] = value;
-  // Mark as customized if it's a builtin
-  if (isBuiltin && !taskProfiles[name]._customized) {
-    taskProfiles[name]._customized = true;
-  }
-  taskStatusEl.textContent = "已修改「" + name + "」，点保存生效";
 }
 
 async function loadTaskProfileModels(connectionName, selectEl, currentValue) {
@@ -36647,52 +37000,50 @@ async function loadTaskProfileModels(connectionName, selectEl, currentValue) {
   } catch (e) { /* 模型列表拉取失败不阻塞界面 */ }
 }
 
-function duplicateTaskProfile(name) {
-  // Source can be from merged view (builtin+user) or user-only
-  const merged = (settingsData && settingsData.task_profiles_merged) || {};
-  const src = merged[name] || taskProfiles[name];
+async function duplicateTaskProfile(name) {
+  const src = taskProfiles[name];
   if (!src) return;
   let newName = name + "-copy";
   let i = 2;
-  while (taskProfiles[newName] || merged[newName]) { newName = name + "-copy" + i; i++; }
-  taskProfiles[newName] = JSON.parse(JSON.stringify(src));
-  taskProfiles[newName].description = (src.description || "") + "（副本）";
-  taskProfiles[newName].enabled = true;
+  while (taskProfiles[newName]) { newName = name + "-copy" + i; i++; }
+  await saveTaskProfile(newName, {
+    description: (src.description || "") + "（副本）",
+    instructions: src.instructions || "",
+    model: src.model || "",
+    read_only: src.read_only !== false,
+    max_steps: src.max_steps || 50,
+    enabled: true,
+  });
+  taskSelectedProfile = newName;
   renderTaskProfiles();
-  taskStatusEl.textContent = "已复制为「" + newName + "」，点保存生效";
 }
 
 function deleteTaskProfile(name) {
-  if (!confirm("删除预设「" + name + "」？点保存后生效。")) return;
-  delete taskProfiles[name];
-  renderTaskProfiles();
-  taskStatusEl.textContent = "已删除「" + name + "」，点保存生效";
+  const isBuiltin = (taskProfiles[name] || {}).source === "builtin";
+  const what = isBuiltin
+    ? "删除覆盖文件「" + name + "」？内置的预设会回到默认值。"
+    : "删除预设「" + name + "」？文件会被删掉。";
+  if (!confirm(what)) return;
+  taskStatusEl.textContent = "删除中…";
+  api("/api/task-profiles/delete", { name })
+    .then((data) => {
+      taskProfiles = (data && data.task_profiles) || {};
+      taskSelectedProfile = null;
+      renderTaskProfiles();
+      taskStatusEl.textContent = "已删除「" + name + "」";
+    })
+    .catch((err) => {
+      taskStatusEl.textContent = "删除失败：" + String(err);
+    });
 }
 
-async function saveTaskProfiles() {
-  taskSaveEl.disabled = true;
-  taskStatusEl.textContent = "保存中…";
+async function loadTaskProfiles() {
   try {
-    // Strip internal _customized marker before sending
-    const payload = {};
-    for (const [name, profile] of Object.entries(taskProfiles)) {
-      const clean = { ...profile };
-      delete clean._customized;
-      payload[name] = clean;
-    }
-    const data = await api("/api/settings", { task_profiles: payload });
-    settingsData = data;
-    taskProfiles = data.task_profiles || {};
-    taskBuiltinStates = data.task_profiles_builtin_states || {};
+    const data = await api("/api/task-profiles");
+    taskProfiles = (data && data.task_profiles) || {};
     renderTaskProfiles();
-    const names = Object.keys(taskProfiles);
-    taskStatusEl.textContent = names.length
-      ? "已保存并生效：" + names.join("、")
-      : "已保存，当前没有自定义预设";
   } catch (err) {
-    taskStatusEl.textContent = String(err);
-  } finally {
-    taskSaveEl.disabled = false;
+    taskStatusEl.textContent = "读取预设失败：" + String(err);
   }
 }
 
@@ -36703,14 +37054,13 @@ taskProfileAddEl.onclick = () => {
   taskProfiles[name] = { description: "", read_only: true, max_steps: 50, enabled: true };
   taskSelectedProfile = name;
   renderTaskProfiles();
-  taskStatusEl.textContent = "已添加「" + name + "」，填写后点保存生效";
+  taskStatusEl.textContent = "已添加「" + name + "」，填完任一项就会写盘";
 };
 
-taskSaveEl.onclick = saveTaskProfiles;
+taskSaveEl.onclick = loadTaskProfiles;
 
 function populateTaskProfiles(data) {
   taskProfiles = (data && data.task_profiles) || {};
-  taskBuiltinStates = (data && data.task_profiles_builtin_states) || {};
   renderTaskProfiles();
 }
 
@@ -36721,10 +37071,10 @@ async function loadSettings() {
     settingsData = data;
     settingsBuiltin = data.builtin || null;
     populateSettings(data.defaults || {});
-    populateSubagents(data);
+    populateImageTools(data);
     populateTaskProfiles(data);
-    syncSubagentRow(saVisionEnabledEl, saVisionConnectionEl, saVisionModelEl);
-    syncSubagentRow(saImageEnabledEl, saImageConnectionEl, saImageModelEl);
+    syncSubagentRow(itVisionEnabledEl, itVisionConnectionEl, itVisionModelEl);
+    syncSubagentRow(itImageEnabledEl, itImageConnectionEl, itImageModelEl);
     settingsStatusEl.textContent = data.busy
       ? "当前有对话在运行，保存会失败，请先停止。"
       : "";
@@ -41446,9 +41796,9 @@ def run_web(
     # Bots live in ~/.benben-agent/bots/ as Markdown files. One store for the
     # whole server so every request shares the same lock.
     bot_store = BotStore()
-    # 子 agent 能力按配置走，改完设置立刻生效：config_loader 每次调用重新读
-    # config_state，所以不在启动时把 subagents 拷成一份死的快照。
-    workspace.subagents = _normalize_subagents(config.get("subagents"))
+    # 图片工具能力按配置走，改完设置立刻生效：config_loader 每次调用重新读
+    # config_state，所以不在启动时把 image_tools 拷成一份死的快照。
+    workspace.image_tools = _normalize_image_tools(config.get("image_tools"))
     workspace.config_loader = lambda: config_state["config"]
     # create_bot 工具要写机器人文件，走同一个 store（共享那把锁）。
     workspace.bot_store = bot_store
@@ -41601,21 +41951,12 @@ def run_web(
             saved = copy.deepcopy(
                 config_state["config"].get("defaults") or {}
             )
-            subagents = _normalize_subagents(
-                config_state["config"].get("subagents")
+            image_tools = _normalize_image_tools(
+                config_state["config"].get("image_tools")
             )
-            task_profiles = _normalize_task_profiles(
-                config_state["config"].get("task_profiles")
-            )
-            # Merge builtin + user for the UI: shows all profiles with their
-            # enabled state, so the user can toggle builtins on/off.
-            all_profiles = _merge_task_profiles(task_profiles)
-            # Also return the raw user profiles + builtin enabled states so
-            # the UI knows which are builtin (and can show a different badge).
-            builtin_states = {
-                name: profile.get("enabled", True)
-                for name, profile in BUILTIN_TASK_PROFILES.items()
-            }
+            # 预设不在 config.json 里，读磁盘上的 Markdown。内置的部分不需要
+            # 文件存在，所以这里拿到的是合并后的全量（带 source/path）。
+            task_profiles = workspace.task_profile_store.all_merged()
             connections = {
                 name: str(profile.get("provider") or "custom")
                 for name, profile in (
@@ -41636,11 +41977,9 @@ def run_web(
             "defaults": normalized,
             "builtin": default_settings(),
             # 键存在即能力：界面只负责把"配了/没配"如实显示出来。
-            "subagents": subagents,
-            "subagent_kinds": list(SUBAGENT_KINDS),
+            "image_tools": image_tools,
+            "image_tool_kinds": list(IMAGE_TOOL_KINDS),
             "task_profiles": task_profiles,
-            "task_profiles_merged": all_profiles,
-            "task_profiles_builtin_states": builtin_states,
             "connections": connections,
             "active_connection": active_connection,
             "runtime": {
@@ -42084,19 +42423,19 @@ def run_web(
                 # 主模型不能读图：如果有视觉子 agent，就把图片转成文字再继续，
                 # 而不是把用户的上传直接拒掉。转不了才报错。
                 with config_lock:
-                    subagent_config = copy.deepcopy(config_state["config"])
+                    image_tool_config = copy.deepcopy(config_state["config"])
                 try:
                     message = transcribe_images_for_text_model(
-                        subagent_config,
+                        image_tool_config,
                         loaded,
                         message,
                         cancel_event=session.cancel,
                     )
-                except SubagentError as exc:
+                except ImageToolError as exc:
                     self._error(
                         400,
                         f"model {request_model_info.name} is configured as text-only, "
-                        f"and the vision subagent could not be used: {exc}",
+                        f"and the vision image tool could not be used: {exc}",
                     )
                     return
                 # 图片已经变成文字，不能再把 data URL 发出去。
@@ -42794,6 +43133,19 @@ def run_web(
                 with lock:
                     self._json(200, workspace.shell_state.to_dict())
                 return
+            if parsed.path == "/api/task-profiles":
+                # 合并后的全量：内置的 + 磁盘上覆盖的，每个带 source 和 path。
+                self._json(200, {
+                    "task_profiles": workspace.task_profile_store.all_merged(),
+                    "limits": {
+                        "name_max": TASK_PROFILE_NAME_MAX,
+                        "description_max": TASK_PROFILE_DESC_MAX,
+                        "instructions_max": TASK_PROFILE_INSTRUCTIONS_MAX,
+                        "steps_min": TASK_PROFILE_STEPS_MIN,
+                        "steps_max": TASK_PROFILE_STEPS_MAX,
+                    },
+                })
+                return
             if parsed.path == "/api/bots":
                 self._json(200, {
                     "bots": [_public_bot(bot) for bot in bot_store.list()],
@@ -43024,12 +43376,12 @@ def run_web(
                 # These are defaults for new sessions only; changing them while
                 # a turn runs no longer has to be blocked, because no running
                 # session reads them once its turn has started.
-                patch = payload.get("subagents")
+                patch = payload.get("image_tools")
                 if patch is not None:
-                    # 子 agent 是独立的一块：配了就有能力，没配就没有工具。
+                    # 图片工具是独立的一块：配了就有能力，没配就没有工具。
                     # 不传这个键就是"别动它"，传 {} 才是"全部关掉"。
                     if not isinstance(patch, dict):
-                        self._error(400, "subagents must be an object")
+                        self._error(400, "image_tools must be an object")
                         return
                     with config_lock:
                         connections = set(
@@ -43037,68 +43389,49 @@ def run_web(
                         )
                     problems: list[str] = []
                     for kind, entry in patch.items():
-                        if kind not in SUBAGENT_KINDS:
+                        if kind not in IMAGE_TOOL_KINDS:
                             problems.append(
-                                f"unknown subagent {kind!r}; "
-                                f"expected one of {', '.join(SUBAGENT_KINDS)}"
+                                f"unknown image tool {kind!r}; "
+                                f"expected one of {', '.join(IMAGE_TOOL_KINDS)}"
                             )
                             continue
                         if not isinstance(entry, dict):
-                            problems.append(f"subagents.{kind} must be an object")
+                            problems.append(f"image_tools.{kind} must be an object")
                             continue
                         connection = entry.get("connection")
                         model = entry.get("model")
                         if not isinstance(connection, str) or not connection.strip():
-                            problems.append(f"subagents.{kind}.connection is required")
+                            problems.append(f"image_tools.{kind}.connection is required")
                         elif connection.strip() not in connections:
                             known = ", ".join(sorted(connections)) or "(none)"
                             problems.append(
-                                f"subagents.{kind}.connection {connection.strip()!r} "
+                                f"image_tools.{kind}.connection {connection.strip()!r} "
                                 f"is not a saved connection; saved: {known}"
                             )
                         if not isinstance(model, str) or not model.strip():
-                            problems.append(f"subagents.{kind}.model is required")
+                            problems.append(f"image_tools.{kind}.model is required")
                     if problems:
                         self._error(400, "; ".join(problems))
                         return
-                    normalized_subagents = _normalize_subagents(patch)
+                    normalized_image_tools = _normalize_image_tools(patch)
                     with config_lock:
-                        config_state["config"]["subagents"] = normalized_subagents
+                        config_state["config"]["image_tools"] = normalized_image_tools
                         try:
                             save_config(config_state["config"], config_path)
                         except ConfigError as exc:
                             self._error(500, str(exc))
                             return
                     # 立刻生效：工具列表按 signature 缓存，改了就要让缓存失效。
-                    workspace.subagents = normalized_subagents
+                    workspace.image_tools = normalized_image_tools
                     workspace.invalidate_tool_schemas()
                     self._json(200, {
                         **settings_snapshot(),
-                        "applied": sorted(normalized_subagents),
+                        "applied": sorted(normalized_image_tools),
                         "restart_required": [],
                     })
                     return
-                # task_profiles: same pattern as subagents -- optional key,
-                # absent means "don't touch", {} means "clear all".
-                patch = payload.get("task_profiles")
-                if patch is not None:
-                    if not isinstance(patch, dict):
-                        self._error(400, "task_profiles must be an object")
-                        return
-                    normalized_profiles = _normalize_task_profiles(patch)
-                    with config_lock:
-                        config_state["config"]["task_profiles"] = normalized_profiles
-                        try:
-                            save_config(config_state["config"], config_path)
-                        except ConfigError as exc:
-                            self._error(500, str(exc))
-                            return
-                    self._json(200, {
-                        **settings_snapshot(),
-                        "applied": sorted(normalized_profiles),
-                        "restart_required": [],
-                    })
-                    return
+                # 预设不再是 /api/settings 的一个字段：它们存在 Markdown 文件里，
+                # 走 /api/task-profiles 单独读写，不碰 config.json，也不进这把锁。
                 if not isinstance(payload.get("defaults"), dict):
                     self._error(400, "defaults must be an object")
                     return
@@ -43633,6 +43966,61 @@ def run_web(
                 self._json(200, {"ok": True, "message": manager.restart(server)})
                 return
 
+            if parsed.path == "/api/task-profiles/save":
+                name = payload.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    self._error(400, "name must be a non-empty string")
+                    return
+                for key in ("description", "instructions", "model"):
+                    value = payload.get(key)
+                    if value is not None and not isinstance(value, str):
+                        self._error(400, f"{key} must be a string")
+                        return
+                for key in ("read_only", "enabled"):
+                    value = payload.get(key)
+                    if value is not None and not isinstance(value, bool):
+                        self._error(400, f"{key} must be a boolean")
+                        return
+                steps = payload.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
+                if isinstance(steps, bool) or not isinstance(steps, int):
+                    self._error(400, "max_steps must be an integer")
+                    return
+                try:
+                    saved = workspace.task_profile_store.save({
+                        "name": name.strip(),
+                        "description": payload.get("description"),
+                        "instructions": payload.get("instructions"),
+                        "model": payload.get("model"),
+                        "read_only": bool(payload.get("read_only", True)),
+                        "max_steps": steps,
+                        "enabled": bool(payload.get("enabled", True)),
+                    })
+                except TaskProfileError as exc:
+                    self._error(400, str(exc))
+                    return
+                # 工具列表按签名缓存，改了预设要让下一次调用看到新列表。
+                workspace.invalidate_tool_schemas()
+                self._json(200, {
+                    "task_profiles": workspace.task_profile_store.all_merged(),
+                    "saved": saved,
+                })
+                return
+            if parsed.path == "/api/task-profiles/delete":
+                name = payload.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    self._error(400, "name must be a non-empty string")
+                    return
+                try:
+                    removed = workspace.task_profile_store.delete(name.strip())
+                except TaskProfileError as exc:
+                    self._error(400, str(exc))
+                    return
+                workspace.invalidate_tool_schemas()
+                self._json(200, {
+                    "removed": removed,
+                    "task_profiles": workspace.task_profile_store.all_merged(),
+                })
+                return
             if parsed.path == "/api/bots/save":
                 raw_id = payload.get("id")
                 if raw_id is not None and not isinstance(raw_id, str):
@@ -45849,9 +46237,9 @@ def main(argv: list[str] | None = None) -> int:
         allow_gui=bool(args.gui),
     )
     workspace.confirm_skip_paths = tuple(args.confirm_skip_paths or ())
-    # 子 agent：键存在即能力。CLI 也走 config_loader，这样 /connect 改完连接
+    # 图片工具：键存在即能力。CLI 也走 config_loader，这样 /connect 改完连接
     # 或手工编辑 config.json 之后，下一次工具调用就能用上新配置。
-    workspace.subagents = _normalize_subagents(config.get("subagents"))
+    workspace.image_tools = _normalize_image_tools(config.get("image_tools"))
 
     def _load_current_config() -> dict[str, Any]:
         try:
@@ -46272,10 +46660,10 @@ def main(argv: list[str] | None = None) -> int:
                         task = transcribe_images_for_text_model(
                             config, loaded_cli, task
                         )
-                    except SubagentError as exc:
+                    except ImageToolError as exc:
                         print(
                             f"error: model {model_info.name} is configured as "
-                            f"text-only, and the vision subagent could not be "
+                            f"text-only, and the vision image tool could not be "
                             f"used: {exc}",
                             file=sys.stderr,
                         )
@@ -47607,7 +47995,7 @@ def main(argv: list[str] | None = None) -> int:
                     user_input = transcribe_images_for_text_model(
                         config, loaded_pending, user_input
                     )
-                except (ImageError, SubagentError) as exc:
+                except (ImageError, ImageToolError) as exc:
                     print(
                         f"error: model {model_info.name} is configured as text-only, "
                         f"and the image could not be converted: {exc}",
