@@ -33119,7 +33119,12 @@ function clearSessionStatus(key) {
 }
 
 function syncSessionControls() {
-  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  // 看哪一格的 pane：优先用当前会话 id，而不是 curPaneKey。
+  // 刷新/重启浏览器之后，那一格是老回合留下的，curPaneKey 可能还是
+  // "__pending__"，而真实状态挂在 currentSession 那一格上。两者不一致时
+  // 按钮会读到一个空 pane，结果就是停止按钮不显示。
+  const key = currentSession || curPaneKey;
+  const pane = key ? sessionPanes.get(key) : null;
   const running = !!(pane && pane.busy);
   if (stopEl) {
     stopEl.hidden = !running;
@@ -33127,6 +33132,24 @@ function syncSessionControls() {
   }
   if (sendEl) sendEl.disabled = running;
   syncSessionDots();
+}
+
+// 服务端确认这一轮已经停了，把本地那一格标回空闲。
+// 刷新/重启拿到的 pane 可能挂在 currentSession 上，而不是 paneKey()——
+// 两处都试，否则停止后圆点会一直转。
+function resetPaneBusy() {
+  const keys = new Set([currentSession, curPaneKey, paneKey()]);
+  for (const key of keys) {
+    if (!key) continue;
+    const pane = sessionPanes.get(key);
+    if (!pane) continue;
+    if (chatController && pane.controller === chatController) {
+      pane.controller = null;
+    }
+    pane.busy = false;
+    pane.waiting = false;
+  }
+  syncSessionControls();
 }
 
 // 向服务端问一次这一格会话到底还在不在跑，然后更新 busy/按钮/圆点。
@@ -36169,6 +36192,53 @@ async function loadSessions(reset = true) {
 
 sessionArchivedEl.addEventListener("change", () => {
   loadSessions(true);
+});
+
+// 把侧栏里 "看起来还在跑" 的会话与服务端对一次。
+//
+// 只在页面重新可见时调用（刷新、切回标签页、从休眠醒来）。会话状态平时靠
+// SSE 事件驱动，定时轮询会把每个闲置标签页都变成持续请求。
+//
+// 正常使用时一个请求都不发：没有非 idle 的行就直接返回。
+async function refreshRunningSessions() {
+  const suspect = sessionRows.filter(
+    (row) => row.running === "running" || row.running === "waiting"
+  );
+  // 本页正持有 SSE 的会话不用问：它自己的 pane 就是最新事实。
+  const targets = suspect.filter((row) => {
+    const pane = sessionPanes.get(row.uuid);
+    return !(pane && pane.busy);
+  });
+  if (!targets.length) return;
+  let changed = false;
+  for (const row of targets) {
+    try {
+      // /api/runtime 用的是 busy/waiting 两个布尔（和 reconcileBusy 一致）。
+      const data = await api(
+        "/api/runtime?session=" + encodeURIComponent(row.uuid)
+      );
+      const next = data.busy ? (data.waiting ? "waiting" : "running") : "idle";
+      if (row.running !== next) {
+        row.running = next;
+        if (next !== "idle") row.dotError = false;
+        changed = true;
+      }
+    } catch (err) {
+      // 问不到就保留原值，不要凭猜测把圆点抹掉。
+    }
+  }
+  if (changed) renderSessionRows();
+}
+
+// 切回这个标签页/从休眠醒来时对一次。后台期间 SSE 可能已经断了，
+// 回来那一刻界面上的状态就是过期的。
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  refreshRunningSessions();
+  const key = paneKey();
+  const pane = sessionPanes.get(key);
+  // 本页还持着流就没什么要对的；没持着才去问服务端这一轮还在不在。
+  if (!(pane && pane.controller)) reconcileBusy(key);
 });
 
 function formatContextSize(value) {
@@ -40632,6 +40702,11 @@ async function send(explicitText) {
       const fresh = await api("/api/new", {});
       currentSession = fresh.session || null;
       sendSession = currentSession;
+      // 立刻记住这个会话：下面可能是一个跑了很久的回合，用户在这期间刷新
+      // 或重开浏览器，就必须能回到这一格看它的进度和结果。以前只在收到
+      // done 事件时才记，于是“发出去之后还没来得及看一眼就刷新”会直接
+      // 丢掉这个会话，刷新后既看不到它在跑，也没法停。
+      if (currentSession) rememberSession(currentSession);
       // 这里以前还有一句 renderHistory([], false)，用来清掉占位内容。它是个
       // bug：页面停在空状态时 logEl 指着根容器 #log，那一句会把同工作区其它
       // 会话的格子一起清空。现在不需要它——下面 runKey 就是这个会话 id，
@@ -40642,6 +40717,9 @@ async function send(explicitText) {
       return;
     }
   }
+  // 不管会话是新开的还是沿用的，都在发消息这一刻记下来：下面这一轮可能
+  // 跑很久，用户刷新或重开浏览器要能回到同一格看进度、也才能停它。
+  if (sendSession) rememberSession(sendSession);
   // 会话还没落地模型选择时，先把用户选的那一份应用到这一格会话上。
   if (pendingModelChoice) {
     try {
@@ -40918,7 +40996,10 @@ newSessionWorkspaceEl.addEventListener("input", () => {
 compactEl.onclick = () => compactContext(2);
 sendEl.onclick = send;
 stopEl.onclick = async () => {
-  if (!chatController) return;
+  // 不能因为 chatController 为空就返回：刷新页面或重启浏览器之后，那个
+  // 回合不是本页发起的，本地根本没有 controller，但后端确实还在跑——
+  // 停止按钮就是此时唯一能终止它的入口。以前这里直接 return，于是
+  // “重启浏览器 → 会话在跑 → 点停止没任何反应”。
   if (currentApprovalId) {
     await respondApproval(false);
     closeApprovalModal();
@@ -40928,13 +41009,25 @@ stopEl.onclick = async () => {
   try {
     const result = await api("/api/chat/stop", { session: activeSessionId() });
     if (result.stopping) {
-      chatController.abort();
+      if (chatController) chatController.abort();
+      // 本页没有流就得自己收尾：没有 SSE 会送来那条 done，pane 会一直
+      // 挂在 busy 上，圆点转不停。
+      if (!chatController) {
+        statusEl.textContent = "已停止";
+        resetPaneBusy();
+      }
     } else {
+      // 服务端说这一轮已经不在跑了。但本页可能还挂着那条 SSE：连接没断，
+      // send() 的 finally 就不会执行，runPane.busy 一直是 true——圆点不灭、
+      // 发送按钮灰着，点什么都没反应，只能刷新页面。所以这里以服务端为准
+      // 强制复位：断开本地流，再把这一格标回空闲。
       statusEl.textContent = "当前请求已结束";
+      if (chatController) chatController.abort();
+      resetPaneBusy();
     }
   } catch (err) {
     // Still stop the browser-side wait if the stop request itself failed.
-    chatController.abort();
+    if (chatController) chatController.abort();
   }
 };
 inputEl.addEventListener("keydown", (event) => {
@@ -40965,6 +41058,9 @@ inputEl.addEventListener("keydown", (event) => {
         // 和 /api/sessions 一样是状态字符串，不是布尔。
         pane.busy = opened.running === "running" || opened.running === "waiting";
         pane.waiting = opened.running === "waiting";
+        // 光设 pane 不够：发送/停止按钮是从 pane.busy 推导的，不刷一次
+        // 就出现“侧栏在转、发送按钮却可点”的不一致。
+        syncSessionControls();
       }
     } catch (err) {
       // 记着的会话打不开了：清掉记录，走新建流程。
