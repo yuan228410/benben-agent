@@ -178,6 +178,47 @@ check("escaped asterisks stay literal", escaped_md == "**not bold**", repr(escap
 
 
 # --------------------------------------------------------------------------- #
+# 1d. Dunder names are not emphasis
+# --------------------------------------------------------------------------- #
+
+print("== python dunders stay literal ==")
+
+# ``__init__`` used to render as ``init``: ``__x__`` was bold with no boundary
+# check, so a dunder lost its underscores. These conversations are mostly about
+# Python, so that showed up whenever a method name was mentioned in prose.
+dunder_cases = [
+    ("__init__", "__init__"),
+    ("__slots__", "__slots__"),
+    ("__name__", "__name__"),
+    ("__main__", "__main__"),
+    ("__file__", "__file__"),
+    ("__dict__", "__dict__"),
+    ("def __init__(self):", "def __init__(self):"),
+    ('__slots__ = ("root",)', '__slots__ = ("root",)'),
+    # Two dunders on one line: the text between them must not make both bold.
+    ("__name__ == '__main__'", "__name__ == '__main__'"),
+    ("__main__ and __file__", "__main__ and __file__"),
+    ("x = obj.__class__", "x = obj.__class__"),
+]
+for source, expected in dunder_cases:
+    got = plain(agent.render_markdown(source, color=False))
+    check(f"dunder stays literal: {source}", got == expected, f"got={got!r}")
+
+# Real ``__bold__`` must keep working -- the fix must not disable the marker.
+for source, expected in [
+    ("__bold text__", "bold text"),
+    ("__重要__", "重要"),
+    ("a __real bold__ b", "a real bold b"),
+    ("__bold-with-dash__", "bold-with-dash"),
+]:
+    got = plain(agent.render_markdown(source, color=False))
+    check(f"double underscore bold still works: {source}", got == expected, f"got={got!r}")
+
+dbl_styled = agent.render_markdown("__bold text__", color=True)
+check("__bold__ keeps its bold style", "\x1b[1m" in dbl_styled, repr(dbl_styled))
+
+
+# --------------------------------------------------------------------------- #
 # 2. Streaming output equals whole-block output for any chunk boundary
 # --------------------------------------------------------------------------- #
 
@@ -187,6 +228,7 @@ SAMPLES = {
     "headings": "# H1\n\n## H2\n\ntext\n",
     "inline": "**bold** *italic* `code` ~~gone~~\n",
     "inline_nested_code": "工作区是 **`/home/u/proj`**。\n**`a`** 和 *`b`*\n",
+    "dunder": "def __init__(self):\n    self.__slots__ = ...\n__name__ == '__main__'\n",
     "list": "- a\n- b\n  - nested\n1. one\n2. two\n",
     "quote_hr": "> quote\n\n---\n",
     "fence": "before\n```python\nprint(1)\n\nprint(2)\n```\nafter\n",

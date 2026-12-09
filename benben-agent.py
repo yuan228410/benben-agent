@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.58.0"
+AGENT_VERSION = "0.58.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -29284,6 +29284,8 @@ _ESCAPE_RE = re.compile("[\ue000-\ue0ff]")
 # 行内代码在强调解析开始前要被换下来，占位符紧接在转义区间之后。
 # 两个区间不能重叠，否则 ``_restore_escapes`` 会把代码占位符当成转义字面量。
 _CODE_PLACEHOLDER_BASE = 0xE100
+# ``__init__`` / ``__slots__`` 这类 Python dunder：__ 之间是纯标识符时不是粗体。
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
 def _protect_escapes(text: str) -> str:
@@ -29341,7 +29343,22 @@ def _inline_markdown(text: str, color: bool) -> str:
     )
     text = re.sub(r"\*\*\*(.+?)\*\*\*", lambda m: _style(m.group(1), BOLD + ITALIC, color), text)
     text = re.sub(r"\*\*(.+?)\*\*", lambda m: _style(m.group(1), BOLD, color), text)
-    text = re.sub(r"__(.+?)__", lambda m: _style(m.group(1), BOLD, color), text)
+    # ``__x__`` is bold, but ``__init__`` and ``__slots__`` are Python dunders
+    # and must stay literal. CommonMark already refuses to treat ``__`` as
+    # emphasis when it sits inside a word; a dunder is the same idea one step
+    # further, and this project's conversations are full of them. The decision
+    # has to look only at the markers being matched -- a lookahead that scans
+    # ahead for "some non-identifier character" is fooled by a line holding two
+    # dunders, because the `` == ' `` between ``__name__`` and ``'__main__'``
+    # would make both look like real emphasis.
+    def _double_underscore(match: "re.Match[str]") -> str:
+        body = match.group(1)
+        if _IDENTIFIER_RE.fullmatch(body):
+            # A bare identifier between the markers: emit it unchanged.
+            return match.group(0)
+        return _style(body, BOLD, color)
+
+    text = re.sub(r"__(.+?)__", _double_underscore, text)
     text = re.sub(r"~~(.+?)~~", lambda m: _style(m.group(1), STRIKE, color), text)
     text = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", lambda m: _style(m.group(1), ITALIC, color), text)
     text = re.sub(r"(?<!\w)_([^_\n]+?)_(?!\w)", lambda m: _style(m.group(1), ITALIC, color), text)
