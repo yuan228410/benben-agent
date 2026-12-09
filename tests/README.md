@@ -6,6 +6,16 @@
 python3 tests/run_all.py
 ```
 
+## 手动验证（需要真实模型）
+
+`tests/manual_*.py` 不在 `run_all` 里，默认跳过；它们用真实连接验证只有端到端才能
+确认的行为（例如"模型实际在哪个目录里执行命令"）。需要时显式打开：
+
+```bash
+BENBEN_LIVE_LLM=1 python3 tests/manual_workspace_concurrent_llm.py   # 多会话并发不串台
+BENBEN_LIVE_LLM=1 python3 tests/manual_workspace_schedule_llm.py     # 定时任务跑在自己的工作区
+```
+
 也可以单独运行：
 
 ```bash
@@ -59,6 +69,9 @@ python3 tests/test_context_meter.py
 python3 tests/test_outline_cache.py
 python3 tests/test_read_files_diff.py
 python3 tests/test_web_hardening.py
+python3 tests/test_web_attach.py
+python3 tests/test_session_workspace.py
+python3 tests/test_workspace_isolation_e2e.py
 python3 tests/test_web_markdown.py
 python3 tests/test_web_stream_render.py
 python3 tests/test_web_token.py
@@ -158,9 +171,12 @@ python3 tests/test_bots.py
 | `test_web_token.py` | Web token 开关：默认不需要 token（且忽略传来的 X-Token）、`--web-token` 后页面/API 均拦截错误或缺失的 token、`healthz` 始终免 token、配置 `defaults.web.token` 生效、`--no-web-token` 能覆盖配置 |
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
+| `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
+| `test_session_workspace.py` | 会话级工作区（`SessionWorkspace`）：`Workspace.root`/`shell_state`/`skills` 按上下文变量解析、无绑定时回落进程默认、两个工作区交替绑定互不污染、`read_file` 的相对路径基准随会话、`ShellState` 不共享（一个会话切 shell 不影响另一个）、会话的目录一旦定下不可重绑、记忆条目标注的工作区随会话、系统提示描述的是本会话目录、后台任务按会话归属（看不到/停不掉别人的，报错不泄露别人的 job id）、归属标识不随 uuid 重编而变 |
+| `test_workspace_isolation_e2e.py` | 多会话工作区端到端：真起 `--web`，两个会话各在一个工作区时各自回报自己的目录、`/api/new` 不再改进程默认（串台根因）、建完 B 后回头问 A 仍报 A 的目录、会话列表里每行各报自己的目录、`/api/shell` 按会话切换且不影响其他会话 |
 | `test_output_offload.py` | 大输出落盘：阈值边界（恰到阈值原样返回、超一字符即落盘）、文件内容与原输出一致且提示里的路径能 `read_file`/`search` 续读、落盘失败退化成截断提示而不谎报文件、文件 0600 与目录 0700、落盘文件随会话删除清理（彻底删除与清空回收站会删、仅移入回收站则保留、多文件全部清掉且不影响其他会话、重复删除与空 uuid 不报错、三条删除路径都挂了清理）、10 MB 硬上限时明确告知文件也缺这一段（不再用「完整输出」措辞）、无空档（超预算一律落盘且声称长度与实际一致）、报错在尾部时仍可见且给模型的长度不超预算、`job_output` 的尾部提示只在真被截断时出现、常量不变量（阈值≥HEAD+TAIL、阈值==MAX_TOOL_OUTPUT、TAIL>0、硬上限>阈值）、调参失当时 head/tail 仍不重叠且省略数不为负 |
 | `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与磁盘预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、Markdown 往返与非法名拒绝、`save` 与 `all_merged` 形状一致、大小写文件名被跳过且不互相覆盖、未知预设名报错并列出可用名、子代理提示词里的运行时信息（工作目录/步数预算/只读限制）、`manage_task_profile` 的 list/save/delete 与内置预设不可改、工具暴露范围（只读会话/定时任务/子代理都拿不到）、`scheduled_run` 下不提供 `spawn_task` |
 | `test_registry_concurrency.py` | `ModelRegistry` 并发安全：`resolve()` 走兜底遍历时用快照而非活字典（防止另一个会话 `merge_remote()` 扩容时抛 `dictionary changed size during iteration`）、写操作持锁、`_sse` 的写入在锁内（命令的 stdout/stderr 两个线程会同时写同一个 SSE 流） |

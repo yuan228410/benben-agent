@@ -861,6 +861,8 @@ _ws = agent.Workspace(tempfile.mkdtemp(prefix="pending-", dir=home))
 
 class _FakeSession:
     cancel = threading.Event()
+    # _SessionScope 现在还会绑定这一格的工作区，桩对象要给得出来。
+    workspace = None
 
     def cancel_approval(self):
         pass

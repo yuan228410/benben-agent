@@ -142,6 +142,42 @@ check("wrap never splits an escape sequence", all(line.count("\x1b[") == line.co
 
 
 # --------------------------------------------------------------------------- #
+# 1c. Emphasis around inline code
+# --------------------------------------------------------------------------- #
+
+print("== emphasis and inline code nest ==")
+
+# ``**`path`**`` used to print the asterisks literally: the line was split on
+# code spans and each piece rendered on its own, so no piece held both ``**``.
+# Inline code is now lifted out first, which lets the two markers pair up.
+nest_cases = {
+    "**`/home/u/proj`**": "/home/u/proj",
+    "工作区是 **`/w`**。": "工作区是 /w。",
+    "**bold `code` inside**": "bold code inside",
+    "*`it`* and ~~`del`~~": "it and del",
+    "***`both`***": "both",
+    "`**`": "**",
+    "`a` `b` `c`": "a b c",
+}
+for source, expected in nest_cases.items():
+    got = plain(agent.render_markdown(source, color=False))
+    check(f"nests: {source}", got == expected, f"got={got!r} expected={expected!r}")
+    # ``\`**\``` legitimately renders a literal ``**``, so only assert the
+    # markers are gone when the source did not ask for them.
+    if source != "`**`":
+        check(f"no stray markers: {source}", "*" not in got and "~~" not in got, got)
+
+# The nested form must keep both styles attached.
+styled_nest = agent.render_markdown("**`/w`**", color=True)
+check("nested code keeps bold", "\x1b[1m" in styled_nest, repr(styled_nest))
+check("nested code keeps cyan", "\x1b[36m" in styled_nest, repr(styled_nest))
+
+# An escaped marker must still stay literal, not be eaten by this change.
+escaped_md = plain(agent.render_markdown(r"\*\*not bold\*\*", color=False))
+check("escaped asterisks stay literal", escaped_md == "**not bold**", repr(escaped_md))
+
+
+# --------------------------------------------------------------------------- #
 # 2. Streaming output equals whole-block output for any chunk boundary
 # --------------------------------------------------------------------------- #
 
@@ -150,6 +186,7 @@ print("== streamed == whole block ==")
 SAMPLES = {
     "headings": "# H1\n\n## H2\n\ntext\n",
     "inline": "**bold** *italic* `code` ~~gone~~\n",
+    "inline_nested_code": "工作区是 **`/home/u/proj`**。\n**`a`** 和 *`b`*\n",
     "list": "- a\n- b\n  - nested\n1. one\n2. two\n",
     "quote_hr": "> quote\n\n---\n",
     "fence": "before\n```python\nprint(1)\n\nprint(2)\n```\nafter\n",

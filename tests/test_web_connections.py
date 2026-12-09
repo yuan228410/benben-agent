@@ -681,14 +681,21 @@ try:
         new_a["workspace"] == os.path.realpath(workspace_a),
         new_a,
     )
-    check("web new workspace changed", new_a["workspace_changed"] is True, new_a)
+    # 建会话在别的目录，进程默认不跟着变：这是串台的根。
+    check(
+        "web new leaves default alone",
+        api_json("/api/health")["workspace"] == os.path.realpath(original_default),
+        api_json("/api/health")["workspace"],
+    )
     check(
         "web state workspace",
-        api_json("/api/state")["workspace"] == os.path.realpath(workspace_a),
+        api_json(f"/api/state?session={new_a['session']}")["workspace"]
+        == os.path.realpath(workspace_a),
     )
     check(
         "web default workspace stable",
-        api_json("/api/state")["default_workspace"] == os.path.realpath(original_default),
+        api_json(f"/api/state?session={new_a['session']}")["default_workspace"]
+        == os.path.realpath(original_default),
         original_default,
     )
     code, _ = api(
@@ -721,16 +728,15 @@ try:
         }) + "\n")
     new_b = api_json("/api/new", {"workspace": workspace_b})
     check(
-        "web switch workspace b",
+        "web new workspace b",
         new_b["workspace"] == os.path.realpath(workspace_b),
         new_b,
     )
+    # 打开一个旧会话，目录从它自己的 meta 读回来，不受当前默认影响。
     opened = api_json("/api/open", {"session": workspace_session})
-    # 打开会话不再切换工作区：工作区是进程级的（所有工具都读它），
-    # 多个会话并行时不能由其中一个改掉。留在当前的 workspace_b。
     check(
-        "web open keeps workspace",
-        opened["workspace"] == os.path.realpath(workspace_b),
+        "web open returns its own workspace",
+        opened["workspace"] == os.path.realpath(workspace_a),
         opened,
     )
     check(
@@ -738,22 +744,18 @@ try:
         len(opened["messages"]) == 1 and opened["messages"][0].get("role") == "user",
         opened["messages"][:2],
     )
+    # 新会话 B 仍在自己的目录，没被打开另一个会话带跑。
     check(
-        "web open state workspace stays",
-        api_json("/api/state")["workspace"] == os.path.realpath(workspace_b),
+        "web new session b keeps its own workspace",
+        api_json(f"/api/state?session={new_b['session']}")["workspace"]
+        == os.path.realpath(workspace_b),
+        api_json(f"/api/state?session={new_b['session']}")["workspace"],
     )
     default_new = api_json("/api/new", {})
     check(
-        "web new default workspace",
-        default_new["workspace"] == os.path.realpath(workspace_b),
+        "web new without workspace uses the default",
+        default_new["workspace"] == os.path.realpath(original_default),
         default_new,
-    )
-    check("web new default unchanged", default_new["workspace_changed"] is False, default_new)
-    restored = api_json("/api/new", {"workspace": original_workspace})
-    check(
-        "web workspace restored",
-        restored["workspace"] == os.path.realpath(original_workspace),
-        restored,
     )
 
     # Session trash, restore and prune API.

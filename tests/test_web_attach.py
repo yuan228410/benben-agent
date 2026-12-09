@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""回合事件订阅（/api/chat/attach）的测试。
+
+背景：回合是 POST /api/chat/stream 的响应流。页面刷新或浏览器重启后那条
+流随旧页面消失，而服务端还在跑——不挂新的通道上去，屏幕上的历史就冻在
+刷新那一刻，得等下一轮或再刷一次才看得到结果。
+
+这些测试盯的是「挂上去」这件事本身的正确性，不是 UI：
+- 回合在跑才订阅得上，跑完返回 None（端点会补一条 done）
+- publish 绝不能在回合线程上阻塞（订阅端 socket 慢会拖死整轮对话）
+- 慢订阅端被踢掉，不影响其他订阅端
+- 队列有界，泄不出去
+- 事件真的能送到订阅端
+- do_GET 里没有把 lock 之类名字遮蔽成局部变量的低级错误
+
+Run: python3 tests/test_web_attach.py
+"""
+import importlib.util
+import os
+import sys
+import tempfile
+import threading
+import time
+
+_tmp_home = tempfile.mkdtemp(prefix="attach-test-")
+os.environ["HOME"] = _tmp_home
+
+_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location(
+    "ba", os.path.join(_root, "benben-agent.py")
+)
+ba = importlib.util.module_from_spec(spec)
+sys.modules["ba"] = ba
+spec.loader.exec_module(ba)
+
+failures = []  # type: list
+
+
+def check(name, cond, detail=""):
+    print(("ok   " if cond else "FAIL ") + name + ("" if cond else f" {detail}"))
+    if not cond:
+        failures.append(name)
+
+
+def make_session(active=True):
+    """A WebSession with just the fields the fan-out code touches."""
+    session = ba.WebSession.__new__(ba.WebSession)
+    session._lock = threading.RLock()
+    session._subscribers = []
+    session._active = active
+    return session
+
+
+# ---------------------------------------------------------------------------
+print("\n== 1. 订阅只在回合运行时成立 ==")
+# 回合跑完才来挂的页面必须立刻知道「没得挂」，否则它会一直等一条
+# 永远不会再来的 done。
+s = make_session(active=False)
+check("已结束的回合订阅返回 None", s.subscribe(lambda p: None) is None)
+check("没有留下订阅者", s._subscribers == [], str(s._subscribers))
+
+s = make_session(active=True)
+sub = s.subscribe(lambda p: None)
+check("运行中的回合订阅成功", sub is not None)
+check("订阅者已登记", len(s._subscribers) == 1, str(len(s._subscribers)))
+s.unsubscribe(sub)
+check("退订后清空", s._subscribers == [])
+
+# 退订两次、退订 None 都不能炸：端点退出路径会无条件调用。
+s.unsubscribe(sub)
+s.unsubscribe(None)
+check("重复退订/退订 None 不抛错", True)
+
+# ---------------------------------------------------------------------------
+print("\n== 2. 事件能送到订阅端 ==")
+s = make_session()
+got = []
+sub = s.subscribe(lambda p: got.append(p["type"]))
+s.publish({"type": "content", "text": "a"})
+s.publish({"type": "done"})
+# 投递是异步的（见下一条），给投递线程一点调度时间。
+deadline = time.monotonic() + 2.0
+while "done" not in got and time.monotonic() < deadline:
+    time.sleep(0.01)
+check("收到 content 和 done", got == ["content", "done"], str(got))
+s.unsubscribe(sub)
+
+# ---------------------------------------------------------------------------
+print("\n== 3. publish 不能阻塞回合线程 ==")
+# 这是最关键的一条：publish 跑在回合自己的线程上，订阅端的 socket 写
+# 可能阻塞到超时。如果同步调用，一个不读数据的页面就能让整轮对话一步一卡。
+s = make_session()
+release = threading.Event()
+
+
+def stalled(payload):
+    release.wait()
+
+
+sub = s.subscribe(stalled)
+started = time.perf_counter()
+for _ in range(50):
+    s.publish({"type": "content", "text": "x" * 200})
+elapsed = time.perf_counter() - started
+check("50 次 publish 不阻塞", elapsed < 0.5, f"{elapsed:.3f}s")
+release.set()
+s.unsubscribe(sub)
+
+# ---------------------------------------------------------------------------
+print("\n== 4. 慢订阅端被踢掉，不影响其他订阅端 ==")
+s = make_session()
+release2 = threading.Event()
+s.subscribe(lambda p: release2.wait())      # 卡死的
+good = []
+sub_good = s.subscribe(lambda p: good.append(p["type"]))
+s.publish({"type": "content"})
+s.publish({"type": "done"})
+deadline = time.monotonic() + 2.0
+while "done" not in good and time.monotonic() < deadline:
+    time.sleep(0.01)
+check("好的订阅端照常收到", good == ["content", "done"], str(good))
+release2.set()
+
+# ---------------------------------------------------------------------------
+print("\n== 5. 队列有界：跟不上就被断开，内存不涨 ==")
+s = make_session()
+hold = threading.Event()
+sub = s.subscribe(lambda p: hold.wait())
+capacity = sub.queue.maxsize
+check("队列有上限", capacity > 0, str(capacity))
+# 塞满并超出：多出来的应当触发断连而不是无限堆积。
+for _ in range(capacity + 500):
+    s.publish({"type": "command_output", "text": "x" * 512})
+check("超限的订阅端被移除", s._subscribers == [], str(len(s._subscribers)))
+check("队列不再增长", sub.queue.qsize() <= capacity, str(sub.queue.qsize()))
+hold.set()
+
+# ---------------------------------------------------------------------------
+print("\n== 6. 订阅端抛异常只断它自己 ==")
+s = make_session()
+seen = []
+
+
+def broken(payload):
+    raise RuntimeError("socket died")
+
+
+s.subscribe(broken)
+sub_ok = s.subscribe(lambda p: seen.append(p["type"]))
+s.publish({"type": "content"})
+deadline = time.monotonic() + 2.0
+while not seen and time.monotonic() < deadline:
+    time.sleep(0.01)
+check("坏订阅端没影响好的", seen == ["content"], str(seen))
+deadline = time.monotonic() + 2.0
+while len(s._subscribers) > 1 and time.monotonic() < deadline:
+    time.sleep(0.01)
+check("坏订阅端被摘掉", len(s._subscribers) == 1, str(len(s._subscribers)))
+s.unsubscribe(sub_ok)
+
+# ---------------------------------------------------------------------------
+print("\n== 7. 竞态：订阅和回合结束同时发生 ==")
+# 端点先看 active 再 subscribe，中间回合可能刚好结束并发出 done。
+# subscribe 必须在同一把锁里复查，否则新订阅者等一条已经发过的事件。
+unlucky = 0
+for _ in range(200):
+    s = make_session()
+    received = []
+
+    def end_turn(session=s, sink_ref=received):
+        with session._lock:
+            session._active = False
+        session.publish({"type": "done"})
+
+    ticker = threading.Thread(target=end_turn)
+    ticker.start()
+    sub = s.subscribe(lambda p, ref=received: ref.append(p["type"]))
+    ticker.join()
+    # 两种正确结果：挂上了并收到 done，或者返回 None 让端点自己补 done。
+    if sub is not None:
+        deadline = time.monotonic() + 1.0
+        while "done" not in received and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if "done" not in received:
+            unlucky += 1
+        s.unsubscribe(sub)
+check("200 次竞态都落在两种正确结果之一", unlucky == 0, f"{unlucky} 次两个都没中")
+
+# ---------------------------------------------------------------------------
+print("\n== 8. do_GET 里的局部变量没有遮蔽模块级的锁 ==")
+# 上一版在 attach 分支里写了一句 lock = threading.Lock()，把整个 do_GET 的
+# lock 变成了局部变量，其余 GET 端点全部 UnboundLocalError。这条守住它。
+import inspect as _inspect
+import re as _re
+
+handler_src = _inspect.getsource(ba.run_web)
+if isinstance(handler_src, str) and "def do_GET" in handler_src:
+    get_body = handler_src
+else:
+    # run_web 是一个大函数，Handler 在它内部定义；直接读源码文本更稳。
+    with open(os.path.join(_root, "benben-agent.py"), encoding="utf-8") as fh:
+        get_body = fh.read()
+start = get_body.find("def do_GET")
+check("找到 do_GET", start > 0)
+if start > 0:
+    end = get_body.find("def do_POST", start)
+    segment = get_body[start:end if end > 0 else len(get_body)]
+    # 模块级 lock 在 do_GET 外面；函数内一旦给它赋值就变成局部变量。
+    shadow = _re.findall(r"^\s+lock\s*=\s*", segment, _re.MULTILINE)
+    check("do_GET 内没有给 lock 赋值", not shadow, f"{len(shadow)} 处")
+    check("attach 端点用的是独立名字", "write_lock" in segment)
+
+# ---------------------------------------------------------------------------
+print()
+if failures:
+    print("FAILURES: " + ", ".join(failures))
+    raise SystemExit(1)
+print("all web attach checks passed")

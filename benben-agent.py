@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.57.1"
+AGENT_VERSION = "0.58.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -1147,6 +1147,17 @@ def detect_shell_state(
         environ=environ,
     )
     return ShellState(current, available)
+
+
+def clone_shell_state(state: "ShellState") -> "ShellState":
+    """An independent copy, so one conversation switching shells leaves others alone.
+
+    ``ShellState`` holds a mutable ``current``; sharing the instance would make
+    ``/shell`` in one conversation silently change the default everywhere.
+    The shell list is shared by all of them, so the copy reuses the same
+    ``ShellInfo`` objects rather than probing the system again.
+    """
+    return ShellState(state.current, list(state.available))
 
 
 def shell_choice_hint(state: "ShellState | None") -> str:
@@ -17974,10 +17985,15 @@ def _kill_process_tree(process: "subprocess.Popen[Any]") -> None:
 class _BackgroundJob:
     """One background command: the process plus a bounded output buffer."""
 
-    def __init__(self, job_id: str, command: str, shell_name: str) -> None:
+    def __init__(
+        self, job_id: str, command: str, shell_name: str, owner: str = ""
+    ) -> None:
         self.id = job_id
         self.command = command
         self.shell_name = shell_name
+        # 谁起的这个任务。任务是机器级资源（得在进程退出时统一收掉），
+        # 但哪个会话能看、能停必须隔离，否则 A 能列到并杀掉 B 的服务。
+        self.owner = owner
         self.process: "subprocess.Popen[bytes] | None" = None
         self.started_at = time.monotonic()
         self.finished_at: float | None = None
@@ -18077,17 +18093,24 @@ class BackgroundJobManager:
         command: str,
         shell_name: str,
         env: dict[str, str] | None = None,
+        owner: str = "",
     ) -> _BackgroundJob:
         self.reap()
         with self._lock:
             live = [j for j in self._jobs.values() if j.running()]
             if len(live) >= MAX_BACKGROUND_JOBS:
-                ids = ", ".join(j.id for j in live)
+                own = [j for j in live if j.owner == owner]
+                ids = ", ".join(j.id for j in own)
+                hint = (
+                    f"your running jobs: {ids}; stop one with job_cancel first"
+                    if own
+                    else "none of them are yours; wait for one to finish"
+                )
                 raise ToolError(
                     f"{MAX_BACKGROUND_JOBS} background jobs are already running "
-                    f"({ids}); stop one with job_cancel first"
+                    f"on this machine ({hint})"
                 )
-            job = _BackgroundJob(self._next_id(), command, shell_name)
+            job = _BackgroundJob(self._next_id(), command, shell_name, owner)
             self._jobs[job.id] = job
 
         popen_kwargs: dict[str, Any] = {}
@@ -18131,17 +18154,31 @@ class BackgroundJobManager:
         threading.Thread(target=drain, daemon=True).start()
         return job
 
-    def get(self, job_id: str) -> _BackgroundJob:
+    def get(self, job_id: str, owner: str | None = None) -> _BackgroundJob:
+        """The job, or an error. ``owner`` hides other conversations' jobs.
+
+        A job that exists but belongs to another conversation is reported as
+        unknown: saying "that one is session B's" would leak what another
+        conversation is running.
+        """
         self.reap()
         with self._lock:
             job = self._jobs.get(job_id)
+            # "known" 只列这个调用方看得见的那些：把别的会话的任务 id
+            # 报出来，等于告诉它那边在跑什么。
+            visible = [
+                j.id for j in self._jobs.values()
+                if owner is None or j.owner == owner
+            ]
+        if job is not None and owner is not None and job.owner != owner:
+            job = None
         if job is None:
-            known = ", ".join(sorted(self._jobs)) or "none"
+            known = ", ".join(sorted(visible)) or "none"
             raise ToolError(f"unknown job: {job_id} (known: {known})")
         return job
 
-    def stop(self, job_id: str) -> _BackgroundJob:
-        job = self.get(job_id)
+    def stop(self, job_id: str, owner: str | None = None) -> _BackgroundJob:
+        job = self.get(job_id, owner)
         if job.running() and job.process is not None:
             job.killed = True
             _kill_process_tree(job.process)
@@ -18161,10 +18198,13 @@ class BackgroundJobManager:
                 job.returncode = job.process.poll()
                 job.finished_at = time.monotonic()
 
-    def summary(self) -> str:
+    def summary(self, owner: str | None = None) -> str:
         self.reap()
         with self._lock:
-            jobs = list(self._jobs.values())
+            jobs = [
+                j for j in self._jobs.values()
+                if owner is None or j.owner == owner
+            ]
         if not jobs:
             return "no background jobs"
         lines = []
@@ -20519,6 +20559,40 @@ def _required_literal(pattern: str) -> str | None:
     return best if len(best) >= 3 else None
 
 
+class SessionWorkspace:
+    """The working directory one conversation resolves paths against.
+
+    Everything here is derived from a single ``root``: relative paths, which
+    shell runs commands, which skills are in scope, and which directory memory
+    entries are tagged with. Keeping them together is what makes a conversation
+    self-contained -- and it is why they cannot live on the shared ``Workspace``.
+
+    A conversation is handed one of these when it is created (or when it is
+    read back from disk) and it never changes underneath it. ``Workspace``
+    reads the *current* one through a context variable, so tool code keeps
+    using ``workspace.root`` and automatically sees its own conversation's
+    directory rather than whichever conversation switched last.
+    """
+
+    __slots__ = ("root", "shell_state", "skills")
+
+    def __init__(
+        self,
+        root: str,
+        *,
+        shell_state: "ShellState | None" = None,
+        skills: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.root = os.path.realpath(root)
+        # Each conversation picks up the shell from the process default unless
+        # told otherwise; `/shell` then changes only the conversation it ran in.
+        self.shell_state = shell_state if shell_state is not None else detect_shell_state()
+        self.skills = dict(skills or {})
+
+    def same_as(self, root: str) -> bool:
+        return self.root == os.path.realpath(root)
+
+
 class Workspace:
 
     def __init__(
@@ -20537,7 +20611,7 @@ class Workspace:
         live_tick_seconds: float = LIVE_TICK_SECONDS,
         allow_gui: bool = False,
     ) -> None:
-        self.root = os.path.realpath(root)
+        self._root_default = os.path.realpath(root)
         self.confirm = confirm
         # Writes under these directories skip the confirmation prompt. Empty
         # means every write asks, which is what an explicit [] in the config
@@ -20762,6 +20836,60 @@ class Workspace:
     def invalidate_tool_schemas(self) -> None:
         self._tools_cache_key = None
         self._tools_cache_value = None
+
+    # -- per-conversation state ------------------------------------------- #
+    #
+    # root / shell_state / skills describe *one working directory*: where
+    # relative paths resolve, which shell runs commands, which skills are in
+    # scope. Only the CLI has one of those at a time, so they used to be plain
+    # attributes. The web UI runs many conversations at once, each with its
+    # own workspace, and a shared attribute meant the last one to switch won
+    # -- every other conversation then answered questions and resolved paths
+    # against somebody else's directory.
+    #
+    # They now read from the current conversation's SessionWorkspace, falling
+    # back to the process defaults when no conversation is bound (CLI,
+    # scheduled runs, startup work). Tool code keeps reading `self.root` and
+    # is correct by construction.
+
+    @property
+    def root(self) -> str:
+        bound = _current_workspace.get()
+        if bound is not None:
+            return bound.root
+        return self._root_default
+
+    @root.setter
+    def root(self, value: str) -> None:
+        """Point the *process default* at another directory.
+
+        Only the CLI uses this (``/workspace``): it has a single conversation
+        and no per-session object to hang it on. The web UI never calls this
+        -- it builds a SessionWorkspace per conversation instead.
+        """
+        self._root_default = os.path.realpath(value)
+
+    @property
+    def shell_state(self) -> "ShellState":
+        bound = _current_workspace.get()
+        if bound is not None:
+            return bound.shell_state
+        return self._shell_state_default
+
+    @shell_state.setter
+    def shell_state(self, value: "ShellState") -> None:
+        self._shell_state_default = value
+
+    @property
+    def skills(self) -> dict[str, dict[str, Any]]:
+        bound = _current_workspace.get()
+        if bound is not None:
+            return bound.skills
+        return self._skills_default
+
+    @skills.setter
+    def skills(self, value: dict[str, dict[str, Any]]) -> None:
+        self._skills_default = value
 
     @property
     def shell(self) -> ShellInfo:
@@ -22066,6 +22194,7 @@ class Workspace:
                 self.root,
                 command,
                 current.name,
+                owner=self._job_owner(),
             )
             return (
                 cd_note
@@ -22201,7 +22330,7 @@ class Workspace:
         if not isinstance(id, str) or not id.strip():
             raise ToolError("id must be a non-empty job id")
         limit = max(200, min(int(tail_chars or 4000), BACKGROUND_JOB_OUTPUT_CHARS))
-        job = self.background_jobs.get(id.strip())
+        job = self.background_jobs.get(id.strip(), self._job_owner())
         # 历史会话里 24 次 job_output 有 14 次拿到 running，每次都是一整轮
         # 模型调用。让工具自己等一会儿（有上限、可被停止），多数情况下
         # 一次调用就能拿到最终状态。
@@ -22249,14 +22378,14 @@ class Workspace:
     def job_cancel(self, id: str = "") -> str:
         if not isinstance(id, str) or not id.strip():
             raise ToolError("id must be a non-empty job id")
-        job = self.background_jobs.stop(id.strip())
+        job = self.background_jobs.stop(id.strip(), self._job_owner())
         return (
             f"{job.id}  {job.status()}  {job.elapsed():.1f}s  "
             f"rc={job.returncode} (process tree killed)"
         )
 
     def job_list(self) -> str:
-        return self.background_jobs.summary()
+        return self.background_jobs.summary(self._job_owner())
 
     def http_request(
         self,
@@ -23444,6 +23573,21 @@ class Workspace:
         cleanup_screenshots()
         return text or "(no text detected)"
 
+    def _job_owner(self) -> str:
+        """Which conversation owns the background job being started or read.
+
+        Jobs are machine-wide processes (exit has to reap all of them), but
+        which conversation may list or stop one is not: two conversations
+        running servers on two ports must not see or kill each other's. The
+        owning session is the natural key, so a job is visible only to the
+        conversation that started it. Without a session (CLI) everything
+        belongs to the one implicit conversation, so the key is a constant.
+        """
+        session = _current_session.get()
+        if session is not None:
+            return str(getattr(session, "identity", "") or "")
+        return ""
+
     def switch_shell(self, name: str) -> str:
         """Switch the default shell. Reachable from /shell, not from a tool.
 
@@ -23849,21 +23993,29 @@ def switch_workspace(
     only_own_skills: bool | None = None,
     args: Any | None = None,
 ) -> str:
-    """Point an existing workspace at another directory.
+    """Point the *process default* workspace at another directory.
+
+    Only the CLI uses this: it has one conversation and no per-session object
+    to hang a directory on. The web UI never calls this -- each conversation
+    gets its own SessionWorkspace and switching the default there would be
+    exactly the cross-talk this split removes.
 
     Background jobs keep their original working directory; callers should
     warn when jobs are still running.
     """
-    new_root = normalize_workspace(path, workspace.root)
-    if new_root == workspace.root:
+    # 读/写都用进程默认，不用 workspace.root：后者在有会话绑定时会解析成
+    # 那个会话的目录，拿它做"有没有变"的判据会在 Web 上判错。
+    current = workspace._root_default
+    new_root = normalize_workspace(path, current)
+    if new_root == current:
         return new_root
-    workspace.root = new_root
+    workspace._root_default = new_root
     if skills_enabled is None:
         skills_enabled = bool(getattr(workspace, "skills_enabled", False))
     if only_own_skills is None:
         only_own_skills = bool(getattr(workspace, "only_own_skills", False))
     if skills_enabled:
-        workspace.skills = discover_skills(
+        workspace._skills_default = discover_skills(
             new_root, only_own=only_own_skills
         )
         workspace.skills_enabled = True
@@ -23909,7 +24061,9 @@ def apply_workspace_switch(
     *,
     announce: bool = True,
 ) -> bool:
-    previous = workspace.root
+    # 比较的基准必须是进程默认，不能用 workspace.root：后者在有会话绑定时
+    # 是那个会话的目录，会得出"没变"的错误结论。
+    previous = workspace._root_default
     new_root = switch_workspace(
         workspace,
         path,
@@ -25008,7 +25162,7 @@ class MemoryService:
         self.connection = connection
         self.model = model or connection.model
         self.base_dir = os.path.realpath(base_dir or MEMORY_DIR)
-        self.workspace = workspace or ""
+        self._workspace_default = workspace or ""
         self.daily_time = daily_time
         self.timeout = timeout
         self.memory_path = os.path.join(self.base_dir, os.path.basename(MEMORY_FILE))
@@ -25019,6 +25173,23 @@ class MemoryService:
         self._auto_lock = threading.Lock()
         self._catchup_started = False
         self._catchup_lock = threading.Lock()
+
+    @property
+    def workspace(self) -> str:
+        """The directory memory entries are tagged with.
+
+        Per conversation like everything else derived from a workspace: two
+        conversations in two directories must not label each other's notes
+        with the wrong one.
+        """
+        scope = _current_workspace.get()
+        if scope is not None:
+            return scope.root
+        return self._workspace_default
+
+    @workspace.setter
+    def workspace(self, value: str) -> None:
+        self._workspace_default = value
 
     def update_context(self, connection: Connection, model: str | None = None) -> None:
         self.connection = connection
@@ -29110,6 +29281,9 @@ def _sanitize(text: str) -> str:
 _ESCAPABLE = set(r"""!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
 _ESCAPE_BASE = 0xE000
 _ESCAPE_RE = re.compile("[\ue000-\ue0ff]")
+# 行内代码在强调解析开始前要被换下来，占位符紧接在转义区间之后。
+# 两个区间不能重叠，否则 ``_restore_escapes`` 会把代码占位符当成转义字面量。
+_CODE_PLACEHOLDER_BASE = 0xE100
 
 
 def _protect_escapes(text: str) -> str:
@@ -29174,15 +29348,89 @@ def _inline_markdown(text: str, color: bool) -> str:
     return _restore_escapes(text)
 
 
+def _extract_code_spans(text: str, codes: list[str], color: bool) -> str:
+    """Replace code spans with placeholders, following CommonMark's pairing.
+
+    A run of N backticks opens a span that only a run of exactly N closes, and
+    the content is taken verbatim -- so `` ``a`b`` `` keeps the inner backtick.
+    Treating a stray `` `` `` as an empty span (which a plain regex does) leaves
+    the odd backticks in the output, so the runs are matched here instead.
+
+    An unmatched opener stays literal, which is what CommonMark says too.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != "`":
+            out.append(char)
+            index += 1
+            continue
+        # Measure the run that opens (or fails to open) a span.
+        run_end = index
+        while run_end < length and text[run_end] == "`":
+            run_end += 1
+        run = run_end - index
+        fence = "`" * run
+        # Look for a closing run of exactly the same length. A longer run does
+        # not close it; that is why the search skips over them one by one.
+        search = run_end
+        close = -1
+        while search < length:
+            if text[search] != "`":
+                search += 1
+                continue
+            inner_end = search
+            while inner_end < length and text[inner_end] == "`":
+                inner_end += 1
+            if inner_end - search == run:
+                close = search
+                break
+            search = inner_end
+        if close < 0:
+            # No closer: emit the run as literal text.
+            out.append(fence)
+            index = run_end
+            continue
+        content = text[run_end:close]
+        # CommonMark strips one leading and trailing space when the content
+        # both starts and ends with one (unless it is all spaces).
+        if (
+            len(content) >= 2
+            and content.startswith(" ")
+            and content.endswith(" ")
+            and content.strip(" ")
+        ):
+            content = content[1:-1]
+        codes.append(_style(content, CYAN, color))
+        out.append(chr(_CODE_PLACEHOLDER_BASE + len(codes) - 1))
+        index = close + run
+    return "".join(out)
+
+
 def _inline(text: str, color: bool) -> str:
-    parts = re.split(r"(`[^`\n]+`)", text)
-    rendered = []
-    for part in parts:
-        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
-            rendered.append(_style(part[1:-1], CYAN, color))
-        else:
-            rendered.append(_inline_markdown(part, color))
-    return "".join(rendered)
+    """Render one line's inline Markdown: code spans plus emphasis.
+
+    Inline code has to be lifted out *before* emphasis runs. Splitting the line
+    on code spans and rendering each piece separately looked simpler, but it
+    breaks the common ``**`path`**`` shape: the two ``**`` end up in different
+    pieces and neither can pair with the other, so the asterisks were printed
+    literally. Replacing each code span with a placeholder keeps the rest of
+    the line intact, so ``**...**`` still sees one continuous string, and the
+    rendered code is dropped back in afterwards.
+
+    The placeholders sit just above the escape range (``\\ue100`` onwards) so
+    they cannot collide with ``_protect_escapes``.
+    """
+    codes: list[str] = []
+    text = _extract_code_spans(text, codes, color)
+    text = _inline_markdown(text, color)
+    # Placeholders are one char each and cannot be split by emphasis parsing,
+    # so putting the styled text back is a plain substitution.
+    for index, rendered in enumerate(codes):
+        text = text.replace(chr(_CODE_PLACEHOLDER_BASE + index), rendered)
+    return text
 
 
 def _split_table_row(line: str) -> list[str]:
@@ -38354,6 +38602,10 @@ async function openSession(uuid) {
     currentSession = data.session || uuid;
     rememberSession(currentSession);
     if (data.workspace) currentWorkspace = data.workspace;
+    // 会话的目录不在了：说清楚是哪一条，别让用户以为消息丢了。
+    if (data.workspace_missing) {
+      statusEl.textContent = "⚠ 工作区已不存在：" + currentWorkspace;
+    }
     // 切到这一格会话的 DOM：别的会话即使还在跑，输出也不会串到这里。
     switchToPane(currentSession);
     // 以服务端说的为准，别信本地那个 busy 标志。本地标志只在本页发起的
@@ -38400,9 +38652,10 @@ async function openSession(uuid) {
     }
     await loadSessionPicker();
     if (seq !== openSessionSeq) return;
-    if (data.workspace_warning) {
-      statusEl.textContent = "⚠ " + data.workspace_warning;
-    } else if (data.workspace_changed) {
+    // 打开会话时把工作区也切过去：这一格的目录是它自己的，
+    // 不是服务端启动时那个。
+    if (data.workspace) {
+      currentWorkspace = data.workspace;
       statusEl.textContent = "workspace: " + currentWorkspace;
     }
   } catch (err) {
@@ -39267,7 +39520,7 @@ async function handleShellCommand(argument) {
       addLine("tool", formatShellState(data));
       return;
     }
-    const data = await api("/api/shell", { name: value });
+    const data = await api("/api/shell", { name: value, session: activeSessionId() });
     addLine("tool", "shell switched: " + formatShellState(data).split("\n")[0]);
     statusEl.textContent = "shell: " + data.current.name;
   } catch (err) {
@@ -40610,6 +40863,103 @@ function dispatchStreamEvent(event) {
   return failed;
 }
 
+// 刷新或重开浏览器后，挂到服务端还在跑的那个回合上。
+//
+// 原来的 SSE 随旧页面一起没了，服务端却还在跑：不挂上来，这一格的历史
+// 就冻在刷新那一刻，得等下一轮或再刷一次才能看到结果。这里拉一条 attach
+// 流，把后续事件按同一套 dispatchStreamEvent 渲染进对应的格子。
+//
+// 只在“恢复出来发现它还在跑”时调用一次，跑完服务端关流，本端也停。
+async function attachToTurn(sessionId) {
+  if (!sessionId) return;
+  const pane = sessionPanes.get(sessionId);
+  if (!pane) return;
+  // 这一格已经有本页发起的流在跟了，别再挂一条。
+  if (pane.attached) return;
+  pane.attached = true;
+  const controller = new AbortController();
+  const withPane = (fn) => {
+    // 事件可能属于后台格子：临时把全局指针指过去，画完再换回来。
+    const previous = curPaneKey;
+    paneFor(sessionId);
+    switchToPane(sessionId);
+    let out;
+    try {
+      out = fn();
+    } finally {
+      if (previous && previous !== sessionId) {
+        const back = sessionPanes.get(previous);
+        if (back) {
+          switchToPane(previous);
+          curPaneKey = previous;
+        }
+      }
+    }
+    return out;
+  };
+  try {
+    const response = await fetch(
+      "/api/chat/attach?session=" + encodeURIComponent(sessionId),
+      { headers: { "X-Token": token }, signal: controller.signal }
+    );
+    // 已经跑完了：服务端回的是普通 JSON，没有流可挂。
+    if (!response.ok || !(response.headers.get("content-type") || "").includes("event-stream")) {
+      pane.attached = false;
+      // 拉一次最新历史，把跑完的内容补上来。
+      try {
+        const data = await api("/api/open", { session: sessionId });
+        withPane(() => renderHistory(data.messages, true));
+      } catch (err) { /* 打不开就维持现状 */ }
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const line = block.split("\n").find((item) => item.startsWith("data: "));
+        if (!line) continue;
+        let event;
+        try {
+          event = JSON.parse(line.slice(6));
+        } catch (err) {
+          continue;
+        }
+        if (event.type === "done") {
+          withPane(() => {
+            finishStreamBubble();
+            endStreamThinking();
+            closeApprovalModal();
+          });
+          pane.attached = false;
+          pane.busy = false;
+          pane.waiting = false;
+          syncSessionControls();
+          // done 不会再带完整历史：重新拉一次，确保与服务端一致。
+          // 也适用于服务端在 subscribe 时发现回合已经结束的情况
+          // （attached: false），那种也是拉历史就对了。
+          try {
+            const data = await api("/api/open", { session: sessionId });
+            withPane(() => renderHistory(data.messages, true));
+          } catch (err) { /* 忽略 */ }
+          return;
+        }
+        withPane(() => dispatchStreamEvent(event));
+      }
+    }
+  } catch (err) {
+    // 断线/取消：不要留一个“已挂”标记卡住下次重试。
+  } finally {
+    pane.attached = false;
+  }
+}
+
 async function send(explicitText) {
   const auto = typeof explicitText === "string";
   const text = auto ? explicitText : inputEl.value.trim();
@@ -41061,6 +41411,9 @@ inputEl.addEventListener("keydown", (event) => {
         // 光设 pane 不够：发送/停止按钮是从 pane.busy 推导的，不刷一次
         // 就出现“侧栏在转、发送按钮却可点”的不一致。
         syncSessionControls();
+        // 它还在跑：挂到那个回合上，后面的输出才流得进来。
+        // 不挂的话历史就冻在刷新那一刻，得再刷一次才看得到结果。
+        if (pane.busy) attachToTurn(currentSession);
       }
     } catch (err) {
       // 记着的会话打不开了：清掉记录，走新建流程。
@@ -41123,6 +41476,13 @@ inputEl.addEventListener("keydown", (event) => {
 _current_session: "ContextVar[Any | None]" = ContextVar(
     "benben_current_session", default=None
 )
+# 当前回合的工作区。root / shell / skills 都描述"一个工作目录"，而 Web 端同时
+# 跑着多个会话、各有一个目录。放在共享的 workspace 上时，最后切换的那个会赢：
+# 其它会话之后回答问题和解析路径，用的都是别人的目录。放进 ContextVar 后，
+# 工具层继续读 workspace.root，读到的就是自己会话的那一份。
+_current_workspace: "ContextVar[Any | None]" = ContextVar(
+    "benben_current_workspace", default=None
+)
 # 当前回合的审批回调。放在上下文变量里而不是 workspace 上：两个会话并行时
 # workspace.approval_handler 会被后启动的那个覆盖，先启动的审批请求就会
 # 串到另一个会话的浏览器流里。
@@ -41159,6 +41519,7 @@ class _SessionScope:
     __slots__ = (
         "session", "handler", "token", "handler_token",
         "cancel_token", "output_token", "tick_token", "images_token",
+        "workspace_token",
     )
 
     def __init__(
@@ -41176,9 +41537,13 @@ class _SessionScope:
         # 本轮的 generate_image 产物。进 scope 时置空，出 scope 时复原，
         # 同一线程被复用时（线程池）上一轮的图不会漏到下一轮。
         self.images_token: Any = None
+        # 本回合的工作区。和 session 一起绑定，工具层读 workspace.root 时
+        # 就会看到这一格对话自己的目录。
+        self.workspace_token: Any = None
 
     def __enter__(self) -> "WebSession":
         self.token = _current_session.set(self.session)
+        self.workspace_token = _current_workspace.set(self.session.workspace)
         self.handler_token = _current_approval_handler.set(self.handler)
         self.cancel_token = _current_cancel_event.set(self.session.cancel)
         self.output_token = _current_command_output.set(None)
@@ -41192,6 +41557,7 @@ class _SessionScope:
         _current_command_output.reset(self.output_token)
         _current_cancel_event.reset(self.cancel_token)
         _current_approval_handler.reset(self.handler_token)
+        _current_workspace.reset(self.workspace_token)
         _current_session.reset(self.token)
 
 
@@ -41225,6 +41591,51 @@ class _Approval:
         )
 
 
+class _Subscriber:
+    """One attached viewer, fed by its own queue and thread.
+
+    The turn publishes from its own thread; a viewer's socket write can block
+    for a whole timeout. Routing events through a bounded queue means a viewer
+    that stops reading falls behind (and eventually gets dropped) instead of
+    stalling the turn that produces the events.
+    """
+
+    __slots__ = ("sink", "queue", "thread", "stopping", "_drop")
+
+    def __init__(self, sink: "Callable[[dict[str, Any]], None]", drop) -> None:
+        self.sink = sink
+        self.queue: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=2048)
+        self.stopping = threading.Event()
+        # Called when the viewer can no longer be served (write failed, queue
+        # overflow). Kept as a callback so this object has no back-reference.
+        self._drop = drop
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                payload = self.queue.get(timeout=0.5)
+            except queue.Empty:
+                if self.stopping.is_set():
+                    return
+                continue
+            if payload is None or self.stopping.is_set():
+                return
+            try:
+                self.sink(payload)
+            except Exception:  # noqa: BLE001 - a viewer must not break the turn
+                self._drop(self)
+                return
+
+    def close(self) -> None:
+        self.stopping.set()
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+
 class WebSession:
     """One web conversation and every piece of state it owns.
 
@@ -41243,8 +41654,11 @@ class WebSession:
 
     __slots__ = (
         "uuid",
+        "_identity",
         "_messages",
         "_disk_session",
+        "_workspace",
+        "_default_workspace",
         "_show_thinking",
         "_stream_enabled",
         "_last_activity",
@@ -41273,6 +41687,8 @@ class WebSession:
         # 工具列表缓存：签名含 plan_mode（会话级），所以每个会话各存一份。
         "_tools_cache_key",
         "_tools_cache_value",
+        # 重开页面后挂到正在跑的回合上用的订阅者。
+        "_subscribers",
     )
 
     def __init__(
@@ -41290,16 +41706,31 @@ class WebSession:
         bot: str = DEFAULT_BOT_ID,
         bot_resolver: "Callable[[str], dict[str, Any] | None] | None" = None,
         system_builder: "Callable[[WebSession | None], dict[str, Any]] | None" = None,
+        default_workspace: "Workspace | None" = None,
     ) -> None:
         self.uuid = uuid
+        # 这一格对话的稳定标识。uuid 会变：/api/new 先给一个占位 id，
+        # 首轮落盘时换成磁盘上的真 uuid。凡是「归属」类判断（后台任务
+        # 属于哪个会话）都必须用不会变的那一个，否则同一轮里中途换 id，
+        # 会话会突然看不到自己刚起的任务。
+        self._identity = secrets.token_hex(8)
         self._messages: list[dict[str, Any]] = [system_message]
         self._disk_session: Session | None = None  # type: ignore[assignment]
+        # 这一格对话自己的工作目录。建会话时定下来，重新打开时从落盘的 meta
+        # 读回来；此后不再变。workspace.root 在本回合里读到的就是它。
+        self._workspace: SessionWorkspace | None = None
+        # 进程默认工作区。只在会话还没定下自己的目录时用，也是新会话复制
+        # 默认 shell 的来源。由创建它的那个服务端传进来，不读全局变量。
+        self._default_workspace = default_workspace
         self._show_thinking = show_thinking
         self._stream_enabled = stream_enabled
         self._last_activity = time.monotonic()
         self._cancel = threading.Event()
         self._active = False
         self._approval: _Approval | None = None
+        # 额外的事件接收端：页面刷新/重开之后新挂上的那条 SSE。
+        # 回合本身不依赖它们（它们随时可能断开），所以写失败时只丢弃。
+        self._subscribers: list[Any] = []
         # Empty connection name means "follow the global default", which is
         # what a brand new session does.
         self._connection_name = ""
@@ -41340,6 +41771,91 @@ class WebSession:
     @property
     def cancel(self) -> threading.Event:
         return self._cancel
+
+    @property
+    def identity(self) -> str:
+        """Stable id for this conversation, unlike ``uuid`` which can be rekeyed."""
+        return self._identity
+
+    # ---- working directory -----------------------------------------------
+
+    @property
+    def workspace(self) -> "SessionWorkspace | None":
+        return self._workspace
+
+    def bind_workspace(
+        self,
+        root: str,
+        *,
+        skills: dict[str, dict[str, Any]] | None = None,
+    ) -> "SessionWorkspace":
+        """Give this conversation its own working directory.
+
+        Called once, when the conversation is created or read back from disk.
+        A conversation keeps the same directory for its whole life: making this
+        re-bindable would put back the "whichever switch happened last wins"
+        bug the whole SessionWorkspace split exists to remove.
+        """
+        if self._workspace is not None and not self._workspace.same_as(root):
+            raise SessionError(
+                f"session {self.uuid} is already bound to {self._workspace.root}"
+            )
+        if self._workspace is None:
+            # ShellState is mutable (``switch`` rewrites ``current``), so every
+            # conversation gets its own copy. Sharing the instance would let
+            # `/shell` in one conversation change the default for all of them,
+            # which is the same bug in a smaller place.
+            base_shell = (
+                self._default_workspace.shell_state
+                if self._default_workspace is not None
+                else None
+            )
+            # 技能也是按目录发现的：一个会话在别处建的，就该看到那个目录下的
+            # 技能，而不是启动目录那份。默认工作区用自己的目录时沿用已发现
+            # 的列表，省掉一次重复扫描。
+            resolved_skills = skills
+            if resolved_skills is None and self._default_workspace is not None:
+                default_ws = self._default_workspace
+                if default_ws._root_default == os.path.realpath(root):
+                    resolved_skills = default_ws._skills_default
+                elif default_ws.skills_enabled:
+                    try:
+                        resolved_skills = discover_skills(
+                            root, only_own=bool(default_ws.only_own_skills)
+                        )
+                    except OSError:
+                        resolved_skills = {}
+            self._workspace = SessionWorkspace(
+                root,
+                shell_state=(
+                    clone_shell_state(base_shell) if base_shell is not None else None
+                ),
+                skills=resolved_skills,
+            )
+        elif skills is not None:
+            self._workspace.skills = dict(skills)
+        return self._workspace
+
+    def workspace_root(self) -> str:
+        """This conversation's directory, or the process default before it has one."""
+        if self._workspace is not None:
+            return self._workspace.root
+        if self._default_workspace is not None:
+            return self._default_workspace.root
+        return os.getcwd()
+
+    def workspace_missing(self) -> bool:
+        """True when this conversation's directory is no longer on disk.
+
+        A transcript can outlive its directory: the project gets moved or
+        deleted while the conversation stays in the session list. Binding the
+        recorded path is still right (that is where the conversation belongs,
+        and the user may restore it), but every tool would then fail with
+        "not a file" and no explanation, so the UI is told and can say why.
+        """
+        if self._workspace is None:
+            return False
+        return not os.path.isdir(self._workspace.root)
 
     @property
     def session_uuid(self) -> str | None:
@@ -41444,6 +41960,11 @@ class WebSession:
             self._messages = messages
             self._disk_session = disk
             self._last_activity = time.monotonic()
+            # 这一格对话当初是在哪个目录里建的，就以 meta 为准。不读回来的话，
+            # 重新打开一个旧会话会让它跑到进程默认目录里去——正是串台的一半。
+            saved_root = session_workspace(self.uuid)
+            if saved_root:
+                self.bind_workspace(saved_root)
             override = disk.model_override
             if override is not None:
                 self._connection_name, self._model = override
@@ -41818,6 +42339,68 @@ class WebSession:
             if self._client is not None:
                 self._timeout_applier(self._client)
 
+    # ---- event fan-out ---------------------------------------------------
+
+    def subscribe(self, sink: "Callable[[dict[str, Any]], None]") -> "_Subscriber | None":
+        """Attach a viewer for this session's turn events.
+
+        The request that started a turn writes to its own SSE stream. When the
+        page is refreshed or the browser is restarted that stream is gone, but
+        the turn keeps running and the new page has no way to watch it -- the
+        transcript on screen freezes until another reload. The new page
+        subscribes here instead, and gets the same events the original stream
+        was getting.
+
+        Returns the subscriber, or None when no turn is running. That check is
+        made under the same lock ``end_turn`` takes: otherwise a turn ending
+        between the caller's ``active`` check and this call would publish its
+        ``done`` first, and the new viewer would wait for an event that had
+        already happened.
+        """
+        with self._lock:
+            if not self._active:
+                return None
+            subscriber = _Subscriber(sink, self._drop_subscriber)
+            self._subscribers.append(subscriber)
+            return subscriber
+
+    def _drop_subscriber(self, subscriber: "_Subscriber") -> None:
+        with self._lock:
+            try:
+                self._subscribers.remove(subscriber)
+            except ValueError:
+                pass
+        subscriber.close()
+
+    def unsubscribe(self, subscriber: "_Subscriber | None") -> None:
+        if subscriber is None:
+            return
+        self._drop_subscriber(subscriber)
+
+    def publish(self, payload: dict[str, Any]) -> None:
+        """Hand one event to every attached receiver, without blocking.
+
+        This runs on the turn's own thread, and a subscriber's write can block
+        for as long as a socket timeout. Doing it inline would let a page that
+        stopped reading stall the turn itself -- the transcript write is the
+        part that matters and must not wait on a viewer. So each subscriber
+        gets a bounded queue and its own delivery thread; a queue that fills up
+        drops the event and detaches that subscriber, because a viewer that
+        cannot keep up is no longer a viewer.
+        """
+        with self._lock:
+            targets = list(self._subscribers)
+        for sink in targets:
+            self._offer(sink, payload)
+
+    def _offer(self, sink: "_Subscriber", payload: dict[str, Any]) -> None:
+        try:
+            sink.queue.put_nowait(payload)
+        except queue.Full:
+            # 跟不上就断开它：宁可丢掉这个查看端，也不能让回合停在这里。
+            self.unsubscribe(sink)
+            sink.close()
+
     def invalidate_tool_cache(self) -> None:
         """Drop this session's cached tool list (plan mode, skills, MCP changed)."""
         with self._lock:
@@ -42116,6 +42699,12 @@ def run_web(
         the two opposite answers. That let a session without ``submit_plan``
         in its tool list still be told to call it, and vice versa.
 
+        The working directory, its skills and its shell are per session for
+        the same reason: two conversations can sit in two directories at once,
+        and the prompt has to describe the one this conversation actually uses.
+        Without a session (the CLI, or a preview before any conversation
+        exists) they fall back to the process defaults.
+
         ``preview_bot`` renders the prompt a given bot *would* get. It has to
         go through this same function rather than calling build_system_prompt
         directly: the preview endpoint promised "the prompt actually sent to
@@ -42135,12 +42724,13 @@ def run_web(
             read_only = (
                 session.read_only if session is not None else bool(workspace.read_only)
             )
+        scope = session.workspace if session is not None else None
         return {
             "role": "system",
             "content": build_system_prompt(
-                workspace.root,
-                workspace.skills,
-                workspace.shell_state,
+                scope.root if scope is not None else workspace.root,
+                scope.skills if scope is not None else workspace.skills,
+                scope.shell_state if scope is not None else workspace.shell_state,
                 workspace.prompt_mode,
                 scheduler_enabled=scheduler is not None,
                 memory_enabled=workspace.memory is not None,
@@ -42194,6 +42784,9 @@ def run_web(
         plan_guard=str(workspace._plan_guard_default),
         bot_resolver=lambda bot_id: bot_store.get(bot_id),
         system_builder=build_system_message,
+        # 会话还没定下自己的目录时（以及复制默认 shell 时）要读进程默认，
+        # 这里显式传进去，不去模块里找全局变量。
+        default_workspace=workspace,
     ))
 
     def refresh_web_system_message() -> None:
@@ -42431,15 +43024,6 @@ def run_web(
         if prompt_inputs_changed:
             refresh_web_system_message()
         return applied
-
-    def switch_web_workspace(path: str) -> tuple[bool, str | None]:
-        try:
-            changed = apply_workspace_switch(workspace, path, announce=False)
-        except WorkspaceError as exc:
-            return False, str(exc)
-        if changed:
-            refresh_web_system_message()
-        return changed, None
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "benben-agent"
@@ -42777,10 +43361,13 @@ def run_web(
                 return
 
             def emit(kind: str, text: str) -> None:
+                payload_out = {"type": kind, "text": text}
                 if stream:
-                    self._sse({"type": kind, "text": text})
+                    self._sse(payload_out)
                 else:
-                    events.append({"type": kind, "text": text})
+                    events.append(payload_out)
+                # 刷新/重开后新挂上的页面也要看到同一串事件。
+                session.publish(payload_out)
 
             if image_degraded:
                 # 放在 _sse_start() 之后：之前发会在 SSE 头还没写出去时就
@@ -42799,6 +43386,7 @@ def run_web(
                     self._sse(payload_out)
                 else:
                     events.append(payload_out)
+                session.publish(payload_out)
 
             for note in auto_notes:
                 emit("warning", note)
@@ -42872,8 +43460,12 @@ def run_web(
             }
             session.touch()
             release_turn()
+            done_payload = {"type": "done", **result}
+            # 订阅端（刷新/重开后的新页面）靠这条知道回合结束了；
+            # 少了它，那条 attach 流会一直挂着等一个不会再来的事件。
+            session.publish(done_payload)
             if stream:
-                self._sse({"type": "done", **result})
+                self._sse(done_payload)
             else:
                 self._json(200, {
                     **result,
@@ -43181,9 +43773,15 @@ def run_web(
                         "connection": (live.snapshot()["connection"] if live else "")
                         or defaults["connection"].name,
                         "bot": (live.bot_id if live else DEFAULT_BOT_ID),
-                        "workspace": workspace.root,
-                        "workspace_name": _workspace_display_name(workspace.root),
-                        "workspace_pinned": _workspace_pinned(workspace.root),
+                        # 每个会话各报自己的目录。这里写全局的话，新建在别的
+                        # 目录里的那格会显示成启动目录，用户就分不清它在哪。
+                        "workspace": live.workspace_root() if live else workspace.root,
+                        "workspace_name": _workspace_display_name(
+                            live.workspace_root() if live else workspace.root
+                        ),
+                        "workspace_pinned": _workspace_pinned(
+                            live.workspace_root() if live else workspace.root
+                        ),
                         "title": "新会话",
                         "size": 0,
                         "pinned": False,
@@ -43490,9 +44088,15 @@ def run_web(
                         "base_url": active_connection.base_url,
                         "api_format": active_connection.api_format,
                         "config_path": config_path,
-                        "workspace": workspace.root,
+                        "workspace": session.workspace_root(),
+                        "workspace_missing": session.workspace_missing(),
                         "default_workspace": default_workspace,
-                        "shell": workspace.shell_state.to_dict(),
+                        # 每格对话各报自己的 shell：A 切成 zsh 不该让 B 也变成 zsh。
+                        "shell": (
+                            session.workspace.shell_state.to_dict()
+                            if session.workspace is not None
+                            else workspace.shell_state.to_dict()
+                        ),
                         "busy": snapshot["active"],
                         "waiting": snapshot["waiting"],
                         "confirm": bool(workspace.confirm),
@@ -43529,6 +44133,54 @@ def run_web(
                     "stream": session.snapshot()["stream"],
                     "default": True,
                 })
+                return
+            if parsed.path == "/api/chat/attach":
+                # 挂到正在跑的那个回合上，把后续事件转给这个页面。
+                # 用于刷新/重开浏览器之后：那个回合不是本页发起的，原先的
+                # SSE 已经随旧页面消失，不挂上来就只能看到一份冻住的历史。
+                if not self._check_token():
+                    return
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                session = registry.ensure(uuid)
+                if session is None:
+                    self._error(404, "session not found")
+                    return
+                if not session.active:
+                    # 已经跑完了：不需要挂，告诉前端直接重读一次历史就行。
+                    self._json(200, {"attached": False, "running": "idle"})
+                    return
+                if not self._sse_start():
+                    return
+                finished = threading.Event()
+                # 不能叫 lock：do_GET 里还有个模块级的 lock，在这个函数里
+                # 一赋值就会把整个函数的 lock 变成局部变量，前面那些
+                # `with lock:` 全部变成 UnboundLocalError。
+                write_lock = threading.Lock()
+
+                def sink(payload: dict[str, Any]) -> None:
+                    # 本页已经走掉了就停：继续写只会每步撞一次 broken pipe。
+                    if finished.is_set():
+                        raise ConnectionError("detached")
+                    with write_lock:
+                        self._sse(payload)
+                    if payload.get("type") == "done":
+                        finished.set()
+
+                # 订阅和 active 检查在同一个锁里做：回合可能刚好在这中间跑完，
+                # 那样 done 已经发过了，再等就永远等不到。
+                subscriber = session.subscribe(sink)
+                if subscriber is None:
+                    self._sse({"type": "done", "attached": False})
+                    return
+                try:
+                    # 回合结束时 publish(done) 会置位 finished。这里只等它，
+                    # 不自己造超时：一轮可能跑很久，截断反而丢掉后续事件。
+                    while not finished.wait(1.0):
+                        if self._client_gone:
+                            break
+                finally:
+                    finished.set()
+                    session.unsubscribe(subscriber)
                 return
             if parsed.path == "/api/runtime":
                 uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
@@ -43582,7 +44234,7 @@ def run_web(
                         "show_thinking": snapshot["show_thinking"],
                         "stream": snapshot["stream"],
                         "stream_timeouts": dict(stream_timeouts),
-                        "workspace": workspace.root,
+                        "workspace": session.workspace_root(),
                         "default_workspace": default_workspace,
                         "session": snapshot["session"],
                         "model": active_client.model,
@@ -43782,20 +44434,25 @@ def run_web(
 
             if parsed.path == "/api/new":
                 requested = payload.get("workspace")
-                changed = False
                 if requested is not None:
                     if not isinstance(requested, str) or not requested.strip():
                         self._error(400, "workspace must be a non-empty string")
                         return
-                    changed, error = switch_web_workspace(requested)
-                    if error:
-                        self._error(400, error)
+                    try:
+                        new_root = normalize_workspace(requested, workspace.root)
+                    except WorkspaceError as exc:
+                        self._error(400, str(exc))
                         return
+                else:
+                    new_root = workspace.root
                 # A new conversation is just a fresh entry in the session
-                # table. Nothing global has to be reset, and it does not
-                # disturb any session that is currently running.
+                # table. Nothing global is touched: the directory lives on the
+                # new session, so the conversation that was already running
+                # keeps answering about its own workspace instead of silently
+                # inheriting this one's.
                 fresh_uuid = os.urandom(4).hex()
                 fresh = registry.create(fresh_uuid)
+                fresh.bind_workspace(new_root)
                 fresh.set_plan(
                     bool(workspace._plan_mode_default),
                     str(workspace._plan_guard_default),
@@ -43810,17 +44467,16 @@ def run_web(
                         self._error(400, "unknown bot: " + requested_bot.strip())
                         return
                     fresh.set_bot(bot["id"])
-                    # The bot may be read-only, and that changes the prompt,
-                    # so the system message has to be built for this bot.
-                    fresh.replace_system_message(build_system_message(fresh))
+                # 提示词里带着工作目录，所以必须在本会话的目录定下来之后
+                # 才建：否则它描述的是进程默认目录。
+                fresh.replace_system_message(build_system_message(fresh))
                 # session 就是这一格的 id，和落盘后完全一致（create_session
                 # 会沿用它）。以前这里返回 null、另给一个 pending 字段，前端
                 # 得维护"占位 id"这套额外状态，还得在首轮结束时换一次身份。
                 self._json(200, {
                     "session": fresh_uuid,
                     "messages": [],
-                    "workspace": workspace.root,
-                    "workspace_changed": changed,
+                    "workspace": fresh.workspace_root(),
                 })
                 return
 
@@ -44830,14 +45486,14 @@ def run_web(
                     self._error(400, "session must be a non-empty string")
                     return
                 uuid = uuid.strip()
-                # Opening is a per-session operation now: it loads this
+                # Opening is a per-session operation: it loads this
                 # conversation into memory on first touch and returns its
                 # messages, without touching any other session.
                 #
-                # The workspace is deliberately NOT switched here. It is
-                # process-wide (tools read workspace.root), so two sessions
-                # running at once cannot each own a different one; it stays
-                # whatever the server was started with.
+                # The directory comes back with it: ensure_loaded reads the
+                # workspace recorded in the transcript's meta, so reopening a
+                # conversation puts it back in its own directory instead of
+                # leaving it in whatever directory the server started with.
                 try:
                     session = registry.open(uuid)
                 except SessionError as exc:
@@ -44851,7 +45507,10 @@ def run_web(
                     "session": snapshot["session"] or uuid,
                     "uuid": uuid,
                     "messages": session.history(),
-                    "workspace": workspace.root,
+                    "workspace": session.workspace_root(),
+                    # 目录被移走/删掉时，工具会全部失败。把这件事告诉前端，
+                    # 否则用户只看到一连串"not a file"，不知道是路径没了。
+                    "workspace_missing": session.workspace_missing(),
                     "model": snapshot["model"] or defaults["client"].model,
                     "connection": snapshot["connection"] or defaults["connection"].name,
                     # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
@@ -45125,13 +45784,26 @@ def run_web(
                 if not isinstance(name, str) or not name.strip():
                     self._error(400, "name must be a non-empty string")
                     return
+                uuid = (payload.get("session") or "").strip()
                 with lock:
                     try:
-                        workspace.switch_shell(name.strip())
-                    except ToolError as exc:
+                        # 有会话就切这一格的 shell：两个会话可以各用一种，
+                        # 互相不影响。没有会话（页面还没建对话）才落到进程默认。
+                        scope = None
+                        if uuid:
+                            bound = registry.ensure(uuid)
+                            scope = bound.workspace if bound is not None else None
+                        if scope is not None:
+                            current = scope.shell_state.switch(name.strip())
+                        else:
+                            current = workspace.shell_state.switch(name.strip())
+                    except (ToolError, ShellError) as exc:
                         self._error(400, str(exc))
                         return
-                    self._json(200, workspace.shell_state.to_dict())
+                    state = (
+                        scope.shell_state if scope is not None else workspace.shell_state
+                    )
+                    self._json(200, state.to_dict())
                 return
 
             if parsed.path == "/api/connections/models":
