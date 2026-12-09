@@ -580,6 +580,85 @@ check("非法名返回 None", ba._normalize_task_profile("Bad Name", {}) is None
 check("非 dict 返回 None", ba._normalize_task_profile("a", [1, 2]) is None)
 
 # ---------------------------------------------------------------------------
+print("\n== 12. manage_task_profile 工具 ==")
+import json as _json
+
+_ws_m = make_workspace()
+
+
+def _mtp(**kw):
+    try:
+        return _json.loads(_ws_m.manage_task_profile(**kw))
+    except ba.ToolError as exc:
+        return {"error": str(exc)}
+
+
+# list：名字在 dict 的 key 上，内置项没有 name 字段
+_listed = _mtp(action="list")
+_names_listed = [p["name"] for p in _listed["profiles"]]
+check("list 列出内置预设", {"explore", "review", "summarize"} <= set(_names_listed),
+      str(_names_listed))
+check("list 标出 builtin",
+      all(p["builtin"] for p in _listed["profiles"] if p["name"] in
+          ("explore", "review", "summarize")))
+
+# save：建一个自定义预设，文件真的落盘
+_saved = _mtp(action="save", name="conv-audit", description="会话里建的",
+              instructions="先看依赖", read_only=True, max_steps=20)
+check("save 成功", _saved.get("status") == "saved", str(_saved)[:120])
+check("save 写出文件", bool(_saved.get("path")) and os.path.exists(_saved["path"]))
+check("save 后出现在 all_merged", "conv-audit" in _ws_m.task_profile_store.all_merged())
+check("save 后进 spawn_task 描述",
+      "conv-audit" in ba.task_profile_hint(_ws_m))
+check("save 的步数被采纳", _saved.get("max_steps") == 20, str(_saved.get("max_steps")))
+
+# 内置预设不能通过工具改或删
+for _act in ("save", "delete"):
+    _r = _mtp(action=_act, name="explore", description="x")
+    check(f"内置预设不能被 {_act}", "内置预设" in _r.get("error", ""), str(_r)[:100])
+check("内置预设未被改动",
+      _ws_m.task_profile_store.all_merged()["explore"]["source"] == "builtin")
+
+# 步数越界被夹紧；非法名/action 报错
+check("步数过大被夹紧",
+      _mtp(action="save", name="clamp-p", max_steps=10 ** 6).get("max_steps")
+      == ba.TASK_PROFILE_STEPS_MAX)
+check("步数过小被夹紧",
+      _mtp(action="save", name="clamp-q", max_steps=-5).get("max_steps")
+      == ba.TASK_PROFILE_STEPS_MIN)
+check("非法名报错", "error" in _mtp(action="save", name="Bad Name"))
+check("未知 action 报错", "error" in _mtp(action="nope", name="x"))
+check("save 缺 name 报错", "error" in _mtp(action="save"))
+
+# delete 自定义预设
+_del = _mtp(action="delete", name="conv-audit")
+check("delete 成功", _del.get("status") == "deleted", str(_del)[:100])
+check("delete 后不在 all_merged",
+      "conv-audit" not in _ws_m.task_profile_store.all_merged())
+check("delete 不存在的返回 not_found",
+      _mtp(action="delete", name="never-existed").get("status") == "not_found")
+
+# 工具暴露范围：普通会话有，只读/定时/子代理没有
+check("普通会话有 manage_task_profile",
+      "manage_task_profile" in [t["function"]["name"]
+                                for t in ba._build_tool_schemas(make_workspace())])
+_ro_ws = make_workspace()
+_ro_ws.read_only = True
+check("只读会话没有 manage_task_profile",
+      "manage_task_profile" not in [t["function"]["name"]
+                                    for t in ba._build_tool_schemas(_ro_ws)])
+_sched_ws = make_workspace()
+_sched_ws.scheduled_run = True
+check("定时任务没有 manage_task_profile",
+      "manage_task_profile" not in [t["function"]["name"]
+                                    for t in ba._build_tool_schemas(_sched_ws)])
+_mtp_runner = ba.TaskSubagentRunner(make_workspace(), lambda c: None, None)
+for _ro in (True, False):
+    _names = [t["function"]["name"] for t in _mtp_runner._build_tools(_ro)]
+    check(f"子代理(只读={_ro})拿不到 manage_task_profile",
+          "manage_task_profile" not in _names, str(_names))
+
+# ---------------------------------------------------------------------------
 print("\n== 10. scheduled_run 排除 spawn_task ==")
 ws_normal = make_workspace()
 ws_normal.scheduled_run = False

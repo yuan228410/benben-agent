@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.56.0"
+AGENT_VERSION = "0.57.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -15192,6 +15192,73 @@ CREATE_BOT_SCHEMA: dict[str, Any] = {
     },
 }
 
+MANAGE_TASK_PROFILE_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "manage_task_profile",
+        "description": (
+            "管理 spawn_task 的预设（profile）。只在用户明确要求“以后按某套流程做”、"
+            "“把这个做法存成预设”时调用，不要自己决定建模。"
+            "预设是 ~/.benben-agent/task_profiles/ 下的 Markdown 文件，每个定义子代理"
+            "用什么模型、是否只读、最多几步、以及工作方式。"
+            "内置的 explore/review/summarize 不能改也不能删（会报错），要改请让用户去"
+            "「设置 → 任务子代理」。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "save", "delete"],
+                    "description": (
+                        "list 列出全部预设；save 新建或修改一个（同名覆盖）；"
+                        "delete 删掉一个自定义预设。"
+                    ),
+                },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "预设名，save/delete 必填。只能用小写字母、数字、- 和 _，"
+                        "以字母或数字开头，最多 32 字符。"
+                    ),
+                },
+                "description": {
+                    "type": "string",
+                    "description": (
+                        "用途：一句话说明什么时候用这个预设，最多 200 字符。"
+                        "这句会进主模型的工具描述，模型靠它选预设。"
+                    ),
+                },
+                "instructions": {
+                    "type": "string",
+                    "description": (
+                        "工作方式：子代理自己的系统提示词补充，可以是一整页指引。"
+                        "写“怎么干”而不是“干什么”，最多 8000 字符。"
+                    ),
+                },
+                "model": {
+                    "type": "string",
+                    "description": (
+                        "子代理用哪个模型。留空 = 跟随主会话的实际模型（推荐）。"
+                    ),
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "description": (
+                        "true（默认）= 子代理只能读，不能改文件。"
+                        "除非用户明确要求允许修改，否则保持 true。"
+                    ),
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": "子代理最多几次模型调用，默认 50，范围 1-500。",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+}
+
 
 INSTALL_SKILL_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -15923,6 +15990,11 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         and not workspace.scheduled_run
     ):
         tools.append(copy.deepcopy(CREATE_BOT_SCHEMA))
+    # 管理预设是配置变更：写文件、改子代理行为。这段与 CREATE_BOT 一样在
+    # if/else 之外，两个分支都会执行到这里，所以只读会话必须自己排除——
+    # 它不能被一个只读会话里的模型拿去改预设。
+    if not read_only and not workspace.scheduled_run:
+        tools.append(copy.deepcopy(MANAGE_TASK_PROFILE_SCHEMA))
     if workspace.scheduler is not None and not workspace.scheduled_run:
         tools.extend(SCHEDULE_SCHEMAS)
     if workspace.plan_mode:
@@ -21679,6 +21751,119 @@ class Workspace:
                 "不要说当前会话已经切换了。"
             ),
         }, ensure_ascii=False, indent=2)
+
+    def manage_task_profile(
+        self,
+        action: str,
+        name: str = "",
+        description: str = "",
+        instructions: str = "",
+        model: str = "",
+        read_only: bool = True,
+        max_steps: int = TASK_PROFILE_STEPS_DEFAULT,
+    ) -> str:
+        """Create, inspect or delete a spawn_task preset through conversation.
+
+        Builtins are read-only here. They are the shipped defaults, and letting
+        the model rewrite ``explore`` would quietly change what every future
+        call gets -- including flipping a read-only preset to writable. A user
+        who really wants to change one does it in the settings panel, where the
+        edit is visible.
+        """
+        store = self.task_profile_store
+        if not isinstance(action, str) or not action.strip():
+            raise ToolError("action must be one of: list, save, delete")
+        action = action.strip().lower()
+
+        if action == "list":
+            # 名字在 dict 的 key 上，不在记录里（内置项没有 name 字段）。
+            return json.dumps({
+                "profiles": [
+                    {
+                        "name": key,
+                        "description": item.get("description") or "",
+                        "read_only": bool(item.get("read_only", True)),
+                        "max_steps": int(item.get("max_steps") or 0),
+                        "model": item.get("model") or "",
+                        "builtin": item.get("source") == "builtin",
+                    }
+                    for key, item in sorted(store.all_merged().items())
+                ]
+            }, ensure_ascii=False, indent=2)
+
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("name is required for save and delete")
+        key = name.strip().lower()
+
+        if action == "delete":
+            if key in BUILTIN_TASK_PROFILES:
+                raise ToolError(
+                    f"{key!r} 是内置预设，不能删除。需要修改请让用户在"
+                    "「设置 → 任务子代理」里操作。"
+                )
+            removed = store.delete(key)
+            return json.dumps({
+                "status": "deleted" if removed else "not_found",
+                "name": key,
+                "remaining": sorted(store.all_merged()),
+            }, ensure_ascii=False, indent=2)
+
+        if action != "save":
+            raise ToolError(f"unknown action {action!r}; use list, save or delete")
+
+        if key in BUILTIN_TASK_PROFILES:
+            raise ToolError(
+                f"{key!r} 是内置预设，不能覆盖。换一个名字（比如 {key}-custom），"
+                "或者让用户在「设置 → 任务子代理」里改。"
+            )
+        for field, value in (
+            ("description", description),
+            ("instructions", instructions),
+            ("model", model),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise ToolError(f"{field} must be a string")
+        # 模型给个名字就存，不给描述就没有选择依据——但它自己也能从名字猜，
+        # 只是提醒一句，不阻断。
+        try:
+            saved = store.save({
+                "name": key,
+                "description": (
+                    description if isinstance(description, str) else ""
+                ),
+                "instructions": (
+                    instructions if isinstance(instructions, str) else ""
+                ),
+                "model": model if isinstance(model, str) else "",
+                "read_only": True if read_only is None else bool(read_only),
+                "max_steps": self._profile_steps_arg(max_steps),
+            })
+        except TaskProfileError as exc:
+            raise ToolError(str(exc)) from exc
+        # 预设名进 spawn_task 的参数描述，缓存得失效才会重新拼。
+        self.invalidate_tool_schemas()
+        return json.dumps({
+            "status": "saved",
+            "name": key,
+            "path": saved.get("path"),
+            "read_only": bool(saved.get("read_only", True)),
+            "max_steps": int(saved.get("max_steps") or 0),
+            "message": (
+                f"预设「{key}」已保存。以后用 "
+                f"spawn_task(profile=\"{key}\", task=...) 就能用上。"
+                "告诉用户能在「设置 → 任务子代理」里看到和继续编辑；"
+                "不要说当前会话已经用它跑过。"
+            ),
+        }, ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def _profile_steps_arg(value: Any) -> int:
+        """Clamp the model's max_steps into the range the file format allows."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return TASK_PROFILE_STEPS_DEFAULT
+        return max(
+            TASK_PROFILE_STEPS_MIN, min(value, TASK_PROFILE_STEPS_MAX)
+        )
 
     def create_skill(
         self,
@@ -27651,6 +27836,9 @@ def _subagent_runtime_notes(
 TASK_SUBAGENT_READ_ONLY_TOOLS = frozenset(
     READ_ONLY_TOOL_NAMES | {"run_command", "http_request", "list_shells"}
 )
+# 子代理一律拿不到的工具，不分读写。spawn_task 是禁止嵌套；
+# manage_task_profile 是禁止子代理重写它自己（或后续子代理）的行为定义。
+TASK_SUBAGENT_BLOCKED_TOOLS = frozenset({"spawn_task", "manage_task_profile"})
 
 
 class TaskSubagentResult(NamedTuple):
@@ -27718,14 +27906,23 @@ class TaskSubagentRunner:
         return self._client_factory(connection)
 
     def _build_tools(self, read_only: bool) -> list[dict[str, Any]]:
-        """Tool list for the subtask. Never includes spawn_task (no nesting)."""
+        """Tool list for the subtask.
+
+        Two exclusions regardless of read_only: ``spawn_task`` (no nesting) and
+        ``manage_task_profile`` (a subtask must not rewrite the definitions it,
+        or any later subtask, runs under -- that is a change the user makes,
+        not something an agent settles for itself).
+        """
         full = tool_schemas(self._workspace)
+        blocked = TASK_SUBAGENT_BLOCKED_TOOLS
         if not read_only:
-            return [t for t in full if t["function"]["name"] != "spawn_task"]
+            return [
+                t for t in full if t["function"]["name"] not in blocked
+            ]
         result = []
         for tool in full:
             name = tool["function"]["name"]
-            if name == "spawn_task":
+            if name in blocked:
                 continue
             if name not in TASK_SUBAGENT_READ_ONLY_TOOLS:
                 continue
