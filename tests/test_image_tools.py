@@ -589,6 +589,272 @@ try:
         check("超过 MAX_IMAGES 要报错", False, "没有抛出 ToolError")
     except agent.ToolError as exc:
         check("超过 MAX_IMAGES 要报错", "too many input images" in str(exc), str(exc))
+
+    print("\n== 落盘：并发不撞名 ==")
+    # 生成图的落盘 slot 曾经用毫秒时间戳：两个会话在同一毫秒各出一张图就会
+    # 写到同一个文件，互相覆盖；共用一个 .part 临时文件时，先 os.replace 的
+    # 那个还会把后一个的临时文件带走，直接抛 FileNotFoundError。
+    import secrets
+    import struct
+    import threading
+    import zlib
+    import base64
+
+    def _png_bytes(rgb=(180, 40, 60)):
+        width = height = 4
+        raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+
+        def chunk(tag, data):
+            body = struct.pack(">I", len(data)) + tag + data
+            return body + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b"")
+        )
+
+    concurrent_uuid = "feed1234"
+    errors: list = []
+
+    def _store_one():
+        try:
+            side = secrets.token_hex(4)
+            agent.store_image(concurrent_uuid, _png_bytes(), slot=f"tool-{side}-0")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=_store_one) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stored = os.listdir(agent.image_dir_for(concurrent_uuid))
+    check("并发落盘无异常", not errors, errors[:2])
+    check("并发落盘一张不丢（无覆盖）", len(stored) == 12, f"got {len(stored)}")
+
+    print("\n== 落盘：ref 形状仍能被读回 ==")
+    # generate_image 把 image_url part 换成了 {"ref": ...}，下游必须认这种形状，
+    # 否则图在界面上就没了。
+    sample_bytes = _png_bytes()
+    sample_ref = agent.store_image(concurrent_uuid, sample_bytes, slot="shape-check")
+    entry = agent._image_ref_entry(sample_ref)
+    view = agent.history_view([
+        {"role": "assistant", "content": "（已生成图像）", "_generated_images": [entry]}
+    ])
+    check(
+        "ref 形状能还原成 data URL",
+        bool(view) and view[0]["images"] and view[0]["images"][0].startswith("data:image/png"),
+        view[0] if view else None,
+    )
+    check(
+        "ref 能换算成可读路径",
+        os.path.isfile(agent.image_path_for(sample_ref)),
+        sample_ref,
+    )
+
+    print("\n== 三个协议都接受同一份输入图 ==")
+    # 输入图由 generate_image 拼成 OpenAI chat 形状的 image_url part。另外两个
+    # 协议各有一套转换规则，任何一边不认这个形状，同一张图就会在某个协议下
+    # 用不了。这里直接检查三家构造出来的请求体。
+    three_proto_messages = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "把背景改成蓝色"},
+            {"type": "image_url", "image_url": {"url": agent.image_path_to_data_url(png_path)}},
+        ]},
+    ]
+
+    chat_client = agent.ChatClient("http://127.0.0.1:9/v1", "k", "m")
+    anthropic_client = agent.AnthropicClient("http://127.0.0.1:9", "k", "m")
+    responses_client = agent.ResponsesClient("http://127.0.0.1:9/v1", "k", "m")
+
+    # OpenAI chat：image_url part 原样发出去。
+    chat_payload = chat_client._build_payload(three_proto_messages, [])
+    chat_parts = chat_payload["messages"][0]["content"]
+    check(
+        "chat 协议带上了 image_url",
+        any(p.get("type") == "image_url" for p in chat_parts),
+        chat_parts,
+    )
+
+    # Anthropic：image_url 变成 image/source block。
+    anthropic_payload = anthropic_client._build_payload(three_proto_messages, [])
+    anthropic_blocks = anthropic_payload["messages"][0]["content"]
+    check(
+        "anthropic 协议变成 image block",
+        any(b.get("type") == "image" for b in anthropic_blocks),
+        anthropic_blocks,
+    )
+    check(
+        "anthropic 用的是 base64 source",
+        any(
+            b.get("type") == "image"
+            and b.get("source", {}).get("type") == "base64"
+            and b.get("source", {}).get("media_type") == "image/png"
+            for b in anthropic_blocks
+        ),
+        anthropic_blocks,
+    )
+
+    # Responses：image_url 变成 input_image。
+    responses_payload = responses_client._build_payload(three_proto_messages, [])
+    responses_items = responses_payload["input"]
+    flat = json.dumps(responses_items, ensure_ascii=False)
+    check("responses 协议变成 input_image", "input_image" in flat, flat[:300])
+    check("responses 协议保留了 data URL", "data:image/png;base64," in flat, flat[:300])
+
+    # bmp 是放开的：读图阶段不拦，统一交给协议层。Anthropic 和 Responses 的
+    # 白名单里没有它，会明确报"不支持 bmp"；OpenAI chat 原样转发，由服务端决定。
+    bmp_path = os.path.join(img_ws, "pic.bmp")
+    with open(bmp_path, "wb") as handle:
+        handle.write(b"BM" + b"\x00" * 60)
+    check(
+        "输入图放行 bmp",
+        agent.image_path_to_data_url(bmp_path).startswith("data:image/bmp;base64,"),
+    )
+    # 放开不等于静默失败：两个有白名单的协议仍会拒绝，并且错误里带格式名。
+    bmp_message = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "改图"},
+            {"type": "image_url",
+             "image_url": {"url": agent.image_path_to_data_url(bmp_path)}},
+        ],
+    }
+    for label, convert in (
+        ("Anthropic", agent._to_anthropic_messages),
+        ("Responses", agent._to_responses_input),
+    ):
+        try:
+            convert([dict(bmp_message)])
+            check(f"{label} 对 bmp 会明确报错", False, "没有抛出 ImageError")
+        except agent.ImageError as exc:
+            check(f"{label} 对 bmp 会明确报错", "image/bmp" in str(exc), str(exc))
+
+    print("\n== 三个协议：真实 HTTP 往返 ==")
+    # 上面只看了构造出来的请求体。这里各起一个假服务器，确认图片真的被发到
+    # 网络上、并且三个协议的响应都能正常解析（不会因为多了图就崩）。
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    wire_seen: dict = {}
+
+    def make_handler(name, reply):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length)
+                wire_seen[name] = json.loads(body or b"{}")
+                payload = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        return _Handler
+
+    servers = []
+    try:
+        chat_reply = {
+            "choices": [{"message": {"role": "assistant", "content": "画好了"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        anthropic_reply = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "画好了"}],
+            "model": "m",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        responses_reply = {
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "画好了"}
+                ]},
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+
+        for name, reply in (
+            ("chat", chat_reply),
+            ("anthropic", anthropic_reply),
+            ("responses", responses_reply),
+        ):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(name, reply))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            servers.append((name, server))
+
+        ports = {name: server.server_port for name, server in servers}
+
+        live_messages = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "把背景改成蓝色"},
+                {"type": "image_url",
+                 "image_url": {"url": agent.image_path_to_data_url(png_path)}},
+            ]},
+        ]
+
+        live_chat = agent.ChatClient(
+            f"http://127.0.0.1:{ports['chat']}/v1", "k", "m", timeout=5
+        )
+        live_anthropic = agent.AnthropicClient(
+            f"http://127.0.0.1:{ports['anthropic']}", "k", "m", timeout=5
+        )
+        live_responses = agent.ResponsesClient(
+            f"http://127.0.0.1:{ports['responses']}/v1", "k", "m", timeout=5
+        )
+
+        for label, client in (
+            ("chat", live_chat),
+            ("anthropic", live_anthropic),
+            ("responses", live_responses),
+        ):
+            try:
+                reply = client.chat(list(live_messages), [])
+                got = str(reply.get("content") or "")
+                check(f"{label} 往返成功", "画好了" in got, got[:120])
+            except Exception as exc:  # noqa: BLE001
+                check(f"{label} 往返成功", False, f"{type(exc).__name__}: {exc}")
+
+        # 图必须真的出现在发出去的请求里。
+        chat_wire = json.dumps(wire_seen.get("chat", {}), ensure_ascii=False)
+        check(
+            "chat 网络上带图",
+            "image_url" in chat_wire and "data:image/png" in chat_wire,
+            chat_wire[:200],
+        )
+        anthropic_wire = json.dumps(wire_seen.get("anthropic", {}), ensure_ascii=False)
+        check(
+            "anthropic 网络上带 image block",
+            '"type": "image"' in anthropic_wire or '"type":"image"' in anthropic_wire,
+            anthropic_wire[:200],
+        )
+        check(
+            "anthropic 网络上带 base64 数据",
+            "base64" in anthropic_wire and "image/png" in anthropic_wire,
+            anthropic_wire[:200],
+        )
+        responses_wire = json.dumps(wire_seen.get("responses", {}), ensure_ascii=False)
+        check(
+            "responses 网络上带 input_image",
+            "input_image" in responses_wire and "data:image/png" in responses_wire,
+            responses_wire[:200],
+        )
+    finally:
+        for _name, server in servers:
+            server.shutdown()
+            server.server_close()
+
 finally:
     agent.build_image_tool_client = _orig_build
     agent.Workspace._image_tool_config = _orig_loader

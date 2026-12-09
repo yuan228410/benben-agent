@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.59.0"
+AGENT_VERSION = "0.59.1"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -22732,9 +22732,16 @@ class Workspace:
         # 落盘用的是 store_image 的 ref（相对 IMAGES_DIR），绝对路径由
         # image_path_for 换算——这样移动整个 ~/.benben-agent 也不会失效。
         # 已经写了 ref 的 part 会被 _detach_message_images 跳过，不会重复写。
+        #
+        # slot 用随机串而不是时间戳：两个会话可能在同一毫秒各生成一张图，
+        # 时间戳会让它们写到同一个文件——互相覆盖，而且共用一个 .part
+        # 临时文件时，先 os.replace 的那个会把后一个的临时文件带走，直接抛
+        # FileNotFoundError。名字只在落盘这一刻有用（ref 一旦写进消息就不再变），
+        # 所以随机就够。
         paths: list[str] = []
         session_uuid = self.session_uuid or ""
         if session_uuid:
+            batch = secrets.token_hex(4)
             for index, part in enumerate(images_out):
                 if not isinstance(part, dict) or part.get("ref"):
                     continue
@@ -22744,7 +22751,7 @@ class Workspace:
                 ref = _write_data_url(
                     session_uuid,
                     url,
-                    f"tool-{int(time.monotonic() * 1000)}-{index}",
+                    f"tool-{batch}-{index}",
                 )
                 if not ref:
                     continue
