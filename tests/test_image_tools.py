@@ -510,6 +510,13 @@ class _CaptureClient:
     model = "fake-image-model"
     base_url = "http://127.0.0.1:9/v1"
 
+    # 必须是一张真 PNG：generate_image 会把它落盘并回传路径，格式不对
+    # 的话 store_image 会拒绝，ref 拿不到，路径也就无从产生。
+    _ONE_PIXEL_PNG = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
+        "hKmMIQAAAABJRU5ErkJggg=="
+    )
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -517,7 +524,8 @@ class _CaptureClient:
         captured.append(messages)
         return {
             "_generated_images": [
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64," + self._ONE_PIXEL_PNG}}
             ],
             "content": "",
         }
@@ -854,6 +862,62 @@ try:
         for _name, server in servers:
             server.shutdown()
             server.server_close()
+
+    print("\n== 生成图路径回传（模型要能引用自己刚画的图）==")
+    # workspace.session_uuid 是 CLI 和定时任务用的字段，Web 会话从不设置它。
+    # 早先这里直接读它，于是 Web 下永远拿不到路径，模型没法在下一轮改自己
+    # 刚生成的图。落盘必须从当前会话取 uuid。
+    class _Sess:
+        uuid = "abcd1234"
+        session_uuid = "abcd1234"
+
+    def _capture_paths():
+        out = edit_ws.generate_image("画点什么")
+        return out
+
+    # Web：有当前会话，没有 workspace.session_uuid
+    edit_ws.session_uuid = ""
+    token = agent._current_session.set(_Sess())
+    try:
+        web_out = _capture_paths()
+    finally:
+        agent._current_session.reset(token)
+    check(
+        "Web 会话能拿到生成图的路径",
+        "文件：" in web_out and "abcd1234" in web_out,
+        web_out,
+    )
+    check(
+        "路径指向真实存在的文件",
+        any(
+            os.path.isfile(part)
+            for line in web_out.splitlines()
+            if line.startswith("文件：")
+            for part in line[len("文件："):].split("、")
+        ),
+        web_out,
+    )
+
+    # CLI：没有当前会话，靠 workspace.session_uuid
+    # 注意 uuid 会被 image_dir_for 过滤成纯十六进制字符，所以用一个合法的 hex id。
+    edit_ws.session_uuid = "c11d01ab"
+    cli_out = _capture_paths()
+    check(
+        "CLI 会话能拿到生成图的路径",
+        "文件：" in cli_out and "c11d01ab" in cli_out,
+        cli_out,
+    )
+
+    # 两者都没有时不编造路径，但图仍然留在 pending 里（回合结束照常落盘）
+    edit_ws.session_uuid = ""
+    edit_ws.pending_images = []
+    bare_out = _capture_paths()
+    check("没有会话时不编造路径", "文件：" not in bare_out, bare_out)
+    check(
+        "没有会话时图仍在 pending 里",
+        len(edit_ws.pending_images) == 1,
+        len(edit_ws.pending_images),
+    )
 
 finally:
     agent.build_image_tool_client = _orig_build

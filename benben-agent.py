@@ -525,7 +525,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.59.1"
+AGENT_VERSION = "0.59.2"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -17110,9 +17110,10 @@ IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "description": (
                 "Draw an image from a text prompt with a separate image model. "
                 "The generated picture is saved into this conversation and "
-                "shown to the user; you get a short confirmation, not the "
-                "pixels. The bytes live under ~/.benben-agent/images/ keyed by "
-                "session, and the transcript keeps only a reference to them. "
+                "shown to the user. You do not get the pixels back, but the "
+                "result does include the file paths of what was drawn, so a "
+                "follow-up call can pass them in `images` to keep working on "
+                "the same picture.\n\n"
                 "Write the prompt as a full visual description: "
                 "subject, style, composition, colours, and any text that must "
                 "appear in the image.\n\n"
@@ -22739,7 +22740,15 @@ class Workspace:
         # FileNotFoundError。名字只在落盘这一刻有用（ref 一旦写进消息就不再变），
         # 所以随机就够。
         paths: list[str] = []
-        session_uuid = self.session_uuid or ""
+        # Web 会话从不设置 workspace.session_uuid（那是 CLI 和定时任务用的字段），
+        # 图片落盘必须从当前会话取。prepare_turn 在回合开始、执行工具之前就跑过，
+        # 所以这里 session_uuid 已经有值；取不到时才回落到 workspace 的字段。
+        session = _current_session.get()
+        session_uuid = (
+            str(getattr(session, "session_uuid", "") or "")
+            if session is not None
+            else ""
+        ) or self.session_uuid or ""
         if session_uuid:
             batch = secrets.token_hex(4)
             for index, part in enumerate(images_out):
