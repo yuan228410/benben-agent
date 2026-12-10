@@ -348,7 +348,7 @@ Windows 乱码处理：
 | `gui_ocr_lang` | `eng` | tesseract OCR 语言，如 `chi_sim+eng` |
 | `temperature` | 不发送 | 采样温度；部分推理模型不接受该字段，因此默认省略 |
 | `max_tokens` | 不发送；Anthropic/Responses 默认 8192 | 最大输出 token |
-| `max_steps` | `100` | 每轮最多调用模型多少次 |
+| `max_steps` | `200` | 每轮最多调用模型多少次 |
 | `timeout` | `120` | HTTP 超时（秒） |
 | `confirm_skip_paths` | 平台临时目录 | 写这些目录下的文件不询问；默认 POSIX 上是 `/tmp`、`/var/tmp`，Windows 上是 `%TEMP%`、`%TMP%`、`%SystemDrive%\Windows\Temp`，并总是包含 `tempfile.gettempdir()`。空列表表示每个写入都询问 |
 | `command_timeout` / `max_command_timeout` | `60` / `600` | 命令默认超时和最大允许超时 |
@@ -393,7 +393,7 @@ Windows 乱码处理：
     "reasoning": null,
     "plan_mode": false,
     "plan_guard": "off",
-    "max_steps": 100,
+    "max_steps": 200,
     "timeout": 120.0,
     "temperature": null,
     "max_tokens": null,
@@ -2114,7 +2114,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `write_file` | 创建或覆盖文件 | `--confirm` 时询问 |
 | `edit_file` | 替换文件中的一段文本（类似 patch），成功后返回 unified diff（上下各 3 行、最多 4000 字符） | `--confirm` 时询问 |
 | `multi_edit` | 一次提交多处替换，可跨多个文件：每个编辑可带自己的 `path`，未带则用工具级 `path`。按顺序应用、每个编辑基于上一个的结果；任一文件任一编辑失败则全部不改。成功后每个文件返回一份 unified diff | `--confirm` 时询问 |
-| `undo` | 撤销上一次文件改动：把最近一次 `write_file` / `edit_file` / `multi_edit` 落盘前的原内容写回去，可用 `stamp` 指定某一次。快照按会话隔离，只覆盖这三个工具写过的文件（`run_command` 改的没有快照、撤不了）；写盘失败时快照保留，修好后可重试 | `--confirm` 时询问 |
+| `undo` | 把文件恢复到上一次 write_file / edit_file / multi_edit 之前的内容。这三个工具落盘前会存一份快照，所以改错了不必靠 git 回滚。`run_command` 改的文件没有快照，撤不了；快照被撤销消耗，同一个 id 不能要两次 | `--confirm` 时询问 |
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
 | `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
@@ -2326,6 +2326,8 @@ Markdown 支持范围贴近 GFM：
 - 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。把 `compress.enabled` 设为 `false` 则恢复成从头截断。文件读取默认最多 3000 行。
 - 命令输出超过 20000 字符时不再只截断，而是把已拿到的输出写到 `~/.benben-agent/tmp/<会话>/<随机>.out`（权限 0600，目录 0700），进上下文的只有前 15000 + 后 5000 字符，中间标出省略字符数和文件路径，并告诉模型怎么用 `read_file`/`search` 续读。两个关键点：一是阈值与上下文预算对齐，不留「被砍了就真没了」的空档；二是保留首尾而非纯头部截断——构建日志、测试输出、编译错误的结论都在尾巴上，只留开头丢的恰好是唯一有用的那部分。给模型的字节数仍然不超过 20000，不多花 token。以前 20000 字符之后的内容直接消失，模型不知道自己是残缺的，会照着半份日志下结论。落盘按会话分目录，随会话删除一起清理：彻底删除和清空回收站会删掉，仅移入回收站则保留（恢复会话时那些链路还得能打开）。单路输出另有 10 MB 硬上限，防的是进程吐几个 GB 把内存吃穿；碰到这个上限时提示会明确说明文件里也缺这一段，不会谎称“完整输出”。
 - 截断不再只说「truncated」，而是给出下一步：`run_command` 提示用 grep/tail 过滤或重定向到工作区，`search` 提示缩小 `include`/调 `max_results`，`glob` 提示收窄 `path`，`job_output` 说明看到的是尾部以及还能取多少。
+- `git diff`/`status`/`log` 的输出前面会加一行结构摘要（`[git diff] 200 个文件，+200 -0` + 文件名清单、`[git status] 1 已暂存，2 未跟踪`、`[git log] 5 条提交`）。原因是 `git diff` 超预算会被首尾截断，而 diff 是按文件分段的——中间整个文件的 hunk 会消失，模型看到前几个和最后几个文件，不知道中间还有哪些改了。摘要放在最前面，截断后仍然报得出全部改动文件（超过 40 个折成「… 还有 N 个」）。只认 `git diff`/`status`/`log` 三个子命令，且要输出确实长得像才加；`git -C . diff`、`FOO=bar git diff`、`git --no-pager log` 都识别，`sudo git diff`、`sh -c 'git diff'` 不动。`git status` 只解析短格式（status 的 short 选项），长格式的分节标题随语言变化，靠它计数会在中文环境下失效。
+- `write_file`/`edit_file`/`multi_edit` 落盘前会把原文快照到 `~/.benben-agent/checkpoints/<会话>/`（按会话分目录，单会话最多 50 份，超出丢最旧的），`undo` 工具用它把文件放回去。存的是原文而不是反向补丁：补丁要能干净地反向应用得假设中间没有别的写入，原文直接覆盖语义简单且不会失败。快照被撤销消耗，同一个 id 不能要两次。`run_command` 改的文件没有快照——那条路没有「改之前」的内容可存，`undo` 的报错会说明这个边界而不是假装能撤。快照失败不阻断写入：undo 是可选的，写入不是。
 - `search`/`glob` 是纯 Python 实现，跳过 `.git`、`node_modules`、`__pycache__` 等目录，支持工作区外路径；`path` 可以传目录也可以传单个文件（传文件就只搜/匹配这一个）。`glob` 在遍历阶段就剪枝并限制 10 秒扫描预算，`search` 跳过常见二进制扩展名，并限制单文件 2 MB、默认最多 20k 文件/200 MB/10 秒。`search` 会从正则里提取必然出现的字面量子串（如 `class\s+Workspace` 中的 `Workspace`），先用 `in` 过滤掉绝大多数行再跑正则，有字面量的模式快 1.5–3 倍，结果与不加预过滤完全一致；`foo|bar`、`x?` 这类提取不出必然子串的模式自动退回纯正则。
 - `search` 收 Python 正则，但从 shell 里过来的写法常是 grep 方言：`a\|b` 在 `re` 里是字面竖线，会静默返回 `(no matches)`，模型就会误以为代码不存在。现在 `\|`、`\+`、`\?` 会被按 grep 语义翻译，并在结果前面加一行 `[note]` 说明；`\\|`（转义的反斜杠）不受影响。
 - `run_command` 会剥掉开头的冗余 `cd <工作区> &&`：命令本来就在工作区根目录启动，历史会话里 86% 的调用都加了这一句，每次白花约 48 字符。只剥精确指向工作区根的（比较 `realpath`），`cd` 到其它目录一律原样保留；改写后的命令才是审批和实际执行的内容，结果里会多一行 `[note]`。
