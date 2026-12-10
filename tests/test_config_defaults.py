@@ -37,7 +37,7 @@ check("defaults web", defaults["web"]["port"] == agent.WEB_PORT, defaults)
 path = os.path.join(root, "roundtrip.json")
 agent.save_config(config, path)
 loaded = agent.load_config(path)
-check("defaults roundtrip", loaded["defaults"]["max_steps"] == 100, loaded["defaults"])
+check("defaults roundtrip", loaded["defaults"]["max_steps"] == 200, loaded["defaults"])
 check("defaults web roundtrip", loaded["defaults"]["web"]["host"] == "127.0.0.1")
 check("defaults saved", "defaults" in json.load(open(path, encoding="utf-8")))
 
@@ -66,7 +66,7 @@ with open(os.devnull, "w") as devnull:
     import contextlib
     with contextlib.redirect_stderr(devnull):
         invalid = agent.load_config(invalid_path)
-check("invalid max_steps fallback", invalid["defaults"]["max_steps"] == 100, invalid["defaults"])
+check("invalid max_steps fallback", invalid["defaults"]["max_steps"] == 200, invalid["defaults"])
 check("invalid timeout fallback", invalid["defaults"]["timeout"] == 120.0, invalid["defaults"])
 check("invalid shell fallback", invalid["defaults"]["shell"] == "auto", invalid["defaults"])
 check("invalid reasoning fallback", invalid["defaults"]["reasoning"] is None, invalid["defaults"])
@@ -299,7 +299,7 @@ config_path1 = os.path.join(home1, ".benben-agent", "config.json")
 check("cli default config created", os.path.isfile(config_path1), result.stderr[-500:])
 written = json.load(open(config_path1, encoding="utf-8"))
 check("cli default version", written["version"] == 3, written)
-check("cli default max steps", written["defaults"]["max_steps"] == 100, written["defaults"])
+check("cli default max steps", written["defaults"]["max_steps"] == 200, written["defaults"])
 check("cli default memory", written["defaults"]["memory"] is False, written["defaults"])
 check("cli status memory off", "memory: off" in result.stdout, result.stdout[-800:])
 
@@ -385,7 +385,7 @@ check("negative memory no enabled line", "[memory] enabled" not in result.stderr
 # ---------- /config show ----------
 result = run_agent(home1, workspace1, [], "/config\n/exit\n")
 check("config show path", config_path1 in result.stdout, result.stdout[-800:])
-check("config show defaults", '"max_steps": 100' in result.stdout, result.stdout[-800:])
+check("config show defaults", '"max_steps": 200' in result.stdout, result.stdout[-800:])
 
 if failures:
     print("\nFAILURES:", ", ".join(failures))

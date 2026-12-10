@@ -25,7 +25,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
                             默认 DEFAULT_API_FORMAT（当前 openai-chat-completions）
     --anthropic-version V   Anthropic API 版本头，默认 2023-06-01
     --anthropic-auth MODE   Anthropic 认证：x-api-key 或 bearer，默认 x-api-key
-    --max-steps N           每轮最多调用模型多少次，默认 100
+    --max-steps N           每轮最多调用模型多少次，默认 200
     --timeout SECONDS       HTTP 超时，默认 120
     --cwd DIR               默认工作目录、相对路径基准和新会话的默认工作空间
     --profile NAME          使用已保存的连接（不修改配置里的 active）
@@ -459,6 +459,13 @@ SCHEDULE_TICK_SECONDS = 1.0
 SCHEDULE_MIN_INTERVAL = 1
 SCHEDULE_MAX_OUTPUT = 20_000
 OUTPUT_OFFLOAD_DIR = os.path.join(SESSION_DIR, "tmp")
+# 写文件前的原文快照，供 undo 回滚。按会话分目录，随会话删除一起清理。
+# 只存 write_file / edit_file / multi_edit 动过的文本文件：run_command 改的
+# 东西不在这里，那条路没有「改之前」的内容可存。
+CHECKPOINTS_DIR = os.path.join(SESSION_DIR, "checkpoints")
+# 一个会话最多留多少个快照。超出就丢最旧的：undo 是「撤销刚才几步」，不是
+# 版本库，留着几百个只会让 undo 的语义变成考古。
+CHECKPOINTS_MAX = 50
 MEMORY_DIR = os.path.join(SESSION_DIR, "memory")
 MEMORY_FILE = os.path.join(MEMORY_DIR, "MEMORY.md")
 MEMORY_EPISODES_DIR = os.path.join(MEMORY_DIR, "episodes")
@@ -525,7 +532,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.59.2"
+AGENT_VERSION = "0.60.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -3765,7 +3772,7 @@ def default_settings() -> dict[str, Any]:
         "reasoning": None,
         "plan_mode": False,
         "plan_guard": "off",
-        "max_steps": 100,
+        "max_steps": 200,
         "timeout": 120.0,
         "temperature": None,
         "max_tokens": None,
@@ -5689,7 +5696,7 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.plan_guard = str(pick("plan_guard", "off") or "off")
     if args.plan_guard not in PLAN_GUARD_MODES:
         args.plan_guard = "off"
-    args.max_steps = int(pick("max_steps", 100))
+    args.max_steps = int(pick("max_steps", 200))
     args.timeout = float(pick("timeout", 120.0))
     args.temperature = pick("temperature", None)
     args.max_tokens = pick("max_tokens", None)
@@ -7384,6 +7391,38 @@ def remove_session_offloads(session_uuid: str) -> int:
         # are reclaimed by the startup TTL sweep instead.
         return 0
     directory = os.path.join(OUTPUT_OFFLOAD_DIR, namespace)
+    if not os.path.isdir(directory):
+        return 0
+    removed = 0
+    try:
+        for name in os.listdir(directory):
+            full = os.path.join(directory, name)
+            try:
+                if os.path.isfile(full):
+                    os.remove(full)
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return removed
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+    return removed
+
+
+def remove_session_checkpoints(session_uuid: str) -> int:
+    """Drop every write-file snapshot belonging to a session.
+
+    Same lifecycle as offloads and images: a session that is gone has nothing
+    left to undo, so its snapshots are orphans. Moving to the trash keeps them,
+    which is what lets a restored session still step its edits back.
+    """
+    namespace = _offload_namespace_for(session_uuid)
+    if not namespace:
+        return 0
+    directory = os.path.join(CHECKPOINTS_DIR, namespace)
     if not os.path.isdir(directory):
         return 0
     removed = 0
@@ -9791,6 +9830,7 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
     for uuid in doomed_uuids:
         remove_session_images(uuid)
         remove_session_offloads(uuid)
+        remove_session_checkpoints(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -10173,6 +10213,7 @@ def delete_trashed_session(uuid: str) -> str:
         raise SessionError(str(exc)) from exc
     remove_session_images(uuid)
     remove_session_offloads(uuid)
+    remove_session_checkpoints(uuid)
     return path
 
 
@@ -11173,9 +11214,10 @@ def destroy_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
-    # 不经过回收站就没有恢复的机会，图片和落盘的大输出留着只会变成孤儿。
+    # 不经过回收站就没有恢复的机会，图片、落盘的大输出和写文件快照留着只会变成孤儿。
     remove_session_images(uuid)
     remove_session_offloads(uuid)
+    remove_session_checkpoints(uuid)
     return path
 
 
@@ -14755,6 +14797,185 @@ class TaskProfileStore:
             return True
 
 
+# --------------------------------------------------------------------------- #
+# Checkpoints: the text a file had before write_file / edit_file touched it
+# --------------------------------------------------------------------------- #
+#
+# 为什么需要：_write_text 是原子替换，但原子替换只保证「不会写半个文件」，
+# 不保证「写错了能回去」。模型改错一个文件，以前只能 git checkout 或者凭
+# 记忆改回来——而工作区不一定在 git 里，改错的内容也不一定提交过。
+#
+# 存的是原文而不是反向补丁：补丁要能干净地反向应用，得假设中间没有别的写入；
+# 原文直接覆盖回去，语义简单且不会失败。
+# ---------------------------------------------------------------------------
+
+
+class CheckpointError(Exception):
+    """Raised when a checkpoint cannot be stored or restored."""
+
+
+class CheckpointStore:
+    """Per-session snapshots of file contents, newest last.
+
+    Grouped by session so ``undo`` in one conversation cannot roll back another
+    conversation's files, and so deleting a session reclaims its snapshots with
+    it. A group holds at most CHECKPOINTS_MAX entries; older ones are dropped
+    because undo means "step back a few edits", not "browse history".
+    """
+
+    def __init__(self, root: str | None = None) -> None:
+        self.root = root or CHECKPOINTS_DIR
+        self._lock = threading.RLock()
+
+    def _dir_for(self, namespace: str) -> str:
+        return os.path.join(self.root, namespace or "_shared")
+
+    def _entries(self, namespace: str) -> list[str]:
+        directory = self._dir_for(namespace)
+        try:
+            return sorted(os.listdir(directory))
+        except OSError:
+            return []
+
+    def save(self, namespace: str, path: str, content: str) -> str:
+        """Store ``content`` as the pre-write state of ``path``.
+
+        Returns the checkpoint id, or "" when nothing could be stored — a
+        failed snapshot must not fail the write it was supposed to protect, so
+        callers ignore the result and carry on.
+        """
+        if not namespace:
+            return ""
+        directory = self._dir_for(namespace)
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            # The id doubles as the filename, so it has to be filesystem-safe
+            # on its own; the real path goes in the manifest instead.
+            stamp = f"{time.time_ns()}-{secrets.token_hex(4)}"
+            handle_path = os.path.join(directory, f"{stamp}.bak")
+            manifest_path = os.path.join(directory, f"{stamp}.json")
+            # newline="" keeps the snapshot byte-identical to the file: in
+            # text mode Windows would turn every "\n" into "\r\n", so a CRLF
+            # file would come back as "\r\r\n" and undo would write it back
+            # with a blank line between every line.
+            with open(
+                handle_path, "w", encoding="utf-8", errors="replace", newline=""
+            ) as handle:
+                handle.write(content)
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump({"path": path, "stamp": stamp}, handle, ensure_ascii=False)
+        except OSError:
+            return ""
+        self._trim(directory)
+        return stamp
+
+    def preview(self, namespace: str, stamp: str, limit: int = 300) -> str:
+        """The first ``limit`` characters of a snapshot, for an approval prompt.
+
+        Reading the snapshot before restoring it matters: ``restore`` deletes
+        the file, so a prompt built afterwards would have nothing to show and a
+        rejected approval would already have consumed the only copy.
+        """
+        if not stamp or not re.fullmatch(r"[0-9]+-[0-9a-f]+", stamp):
+            return ""
+        try:
+            with open(
+                os.path.join(self._dir_for(namespace), f"{stamp}.bak"),
+                "r", encoding="utf-8", errors="replace", newline="",
+            ) as handle:
+                return handle.read(limit)
+        except OSError:
+            return ""
+
+    def _trim(self, directory: str) -> None:
+        """Drop the oldest checkpoints once the group is over the cap."""
+        entries = self._entries(directory)
+        stamps = sorted({name.split(".")[0] for name in entries})
+        excess = len(stamps) - CHECKPOINTS_MAX
+        for stamp in stamps[: max(0, excess)]:
+            for suffix in (".bak", ".json"):
+                try:
+                    os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
+                except OSError:
+                    continue
+
+    def list(self, namespace: str) -> list[dict[str, Any]]:
+        """What can be undone, oldest first."""
+        out: list[dict[str, Any]] = []
+        for name in self._entries(namespace):
+            if not name.endswith(".json"):
+                continue
+            stamp = name[: -len(".json")]
+            manifest = os.path.join(self._dir_for(namespace), name)
+            try:
+                with open(manifest, "r", encoding="utf-8") as handle:
+                    meta = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            backup = os.path.join(self._dir_for(namespace), f"{stamp}.bak")
+            if not os.path.isfile(backup):
+                continue
+            try:
+                size = os.path.getsize(backup)
+            except OSError:
+                size = 0
+            out.append({
+                "stamp": stamp,
+                "path": str(meta.get("path") or ""),
+                "bytes": size,
+            })
+        out.sort(key=lambda item: item["stamp"])
+        return out
+
+    def restore(self, namespace: str, stamp: str) -> tuple[str, str]:
+        """Read the snapshotted content back; returns (path, content).
+
+        Reading does **not** consume the checkpoint. Deleting it here would
+        destroy the only copy before the caller has managed to write it: a
+        write that fails on a permission error or a full disk would leave the
+        file untouched *and* the snapshot gone, so the undo could never be
+        retried. The caller calls ``discard`` once the write has landed.
+        """
+        directory = self._dir_for(namespace)
+        if not stamp or not re.fullmatch(r"[0-9]+-[0-9a-f]+", stamp):
+            raise CheckpointError("invalid checkpoint id")
+        backup = os.path.join(directory, f"{stamp}.bak")
+        manifest = os.path.join(directory, f"{stamp}.json")
+        if not os.path.isfile(backup):
+            raise CheckpointError(f"no such checkpoint: {stamp}")
+        try:
+            with open(manifest, "r", encoding="utf-8") as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise CheckpointError(f"checkpoint manifest unreadable: {exc}") from exc
+        path = str(meta.get("path") or "")
+        if not path:
+            raise CheckpointError("checkpoint has no recorded path")
+        try:
+            with open(
+                backup, "r", encoding="utf-8", errors="replace", newline=""
+            ) as handle:
+                content = handle.read()
+        except OSError as exc:
+            raise CheckpointError(str(exc)) from exc
+        return path, content
+
+    def discard(self, namespace: str, stamp: str) -> None:
+        """Drop a checkpoint once its content has been written back.
+
+        Undo is a step, not a copy: leaving the snapshot in place would let the
+        same stamp be restored twice and silently resurrect content the caller
+        has since moved past. Failures are ignored -- a leftover file costs
+        space, but raising here would report a write that actually succeeded.
+        """
+        directory = self._dir_for(namespace)
+        for suffix in (".bak", ".json"):
+            try:
+                os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
+            except OSError:
+                continue
+
+
 def _public_bot(bot: dict[str, Any]) -> dict[str, Any]:
     """The bot fields the browser needs. The on-disk path stays local."""
     return {
@@ -14981,6 +15202,12 @@ def build_system_prompt(
         "- 默认是执行模式：直接完成任务，不额外出计划。\n"
         "- 计划模式下只做调查和规划，不实现；工具能力不受限。\n"
         "- 当前模式由一条指令说明，按它行事；用户说“直接做”时退出计划讨论。"
+    )
+    sections.append(
+        "## 避免空转：\n"
+        "- 已经能回答时就直接回答，不要为了「再确认一下」继续调用工具。\n"
+        "- 同一个调用反复得到同样的结果，或者连续几轮都拿不到新信息，\n"
+        "  说明该收敛了：基于现有信息作答，并说明还缺什么。"
     )
     # The declaration goes last so it covers everything above it, including
     # the tool-family sections and 工作模式 -- all platform facts.
@@ -16419,6 +16646,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["edits"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "undo",
+            "description": (
+                "Restore a file to its content before the last write_file / "
+                "edit_file / multi_edit touched it. Each of those tools records "
+                "a snapshot first, so a wrong edit can be stepped back without "
+                "git. Files changed through run_command have no snapshot and "
+                "cannot be undone here. The snapshot is consumed by the "
+                "restore, so undoing the same step twice is an error."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stamp": {
+                        "type": "string",
+                        "description": (
+                            "Which checkpoint to restore. Omit for the most "
+                            "recent one, which is what 'undo the last change' "
+                            "means. Pass an id to step back further; the error "
+                            "message lists the ids that are available."
+                        ),
+                    },
+                },
+                "required": [],
             },
         },
     },
@@ -18661,6 +18917,157 @@ def _offload_output(text: str, namespace: str = "") -> str:
     return path
 
 
+GIT_DIFF_FILE_RE = re.compile(r"^diff --git a/(.+) b/(.+)$")
+# 结构摘要里最多列多少个文件名。超出就折成「… 还有 N 个」：这一行的作用是
+# 让被截断的 diff 仍然能报出改了哪些文件，列到几百个反而把首尾预算吃掉。
+GIT_SUMMARY_MAX_FILES = 40
+
+
+def _git_summary(diff: str) -> str:
+    """One-line file list + insertion/deletion counts for a ``git diff``.
+
+    A big diff is cut head+tail like any other command output, which silently
+    drops whole files in the middle: the reader sees the first few and the last
+    few and has no idea what is between them. This line names every changed
+    file up front, so an omitted hunk is still a known omission instead of a
+    discovery.
+
+    Cheap on purpose: it counts what is already in memory and returns "" when
+    the text is not a diff, so calling it on every command result costs one
+    regex check on the first line.
+    """
+    if not diff.startswith("diff --git "):
+        return ""
+    files: list[str] = []
+    added = removed = 0
+    for line in diff.splitlines():
+        match = GIT_DIFF_FILE_RE.match(line)
+        if match:
+            files.append(match.group(2))
+        elif line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    if not files:
+        return ""
+    shown = files if len(files) <= GIT_SUMMARY_MAX_FILES else files[:GIT_SUMMARY_MAX_FILES]
+    listed = ", ".join(shown)
+    if len(files) > len(shown):
+        listed += f", … 还有 {len(files) - len(shown)} 个"
+    return (
+        f"[git diff] {len(files)} 个文件，+{added} -{removed}\n"
+        f"  改动文件：{listed}"
+    )
+
+
+def _git_status_summary(text: str) -> str:
+    """Count staged / unstaged / untracked entries in a ``git status``."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    # Only the short form is parsed: the long form's wording is locale
+    # dependent, and counting it would mean matching translated section
+    # headers. The short form's two-column index is stable across locales.
+    if not any(line.startswith("??") or line[:1] in " MADRCU" for line in text.splitlines()):
+        return ""
+    untracked = staged = unstaged = 0
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        index, path = line[:2], line[3:].strip()
+        if not path:
+            continue
+        if index == "??":
+            untracked += 1
+            continue
+        # Column 1 is the index (staged), column 2 the worktree (unstaged).
+        # Checking column 1 first matters: " M" has an empty index column, and
+        # testing `index.strip()` instead would count it as staged.
+        if index[0] not in " ":
+            staged += 1
+        if index[1] not in " ":
+            unstaged += 1
+    if not (staged or unstaged or untracked):
+        return ""
+    parts = []
+    if staged:
+        parts.append(f"{staged} 已暂存")
+    if unstaged:
+        parts.append(f"{unstaged} 未暂存")
+    if untracked:
+        parts.append(f"{untracked} 未跟踪")
+    return "[git status] " + "，".join(parts)
+
+
+def _git_log_summary(text: str) -> str:
+    """Count commits in a ``git log`` output, oneline or full form."""
+    if not text.strip():
+        return ""
+    # A bare hex prefix is not enough: `git log -p` shows removed lines that
+    # start with "-<hash> ", and a diff body would otherwise be counted as a
+    # commit. Require the line to be all-hex-then-space-and-text, which is
+    # what --oneline actually emits.
+    oneline = sum(
+        1
+        for line in text.splitlines()
+        if re.match(r"^[0-9a-f]{7,40} \S", line)
+    )
+    full = sum(1 for line in text.splitlines() if line.startswith("commit "))
+    count = oneline or full
+    if not count:
+        return ""
+    return f"[git log] {count} 条提交" + ("" if oneline else "（完整格式）")
+
+
+def _structure_git_output(command: str, stdout: str) -> str:
+    """Prepend a structural summary to git's own output.
+
+    Applied to ``git diff`` / ``status`` / ``log`` only, and only when the
+    output actually looks like that command's. The summary goes first because
+    it is the part that must survive truncation; the raw diff behind it may be
+    cut, and the reader still learns every file that changed.
+    """
+    text = (command or "").lstrip()
+    # `FOO=bar git diff` is a common way to scope a git invocation; skip the
+    # leading assignments so the subcommand is still found.
+    while True:
+        match = re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", text)
+        if not match:
+            break
+        text = text[match.end():]
+    tokens = text.split()
+    if not tokens or tokens[0] != "git":
+        return stdout
+    # Skip git's own global options so `git -C . diff` and
+    # `git --no-pager log` are still recognised. Only flags without a value,
+    # plus -C whose argument is a path, are skipped; anything that could shift
+    # the subcommand in an unexpected way stops the search.
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("-"):
+            break
+        if token in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            index += 2
+            continue
+        if token.startswith("-C") or "=" in token:
+            index += 1
+            continue
+        index += 1
+    if index >= len(tokens):
+        return stdout
+    sub = tokens[index]
+    if sub == "diff":
+        summary = _git_summary(stdout)
+    elif sub == "status":
+        summary = _git_status_summary(stdout)
+    elif sub == "log":
+        summary = _git_log_summary(stdout)
+    else:
+        return stdout
+    return f"{summary}\n{stdout}" if summary else stdout
+
+
 def _command_output_note(
     output: str, namespace: str, *, truncated: bool
 ) -> str:
@@ -20707,6 +21114,9 @@ class Workspace:
         # 多个会话读同一批文件、共用一把锁。没注入时 runner 自己建一个，
         # 所以 CLI 和 Web 两条路径都能读到真实文件。
         self.task_profile_store: "TaskProfileStore" = TaskProfileStore()
+        # 写文件前的原文快照。write_file / edit_file / multi_edit 在落盘前存
+        # 一份，undo 用它把文件放回去。按会话分目录，随会话删除清理。
+        self.checkpoint_store: "CheckpointStore" = CheckpointStore()
         # defaults.create_bot 的当前值。默认开：建机器人是低风险配置变更，
         # 关掉之后工具根本不进列表。
         self.create_bot_enabled = True
@@ -21584,6 +21994,90 @@ class Workspace:
             )
         return "\n".join(matches) or "(no matches)"
 
+    def _checkpoint_namespace(self) -> str:
+        """Per-session bucket for checkpoints, same rule as offloaded output."""
+        owner = self._plan_owner
+        uuid = getattr(owner, "uuid", "") or self.session_uuid
+        return _offload_namespace_for(uuid)
+
+    def _snapshot(self, full: str, original: str | None = None) -> None:
+        """Record what ``full`` held before a write, best effort.
+
+        A failed snapshot must not fail the write it protects: the caller is
+        mid-edit, the content is already validated, and losing undo is a lesser
+        harm than losing the edit. So this swallows every failure.
+        """
+        try:
+            if original is None:
+                if not os.path.isfile(full):
+                    return
+                with open(
+                    full, "r", encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    original = handle.read()
+            self.checkpoint_store.save(self._checkpoint_namespace(), full, original)
+        except Exception:  # noqa: BLE001 - undo is optional, the write is not
+            return
+
+    def undo(self, stamp: str = "") -> str:
+        """Put one snapshotted file back the way it was before an edit.
+
+        Restores the *newest* checkpoint when ``stamp`` is empty, which is what
+        "undo the last change" means. The checkpoint is consumed by the
+        restore, so undoing twice with the same id is an error rather than a
+        silent no-op.
+
+        Only covers write_file / edit_file / multi_edit: those are the tools
+        that know the pre-write content. A file changed through run_command has
+        no snapshot, and undo will not pretend to roll it back.
+        """
+        namespace = self._checkpoint_namespace()
+        pending = self.checkpoint_store.list(namespace)
+        if not pending:
+            raise ToolError(
+                "no checkpoints to undo; only write_file / edit_file / "
+                "multi_edit are recorded, and files changed through "
+                "run_command are not"
+            )
+        if stamp:
+            target = next((item for item in pending if item["stamp"] == stamp), None)
+            if target is None:
+                known = ", ".join(item["stamp"] for item in pending)
+                raise ToolError(f"no such checkpoint {stamp!r}; available: {known}")
+        else:
+            target = pending[-1]
+        # 审批必须在消费快照之前：restore() 会把快照删掉，先审批后取的话，
+        # 用户拒绝一次就把唯一的回滚机会消耗掉了，想撤也撤不了。
+        skipped = self._writes_without_asking(target["path"])
+        content_preview = self.checkpoint_store.preview(
+            namespace, target["stamp"]
+        )
+        if not self._approve(
+            "undo",
+            f"{self._display(target['path'])}\n{content_preview}...",
+            read_only=skipped,
+        ):
+            raise ToolError("permission denied by user")
+        try:
+            path, content = self.checkpoint_store.restore(namespace, target["stamp"])
+        except CheckpointError as exc:
+            raise ToolError(str(exc)) from exc
+        try:
+            # newline="" writes the snapshot back exactly as it was taken.
+            self._write_text(path, content, newline="")
+        except OSError as exc:
+            # 快照没被消费，用户修好权限/空间后可以再试一次。
+            raise ToolError(
+                f"could not write the checkpoint back ({exc}); "
+                f"the snapshot is still there, so undo can be retried"
+            ) from exc
+        self.checkpoint_store.discard(namespace, target["stamp"])
+        remaining = len(self.checkpoint_store.list(namespace))
+        return (
+            f"undid the last change to {self._display(path)} "
+            f"({len(content)} characters restored); {remaining} checkpoint(s) left"
+        )
+
     def _write_text(self, full: str, text: str, newline: str | None = None) -> None:
         """Atomically replace a text file using a sibling temporary file."""
         parent = os.path.dirname(full)
@@ -21612,15 +22106,48 @@ class Workspace:
     def write_file(self, path: str, content: str) -> str:
         full = self._resolve(path)
         skipped = self._writes_without_asking(full)
-        preview = content if len(content) <= 300 else content[:300] + "..."
+        # 覆盖已有文件时给 diff：只看新内容的前 300 字符，看不出这次是覆盖
+        # 了原文的哪一部分，而覆盖的破坏性正是审批要判断的。新建文件没有
+        # 原文可比，退回给内容预览。
+        original: str | None = None
+        if os.path.isfile(full):
+            try:
+                # newline="" keeps the file's own line endings: the snapshot
+                # has to reproduce the file byte for byte. The diff below
+                # compares against the model's content, which is LF, so that
+                # side gets a normalised view instead.
+                with open(
+                    full, "r", encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    original = handle.read()
+            except OSError:
+                original = None
+        patch = (
+            unified_diff_text(
+                _lf_view(original), _lf_view(content),
+                self._display(full), context=DIFF_CONTEXT_LINES
+            )
+            if original is not None
+            else ""
+        )
+        if patch:
+            detail = f"{self._display(full)}\n{patch}"
+        else:
+            preview = content if len(content) <= 300 else content[:300] + "..."
+            detail = f"{self._display(full)}\n{preview}"
         if not self._approve(
             "write_file",
-            f"{self._display(full)}\n{preview}",
+            detail,
             read_only=skipped,
         ):
             raise ToolError("permission denied by user")
+        # 快照在写入之前存：write_file 是覆盖，改完就看不到原文了。
+        # original 上面已经读过，直接复用它，不再读第二次。
+        self._snapshot(full, original)
         try:
-            self._write_text(full, content)
+            # newline="" writes the content as given: the tool's job is to put
+            # this text on disk, not to rewrite its line endings.
+            self._write_text(full, content, newline="")
         except OSError as exc:
             raise ToolError(str(exc)) from exc
         note = " (no confirmation needed: scratch path)" if skipped else ""
@@ -21691,19 +22218,28 @@ class Workspace:
             original, old_string, new_string, replace_all, label="edit"
         )
         suffix = "s" if replaced > 1 else ""
-        detail = f"{self._display(full)} ({replaced} replacement{suffix})\n- {applied_old[:200]}\n+ {applied_new[:200]}"
+        # 审批框里给完整 diff，而不是只给改动的那两段文字：只看 -/+ 两行
+        # 看不出改在文件的什么位置、前后是什么代码，而这个判断正是审批要
+        # 做的。diff 本来就要在返回时算一次，提前到这里不增加成本。
+        patch = unified_diff_text(
+            original, updated, self._display(full), context=DIFF_CONTEXT_LINES
+        )
+        detail = f"{self._display(full)} ({replaced} replacement{suffix})"
+        if patch:
+            detail += "\n" + patch
+        else:
+            detail += f"\n- {applied_old[:200]}\n+ {applied_new[:200]}"
         skipped = self._writes_without_asking(full)
         if not self._approve("edit_file", detail, read_only=skipped):
             raise ToolError("permission denied by user")
+        # original 已经在上面读出来了，直接复用它做快照，不用再读一遍。
+        self._snapshot(full, original)
         try:
             self._write_text(full, updated, newline="")
         except OSError as exc:
             raise ToolError(str(exc)) from exc
         # 返回 unified diff，省掉事后单独跑 git diff 再看一遍的那一轮。
         summary = f"edited {self._display(full)} ({replaced} replacement{suffix})"
-        patch = unified_diff_text(
-            original, updated, self._display(full), context=DIFF_CONTEXT_LINES
-        )
         return f"{summary}\n{patch}" if patch else summary
 
     def multi_edit(
@@ -21776,24 +22312,9 @@ class Workspace:
             pending.append((full, original, working))
 
         file_count = len(pending)
-        scope = summaries[0].split(" [")[0] + " " if file_count == 1 else ""
-        detail = (
-            f"{scope}({file_count} file{'s' if file_count != 1 else ''}, "
-            f"{len(edits)} edits, {total} replacements)\n" + "\n".join(summaries)
-        )
-        # Every file has to qualify: one write outside the scratch directories
-        # makes the whole batch worth asking about.
-        skipped = bool(pending) and all(
-            self._writes_without_asking(path) for path, _original, _updated in pending
-        )
-        if not self._approve("multi_edit", detail, read_only=skipped):
-            raise ToolError("permission denied by user")
-        for full, _original, working in pending:
-            try:
-                self._write_text(full, working, newline="")
-            except OSError as exc:
-                raise ToolError(str(exc)) from exc
-        # 每个文件附一份 unified diff，省掉事后单独看一眼的那一轮。
+        # 审批框里给每个文件的完整 diff。原来的做法是每条编辑列一行
+        # 「- 旧片段 + 新片段」，看不出改动在文件里的位置；一批改好几个
+        # 文件时更是没法判断整体是否合理。
         patches = []
         for full, original, working in pending:
             patch = unified_diff_text(
@@ -21801,6 +22322,32 @@ class Workspace:
             )
             if patch:
                 patches.append(patch)
+        scope = summaries[0].split(" [")[0] + " " if file_count == 1 else ""
+        header = (
+            f"{scope}({file_count} file{'s' if file_count != 1 else ''}, "
+            f"{len(edits)} edits, {total} replacements)"
+        )
+        if patches:
+            detail = header + "\n" + "\n".join(patches)
+        else:
+            detail = header + "\n" + "\n".join(summaries)
+        # Every file has to qualify: one write outside the scratch directories
+        # makes the whole batch worth asking about.
+        skipped = bool(pending) and all(
+            self._writes_without_asking(path) for path, _original, _updated in pending
+        )
+        if not self._approve("multi_edit", detail, read_only=skipped):
+            raise ToolError("permission denied by user")
+        # 整批快照：undo 一次只回滚一个文件，所以要逐文件存，而不是存一个
+        # 「这批改动前」的合并状态。
+        for full, original, _working in pending:
+            self._snapshot(full, original)
+        for full, _original, working in pending:
+            try:
+                self._write_text(full, working, newline="")
+            except OSError as exc:
+                raise ToolError(str(exc)) from exc
+        # 每个文件附一份 unified diff，省掉事后单独看一眼的那一轮。
         head = (
             f"edited {self._display(pending[0][0])} "
             f"({len(edits)} edits, {total} replacements)"
@@ -22186,6 +22733,7 @@ class Workspace:
         *,
         fallback_from: ShellInfo | None = None,
         note: str | None = None,
+        command: str = "",
     ) -> str:
         returncode, stdout, stderr, truncated = result
         parts = [f"exit code: {returncode}", f"shell: {shell.describe()}"]
@@ -22197,7 +22745,9 @@ class Workspace:
         if note:
             parts.append(note if note.startswith("[") else f"[fallback] {note}")
         if stdout:
-            parts.append("stdout:\n" + stdout)
+            # git diff 超预算时会被首尾截断，中间整个文件的 hunk 会消失。摘要
+            # 放在 stdout 最前面，截断后仍然报得出改了哪些文件。
+            parts.append("stdout:\n" + _structure_git_output(command, stdout))
         if stderr:
             parts.append("stderr:\n" + stderr)
         output = "\n".join(parts)
@@ -22334,18 +22884,21 @@ class Workspace:
                     candidate,
                     result[:4],
                     note=self._cancelled_note(),
+                    command=command,
                 )
             if result[4]:
                 return cd_note + self._format_command_result(
                     candidate,
                     result[:4],
                     note=self._timeout_note(timeout),
+                    command=command,
                 )
             if not _shell_mismatch(candidate.kind, result[0], result[1], result[2]):
                 return cd_note + self._format_command_result(
                     candidate,
                     result[:4],
                     fallback_from=current if not is_current else None,
+                    command=command,
                 )
 
         if not attempts and not launch_errors:
@@ -22397,7 +22950,9 @@ class Workspace:
         if skipped:
             note += "; fallback skipped without approval: " + ", ".join(skipped)
         result = attempts[0][1] if attempts else (1, "", "", False, False)
-        return cd_note + self._format_command_result(current, result[:4], note=note)
+        return cd_note + self._format_command_result(
+            current, result[:4], note=note, command=command
+        )
 
     def job_output(
         self, id: str = "", tail_chars: int = 4000, wait_seconds: float = 0
@@ -23908,6 +24463,7 @@ class Workspace:
             "write_file": self.write_file,
             "edit_file": self.edit_file,
             "multi_edit": self.multi_edit,
+            "undo": self.undo,
             "submit_plan": self.submit_plan,
             "run_command": self.run_command,
             "job_output": self.job_output,
@@ -24552,7 +25108,7 @@ class SchedulerService:
         connection: Connection,
         model: str | None = None,
         *,
-        max_steps: int = 100,
+        max_steps: int = 200,
         timeout: float = 120.0,
         base_dir: str | None = None,
         tick_seconds: float = SCHEDULE_TICK_SECONDS,
@@ -27701,6 +28257,31 @@ def run_turn(
             parts.append("total: " + " ".join(total_parts))
         return "[usage] " + " | ".join(parts)
 
+    # 跨轮重复检测：同一回合内的去重由 seen_calls 管，但模型跨轮重复
+    # （第 1 轮读 a.txt，第 2 轮又读 a.txt，结果一样）没有任何拦截。
+    # 这里按 (工具名, 参数) 计数，连续 READ_REPEAT_LIMIT 轮出现相同调用
+    # 且结果没变时注入提示。
+    #
+    # 只提示一次，第二次就停：模型可能有正当理由重复（轮询后台任务、等文件
+    # 生成），所以先给一次改过的机会；但提示完还重复说明它没打算改，此时再
+    # 继续跑只是把 max_steps 的额度耗在这个死循环上。中断是必要的——系统
+    # 提示词里写了「否则会被中断」，只说不做的话模型很快会学会无视这句话。
+    #
+    # 只读工具才计：write_file 连续写同一文件是合理的（迭代修改），
+    # read_file 连续读同一文件拿同样结果才是不合理的。
+    repeat_tracker: dict[tuple[str, str], int] = {}
+    repeat_warned = 0
+    READ_REPEAT_LIMIT = 3
+    REPEAT_WARN_LIMIT = 2
+    # 新信息检测：不管这一轮调了什么工具、参数怎么变，只要它拿到的输出
+    # 全都在前面几轮见过，就说明这一轮没有获得任何新证据。模型很擅长
+    # 「换个文件名再读一次」「换个写法再搜一次」——调用各不相同、结果也
+    # 各不相同，只看「结果是否完全相同」永远拦不住，而这类空转正是把
+    # 轮次耗光的典型。所以按「见过的输出」累计，而不是要求连续相同。
+    seen_outputs: set[str] = set()
+    barren_rounds = 0
+    BARREN_ROUND_LIMIT = 3
+
     try:
         for _ in range(max_steps):
             if cancel_event is not None and cancel_event.is_set():
@@ -28048,6 +28629,76 @@ def run_turn(
             if workspace.plan_result is not None:
                 report("plan", workspace.plan_result.get("plan", ""))
                 return True
+
+            # 跨轮重复检测：只读工具连续多轮相同调用且结果没变时干预。
+            # 写操作不计（迭代修改是合理的），结果变了也不计（模型在推进）。
+            for name, _call_id, raw_args in calls:
+                if name not in PARALLEL_SAFE_TOOL_NAMES:
+                    continue
+                key = (name, raw_args)
+                repeat_tracker[key] = repeat_tracker.get(key, 0) + 1
+            # 清掉这轮没出现的 key：模型换了调用就不算重复。
+            active_keys = {
+                (name, raw_args)
+                for name, _cid, raw_args in calls
+                if name in PARALLEL_SAFE_TOOL_NAMES
+            }
+            for stale in [k for k in repeat_tracker if k not in active_keys]:
+                del repeat_tracker[stale]
+            repeated = [
+                (name, args, count)
+                for (name, args), count in repeat_tracker.items()
+                if count >= READ_REPEAT_LIMIT
+            ]
+
+            # 新信息检测：本轮所有输出如果都见过，就是空转。
+            # 含写操作的回合不计——写操作会改变后续能读到什么，不能当重复。
+            has_write = any(
+                name not in PARALLEL_SAFE_TOOL_NAMES for name, _cid, _args in calls
+            )
+            if not has_write and results:
+                fresh = False
+                for _name, _cid, result_text, _image in results:
+                    digest = hashlib.sha256(str(result_text).encode()).hexdigest()[:16]
+                    if digest not in seen_outputs:
+                        seen_outputs.add(digest)
+                        fresh = True
+                barren_rounds = 0 if fresh else barren_rounds + 1
+            else:
+                barren_rounds = 0
+
+            stall = repeated or barren_rounds >= BARREN_ROUND_LIMIT
+            if stall:
+                # 提示一次就够：给模型一次改过的机会，它没改就停。
+                # 只说不停的话，系统提示词里那句「否则会被中断」就是空话，
+                # 模型踩过一次就学会无视它；而真正拖住轮次的就是这个循环。
+                if repeat_warned >= REPEAT_WARN_LIMIT:
+                    report(
+                        "warning",
+                        f"[循环检测] 已经提示过 {repeat_warned} 次仍在重复调用，本轮停止。"
+                        f"基于现有信息给出结论，或换一个方向重来。",
+                    )
+                    print(
+                        "[stopped] the model kept repeating the same tool calls; "
+                        "stopping the turn",
+                        file=sys.stderr,
+                    )
+                    return False
+                repeat_warned += 1
+                if repeated:
+                    names = ", ".join(f"{name}({args[:40]})" for name, args, _ in repeated[:3])
+                    report("warning",
+                           f"[循环检测] 你连续 {READ_REPEAT_LIMIT} 轮用相同参数调用了 "
+                           f"{names}，结果没有变化。请换一种方式：换个工具、换个参数、"
+                           f"或者直接给出结论。再重复一次本轮就会被停止。")
+                else:
+                    report("warning",
+                           f"[循环检测] 连续 {BARREN_ROUND_LIMIT} 轮工具调用都没有拿到"
+                           f"新信息。你已经掌握的信息够回答了：基于现有信息给出结论，"
+                           f"并说明还缺什么。再重复一次本轮就会被停止。")
+                # 注入提示后重置计数，给模型一次改过的机会。
+                repeat_tracker.clear()
+                barren_rounds = 0
 
         print(f"[stopped] reached the limit of {max_steps} model calls without a final answer", file=sys.stderr)
         return False
@@ -28901,6 +29552,17 @@ def _human_size(size: int) -> str:
                 return f"{value:.1f} {unit}"
             return f"{value:.2f} {unit}"
     return f"{int(size)} B"
+
+
+def _lf_view(text: str) -> str:
+    """Normalise CRLF to LF for display and diffing only.
+
+    Files on Windows usually carry CRLF while the content a model hands us
+    is LF; comparing the two as-is would report every single line as
+    changed. The file itself keeps its own endings -- only the view used
+    for the diff is normalised.
+    """
+    return text.replace("\r\n", "\n")
 
 
 def unified_diff_text(

@@ -161,7 +161,7 @@ try:
 
     data = api("/api/settings")
     check("settings max steps", data["defaults"]["max_steps"] == 20, data)
-    check("settings builtin", data["builtin"]["max_steps"] == 100, data["builtin"])
+    check("settings builtin", data["builtin"]["max_steps"] == 200, data["builtin"])
     check("settings live keys", "confirm" in data["live_keys"], data["live_keys"])
     check("settings restart keys", "skills" in data["restart_keys"], data["restart_keys"])
     check("settings runtime confirm", data["runtime"]["confirm"] is False, data["runtime"])

@@ -17,6 +17,7 @@ Run: python tests/test_spawn_task.py
 import http.server
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -487,7 +488,22 @@ check("save 与 all_merged 形状一致",
       _saved.get("source") == _store.all_merged()["shape"]["source"])
 _store.delete("shape")
 
-# 大小写不同的文件名不能归一到同一个 key（否则随机覆盖、磁盘留两份）
+# 大小写不同的文件名不能归一到同一个 key（否则随机覆盖、磁盘留两份）。
+# 但在大小写不敏感的文件系统（Windows、macOS 默认）上，"PLAIN.md" 和
+# "plain.md" 本来就是同一个文件，前提不成立，这两条断言只能跳过。
+def _fs_distinguishes_case() -> bool:
+    probe_dir = tempfile.mkdtemp(prefix="case-probe-")
+    probe = os.path.join(probe_dir, "CaseProbe.tmp")
+    try:
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        return not os.path.exists(os.path.join(probe_dir, "caseprobe.tmp"))
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
 _upper = os.path.join(_store.root, "PLAIN.md")
 with open(_upper, "w", encoding="utf-8") as fh:
     fh.write("---\ndescription: 大写文件名\n---\n")
@@ -496,9 +512,12 @@ _err = _io.StringIO()
 with _ctx.redirect_stderr(_err):
     _names = [p["name"] for p in _store.list()]
 check("大小写文件被跳过", _names.count("plain") == 1, str(_names))
-check("大小写文件有警告", "lowercase" in _err.getvalue(), _err.getvalue()[:120])
-check("小写文件未被大写覆盖",
-      "一段工作方式" in (_store.get("plain") or {}).get("instructions", ""))
+if _fs_distinguishes_case():
+    check("大小写文件有警告", "lowercase" in _err.getvalue(), _err.getvalue()[:120])
+    check("小写文件未被大写覆盖",
+          "一段工作方式" in (_store.get("plain") or {}).get("instructions", ""))
+else:
+    print("skip 大小写断言：当前文件系统不区分大小写")
 os.unlink(_upper)
 # 预设清单要不分只读/非只读都发布（只读会话也提供 spawn_task）
 _ws_ro = make_workspace()
