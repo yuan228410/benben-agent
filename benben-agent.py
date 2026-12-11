@@ -5063,7 +5063,17 @@ def upsert_model_info(
     model: str,
     fields: dict[str, Any],
     path: str | None = None,
+    api_format: str = "",
 ) -> ModelInfo:
+    """Merge new fields into a model's saved record.
+
+    ``api_format`` is the wire format the connection currently uses. It is
+    folded into the record's ``api_formats`` list: the record is keyed by
+    provider/model, so the list is where "this model has been reached over
+    these formats" is kept. Without this, saving a model from a
+    connection that had switched format kept the old list, and the agent
+    warned on every start that the metadata contradicted the connection.
+    """
     path = path or MODELS_FILE
     payload = _load_models_payload(path)
     key = f"{provider or 'custom'}/{model}".strip().lower()
@@ -5078,6 +5088,9 @@ def upsert_model_info(
             merged.pop(field, None)
         else:
             merged[field] = value
+    if api_format:
+        previous = merged.get("api_formats")
+        merged["api_formats"] = _merge_api_formats(previous, api_format)
     merged["updated"] = time.strftime("%Y-%m-%d")
     models[key] = merged
     save_models_config(payload, path)
@@ -5121,6 +5134,44 @@ class ModelRegistry:
         with self._lock:
             return dict(self.models)
 
+    def persist_format_fixes(self) -> int:
+        """Write back the records whose ``api_formats`` list was repaired.
+
+        ``resolve`` adds the format in use to a record that was saved
+        before the connection switched format. That repair lives in memory
+        only, so it would be redone on every start. This writes the
+        repaired lists to disk once, so the file matches what the agent
+        actually uses.
+
+        Returns the number of records that were changed.
+        """
+        with self._lock:
+            models = dict(self.models)
+        payload = _load_models_payload(self.path)
+        raw_models = payload.get("models")
+        if not isinstance(raw_models, dict):
+            return 0
+        changed = 0
+        for key, info in models.items():
+            raw = raw_models.get(key)
+            if not isinstance(raw, dict):
+                continue
+            stored = raw.get("api_formats")
+            if not isinstance(stored, (list, tuple)):
+                continue
+            if list(stored) == list(info.api_formats):
+                continue
+            raw["api_formats"] = list(info.api_formats)
+            raw_models[key] = raw
+            changed += 1
+        if not changed:
+            return 0
+        try:
+            save_models_config(payload, self.path)
+        except OSError:
+            return 0
+        return changed
+
     def resolve(
         self,
         provider: str | None,
@@ -5133,8 +5184,11 @@ class ModelRegistry:
         key = f"{provider_name}/{model_name}".lower()
         with self._lock:
             info = self.models.get(key)
+            found_key = key if info is not None else ""
             if info is None:
                 info = self.models.get(model_name.lower())
+                if info is not None:
+                    found_key = model_name.lower()
             if info is None and model_name:
                 # 兜底遍历必须用快照：另一个会话可能正在 merge_remote，
                 # 边迭代边扩容会抛 "dictionary changed size during iteration"。
@@ -5142,13 +5196,56 @@ class ModelRegistry:
                 for stored_key, stored_info in self.snapshot().items():
                     if stored_key.rsplit("/", 1)[-1] == wanted:
                         info = stored_info
+                        found_key = stored_key
                         break
         base = info or self.fallback
         if isinstance(override, dict) and override:
             base = _normalize_model_info(
                 override, key, base, "connection"
             )
+        # A record saved before the connection changed format lists only
+        # the format it was created with. Adding the format in use here
+        # repairs that without asking the user to reconfigure the model,
+        # and without writing to disk on every read.
+        current_format = str(api_format or "").strip()
+        if current_format and current_format not in base.api_formats:
+            base = base._replace(
+                api_formats=base.api_formats + (current_format,)
+            )
+            # Keep the table in step with the repair, otherwise the write
+            # back has nothing to compare against and the file keeps the
+            # stale list.
+            if found_key:
+                with self._lock:
+                    self.models[found_key] = base
         return base
+
+
+def _merge_api_formats(existing: Any, api_format: str) -> list[str]:
+    """Remember every wire format this model has been reached through.
+
+    A model can be served over more than one format: the same Claude
+    model may be reached through anthropic-messages directly and through
+    an OpenAI-compatible gateway. The saved record is keyed by
+    provider/model, so the formats accumulate here instead of replacing
+    each other.
+
+    Replacing them is what produced a contradiction: a connection
+    switched from one format to another kept the old list, and the agent
+    then warned on every start that the saved metadata did not match the
+    connection. The list means "formats this model has been used with",
+    not "the only formats this model supports".
+    """
+    merged: list[str] = []
+    if isinstance(existing, (list, tuple)):
+        for item in existing:
+            text = str(item).strip()
+            if text in API_FORMATS and text not in merged:
+                merged.append(text)
+    current = str(api_format or "").strip()
+    if current in API_FORMATS and current not in merged:
+        merged.append(current)
+    return merged
 
 
 def model_supports_images(info: ModelInfo) -> bool | None:
@@ -5393,7 +5490,7 @@ def prompt_model_info(
         "supports_tools": tools,
         "supports_reasoning": reasoning,
         "reasoning_providers": providers,
-        "api_formats": list(info.api_formats) or [api_format],
+        "api_formats": _merge_api_formats(info.api_formats, api_format),
         "notes": notes or default_notes,
     }
 
@@ -5430,7 +5527,7 @@ def configure_model_info(
     if fields is None:
         return None
     try:
-        saved = upsert_model_info(provider, model, fields, registry.path)
+        saved = upsert_model_info(provider, model, fields, registry.path, api_format)
     except OSError as exc:
         output_fn(f"error: cannot save model info: {exc}")
         return None
@@ -48834,6 +48931,7 @@ def run_web(
                             model.strip(),
                             fields,
                             model_registry.path,
+                            active_connection.api_format,
                         )
                     except OSError as exc:
                         self._error(500, f"cannot save model info: {exc}")
@@ -50502,6 +50600,14 @@ def main(argv: list[str] | None = None) -> int:
         connection.api_format,
         connection.model_info,
     )
+    # resolve() repaired any record whose saved format list predated a
+    # connection switching format. Write that repair back so the file
+    # matches what the agent uses and the next start has nothing to fix.
+    if not args.no_config:
+        try:
+            model_registry.persist_format_fixes()
+        except OSError:
+            pass
     if (
         args.max_tokens is not None
         and model_info.source != "fallback"
