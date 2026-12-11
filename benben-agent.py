@@ -190,9 +190,10 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     /plan on|off                   切换计划模式（先调查出计划，批准后再动手）
     /plan guard off|approve|deny   设置计划模式守卫档位
     /model [name|number|list]     查看/切换模型
+    /model list                   列出已保存的连接
     /model info [name|number]     查看模型能力信息
     /model config [name|number]   配置/更新模型能力
-    /model list all               列出所有已保存连接和模型
+    /model list all               列出网关可用模型（带编号）
     /model use <连接> [模型]      切换连接，可同时切换模型
     /model use --save <连接> [模型]
                                   切换并写入 active 连接
@@ -532,7 +533,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.60.0"
+AGENT_VERSION = "0.61.0"
 CONFIG_VERSION = 3
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
@@ -2670,14 +2671,6 @@ def _image_ref_entry(ref: str, name: str = "") -> dict[str, Any]:
     if name:
         entry["name"] = name
     return entry
-
-
-def _image_refs(message: dict[str, Any]) -> list[dict[str, Any]]:
-    """The image references on a message, in order. Tolerates malformed input."""
-    generated = message.get("_generated_images")
-    if not isinstance(generated, list):
-        return []
-    return [entry for entry in generated if isinstance(entry, dict) and entry.get("ref")]
 
 
 def _attach_generated_images(
@@ -9449,7 +9442,52 @@ def check_data_url(data_url: Any, name: str) -> tuple[str, str]:
     return data_url, label
 
 
-def build_user_message(text: str, images: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+# 标记出现在用户消息里，表示这条消息已经附带过图片的本地路径。
+# 同一条消息会被反复落盘，靠它保证路径说明不重复追加。
+IMAGE_PATH_MARKER = "【上传图片的本地路径】"
+
+
+def store_uploaded_images(
+    session_uuid: str,
+    images: list[tuple[str, str]],
+) -> list[tuple[str, str, str, str]]:
+    """Save uploaded pictures before the message reaches the model.
+
+    Returns one tuple per image: (data URL, name, absolute path, reference).
+
+    The picture travels to the model inline as base64, and base64 carries no
+    path. So when the model wants to look at it again with describe_image it
+    has to make a path up, and a made-up path fails with "not a file" while
+    the picture is sitting on disk. Writing the bytes first is what lets the
+    message tell the model where the picture is.
+
+    Pictures the model drew itself never had this problem: generate_image
+    hands back the absolute path.
+    """
+    stored: list[tuple[str, str, str, str]] = []
+    batch = secrets.token_hex(4)
+    for index, (url, name) in enumerate(images):
+        ref = ""
+        path = ""
+        try:
+            ref = _write_data_url(session_uuid, url, f"up-{batch}-{index}")
+        except ImageError:
+            ref = ""
+        if ref:
+            try:
+                path = image_path_for(ref)
+            except ImageError:
+                path = ""
+        stored.append((url, name, path, ref))
+    return stored
+
+
+def build_user_message(
+    text: str,
+    images: list[tuple[str, str]] | None = None,
+    paths: list[str] | None = None,
+    refs: list[str] | None = None,
+) -> dict[str, Any]:
     """Build a user message, attaching images in OpenAI content-array format."""
     if not images:
         return {"role": "user", "content": text}
@@ -9458,7 +9496,69 @@ def build_user_message(text: str, images: list[tuple[str, str]] | None = None) -
     parts: list[dict[str, Any]] = [{"type": "text", "text": text or "请描述这张图片"}]
     for url, _name in images:
         parts.append({"type": "image_url", "image_url": {"url": url}})
-    return {"role": "user", "content": parts, "_images": [name for _url, name in images]}
+    message: dict[str, Any] = {
+        "role": "user",
+        "content": parts,
+        "_images": [name for _url, name in images],
+    }
+    if paths:
+        _append_image_paths(parts, paths, message.get("_images") or [])
+    if refs:
+        # 落盘时按这个顺序复用已经写好的文件，不再写一遍。
+        message["_uploaded_images"] = list(refs)
+    return message
+
+
+def _local_image_paths(paths: list[str]) -> list[str]:
+    """Absolute paths of local images, so the model can open them again.
+
+    The CLI takes a file path from the user, so the path is already known and
+    does not have to be stored first -- but the model still has to be told
+    about it, otherwise it invents one when it wants to look again.
+    """
+    resolved: list[str] = []
+    for path in paths or []:
+        if not isinstance(path, str) or not path.strip():
+            continue
+        resolved.append(os.path.abspath(_expand_user(path.strip())))
+    return resolved
+
+
+def _append_image_paths(
+    parts: list[dict[str, Any]],
+    paths: list[str],
+    names: list[str],
+) -> None:
+    """Put the local paths of the attached pictures into the text part.
+
+    The model has to be told where the pictures are, otherwise it invents a
+    path when it wants to look at one with describe_image.
+    """
+    text_part = None
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") == "text":
+            text_part = part
+            break
+    if text_part is None:
+        return
+    text = str(text_part.get("text") or "")
+    if IMAGE_PATH_MARKER in text:
+        return
+    lines = []
+    for index, path in enumerate(paths):
+        if not path:
+            continue
+        label = names[index] if index < len(names) else f"图片 {index + 1}"
+        lines.append(f"- {label}: {path}")
+    if not lines:
+        return
+    text_part["text"] = text + (
+        f"\n\n{IMAGE_PATH_MARKER}\n"
+        "（上面这些图片已经附在这条消息里，你能直接看到它们。"
+        "需要再用视觉工具细看某一张时，describe_image 的 path 传下面的本地路径：\n"
+        + "\n".join(lines)
+        + "）"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -10744,6 +10844,9 @@ def _detach_message_images(
     if isinstance(content, list):
         kept_content: list[Any] = []
         offset = 0
+        # 消息进模型之前已经把图片写好了（见 store_uploaded_images）。
+        # 这里按顺序取用那些引用，不再写一遍——6MB 的图写两遍既慢又占地方。
+        reused = list(record.get("_uploaded_images") or [])
         for part in content:
             if not isinstance(part, dict) or part.get("type") != "image_url":
                 kept_content.append(part)
@@ -10753,7 +10856,9 @@ def _detach_message_images(
                     or ";base64," not in url:
                 kept_content.append(part)
                 continue
-            ref = _write_data_url(session_uuid, url, f"{message_index}-{offset}")
+            ref = reused[offset] if offset < len(reused) else ""
+            if not ref:
+                ref = _write_data_url(session_uuid, url, f"{message_index}-{offset}")
             if ref is None:
                 kept_content.append(part)
             else:
@@ -17330,11 +17435,14 @@ IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "name": "describe_image",
             "description": (
                 "Look at an image with a separate vision model and get a text "
-                "answer back. Use this whenever you need to know what is in a "
-                "picture -- you cannot see images yourself unless the current "
-                "model is multimodal. Pass a local path (the file is read and "
-                "sent), or an http(s) URL. Ask a specific question when you "
-                "care about one detail; leave it out for a full description."
+                "answer back. Use it when the picture is not in front of you: "
+                "an image from an earlier turn, or a local file the user "
+                "mentions. If the current message already carries the picture, "
+                "look at it directly instead of calling this. Pass a local "
+                "path (the file is read and sent) -- the paths of pictures the "
+                "user uploaded are listed in the message -- or an http(s) URL. "
+                "Ask a specific question when you care about one detail; leave "
+                "it out for a full description."
             ),
             "parameters": {
                 "type": "object",
@@ -17342,8 +17450,9 @@ IMAGE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     "path": {
                         "type": "string",
                         "description": (
-                            "Local image path (absolute, ~, or relative to the "
-                            "workspace) or an http(s) URL."
+                            "Local image path (absolute, ~, relative to the "
+                            "workspace, or the reference shown for an uploaded "
+                            "picture) or an http(s) URL."
                         ),
                     },
                     "question": {
@@ -23192,10 +23301,17 @@ class Workspace:
         if raw.startswith(("http://", "https://")):
             image_url = raw
         else:
+            image_url = None
+            # 用户上传的图存在 ~/.benben-agent/images 下，引用形如
+            # "<会话 id>/<文件名>"，不是工作区里的路径。先按引用试，
+            # 失败再当普通本地文件（工作区/绝对路径/~）处理。
             try:
-                image_url, _name = load_image(raw)
-            except ImageError as exc:
-                raise ToolError(str(exc)) from exc
+                image_url = image_data_url(raw)
+            except ImageError:
+                try:
+                    image_url, _name = load_image(raw)
+                except ImageError as exc:
+                    raise ToolError(str(exc)) from exc
         config = self._image_tool_config()
         if image_tool_settings(config, IMAGE_TOOL_VISION) is None:
             raise ToolError(
@@ -30063,11 +30179,25 @@ def _style(text: str, code: str, color: bool) -> str:
 
 
 def _input_prompt(text: str, code: str) -> str:
-    """Color the input prompt; readline needs ANSI zero-width markers."""
+    """Color the input prompt, marking only the ANSI escapes as zero-width.
+
+    readline computes the cursor position from a prompt's *visible* width, and
+    it treats ``\\001...\\002`` as "prints nothing". Wrapping the whole coloured
+    prompt in those markers therefore lies about the emoji: it claims the prompt
+    is zero columns wide while the terminal actually shows three. readline then
+    redraws on the wrong column, which shows up as the prompt being repeated on
+    the same line after Enter and as Backspace eating the wrong characters.
+
+    So the markers go around the escape sequences only, and the real text stays
+    outside where its display width is counted normally.
+    """
     if not supports_color():
         return text
     styled = f"{code}{text}{RESET}"
-    return f"\001{styled}\002" if sys.stdin.isatty() and readline is not None else styled
+    if sys.stdin.isatty() and readline is not None:
+        # 每个转义序列单独包起来，文本本身留在外面参与宽度计算。
+        return f"\001{code}\002{text}\001{RESET}\002"
+    return styled
 
 
 def _agent_prefix() -> str:
@@ -30614,27 +30744,777 @@ def _print_thinking(text: str) -> None:
         print(_style(f"    {line}", DIM, color), flush=True)
 
 
+# ---------------------------------------------------------------------------
+# 斜杠命令的单一数据源
+# ---------------------------------------------------------------------------
+# 这份表同时驱动四件事：CLI 的补全、Web 的候选浮层、两端的 /help 文案，
+# 以及一致性测试。原来这几处各写一份，已经漂移过好几轮（CLI 有 /bot 和
+# /ssh 而 Web 没有、Web 的 /help 是弹窗而 CLI 是文本、CLI 分派里还留着
+# 一个 help 没写的 /skills 别名），所以先收敛成一处。
+#
+# 只描述「有哪些命令、接受什么参数」，不描述行为。行为仍在两端各自的分派
+# 代码里，测试负责检查这张表和分派是否还对得上。
+#
+# 结构是一棵语法树而不是平铺的参数表：斜杠命令本来就是分层的
+# （/session → trash → delete → <uuid>），用树描述，补全只需要「沿着用户
+# 已经打完的词往下走，把当前节点的子节点列出来」，不需要再单独维护
+# 「三级参数」那种特例表。
+
+
+class SlashNode:
+    """语法树上的一个位置。
+
+    四种形态，互斥：
+
+    * 字面词（``word``）：用户要照抄打出来的，如 ``use``、``--keep``；
+    * 固定枚举（``choices``）：取值有限，如 ``on``/``off``；
+    * 动态值（``dynamic``）：取值来自本地数据，如会话 UUID、连接名；
+    * 自由输入（``placeholder`` 且前三个都为空）：如 ``/session rename``
+      的标题。这种位置不给候补——硬补一个词会覆盖用户想打的字。
+
+    ``children`` 是这个词之后能接什么。``repeat=True`` 表示这个位置可以
+    继续重复（``/image a.png b.png``），实现上等价于把自身也挂进 children。
+    """
+
+    __slots__ = ("word", "summary", "choices", "dynamic", "placeholder", "children", "repeat")
+
+    def __init__(
+        self,
+        word: str = "",
+        summary: str = "",
+        *,
+        choices: "list[str] | None" = None,
+        dynamic: "str | None" = None,
+        placeholder: "str | None" = None,
+        children: "list[SlashNode] | None" = None,
+        repeat: bool = False,
+    ) -> None:
+        self.word = word
+        self.summary = summary
+        self.choices = list(choices) if choices else None
+        self.dynamic = dynamic
+        self.placeholder = placeholder
+        self.children = list(children) if children else []
+        self.repeat = repeat
+        if repeat:
+            # 可重复的值槽：补完一个还能再来一个。
+            self.children.append(self)
+
+    @property
+    def is_value(self) -> bool:
+        """这个位置接受「任意一个词」而不是要求字面匹配。"""
+        return bool(self.dynamic or self.choices)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "word": self.word,
+            "summary": self.summary,
+            "choices": self.choices,
+            "dynamic": self.dynamic,
+            "placeholder": self.placeholder,
+            "repeat": self.repeat,
+            "children": [child.to_dict() for child in self.children if child is not self],
+        }
+
+
+# ---- 建树用的小helper，让下面的表读起来接近真实的命令语法 ----
+
+def _lit(word: str, summary: str = "", *, children: "list[SlashNode] | None" = None) -> SlashNode:
+    """一个字面词，后面可以接 children。"""
+    return SlashNode(word, summary, children=children)
+
+
+def _dyn(source: str, summary: str = "", *, children: "list[SlashNode] | None" = None,
+         repeat: bool = False) -> SlashNode:
+    """一个动态值槽，取值来自 slash_dynamic_values 的同名数据源。"""
+    return SlashNode("", summary, dynamic=source, children=children, repeat=repeat)
+
+
+def _free(placeholder: str, summary: str = "", *, repeat: bool = False) -> SlashNode:
+    """自由输入槽：不给候补，只用来生成帮助文本。"""
+    return SlashNode("", summary, placeholder=placeholder, repeat=repeat)
+
+
+class SlashCommand:
+    __slots__ = ("name", "summary", "scopes", "children", "aliases", "freeform")
+
+    def __init__(
+        self,
+        name: str,
+        summary: str,
+        *,
+        scopes: "tuple[str, ...]" = ("cli", "web"),
+        children: "list[SlashNode] | None" = None,
+        aliases: "tuple[str, ...]" = (),
+        freeform: "str | None" = None,
+    ) -> None:
+        self.name = name
+        self.summary = summary
+        self.scopes = scopes
+        self.children = list(children) if children else []
+        self.aliases = aliases
+        # freeform 表示命令后面可以直接跟一段自然语言（/skill <name> <问题>），
+        # 补全到命令名就该停手，不要吞掉用户的正文。
+        self.freeform = freeform
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "summary": self.summary,
+            "scopes": list(self.scopes),
+            "aliases": list(self.aliases),
+            "freeform": self.freeform,
+            "tree": _nodes_to_json(self.children),
+        }
+
+
+def _nodes_to_json(nodes: "list[SlashNode]", seen: "set[int] | None" = None) -> "list[dict[str, Any]]":
+    """序列化成 JSON 用的紧凑树。
+
+    children 里可能有自引用（repeat 槽），Web 端只需要知道「这个位置还有
+    候补」，不需要真的展开成环，所以遇到已出现过的节点就跳过。
+    """
+    if seen is None:
+        seen = set()
+    out: "list[dict[str, Any]]" = []
+    for node in nodes:
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        item: dict[str, Any] = {"word": node.word, "summary": node.summary}
+        if node.choices:
+            item["choices"] = node.choices
+        if node.dynamic:
+            item["dynamic"] = node.dynamic
+        if node.placeholder:
+            item["placeholder"] = node.placeholder
+        if node.children:
+            item["children"] = _nodes_to_json([c for c in node.children if c is not node], seen)
+        out.append(item)
+    return out
+
+
+BOTH = ("cli", "web")
+CLI_ONLY = ("cli",)
+
+# 顺序即候选顺序：常用的排前面，管理类排后面。
+SLASH_COMMANDS: "list[SlashCommand]" = [
+    SlashCommand("help", "显示帮助", scopes=BOTH),
+    SlashCommand("status", "查看连接、模型、工作区和压缩状态", scopes=BOTH),
+    SlashCommand(
+        "connect", "连接配置", scopes=BOTH,
+        children=[
+            _lit("list", "列出已保存的连接"),
+            _lit("use", "切换连接", children=[_dyn("connection")]),
+            _lit("delete", "删除连接", children=[_dyn("connection")]),
+            _lit("provider", "按厂商快速配置"),
+        ],
+    ),
+    SlashCommand(
+        "model", "查看或切换模型", scopes=BOTH,
+        children=[
+            _lit("list", "列出已保存的连接", children=[_lit("all", "列出网关可用模型")]),
+            _lit("info", "查看模型能力信息", children=[_free("模型")]),
+            _lit("config", "配置模型能力", children=[_free("模型")]),
+            _lit("use", "切换连接并可选切换模型", children=[_dyn("connection", children=[_free("模型")])]),
+        ],
+    ),
+    SlashCommand(
+        "session", "会话管理", scopes=BOTH,
+        children=[
+            _lit("list", "列出最近会话", children=[_lit("all", "列出全部会话")]),
+            _lit("new", "新建会话，可指定工作空间", children=[_dyn("workspace", repeat=True)]),
+            _lit("use", "切换会话", children=[_dyn("session")]),
+            _lit("info", "查看当前会话"),
+            _lit("rename", "修改标题", children=[_free("标题", repeat=True)]),
+            _lit("export", "导出会话", children=[_dyn("session")]),
+            _lit("delete", "移到回收站", children=[_dyn("session")]),
+            _lit("pin", "置顶会话", children=[_dyn("session")]),
+            _lit("unpin", "取消置顶", children=[_dyn("session")]),
+            _lit("archive", "归档会话", children=[_dyn("session")]),
+            _lit("unarchive", "取消归档", children=[_dyn("session")]),
+            _lit("trash", "回收站", children=[
+                _lit("delete", "永久删除", children=[_dyn("session")]),
+                _lit("empty", "清空回收站"),
+            ]),
+            _lit("restore", "从回收站恢复", children=[_dyn("session")]),
+            _lit("prune", "批量清理，默认 dry-run", children=[
+                _free("--keep N"), _free("--older-than 30d"), _free("--max-size 500M"),
+            ]),
+        ],
+    ),
+    SlashCommand(
+        "workspace", "工作空间", scopes=BOTH,
+        children=[
+            _lit("list", "列出最近工作空间"),
+            _lit("use", "切换工作空间并开始新会话", children=[_dyn("workspace")]),
+        ],
+        freeform="路径",
+    ),
+    SlashCommand("context", "查看上下文估算用量", scopes=CLI_ONLY),
+    SlashCommand(
+        "compact", "压缩上下文，保留最近 N 个用户回合", scopes=BOTH,
+        children=[
+            _lit("auto", "配置上下文阈值自动压缩", children=[
+                _lit("on", "开启"), _lit("off", "关闭"),
+                _free("level <LEVEL>"), _free("threshold <PCT>"),
+                _free("target <PCT>"), _free("keep <N>"), _lit("presets", "列出档位预设"),
+            ]),
+            _lit("idle", "配置空闲后自动压缩", children=[
+                _lit("on", "开启"), _lit("off", "关闭"),
+                _free("minutes <N>"), _free("level <LEVEL>"),
+                _free("min <PCT>"), _free("messages <N>"), _lit("presets", "列出预设"),
+            ]),
+        ],
+        freeform="N",
+    ),
+    SlashCommand(
+        "compress", "工具输出压缩", scopes=CLI_ONLY,
+        children=[
+            _lit("on", "开启压缩"), _lit("off", "关闭压缩"),
+            _lit("limit", "设置字符上限", children=[_free("chars")]),
+            _lit("test", "预览一段文本的压缩效果", children=[_free("text", repeat=True)]),
+        ],
+    ),
+    SlashCommand(
+        "plan", "计划模式：先调查出计划，批准后再动手", scopes=BOTH,
+        children=[
+            _lit("on", "开启计划模式"), _lit("off", "关闭计划模式"),
+            _lit("guard", "守卫档位", children=[
+                _lit("off", "只靠提示词"), _lit("approve", "必须批准"), _lit("deny", "直接拒绝"),
+            ]),
+        ],
+    ),
+    SlashCommand(
+        "stream", "流式输出", scopes=BOTH,
+        children=[
+            _lit("on", "开启"), _lit("off", "关闭"),
+            _lit("auto", "自动判断"), _lit("status", "查看状态"),
+        ],
+    ),
+    SlashCommand(
+        "shell", "切换 shell", scopes=BOTH,
+        children=[
+            _lit("list", "列出可用 shell"), _lit("auto", "自动检测"),
+            _lit("use", "按名称切换", children=[_dyn("shell")]),
+        ],
+        freeform="名称或路径",
+    ),
+    SlashCommand(
+        "skill", "技能", scopes=BOTH, aliases=("skills",),
+        children=[
+            _lit("list", "列出技能"), _lit("create", "创建技能"), _lit("install", "安装技能"),
+            _lit("remove", "删除技能（移到备份目录）", children=[
+                _dyn("skill", children=[_lit("global", "全局技能"), _lit("workspace", "工作区技能")]),
+            ]),
+            _lit("reload", "重新扫描技能目录"), _lit("pending", "查看待确认操作"),
+            _lit("approve", "批准待确认操作", children=[_free("id")]),
+            _lit("reject", "拒绝待确认操作", children=[_free("id")]),
+        ],
+        freeform="name 问题",
+    ),
+    SlashCommand(
+        "mcp", "MCP 服务", scopes=BOTH,
+        children=[
+            _lit("status", "查看状态"), _lit("on", "全局启用"), _lit("off", "全局关闭"),
+            _lit("add", "添加服务"),
+            _lit("edit", "编辑服务", children=[_dyn("mcp")]),
+            _lit("remove", "删除服务", children=[_dyn("mcp")]),
+            _lit("enable", "启用服务", children=[_dyn("mcp")]),
+            _lit("disable", "禁用服务", children=[_dyn("mcp")]),
+            _lit("test", "测试服务", children=[_dyn("mcp")]),
+            _lit("tools", "查看 MCP 工具", children=[_dyn("mcp")]),
+            _lit("resources", "列出资源", children=[_dyn("mcp")]),
+            _lit("resource", "读取资源", children=[_dyn("mcp", children=[_free("uri")])]),
+            _lit("prompts", "列出提示词模板", children=[_dyn("mcp")]),
+            _lit("prompt", "渲染提示词", children=[_dyn("mcp", children=[_free("名称")])]),
+            _lit("logs", "查看日志", children=[_dyn("mcp")]),
+            _lit("restart", "重启服务", children=[_dyn("mcp")]),
+        ],
+    ),
+    SlashCommand(
+        "ssh", "SSH 主机", scopes=CLI_ONLY,
+        children=[
+            _lit("status", "查看状态"), _lit("list", "列出主机"),
+            _lit("on", "启用 SSH"), _lit("off", "关闭 SSH"),
+            _lit("add", "添加主机", children=[_free("alias")]),
+            _lit("edit", "编辑主机", children=[_dyn("ssh")]),
+            _lit("remove", "删除主机", children=[_dyn("ssh")]),
+            _lit("default", "设默认主机", children=[_dyn("ssh")]),
+            _lit("test", "测试连接", children=[_dyn("ssh")]),
+        ],
+    ),
+    SlashCommand(
+        "memory", "长期记忆", scopes=CLI_ONLY,
+        children=[
+            _lit("status", "查看状态"), _lit("path", "查看记忆文件路径"),
+            _lit("search", "搜索记忆", children=[_free("query", repeat=True)]),
+            _lit("read", "读某天的记忆", children=[_free("YYYY-MM-DD")]),
+            _lit("summarize", "生成摘要", children=[_free("YYYY-MM-DD")]),
+            _lit("dedupe", "去重"), _lit("compact", "压缩记忆"),
+        ],
+    ),
+    SlashCommand(
+        "schedule", "定时任务", scopes=CLI_ONLY,
+        children=[
+            _lit("list", "列出任务"),
+            _lit("history", "查看运行记录", children=[_free("id")]),
+            _lit("run", "立即运行", children=[_free("id")]),
+            _lit("on", "启用", children=[_free("id")]),
+            _lit("off", "停用", children=[_free("id")]),
+            _lit("delete", "删除", children=[_free("id")]),
+        ],
+    ),
+    SlashCommand(
+        "reasoning", "设置模型思考参数", scopes=CLI_ONLY,
+        freeform="provider:level",
+    ),
+    SlashCommand(
+        "image", "附加图片到下一条消息", scopes=CLI_ONLY,
+        children=[_lit("clear", "清空待发图片")],
+        freeform="path",
+    ),
+    SlashCommand(
+        "save", "导出 Markdown 会话", scopes=CLI_ONLY,
+        children=[_lit("--tool", "包含工具结果"), _lit("--thinking", "包含思考内容")],
+        freeform="file",
+    ),
+    SlashCommand(
+        "confirm", "切换写操作确认", scopes=CLI_ONLY,
+        children=[_lit("on", "开启确认"), _lit("off", "关闭确认")],
+    ),
+    SlashCommand(
+        "thinking", "切换思考内容显示", scopes=CLI_ONLY,
+        children=[_lit("on", "显示"), _lit("off", "隐藏")],
+    ),
+    SlashCommand(
+        "bot", "切换机器人", scopes=CLI_ONLY, aliases=("bots",),
+        children=[
+            _lit("list", "列出机器人"),
+            _lit("use", "切换机器", children=[_dyn("bot")]),
+        ],
+    ),
+    SlashCommand(
+        "config", "配置文件", scopes=CLI_ONLY,
+        children=[
+            _lit("path", "查看配置文件路径"), _lit("save", "保存当前有效设置"),
+            _lit("backup", "备份配置"), _lit("backups", "列出备份"),
+            _lit("restore", "恢复备份", children=[_free("file")]),
+        ],
+    ),
+    SlashCommand("reset", "清空上下文，下一条消息开新会话文件", scopes=CLI_ONLY),
+    SlashCommand("exit", "退出", scopes=CLI_ONLY, aliases=("quit",)),
+]
+
+# 按名字（含别名）建索引，补全和测试都用它。
+SLASH_BY_NAME: "dict[str, SlashCommand]" = {}
+for _cmd in SLASH_COMMANDS:
+    SLASH_BY_NAME[_cmd.name] = _cmd
+    for _alias in _cmd.aliases:
+        SLASH_BY_NAME.setdefault(_alias, _cmd)
+
+# 声明过的别名（/skills 是 /skill 的别名）。一致性测试要拿它把「表里的
+# 命令」和「分派里出现的名字」对齐，否则别名会被当成没声明的幽灵命令。
+SLASH_ALIASES = frozenset(
+    alias for cmd in SLASH_COMMANDS for alias in cmd.aliases
+)
+
+
+def slash_commands_for(scope: str) -> "list[SlashCommand]":
+    """某个端用得上的命令，按表的顺序返回。"""
+    return [cmd for cmd in SLASH_COMMANDS if scope in cmd.scopes]
+
+
+def _node_usage(node: SlashNode) -> str:
+    """一个节点展开成一段用法片段（用于 /help 与候选说明）。"""
+    if node.choices:
+        return "|".join(node.choices)
+    if node.placeholder:
+        if node.placeholder.startswith(("<", "[", "-")):
+            return node.placeholder
+        return f"<{node.placeholder}>"
+    if node.dynamic:
+        return f"<{node.dynamic}>"
+    parts = [node.word] if node.word else []
+    children = [c for c in node.children if c is not node]
+    if node.repeat and node.is_value:
+        parts.append("…")
+    elif children:
+        parts.append(_node_usage(children[0]))
+    return " ".join(part for part in parts if part)
+
+
+def slash_usage(cmd: SlashCommand) -> str:
+    """一行用法，用于 /help 和候选浮层的说明。
+
+    子命令之间用 ``|`` 连接而不是空格，否则 ``/connect list use delete``
+    看起来像一条能连打的命令，实际是四个互斥选项。
+    """
+    if not cmd.children:
+        base = f"/{cmd.name}"
+        return f"{base} <{cmd.freeform}>" if cmd.freeform else base
+    parts: "list[str]" = []
+    for node in cmd.children:
+        text = _node_usage(node)
+        if text:
+            parts.append(text)
+    usage = f"/{cmd.name} " + " | ".join(parts) if parts else f"/{cmd.name}"
+    if cmd.freeform:
+        usage += f" [<{cmd.freeform}>]"
+    return usage
+
+
+def subcommand_digest(cmd: SlashCommand, limit: int = 7) -> str:
+    """候选浮层右侧那列用的紧凑摘要：只列子命令名，不展开各自参数。
+
+    上面的 ``slash_usage`` 适合 /help，逐项展开；放进宽度有限的候选行会
+    长到几十个字符，把说明挤没。这里只回答「这个命令还能接什么」。
+    """
+    words = [node.word for node in cmd.children if node.word]
+    if not words:
+        return f"<{cmd.freeform}>" if cmd.freeform else ""
+    text = " ".join(words[:limit])
+    if len(words) > limit:
+        text += " …"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# 补全引擎（两端共用）
+# ---------------------------------------------------------------------------
+
+
+class SlashContext:
+    """一次补全请求解析出来的位置信息。
+
+    ``tokens`` 是已经打完的完整词（含命令名），``partial`` 是光标下正打到
+    一半的那个词。这样补全只需要关心「我现在要补哪个词」，不用回头数空格。
+    """
+
+    __slots__ = ("tokens", "partial", "at_start")
+
+    def __init__(
+        self,
+        tokens: "list[str]",
+        partial: str,
+        at_start: bool,
+    ) -> None:
+        self.tokens = tokens
+        self.partial = partial
+        # at_start=True 表示光标还在命令名那一格。
+        self.at_start = at_start
+
+
+def parse_slash_context(line: str, cursor: "int | None" = None) -> "SlashContext | None":
+    """把光标前的文本拆成补全需要的位置信息。
+
+    返回 None 表示这行不该补全：不是以 ``/`` 开头的普通消息，或光标不在
+    行内。多行输入只看光标所在的那一行，否则上面的内容会污染 token 切分。
+    """
+    if cursor is None:
+        cursor = len(line)
+    cursor = max(0, min(cursor, len(line)))
+    head = line[:cursor]
+    if "\n" in head:
+        head = head.rsplit("\n", 1)[1]
+    if not head.startswith("/"):
+        return None
+    trailing_space = head.endswith(" ") or head.endswith("\t")
+    pieces = head.split()
+    if trailing_space:
+        tokens = pieces
+        partial = ""
+    else:
+        tokens = pieces[:-1]
+        partial = pieces[-1] if pieces else ""
+    return SlashContext(tokens, partial, not tokens)
+
+
+class SlashCandidate:
+    """一条候选。``insert`` 是要写回输入框的内容，已带好结尾空格。"""
+
+    __slots__ = ("insert", "label", "summary", "detail", "kind")
+
+    def __init__(
+        self,
+        insert: str,
+        label: str,
+        summary: str = "",
+        detail: str = "",
+        kind: str = "arg",
+    ) -> None:
+        self.insert = insert
+        self.label = label
+        self.summary = summary
+        self.detail = detail
+        self.kind = kind
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "insert": self.insert,
+            "label": self.label,
+            "summary": self.summary,
+            "detail": self.detail,
+            "kind": self.kind,
+        }
+
+
+def _match_candidates(candidates: "list[SlashCandidate]", partial: str) -> "list[SlashCandidate]":
+    """按前缀过滤，大小写不敏感，精确命中排最前。
+
+    只做前缀匹配和「子串从词边界开始」两种命中。放行任意子串会让
+    ``/session t`` 把 ``export``、``restore`` 都算进来（它们都含 t），
+    候选列表就失去筛选意义了。
+    """
+    needle = partial.strip().lower()
+    if not needle:
+        return list(candidates)
+    exact: "list[SlashCandidate]" = []
+    prefixed: "list[SlashCandidate]" = []
+    for cand in candidates:
+        value = cand.insert.strip().lower()
+        if value == needle:
+            exact.append(cand)
+        elif value.startswith(needle):
+            prefixed.append(cand)
+    return exact + prefixed
+
+
+def slash_dynamic_values(kind: str, workspace: "Workspace | None" = None) -> "list[tuple[str, str]]":
+    """动态候补值：返回 (插入值, 说明)。
+
+    只读本地已有数据，不发网络请求。任何数据源出问题都降级成空列表——
+    补全只是辅助功能，不该让输入循环崩掉。
+    """
+    try:
+        if kind == "session":
+            return [
+                (str(row.get("uuid")), str(row.get("title") or "未命名"))
+                for row in session_summaries()[:15]
+                if row.get("uuid")
+            ]
+        if kind == "workspace":
+            if workspace is None:
+                return []
+            return [(root, "") for root in recent_workspaces(workspace)]
+        if kind == "skill":
+            if workspace is None:
+                return []
+            return [
+                (name, str(meta.get("description") or ""))
+                for name, meta in sorted((workspace.skills or {}).items())
+            ]
+        if kind == "shell":
+            names = ["auto", "list"]
+            # 外层已经有兜底，这里不再单独 try：拿不到当前 shell 只是少一条
+            # 候选值，不值得再包一层。
+            current = getattr(getattr(workspace, "shell_state", None), "current", None)
+            if current is not None and getattr(current, "name", ""):
+                names.append(current.name)
+            return [(name, "") for name in dict.fromkeys(names)]
+        if kind == "connection":
+            config = load_config()
+            return [
+                (name, str(meta.get("model") or ""))
+                for name, meta in sorted((config.get("connections") or {}).items())
+            ]
+        if kind == "mcp":
+            config = load_config()
+            return [(name, "") for name in sorted((config.get("mcpServers") or {}).keys())]
+        if kind == "ssh":
+            config = load_config()
+            return [(name, "") for name in sorted((config.get("sshHosts") or {}).keys())]
+        if kind == "bot":
+            return [
+                (str(bot.get("id")), str(bot.get("name") or ""))
+                for bot in BotStore().list()
+                if bot.get("id")
+            ]
+    except Exception:
+        return []
+    return []
+
+
+def _candidates_for(nodes: "list[SlashNode]", workspace: "Workspace | None") -> "list[SlashCandidate]":
+    """把一层语法节点展开成候选列表。"""
+    candidates: "list[SlashCandidate]" = []
+    seen: "set[str]" = set()
+    for node in nodes:
+        if node.dynamic:
+            for value, summary in slash_dynamic_values(node.dynamic, workspace):
+                if not value or value in seen:
+                    continue
+                seen.add(value)
+                candidates.append(
+                    SlashCandidate(f"{value} ", value, summary, node.summary, "value")
+                )
+            continue
+        if node.choices:
+            for choice in node.choices:
+                if choice in seen:
+                    continue
+                seen.add(choice)
+                candidates.append(
+                    SlashCandidate(f"{choice} ", choice, node.summary, "", "choice")
+                )
+            continue
+        if not node.word:
+            # 自由输入槽（placeholder）：不提供候选，免得覆盖用户想打的字。
+            continue
+        if node.word in seen:
+            continue
+        seen.add(node.word)
+        detail = ""
+        children = [c for c in node.children if c is not node]
+        if children:
+            detail = _node_usage(children[0])
+        candidates.append(
+            SlashCandidate(f"{node.word} ", node.word, node.summary, detail, "arg")
+        )
+    return candidates
+
+
+def _find_child(nodes: "list[SlashNode]", token: str) -> "SlashNode | None":
+    """在候选列表里找用户刚打的那个词，同时处理「值槽接受任意词」。"""
+    lowered = token.lower()
+    for node in nodes:
+        if node.word and node.word.lower() == lowered:
+            return node
+    # 没有字面命中时，才让值槽接住这个 token（值槽的位置通常唯一）。
+    for node in nodes:
+        if node.is_value:
+            return node
+    return None
+
+
+def slash_candidates(
+    line: str,
+    cursor: "int | None" = None,
+    *,
+    scope: str = "cli",
+    workspace: "Workspace | None" = None,
+) -> "list[SlashCandidate]":
+    """根据输入行算出候选列表。
+
+    走到一个没有候选可给的位置就返回空列表，让调用方保持原样；宁可不补，
+    也不要补一个会删掉用户输入的错误词。
+    """
+    context = parse_slash_context(line, cursor)
+    if context is None:
+        return []
+    if context.at_start:
+        return _match_candidates(
+            [
+                SlashCandidate(
+                    f"/{cmd.name} ", f"/{cmd.name}", cmd.summary, subcommand_digest(cmd), "command"
+                )
+                for cmd in slash_commands_for(scope)
+            ],
+            context.partial,
+        )
+    command = SLASH_BY_NAME.get(context.tokens[0].lstrip("/").lower())
+    if command is None:
+        return []
+    nodes = command.children
+    for token in context.tokens[1:]:
+        node = _find_child(nodes, token)
+        if node is None:
+            # 走到语法树外面了：不再干预用户输入。
+            return []
+        nodes = node.children
+    return _match_candidates(_candidates_for(nodes, workspace), context.partial)
+
+
+def apply_slash_completion(line: str, cursor: "int | None", insert: str) -> "tuple[str, int]":
+    """把一条候选写回行内，返回 (新行, 新光标)。
+
+    只替换光标前正在打的那个词，光标后面的内容原样保留，所以在行中间补全
+    也不会吞掉后面的文字。命令名那格的候选自带前导 ``/``，其余位置是纯值，
+    都靠 ``insert.lstrip()`` 统一处理。
+    """
+    if cursor is None:
+        cursor = len(line)
+    cursor = max(0, min(cursor, len(line)))
+    head = line[:cursor]
+    line_start = head.rfind("\n") + 1
+    segment = head[line_start:]
+    # 从光标往回退到这个词的起点。
+    offset = len(segment)
+    while offset > 0 and not segment[offset - 1].isspace():
+        offset -= 1
+    token_start = line_start + offset
+    payload = insert.lstrip()
+    lead = line[:token_start]
+    # 命令名那格前面是行首，不需要额外空格；后面几格前面已经有空格了。
+    if lead and not lead.endswith((" ", "\t", "\n")):
+        lead += " "
+    new_line = lead + payload + line[cursor:]
+    return new_line, len(lead) + len(payload)
+
+
+def slash_level(line: str, cursor: "int | None" = None) -> int:
+    """光标处在第几级：0 是命令名本身，1 是第一个参数，以此类推。
+
+    浮层用它区分「用户刚打完一级命令」和「已经在填参数」。一级命令大多
+    可以单独使用（``/session`` 列出会话、``/model`` 查看当前模型），
+    所以在这一级按 Enter 应该是发送而不是继续补全。
+    """
+    context = parse_slash_context(line, cursor)
+    if context is None:
+        return 0
+    # 层级 = 光标所在的那个词排第几（命令名算第 1 个）。
+    # tokens 是已经打完的词，partial 是正在打的那截；两者合起来才是光标
+    # 之前的词数。行尾带空白时 partial 为空，光标正好站在下一级的开头。
+    level = len(context.tokens) + (1 if context.partial else 0)
+    return level
+
+
+def slash_is_complete(line: str, cursor: "int | None" = None) -> bool:
+    """这一行是否已经是一条可以提交的命令（不需要再补参数）。
+
+    ``/session`` 这种一级命令本身就是完整命令；``/session `` 后面接了空格
+    表示用户还想填参数，不算完整。行尾空白因此也是判断依据：它说明用户已经
+    进入下一级、只是还没打字。
+    """
+    stripped = line.strip()
+    if not stripped.startswith("/"):
+        return False
+    # 只允许一行：多行输入是普通消息。
+    if "\n" in stripped:
+        return False
+    parts = stripped.split()
+    if not parts:
+        return False
+    command = SLASH_BY_NAME.get(parts[0].lstrip("/").lower())
+    if command is None:
+        return False
+    # 除命令名外还有别的词（或行尾带空白）说明用户已经进入参数层级。
+    if len(parts) > 1:
+        return False
+    if line[: cursor if cursor is not None else len(line)].endswith((" ", "\t")):
+        return False
+    return True
+
+
+def slash_help_lines(scope: str = "cli") -> "list[str]":
+    """按数据源生成的对齐帮助文本，两端共用。"""
+    rows = [(f"/{cmd.name}", cmd.summary) for cmd in slash_commands_for(scope)]
+    width = max((len(name) for name, _ in rows), default=0)
+    return [f"  {name:<{width}}  {summary}" for name, summary in rows]
+
+
 def print_help() -> None:
-    print("Commands: /help, /connect [list|use <name>|delete <name>|provider],")
-    print("          /reset, /compact [N] | auto ... | idle ..., /skill [name [question]],")
-    print("          /image [path|clear], /save [--tool] [--thinking] [file],")
-    print("          /confirm on|off, /thinking on|off, /reasoning provider:level,")
-    print("          /plan [on|off|guard off|approve|deny],")
-    print("          /model [name|number|list|list all|info|config|use <conn> [model]], /context,")
-    print("          /shell [name|path|list|auto],")
-    print("          /session [list|new [workspace]|use <id>|export <id>|rename|delete|info],")
-    print("          /session [pin|unpin|archive|unarchive <id>],")
-    print("          /session [trash [delete <id>|empty]|restore <id>|prune --keep N --older-than 30d --max-size 500M],")
-    print("          /workspace [list|use <n>|<path>],")
-    print("          /schedule [list|history <id>|run <id>|on <id>|off <id>|delete <id>],")
-    print("          /stream [on|off|auto|status],")
-    print("          /mcp [status|on|off|add|edit|remove|enable|disable|test|tools|resources|resource|prompts|prompt|logs|restart],")
-    print("          /ssh [status|list|on|off|add [alias]|edit <alias>|remove <alias>|default <alias>|test <alias>],")
-    print("          /skill [list|create|install|remove|reload|pending|approve|reject],")
-    print("          /memory [status|path|search <query>|read <date>|summarize [date]|dedupe|compact],")
-    print("          /config [path|save|backup|backups|restore [file]],")
-    print("          /status,")
-    print("          /exit (Ctrl-D)")
+    # 命令清单来自 SLASH_COMMANDS，不再手写；手写的那份和实际分派漂移过
+    # 好几次（/bot、/ssh、/memory 都漏过）。用法细节由 slash_usage 生成。
+    print("Commands:")
+    for line in slash_help_lines("cli"):
+        print(line)
+    print()
+    print("详细用法：")
+    for cmd in slash_commands_for("cli"):
+        usage = slash_usage(cmd)
+        if usage != f"/{cmd.name}":
+            print(f"  {usage}")
     print("Connect:  /connect opens the wizard; saved connections live in")
     print(f"          {default_config_path()}")
     print("Skills: off by default; enable with --skill (dirs: <cwd>/.agents|.claude|.codex/skills,")
@@ -30645,6 +31525,8 @@ def print_help() -> None:
     print("Config: saved defaults live in config.json; /config save persists current settings.")
     print(f"Sessions are saved to {SESSIONS_DIR}; list with --list, resume with -c <id>.")
     print("Ctrl+C needs two presses to exit; the first one cancels input or the running task.")
+    if readline is not None and sys.stdin.isatty():
+        print("Tab completes slash commands (ESC then Tab lists all candidates).")
 
 
 def enable_utf8_input() -> None:
@@ -30665,6 +31547,326 @@ def enable_utf8_input() -> None:
         pass
 
 
+# readline 回调拿不到调用者上下文，用一个模块级引用指向当前工作区。
+# 只有主循环会改它，且补全本身是同步的，不存在并发问题。
+_COMPLETER_WORKSPACE: "Workspace | None" = None
+# readline 会把候选按它自己的规则切片，连续 Tab 时我们要保持同一批候选，
+# 避免中途重新算导致顺序变化（数据源变化会让候选漂移）。
+_COMPLETER_CACHE: "dict[tuple[str, int], list[SlashCandidate]]" = {}
+
+
+def _slash_completer_cached(text: str, state: int) -> "str | None":
+    """补全回调：同一行同一位置只算一次候选。
+
+    这里刻意**不使用** readline 传进来的 ``text`` 做前缀匹配。readline 会用
+    分隔符把行切开，而斜杠命令的参数之间正是空格：
+
+    * 分隔符含空格（默认）时，``/session `` 之后 ``text`` 是空串，
+      ``begidx`` 指向行尾，拿它算前缀会把整行误当待补词；
+    * 分隔符不含空格时，``text`` 是 ``"/session "`` 整段，readline 又拿它
+      去过滤候选，候选都不以它开头，于是全部被丢弃 —— 表现为按 Tab 只响铃。
+
+    两种都不可用，所以行列位置统一由 ``get_line_buffer()`` 自己解析（见
+    ``parse_slash_context``），``text`` 只作为「readline 还在问」的信号。
+    """
+    if readline is None:
+        return None
+    try:
+        buffer = readline.get_line_buffer()
+    except Exception:
+        return None
+    # 光标位置拿不到时退回行尾：命令行输入几乎总在行尾补全。
+    cursor = getattr(readline, "get_endidx", lambda: None)()
+    if cursor is None:
+        cursor = len(buffer)
+    line = buffer
+    if not line.lstrip().startswith("/"):
+        return None
+    key = (line, cursor)
+    if key not in _COMPLETER_CACHE:
+        _COMPLETER_CACHE.clear()
+        _COMPLETER_CACHE[key] = slash_candidates(
+            line, cursor, scope="cli", workspace=_COMPLETER_WORKSPACE
+        )
+    candidates = _COMPLETER_CACHE[key]
+    if state < len(candidates):
+        return candidates[state].insert
+    return None
+
+
+def _install_slash_completer(workspace: "Workspace | None") -> None:
+    """给交互终端装上斜杠命令补全。
+
+    没有 readline 的平台（Windows 标准库）安静跳过：补全只是便利功能，
+    缺了它也必须能正常输入，所以这里不做任何降级提示或替代实现。
+    """
+    global _COMPLETER_WORKSPACE
+    if readline is None:
+        return
+    _COMPLETER_WORKSPACE = workspace
+    try:
+        readline.set_completer(_slash_completer_cached)
+        # 用默认分隔符（含空格）。回调不依赖 readline 切出来的词，但
+        # readline 内部的「补哪个词、替换什么」仍然按分隔符走；把空格
+        # 从分隔符里去掉会让它把整行当成一个词，补全结果直接拼错位置。
+        readline.set_completer_delims(" \t\n")
+        if readline.__doc__ and "libedit" in readline.__doc__:
+            # macOS 自带 libedit，绑定语法和 GNU readline 不同。
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+    except Exception:
+        # 补全装不上不影响输入，静默回退到原行为。
+        return
+    # 主循环有十几个 return 点，逐个加清理容易漏，挂在进程退出上更稳。
+    atexit.register(_uninstall_slash_completer)
+
+
+def _uninstall_slash_completer() -> None:
+    """退出时撤掉补全，免得影响同一进程里后续的 input()。"""
+    if readline is None:
+        return
+    try:
+        readline.set_completer(None)
+        readline.set_completer_delims(" \t\n")
+    except Exception:
+        pass
+    _COMPLETER_CACHE.clear()
+
+
+def _enable_windows_vt() -> bool:
+    """在 Windows 控制台打开 ANSI 转义处理。
+
+    Windows 10 之前的 conhost 不认识 ``\\x1b[K`` 这类序列，会把它当正文
+    打印出来。开启 ENABLE_VIRTUAL_TERMINAL_PROCESSING 之后才和 Unix 终端
+    一致，自绘行编辑器才敢用转义控制光标。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+# 自绘行编辑器的历史。readline 平台用 readline 自己的历史，这里只在
+# Windows 上生效，两者互不干扰。
+_LINE_HISTORY: "list[str]" = []
+
+
+def _win_read_key() -> "tuple[str, str]":
+    """读一个键，返回 (类型, 内容)。
+
+    类型是 ``char``（普通字符）或 ``key``（方向键等功能键，内容是名字）。
+    Windows 的两个前缀字节 0x00 / 0xE0 表示后面跟一个功能键码。
+    """
+    import msvcrt
+
+    char = msvcrt.getwch()
+    if char in ("\x00", "\xe0"):
+        code = msvcrt.getwch()
+        return (
+            "key",
+            {
+                "H": "up", "P": "down", "K": "left", "M": "right",
+                "G": "home", "O": "end", "S": "delete",
+            }.get(code, ""),
+        )
+    if char in ("\r", "\n"):
+        return ("key", "enter")
+    if char in ("\x7f", "\x08"):
+        return ("key", "backspace")
+    if char == "\t":
+        return ("key", "tab")
+    if char == "\x03":
+        return ("key", "interrupt")
+    if char == "\x04":
+        return ("key", "eof")
+    return ("char", char)
+
+
+def _redraw_input(prompt: str, chars: "list[str]", cursor: int) -> None:
+    """整行重绘：回到行首、清掉残影、重画、把光标放回去。
+
+    每次变动都整行重画，比增量修改光标简单，也不会在宽字符（中文占两格）
+    上算错列数。光标回退量按显示宽度算，并且先剥掉 ANSI 转义——prompt 带
+    颜色，``_char_width`` 逐字符算是会把转义序列的每个字节都当成一格。
+    """
+    line = "".join(chars)
+    tail = line[cursor:]
+    out = "\r\x1b[K" + prompt + line
+    back = _display_width(tail)
+    if back:
+        out += f"\x1b[{back}D"
+    sys.stdout.write(out)
+    sys.stdout.flush()
+
+
+def _print_candidates(candidates: "list[SlashCandidate]", prompt: str, chars: "list[str]", cursor: int) -> None:
+    """把候选列在输入行下面，然后把输入行重新画出来。
+
+    列表滚动上去就不管了（和 bash 的补全行为一致），重画只覆盖当前行，
+    不会把上面的对话内容擦掉。
+    """
+    # get_terminal_size 自带 fallback，拿不到终端尺寸时返回它而不是抛异常。
+    width = shutil.get_terminal_size((80, 24)).columns
+    rows: "list[str]" = []
+    for cand in candidates[:40]:
+        label = cand.label
+        if cand.summary:
+            text = f"{label}  {cand.summary}"
+        else:
+            text = label
+        rows.append(text)
+    # 两列排布，窄终端一列。
+    if width >= 64 and len(rows) > 4:
+        column = max(_display_width(row) for row in rows) + 4
+        per_line = max(1, width // column)
+        lines: "list[str]" = []
+        for index in range(0, len(rows), per_line):
+            chunk = rows[index:index + per_line]
+            lines.append("".join(_pad(row, column) for row in chunk).rstrip())
+    else:
+        lines = rows
+    sys.stdout.write("\n" + "\n".join(lines) + "\n")
+    _redraw_input(prompt, chars, cursor)
+
+
+def _common_prefix(values: "list[str]") -> str:
+    if not values:
+        return ""
+    prefix = values[0]
+    for value in values[1:]:
+        limit = min(len(prefix), len(value))
+        index = 0
+        while index < limit and prefix[index] == value[index]:
+            index += 1
+        prefix = prefix[:index]
+        if not prefix:
+            break
+    return prefix
+
+
+def _windows_read_line(prompt: str) -> str:
+    """Windows 上的自绘行编辑器。
+
+    标准库在 Windows 没有 readline，而补全需要接管 Tab 键，只能自己读键、
+    自己重画。处理器只实现这一步真正需要的功能：字符输入、退格、左右移动、
+    行首行尾、上下翻历史、Tab 补全、Ctrl+C、Ctrl+D。
+
+    任何一步出错都退回原生 ``input()``，因为输入通道坏掉的代价远大于
+    失去补全。
+    """
+    import msvcrt  # noqa: F401  确认模块可用，否则走回退
+
+    if not _enable_windows_vt():
+        # 没有 ANSI 就没法安全地重画，直接用原生输入。
+        return input(prompt)
+
+    chars: "list[str]" = []
+    cursor = 0
+    history_index = len(_LINE_HISTORY)
+    # Tab 连按：第一次补公共前缀，再按弹出完整列表。
+    last_was_tab = False
+    try:
+        _redraw_input(prompt, chars, cursor)
+        while True:
+            kind, value = _win_read_key()
+            dirty = True
+
+            if kind == "char":
+                chars.insert(cursor, value)
+                cursor += 1
+            elif value == "enter":
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "".join(chars)
+            elif value == "interrupt":
+                raise KeyboardInterrupt
+            elif value == "eof":
+                if not chars:
+                    raise EOFError
+                dirty = False
+            elif value == "backspace":
+                if cursor > 0:
+                    chars.pop(cursor - 1)
+                    cursor -= 1
+            elif value == "delete":
+                if cursor < len(chars):
+                    chars.pop(cursor)
+            elif value == "left":
+                cursor = max(0, cursor - 1)
+            elif value == "right":
+                cursor = min(len(chars), cursor + 1)
+            elif value == "home":
+                cursor = 0
+            elif value == "end":
+                cursor = len(chars)
+            elif value in ("up", "down"):
+                if _LINE_HISTORY:
+                    if value == "up":
+                        history_index = max(0, history_index - 1)
+                    else:
+                        history_index = min(len(_LINE_HISTORY), history_index + 1)
+                    chars = list(
+                        _LINE_HISTORY[history_index]
+                        if history_index < len(_LINE_HISTORY)
+                        else ""
+                    )
+                    cursor = len(chars)
+                else:
+                    dirty = False
+            elif value == "tab":
+                line = "".join(chars)
+                candidates = slash_candidates(
+                    line, cursor, scope="cli", workspace=_COMPLETER_WORKSPACE
+                )
+                # 当前正在打的那个词：从光标往回退到空白。
+                start = cursor
+                while start > 0 and not line[start - 1].isspace():
+                    start -= 1
+                token = line[start:cursor]
+                insert = ""
+                if len(candidates) == 1:
+                    insert = candidates[0].insert
+                elif candidates:
+                    # 多个候选：先补公共前缀，补不动了才列出全部。
+                    prefix = _common_prefix([c.insert.rstrip() for c in candidates])
+                    if len(prefix) > len(token):
+                        insert = prefix
+                    elif last_was_tab:
+                        _print_candidates(candidates, prompt, chars, cursor)
+                if insert:
+                    line, cursor = apply_slash_completion(line, cursor, insert)
+                    chars = list(line)
+                    _redraw_input(prompt, chars, cursor)
+                # 补上了就重置连按计数；只是列出候选则等下一次 Tab 再列。
+                last_was_tab = not insert and bool(candidates)
+                dirty = False
+            else:
+                dirty = False
+
+            if value != "tab":
+                last_was_tab = False
+            if dirty:
+                _redraw_input(prompt, chars, cursor)
+    except (EOFError, KeyboardInterrupt):
+        raise
+    except Exception:
+        # 自绘编辑器出任何问题都退回原生输入，绝不让用户卡在无回显的循环里。
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return input(prompt)
+
+
 def read_user_line(prompt: str) -> str:
     """Read one line, with line editing on a terminal and tolerant decoding otherwise."""
     if sys.stdin.isatty() and readline is not None:
@@ -30673,6 +31875,13 @@ def read_user_line(prompt: str) -> str:
         except UnicodeDecodeError:
             print("\n[input] could not decode that line, please retype it", file=sys.stderr)
             return ""
+
+    # Windows 标准库没有 readline：走自绘行编辑器，才能给斜杠命令补全。
+    if sys.stdin.isatty() and os.name == "nt":
+        line = _windows_read_line(prompt)
+        if line.strip():
+            _LINE_HISTORY.append(line)
+        return line
 
     sys.stdout.write(prompt)
     sys.stdout.flush()
@@ -30778,12 +31987,17 @@ def _replay_block(prefix: str, text: str, color: bool) -> str:
 
     Reuses ``render_markdown`` so a replayed table is aligned and bold text is
     styled exactly like it was during the conversation.
+
+    Continuation lines are indented to the prefix's display width, not a fixed
+    two spaces: prefixes are emoji now, which take two columns, so a hard-coded
+    indent would leave multi-line messages misaligned.
     """
     rendered = render_markdown(text, color=color).strip("\n")
     lines = rendered.split("\n") if rendered else [""]
+    indent = " " * max(2, _display_width(prefix))
     out = [prefix + lines[0]]
     for line in lines[1:]:
-        out.append(("  " + line) if line else "")
+        out.append((indent + line) if line else "")
     return "\n".join(out)
 
 
@@ -31221,12 +32435,31 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .session { display: block; flex: 1; min-width: 0; text-align: left; padding: 5px var(--sp-2); border: 1px solid transparent; background: transparent; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-md); line-height: 1.4; color: var(--text-body); }
 .session:hover { background: var(--hover); }
 .session.active { background: var(--accent-bg); border-color: var(--accent-border); }
+/* 多选中的会话：和「当前打开」用不同的视觉，否则分不清哪个是正在看的、
+   哪个是准备批量操作的。选中用左侧实心色条 + 淡底，当前会话仍是靛蓝边框。 */
+.session.selected {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.session.selected.active {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  box-shadow: inset 3px 0 0 var(--accent-strong);
+}
 .session-menu { position: fixed; z-index: 95; min-width: 120px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18); }
 .session-menu[hidden] { display: none; }
 .session-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-strong); cursor: pointer; font: inherit; }
 .session-menu button:hover { background: var(--hover); }
 .session-menu button.danger { color: var(--danger); }
 .session-menu button.danger:hover { background: var(--danger-bg); }
+/* 批量菜单顶部的选中数：说明这一批操作会影响几条，不可点击。 */
+.menu-heading {
+  padding: 4px 10px 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  font-weight: 600;
+}
 .session .title { display: block; font-weight: 500; font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
@@ -31267,7 +32500,31 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .msg { max-width: 92%; margin-bottom: 12px; padding: 10px 12px; border-radius: var(--r-sm); white-space: pre-wrap; word-break: break-word; }
 .msg.user { align-self: flex-end; background: var(--user-bubble); }
 .msg.assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); white-space: normal; }
-.tool { align-self: flex-start; max-width: 92%; color: var(--text-dim); font-size: var(--fs-sm); white-space: pre-wrap; margin: -6px 0 10px; }
+/* 斜杠指令的输出。以前是 12px 淡灰无边框的一行，还带负的上边距，和上下
+   对话糊在一起、分不出是「命令结果」还是「模型正文」。现在做成一张独立卡片：
+   浅底 + 边框 + 圆角，和模型回答（白底卡片）分开；等宽字体是因为很多指令
+   输出本身是按列对齐的表格（/session、/model），非等宽会错行。 */
+.tool {
+  align-self: flex-start;
+  max-width: 92%;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  color: var(--text-body);
+  font-size: var(--fs-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  /* 输出是平坦的一段文字，不要任何滚动容器。
+     之前写了 overflow-x: auto，而 CSS 规定一个方向不是 visible 时另一个方向
+     的 visible 会被算成 auto，于是单行内容也可能冒出纵向滚动条。宽表格直接
+     折行（上面已有 pre-wrap + break-word），高度让它自然撑开。 */
+  overflow: visible;
+}
 /* 工具块：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。 */
 .tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 10px; color: var(--text-muted); font-size: var(--fs-sm); border-left: 2px solid var(--divider-soft); padding-left: 10px; }
 .tool-detail[data-state="error"] { border-left-color: var(--danger); }
@@ -31345,13 +32602,15 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   .empty-title { font-size: var(--fs-lg); }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px 12px 0; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px 12px 0; position: relative; }
 /* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
    而不是只亮 textarea 自己那圈。 */
 .composer-box {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);
-  background: var(--surface-2);
+  /* 输入区用纯白底，和页面的浅灰底形成层次：以前用 --surface-2 是灰底，
+     在浅色主题下和周围几乎同色，输入区看起来塌进去了。白色配边框更清楚。 */
+  background: var(--surface);
   padding: 4px 4px 2px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
@@ -31372,6 +32631,70 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   overflow-y: auto;
 }
 #input:focus-visible { outline: none; }
+/* 斜杠命令候选浮层。挂在 composer 上向上展开，位置由 JS 按输入行算，
+   所以这里只管外观。 */
+.slash-menu {
+  position: absolute;
+  z-index: 40;
+  width: max-content;
+  min-width: 300px;
+  max-width: min(560px, 90vw);
+  max-height: 260px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  margin: 0;
+  padding: var(--sp-1);
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  box-shadow: 0 10px 30px rgba(15, 15, 25, 0.14);
+}
+.slash-menu[hidden] { display: none; }
+.slash-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: 5px var(--sp-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.slash-item:hover { background: var(--hover); }
+.slash-item.active { background: var(--accent-bg); }
+.slash-item .slash-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-sm);
+  color: var(--text-strong);
+  flex: none;
+}
+.slash-item.active .slash-label { color: var(--accent-strong); }
+.slash-item .slash-summary {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+/* 第三列是用法提示，最长的一条能到几十个字符。不限制宽度的话
+   flex 会把它整个撑开，浮层右侧跑出水平滚动条。 */
+.slash-item .slash-kind {
+  margin-left: auto;
+  padding-left: var(--sp-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  flex: 0 1 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+.slash-empty {
+  padding: 6px var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
 /* 下方一行：左边是低频配置，右边是主操作。中间留白把两组分开，
    发送按钮因此不会和"守卫""思考等级"挤成一片。 */
 .composer-bar {
@@ -31549,6 +32872,35 @@ option { background: var(--surface); color: var(--text); }
 .conn-model-row input { flex: 1; min-width: 0; }
 .conn-model-row button { flex: none; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); cursor: pointer; }
 .modal-actions { display: flex; gap: var(--sp-2); margin-top: var(--sp-4); }
+/* 确认/输入对话框的说明段：删除工作区那类警告会拼多段文字，必须保留换行。 */
+#prompt-body { white-space: pre-wrap; color: var(--text-body); }
+/* 压缩档次的单选组：一行一个，用边框和选中态区分，比原生 radio 清楚。 */
+.compact-levels { display: flex; flex-direction: column; gap: 6px; margin: var(--sp-3) 0; }
+.compact-level {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  cursor: pointer;
+  font-size: var(--fs-md);
+}
+.compact-level:hover { border-color: var(--border-strong); background: var(--hover); }
+.compact-level[aria-checked="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+.compact-level .level-name { font-weight: 600; color: var(--text-strong); flex: none; }
+.compact-level .level-keep {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  flex: none;
+}
+.compact-level .level-desc { font-size: var(--fs-sm); color: var(--text-muted); }
+.compact-level[aria-checked="true"] .level-desc { color: var(--text-body); }
 .modal-actions button { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); cursor: pointer; }
 .modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .modal-actions button.danger { color: var(--danger); }
@@ -32671,6 +34023,7 @@ option { background: var(--surface); color: var(--text); }
       <span id="ctx-meter" class="ctx-meter" hidden></span>
       <div class="composer-box">
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <ul id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令候选" hidden></ul>
         <div id="previews" class="previews"></div>
       </div>
       <div class="composer-bar">
@@ -32821,6 +34174,7 @@ option { background: var(--surface); color: var(--text); }
   <button id="workspace-delete" class="danger" type="button">删除工作区</button>
 </div>
 <div id="session-menu" class="session-menu" hidden>
+  <button id="session-select" type="button">选择</button>
   <button id="session-pin" type="button">置顶</button>
   <button id="session-archive" type="button">归档</button>
   <button id="session-rename" type="button">修改名称</button>
@@ -32831,6 +34185,49 @@ option { background: var(--surface); color: var(--text); }
   <hr class="menu-sep">
   <button id="session-delete" class="danger" type="button">移到回收站</button>
   <button id="session-destroy" class="danger" type="button">删除会话</button>
+</div>
+<div id="session-menu-multi" class="session-menu" hidden>
+  <div class="menu-heading" id="multi-heading">已选 0 条</div>
+  <button id="multi-archive" type="button">归档</button>
+  <button id="multi-trash" type="button">移到回收站</button>
+  <button id="multi-destroy" class="danger" type="button">删除</button>
+  <hr class="menu-sep">
+  <button id="multi-clear" type="button">取消选择</button>
+</div>
+<div id="prompt-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 440px;">
+    <div class="modal-head">
+      <strong id="prompt-title">请确认</strong>
+      <button id="prompt-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="prompt-body" class="modal-note"></div>
+    <div class="form-row" id="prompt-field-row" hidden>
+      <input id="prompt-field" autocomplete="off">
+    </div>
+    <div id="prompt-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="prompt-ok" class="primary" type="button">确定</button>
+      <button id="prompt-cancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+<div id="compact-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 460px;">
+    <div class="modal-head">
+      <strong>压缩上下文</strong>
+      <button id="compact-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div class="modal-note">
+      把较早的对话总结成摘要，减少上下文占用。原记录仍保存在会话文件里。
+    </div>
+    <div class="compact-levels" id="compact-levels"></div>
+    <div id="compact-preview" class="modal-note"></div>
+    <div id="compact-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="compact-start" class="primary" type="button">压缩</button>
+      <button id="compact-cancel" type="button">取消</button>
+    </div>
+  </div>
 </div>
 <div id="new-session-modal" class="modal" hidden>
   <div class="modal-card" style="width: 520px;">
@@ -33657,10 +35054,21 @@ option { background: var(--surface); color: var(--text); }
             <table class="help-table">
               <tr><td>Enter</td><td>发送消息</td></tr>
               <tr><td>Shift+Enter</td><td>输入换行</td></tr>
+              <tr><td>输入 /</td><td>弹出斜杠指令候选</td></tr>
+              <tr><td>Tab</td><td>补全当前候选；再按一次列出全部</td></tr>
+              <tr><td>空格</td><td>在 <code>/指令 </code> 后弹出下一级候选</td></tr>
+              <tr><td>↑ / ↓</td><td>在候选中移动</td></tr>
+              <tr><td>Esc</td><td>收起候选浮层</td></tr>
               <tr><td>选择图片</td><td>附加图片到下一条消息</td></tr>
               <tr><td>停止</td><td>中断当前模型生成和工具执行</td></tr>
               <tr><td>压缩</td><td>把较早对话总结成摘要，减少上下文</td></tr>
             </table>
+
+            <h3>斜杠指令</h3>
+            <table class="help-table" id="help-slash-commands">
+              <tr><td colspan="2" class="help-note">加载中…</td></tr>
+            </table>
+            <div class="help-note">输入 / 会直接弹出候选；候选浮层里的 Enter 是选中，想发送先按 Esc 收起。</div>
 
             <h3>会话</h3>
             <table class="help-table">
@@ -33780,7 +35188,8 @@ option { background: var(--surface); color: var(--text); }
               <tr><td>/connect</td><td>打开连接设置</td></tr>
               <tr><td>/model</td><td>查看当前模型和能力</td></tr>
               <tr><td>/model 名称</td><td>切换当前连接的模型</td></tr>
-              <tr><td>/model list all</td><td>列出所有已保存连接和模型</td></tr>
+              <tr><td>/model list</td><td>列出已保存的连接</td></tr>
+              <tr><td>/model list all</td><td>列出网关可用模型（带编号）</td></tr>
               <tr><td>/model use 连接 [模型]</td><td>切换连接，可同时切换模型</td></tr>
               <tr><td>/status</td><td>查看连接、模型、上下文、shell 和会话</td></tr>
               <tr><td>/shell</td><td>查看当前和可用 shell</td></tr>
@@ -34604,6 +36013,378 @@ if (inputEl) {
   inputEl.addEventListener("input", autoGrowInput);
   autoGrowInput();
 }
+
+// ---- 输入历史（↑ / ↓ 翻之前发过的消息）----
+// 候选浮层打开时方向键归浮层用；浮层没开时用来翻历史。
+// 只记发出去的内容（普通消息和斜杠指令都算），最多 100 条，存在 localStorage
+// 里，刷新页面后还在。按需求不要记「正在打但没发」的草稿。
+const INPUT_HISTORY_KEY = "benben-input-history";
+const INPUT_HISTORY_LIMIT = 100;
+let inputHistory = [];
+// -1 表示「不在历史里」，此时输入框是用户正在打的新内容。
+let inputHistoryIndex = -1;
+// 进历史前先存一份当前草稿，按 ↓ 回到最新一条之后要还原它。
+let inputHistoryDraft = "";
+
+function loadInputHistory() {
+  try {
+    const raw = localStorage.getItem(INPUT_HISTORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      inputHistory = parsed.filter((item) => typeof item === "string" && item.trim());
+    }
+  } catch (err) {
+    // 历史只是便利功能，读不出来就当没有，不影响发送。
+    inputHistory = [];
+  }
+  inputHistoryIndex = -1;
+}
+
+function saveInputHistory() {
+  try {
+    localStorage.setItem(INPUT_HISTORY_KEY, JSON.stringify(inputHistory));
+  } catch (err) {
+    // 配额满或隐私模式禁写：丢掉历史记录即可，不要影响正常使用。
+  }
+}
+
+function rememberInput(text) {
+  const value = (text || "").trim();
+  if (!value) return;
+  // 连续发同一条只留一条，否则翻历史时要点很多次才过同一句。
+  if (inputHistory[inputHistory.length - 1] === value) {
+    inputHistoryIndex = -1;
+    return;
+  }
+  inputHistory.push(value);
+  if (inputHistory.length > INPUT_HISTORY_LIMIT) {
+    inputHistory = inputHistory.slice(-INPUT_HISTORY_LIMIT);
+  }
+  inputHistoryIndex = -1;
+  saveInputHistory();
+}
+
+// 把历史条目写进输入框并把光标放末尾。
+function applyHistoryEntry(value) {
+  if (!inputEl) return;
+  inputEl.value = value;
+  autoGrowInput();
+  const end = value.length;
+  inputEl.setSelectionRange(end, end);
+  // 换行变化后浮层要跟着刷新，否则会挂着上一条命令的候选。
+  slashSchedule();
+}
+
+// delta = -1 往更早翻，+1 往更新翻。返回是否消费了这次按键。
+function inputHistoryStep(delta) {
+  if (!inputEl || !inputHistory.length) return false;
+  if (inputHistoryIndex === -1 && delta > 0) {
+    // 已经在最新位置，再往下没有更晚的历史了。
+    return false;
+  }
+  if (inputHistoryIndex === -1) {
+    // 第一次按 ↑：先记住当前草稿，再从最新一条开始。
+    inputHistoryDraft = inputEl.value;
+    inputHistoryIndex = inputHistory.length - 1;
+  } else {
+    inputHistoryIndex += delta;
+  }
+  if (inputHistoryIndex < 0) {
+    inputHistoryIndex = 0;
+  }
+  if (inputHistoryIndex >= inputHistory.length) {
+    // 越过最新一条：回到刚才的草稿。
+    inputHistoryIndex = -1;
+    applyHistoryEntry(inputHistoryDraft);
+    inputHistoryDraft = "";
+    return true;
+  }
+  applyHistoryEntry(inputHistory[inputHistoryIndex]);
+  return true;
+}
+
+loadInputHistory();
+
+// ---- 斜杠命令候选浮层 ----
+// 命令表和候选都由后端算（唯一的定义在 Python 侧），前端只负责显示和
+// 把选中的候选写回输入框。这样 CLI 和 Web 永远不会给出两套不同的命令。
+const slashMenuEl = document.getElementById("slash-menu");
+const slashState = {
+  open: false,
+  items: [],
+  active: 0,
+  // 光标当前所处的层级：0 是一级命令名，N>0 是第 N 级参数。
+  // Enter 是否该直接发送就靠它判断：一级命令大多能单独使用。
+  level: 0,
+  // 当前行是否已经是一条能提交的完整命令（一级命令且没接空格）。
+  complete: false,
+  // 用户是否用方向键/鼠标主动选过候选项。没选过时 Enter 不该被浮层抢走。
+  navigated: false,
+  // 请求序号：输入快时会有多个请求在飞，只认最后发出的那个结果。
+  seq: 0,
+  pending: false,
+};
+
+function slashClose() {
+  if (!slashMenuEl) return;
+  slashMenuEl.hidden = true;
+  slashMenuEl.textContent = "";
+  slashState.open = false;
+  slashState.items = [];
+  slashState.active = 0;
+  slashState.level = 0;
+  slashState.complete = false;
+  slashState.navigated = false;
+}
+
+function slashRenderActive() {
+  if (!slashMenuEl) return;
+  const rows = slashMenuEl.querySelectorAll(".slash-item");
+  rows.forEach((row, index) => {
+    row.classList.toggle("active", index === slashState.active);
+  });
+  const activeRow = rows[slashState.active];
+  if (activeRow && activeRow.scrollIntoView) {
+    // 候选多到超出 260px 时，跟着高亮项滚动。
+    activeRow.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function slashOpen(candidates, level, complete) {
+  if (!slashMenuEl) return;
+  slashMenuEl.textContent = "";
+  slashState.items = candidates;
+  slashState.active = 0;
+  slashState.level = level || 0;
+  slashState.complete = Boolean(complete);
+  // 每次重新弹层都从「没选过」开始：刚打完字时高亮只是预选，
+  // 不应该让 Enter 变成「选中并继续」。
+  slashState.navigated = false;
+  const frag = document.createDocumentFragment();
+  for (const cand of candidates) {
+    const row = document.createElement("li");
+    row.className = "slash-item";
+    row.setAttribute("role", "option");
+    const label = document.createElement("span");
+    label.className = "slash-label";
+    label.textContent = cand.label;
+    row.appendChild(label);
+    if (cand.summary) {
+      const summary = document.createElement("span");
+      summary.className = "slash-summary";
+      summary.textContent = cand.summary;
+      row.appendChild(summary);
+    }
+    if (cand.detail) {
+      const kind = document.createElement("span");
+      kind.className = "slash-kind";
+      kind.textContent = cand.detail;
+      row.appendChild(kind);
+    }
+    // 用 mousedown 而不是 click：click 触发前 textarea 会先失焦，
+    // 某些浏览器会顺手把输入框滚回顶部。
+    row.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      const index = slashState.items.indexOf(cand);
+      if (index >= 0) {
+        slashState.active = index;
+        slashAccept();
+      }
+    });
+    frag.appendChild(row);
+  }
+  slashMenuEl.appendChild(frag);
+  slashMenuEl.hidden = false;
+  slashState.open = true;
+  // 浮在输入卡片上方。浮层是 position:absolute，坐标以 offsetParent
+  // （#composer，它有 position:relative）的 padding box 为基准；而
+  // getBoundingClientRect() 给的是视口坐标，两者不能混用。这里统一换算：
+  // 先取两个矩形，再减掉 offsetParent 的边框和滚动偏移。
+  const box = inputEl ? inputEl.closest(".composer-box") : null;
+  const anchor = slashMenuEl.offsetParent;
+  if (box && anchor) {
+    const boxRect = box.getBoundingClientRect();
+    const anchorRect = anchor.getBoundingClientRect();
+    const borderLeft = anchor.clientLeft || 0;
+    const borderTop = anchor.clientTop || 0;
+    slashMenuEl.style.left = (boxRect.left - anchorRect.left - borderLeft + anchor.scrollLeft) + "px";
+    // 贴住卡片顶部往上 6px；bottom 以 offsetParent 的底部为基准。
+    const bottom = anchorRect.bottom - borderTop - boxRect.top + 6 - anchor.scrollTop;
+    slashMenuEl.style.bottom = bottom + "px";
+    slashMenuEl.style.top = "auto";
+  }
+  slashRenderActive();
+}
+
+// 把选中的候选写回输入框。光标位置由后端算好的 insert 决定：只替换
+// 光标前那个词，后面的内容保留。
+function slashAccept() {
+  const cand = slashState.items[slashState.active];
+  if (!cand || !inputEl) return;
+  const line = inputEl.value;
+  const cursor = inputEl.selectionStart ?? line.length;
+  const head = line.slice(0, cursor);
+  const tail = line.slice(cursor);
+  // 从光标往回退到当前词的起点。
+  let start = head.length;
+  while (start > 0 && !/\s/.test(head[start - 1])) start -= 1;
+  const lead = head.slice(0, start);
+  const insert = cand.insert.replace(/^\s+/, "");
+  const next = lead + insert + tail;
+  inputEl.value = next;
+  const nextCursor = lead.length + insert.length;
+  inputEl.setSelectionRange(nextCursor, nextCursor);
+  autoGrowInput();
+  // 补完就收起浮层，**不**自动弹下一级。
+  //
+  // 曾经这里会立刻再查一次候选，好让「按空格继续补」连贯。但那会让刚补出来
+  // 的一级命令（/sess → /session ）立刻挂着二级候选，用户接着按 Enter 时
+  // 被当成「选中候选」，命令本身反而发不出去。补全和「想继续填参数」是两件
+  // 事，用户想要后者会自己再按一次 Tab 或敲空格。
+  slashClose();
+}
+
+function slashMove(delta) {
+  if (!slashState.open || !slashState.items.length) return;
+  const count = slashState.items.length;
+  slashState.active = (slashState.active + delta + count) % count;
+  // 明确动过方向键，说明用户真的在选候选，Enter 应该选中而不是发送。
+  slashState.navigated = true;
+  slashRenderActive();
+}
+
+// 输入内容变化时去后端要候选。用定时器合并连续输入，避免每个字符都发请求。
+let slashTimer = null;
+function slashSchedule() {
+  if (!inputEl || !slashMenuEl) return;
+  if (slashTimer) clearTimeout(slashTimer);
+  slashTimer = setTimeout(() => {
+    slashTimer = null;
+    slashFetch();
+  }, 90);
+}
+
+async function slashFetch() {
+  if (!inputEl || !slashMenuEl) return;
+  const line = inputEl.value;
+  const cursor = inputEl.selectionStart ?? line.length;
+  // 光标前必须以 / 开头才查候选；普通消息直接关掉浮层，不打后端。
+  const head = line.slice(0, cursor);
+  const currentLine = head.includes("\n") ? head.slice(head.lastIndexOf("\n") + 1) : head;
+  if (!currentLine.startsWith("/")) {
+    slashClose();
+    return;
+  }
+  const seq = ++slashState.seq;
+  let data;
+  try {
+    slashState.pending = true;
+    data = await api("/api/slash-complete", { line, cursor });
+  } catch (err) {
+    slashClose();
+    return;
+  } finally {
+    if (seq === slashState.seq) slashState.pending = false;
+  }
+  // 期间又输入了新内容：这个结果已经过期，丢掉。
+  if (seq !== slashState.seq) return;
+  const candidates = data.candidates || [];
+  if (!candidates.length) {
+    slashClose();
+    return;
+  }
+  slashOpen(candidates, data.level, data.complete);
+}
+
+// 一次性取回命令表和帮助文本，用来给 /help 弹窗和候选说明兜底。
+let slashSpecCache = null;
+async function loadSlashSpec() {
+  if (slashSpecCache) return slashSpecCache;
+  try {
+    slashSpecCache = await api("/api/slash-spec");
+  } catch (err) {
+    slashSpecCache = { commands: [], help: [] };
+  }
+  return slashSpecCache;
+}
+
+// 把斜杠指令速查表填进帮助弹窗。内容来自后端唯一的命令表，
+// 不再在 HTML 里手写一份（手写的那份和实现漂移过）。
+async function fillHelpSlashCommands() {
+  const table = document.getElementById("help-slash-commands");
+  if (!table) return;
+  const spec = await loadSlashSpec();
+  const commands = spec.commands || [];
+  if (!commands.length) {
+    table.textContent = "";
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 2;
+    cell.className = "help-note";
+    cell.textContent = "读不到指令表，可以直接输入 / 查看候选。";
+    row.appendChild(cell);
+    table.appendChild(row);
+    return;
+  }
+  table.textContent = "";
+  for (const cmd of commands) {
+    const row = document.createElement("tr");
+    const nameCell = document.createElement("td");
+    nameCell.textContent = "/" + cmd.name;
+    const summaryCell = document.createElement("td");
+    summaryCell.textContent = cmd.summary || "";
+    row.appendChild(nameCell);
+    row.appendChild(summaryCell);
+    table.appendChild(row);
+    // 二级子命令列在下面，缩进一级，方便一眼看到能接什么。
+    for (const node of cmd.tree || []) {
+      if (!node.word) continue;
+      const subRow = document.createElement("tr");
+      const subName = document.createElement("td");
+      subName.style.paddingLeft = "20px";
+      subName.textContent = "/" + cmd.name + " " + node.word;
+      const subSummary = document.createElement("td");
+      subSummary.textContent = node.summary || "";
+      subRow.appendChild(subName);
+      subRow.appendChild(subSummary);
+      table.appendChild(subRow);
+    }
+  }
+}
+
+if (inputEl) {
+  inputEl.addEventListener("input", (event) => {
+    // 用户自己改内容就退出「翻历史」模式，否则下次按 ↑ 会从上次停下的
+    // 位置继续跳，而不是从最新一条开始。
+    // applyHistoryEntry 是程序改 value，不会触发 input 事件，所以这里
+    // 只可能是真实键入，不需要额外的来源标记。
+    if (inputHistoryIndex !== -1) {
+      inputHistoryIndex = -1;
+      inputHistoryDraft = "";
+    }
+    // 你按了空格：如果光标前正好是「/命令 」这样的位置，说明用户输完了
+    // 第一级，直接弹出二级候选。这就是约定的「空格 = 看下一级」。
+    // 注意只在斜杠行上这么做，普通消息里的空格不能有任何特殊行为。
+    const data = event.data;
+    const line = inputEl.value;
+    const cursor = inputEl.selectionStart ?? line.length;
+    if (data === " ") {
+      const head = line.slice(0, cursor);
+      const currentLine = head.includes("\n") ? head.slice(head.lastIndexOf("\n") + 1) : head;
+      if (currentLine.startsWith("/") && /\s$/.test(currentLine)) {
+        slashFetch();
+        return;
+      }
+    }
+    slashSchedule();
+  });
+  inputEl.addEventListener("click", () => slashSchedule());
+  inputEl.addEventListener("blur", () => {
+    // 点候选那一项时因为是 mousedown，这里关掉不影响它。
+    setTimeout(slashClose, 120);
+  });
+}
+
 // "高级"浮层：点外面或按 Esc 收起。details 自己只认 summary 的点击，
 // 展开之后浮层会一直挂着挡住消息区。
 const composerMoreEl = document.getElementById("composer-more");
@@ -35963,10 +37744,12 @@ async function renameWorkspaceFromGroupMenu() {
   const group = menuWorkspace;
   hideWorkspaceMenu();
   if (!group || !group.workspace) return;
-  const name = window.prompt(
-    "工作区显示名\n" + group.workspace,
-    group.label
-  );
+  const name = await askInput({
+    title: "工作区显示名",
+    body: group.workspace,
+    value: group.label,
+    selectAll: true,
+  });
   if (name === null) return;
   const value = name.trim();
   if (!value) {
@@ -35994,19 +37777,20 @@ async function deleteWorkspaceFromGroupMenu() {
   if (!group || !group.workspace) return;
   const count = Number(workspaceSessionCounts[group.workspace] || 0);
   const archived = Number(workspaceArchivedCounts[group.workspace] || 0);
-  let body;
+  // 空工作区没有任何数据损失，只是从侧栏消失，不值得再让用户确认一次。
+  // 只有真的要连带删掉会话时才弹框说明代价。
   if (count > 0) {
-    body = "这个工作区里的 " + count + " 个会话"
+    const body = "这个工作区里的 " + count + " 个会话"
       + (archived > 0 ? "（含 " + archived + " 个归档会话）" : "")
       + "会被一起永久删除，不进回收站，无法恢复。\n\n"
       + "只删会话、保留工作区，请改用「删除全部会话」。";
-  } else {
-    body = "这个工作区目前没有会话，它只是从侧栏消失。";
+    const confirmed = await askConfirm({
+      title: "删除工作区「" + group.label + "」？",
+      body: body,
+      okText: "永久删除",
+    });
+    if (!confirmed) return;
   }
-  const confirmed = window.confirm(
-    "删除工作区「" + group.label + "」？\n\n" + body
-  );
-  if (!confirmed) return;
   try {
     const data = await api("/api/workspace/delete", { workspace: group.workspace });
     const removed = Number(data.removed_sessions || 0);
@@ -36066,7 +37850,11 @@ async function bulkWorkspaceAction(action) {
   const effective = (action === "archive" && archivedCount > 0) ? "unarchive" : action;
   const spec = WORKSPACE_BULK[effective];
   if (!spec) return;
-  if (!window.confirm(spec.confirm(group.label))) return;
+  if (!(await askConfirm({
+    title: "批量操作",
+    body: spec.confirm(group.label),
+    okText: "继续",
+  }))) return;
   try {
     const data = await api("/api/workspace/bulk", {
       workspace: group.workspace,
@@ -36131,8 +37919,9 @@ if (workspaceDeleteEl) {
 }
 
 function openSessionMenu(event, session) {
-  // 两个菜单互斥：先关掉工作区菜单，否则两个浮层会叠在一起。
+  // 三个菜单互斥：先关掉其它两个，否则浮层会叠在一起。
   hideWorkspaceMenu();
+  hideMultiMenu();
   menuSession = session;
   sessionPinEl.textContent = session.pinned ? "取消置顶" : "置顶";
   sessionArchiveEl.textContent = session.archived ? "取消归档" : "归档";
@@ -36164,7 +37953,11 @@ async function renameSessionFromMenu() {
   const session = menuSession;
   hideSessionMenu();
   if (!session) return;
-  const title = window.prompt("修改会话名称", session.title || "");
+  const title = await askInput({
+    title: "修改会话名称",
+    value: session.title || "",
+    selectAll: true,
+  });
   if (title === null) return;
   const value = title.trim();
   if (!value) {
@@ -36195,10 +37988,12 @@ async function renameWorkspaceFromMenu() {
   hideSessionMenu();
   if (!session || !session.workspace) return;
   const current = session.workspace_name || _basename(session.workspace);
-  const name = window.prompt(
-    "工作区显示名\n" + session.workspace,
-    current
-  );
+  const name = await askInput({
+    title: "工作区显示名",
+    body: session.workspace,
+    value: current,
+    selectAll: true,
+  });
   if (name === null) return;
   const value = name.trim();
   if (!value) {
@@ -36370,7 +38165,11 @@ function closeScheduleModal() {
 async function scheduleAction(action, id) {
   try {
     if (action === "delete") {
-      if (!window.confirm("删除定时任务 " + id + " 及其运行记录？")) return;
+      if (!(await askConfirm({
+        title: "删除定时任务",
+        body: "删除 " + id + " 及其运行记录？",
+        okText: "删除",
+      }))) return;
       await api("/api/schedules/delete", { id: id });
       scheduleStatusEl.textContent = "已删除 " + id;
     } else if (action === "run") {
@@ -36473,6 +38272,39 @@ sessionDestroyEl.onclick = (event) => {
   // 不弹确认框：右键菜单里刻意点"删除会话"就是要彻底删掉。
   if (session) removeSession(session.uuid, session.title, true);
 };
+// 右键菜单里的「选择」：把这一条加入选择，让用户能用 Shift 继续连选。
+const sessionSelectEl = document.getElementById("session-select");
+if (sessionSelectEl) {
+  sessionSelectEl.onclick = (event) => {
+    event.stopPropagation();
+    const session = menuSession;
+    hideSessionMenu();
+    if (!session) return;
+    // 已经在选择模式里就切换这一条，否则从这一条开始一个新选择。
+    selectSession(session.uuid, chosenSessions.size > 0 ? "toggle" : "single");
+  };
+}
+// 批量菜单上的按钮。全部操作都从这里进入，侧栏不再放快捷按钮。
+const bulkActions = [
+  ["multi-archive", "archive"],
+  ["multi-trash", "trash"],
+  ["multi-destroy", "destroy"],
+];
+for (const [id, action] of bulkActions) {
+  const el = document.getElementById(id);
+  if (el) {
+    el.onclick = (event) => {
+      event.stopPropagation();
+      runBulk(action);
+    };
+  }
+}
+const multiClearEl = document.getElementById("multi-clear");
+if (multiClearEl) {
+  multiClearEl.onclick = (event) => { event.stopPropagation(); clearSelection(); };
+}
+// 点别处收起批量菜单，和单条菜单的处理一致。
+document.addEventListener("click", () => hideMultiMenu());
 mcpOpenEl.onclick = openMCPModal;
 sshOpenEl.onclick = openSSHModal;
 sshCloseEl.onclick = () => { sshModalEl.hidden = true; };
@@ -36544,6 +38376,142 @@ function sessionDateLabel(value) {
 // 因为它跨工作区，塞进任何一个工作区里都不合适。
 function workspaceGroupKey(row) {
   return row.workspace || "";
+}
+
+// ---- 会话多选（Ctrl/Shift 点选，右键批量操作）----
+// 只选不改：点选只维护 chosenSessions 这个 Set，真正的操作全在右键菜单里。
+// 用 uuid 而不是行对象做键——每次 loadSessions 都会重建 row 对象。
+const chosenSessions = new Set();
+// Shift 连选的锚点：上一次点过的那个 uuid。
+let selectionAnchor = null;
+const sessionMenuMultiEl = document.getElementById("session-menu-multi");
+const multiHeadingEl = document.getElementById("multi-heading");
+
+// 侧栏里当前可见的会话顺序，Shift 连选要按屏幕上的顺序取区间。
+function visibleSessionOrder() {
+  return sessionRows.map((row) => row.uuid);
+}
+
+// 选中项可能因为刷新/归档而消失，渲染前先把不存在的剔掉。
+function pruneSelection() {
+  const alive = new Set(sessionRows.map((row) => row.uuid));
+  for (const uuid of Array.from(chosenSessions)) {
+    if (!alive.has(uuid)) chosenSessions.delete(uuid);
+  }
+}
+
+function clearSelection() {
+  chosenSessions.clear();
+  selectionAnchor = null;
+  hideSessionMenu();
+  hideMultiMenu();
+  renderSessionRows();
+}
+
+// mode: "single" 普通点击（清空其它选择后选中这一条）
+//       "toggle" Ctrl/Cmd 点击（切换这一条）
+//       "range"  Shift 点击（从锚点到这一条的区间）
+function selectSession(uuid, mode) {
+  if (mode === "range") {
+    const order = visibleSessionOrder();
+    const to = order.indexOf(uuid);
+    const from = selectionAnchor ? order.indexOf(selectionAnchor) : to;
+    if (to >= 0 && from >= 0) {
+      const [start, end] = from <= to ? [from, to] : [to, from];
+      for (let i = start; i <= end; i += 1) chosenSessions.add(order[i]);
+    } else {
+      chosenSessions.add(uuid);
+    }
+  } else if (mode === "toggle") {
+    if (chosenSessions.has(uuid)) chosenSessions.delete(uuid);
+    else chosenSessions.add(uuid);
+    selectionAnchor = uuid;
+  } else {
+    chosenSessions.clear();
+    chosenSessions.add(uuid);
+    selectionAnchor = uuid;
+  }
+  pruneSelection();
+  renderSessionRows();
+}
+
+function hideMultiMenu() {
+  if (sessionMenuMultiEl) sessionMenuMultiEl.hidden = true;
+}
+
+function showMultiMenu(event) {
+  if (!sessionMenuMultiEl) return;
+  sessionMenuEl.hidden = true;
+  hideWorkspaceMenu();
+  // 菜单顶部显示这一批会影响几条，用户右键时就能确认范围。
+  if (multiHeadingEl) {
+    multiHeadingEl.textContent = "已选 " + chosenSessions.size + " 条";
+  }
+  sessionMenuMultiEl.hidden = false;
+  const rect = sessionMenuMultiEl.getBoundingClientRect();
+  const pad = 8;
+  let left = event.clientX;
+  let top = event.clientY;
+  if (left + rect.width > window.innerWidth - pad) left = window.innerWidth - rect.width - pad;
+  if (top + rect.height > window.innerHeight - pad) top = window.innerHeight - rect.height - pad;
+  sessionMenuMultiEl.style.left = Math.max(pad, left) + "px";
+  sessionMenuMultiEl.style.top = Math.max(pad, top) + "px";
+}
+
+// 批量执行：逐个调已有的单条接口，不新增后端端点。
+// 已有接口自带校验（正在运行的会话不能归档/删除），所以必然有部分失败，
+// 这里把所有失败原因收集起来一次性告诉用户，而不是遇错就中断。
+async function runBulk(action) {
+  const uuids = Array.from(chosenSessions);
+  if (!uuids.length) return;
+  const archive = action === "archive";
+  const trash = action === "trash";
+  const destroy = action === "destroy";
+  const verb = archive ? "归档" : (trash ? "移到回收站" : "永久删除");
+  const body = destroy
+    ? uuids.length + " 个会话会被永久删除，不进回收站，无法恢复。"
+    : (archive
+      ? uuids.length + " 个会话会从列表里隐藏，可在「显示归档」里找回。"
+      : uuids.length + " 个会话会移到回收站，可以恢复。");
+  if (!(await askConfirm({
+    title: verb + " " + uuids.length + " 个会话？",
+    body: body,
+    okText: verb,
+  }))) {
+    return;
+  }
+  hideMultiMenu();
+  const failures = [];
+  let done = 0;
+  for (const uuid of uuids) {
+    try {
+      if (archive) {
+        await api("/api/session/flags", { session: uuid, archived: true });
+      } else {
+        await api("/api/delete", { session: uuid, purge: destroy });
+      }
+      done += 1;
+    } catch (err) {
+      // 正在跑的会话会被后端拒绝，把原因带上，用户才知道是哪一条。
+      const row = sessionRows.find((item) => item.uuid === uuid);
+      const label = row ? (row.title || uuid) : uuid;
+      failures.push(label + "：" + String(err));
+    }
+  }
+  chosenSessions.clear();
+  selectionAnchor = null;
+  await loadSessions();
+  const parts = [verb + " " + done + " 个"];
+  if (failures.length) parts.push(failures.length + " 个失败");
+  setSessionStatus(parts.join("，"));
+  if (failures.length) {
+    // 失败原因可能多条，用对话框列出来，状态栏一行放不下。
+    await askConfirm({
+      title: verb + "未全部完成",
+      body: failures.join("\n"),
+      okText: "知道了",
+    }).catch(() => {});
+  }
 }
 
 function renderSessionRows() {
@@ -36670,6 +38638,8 @@ function renderSessionRows() {
     more.onclick = () => loadSessions(false);
     sessionsEl.appendChild(more);
   }
+  // 每次重绘对一次选择集：选中项可能已经不在当前列表里（归档/删除/换页）。
+  pruneSelection();
 }
 
 function _basename(path) {
@@ -37192,7 +39162,8 @@ function sessionRowEl(s) {
   const row = document.createElement("div");
   row.className = "session-row";
   const button = document.createElement("button");
-  button.className = "session" + (s.uuid === currentSession ? " active" : "");
+  button.className = "session" + (s.uuid === currentSession ? " active" : "")
+    + (chosenSessions.has(s.uuid) ? " selected" : "");
   const title = document.createElement("span");
   title.className = "title";
   // 只有需要用户注意的状态才画点：跑着、等你确认、上一轮出错。
@@ -37232,11 +39203,46 @@ function sessionRowEl(s) {
   ].filter(Boolean).join("\n");
   button.appendChild(title);
   button.appendChild(meta);
-  button.onclick = () => openSession(s.uuid);
+  // 多选时的点击语义：Ctrl/Cmd 切换单条，Shift 选中区间，其余照旧打开会话。
+  // 一旦有选中项，普通点击不再跳转会话——否则用户想「点空白取消选择」时
+  // 会被带走另一个会话，多选状态也会莫名其妙地清掉。
+  button.onclick = (event) => {
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      selectSession(s.uuid, "toggle");
+      return;
+    }
+    if (event.shiftKey) {
+      event.preventDefault();
+      selectSession(s.uuid, "range");
+      return;
+    }
+    if (chosenSessions.size > 0) {
+      event.preventDefault();
+      if (chosenSessions.has(s.uuid) && chosenSessions.size === 1) {
+        clearSelection();
+      } else {
+        selectSession(s.uuid, "single");
+      }
+      return;
+    }
+    openSession(s.uuid);
+  };
   button.oncontextmenu = (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openSessionMenu(event, s);
+    // 右键的默认行为是「针对这一条」：置顶、归档、改名称、导出、删除都在这张
+    // 菜单里。只有已经处于多选状态时，右键才升级成批量菜单——这时候用户的
+    // 意图明显是对选中的那一批操作，而不是只看眼前这一条。
+    if (chosenSessions.size === 0) {
+      openSessionMenu(event, s);
+      return;
+    }
+    // 多选状态：右键一条没选中的，把它加进来，避免操作漏掉它。
+    if (!chosenSessions.has(s.uuid)) {
+      selectSession(s.uuid, "toggle");
+    }
+    showMultiMenu(event);
   };
   row.appendChild(button);
   return row;
@@ -38447,6 +40453,10 @@ function switchSettingsTab(name) {
   try { localStorage.setItem("benben-settings-tab", name); } catch (e) {}
   // 压缩 Tab 的数据要在打开时才拉，避免每次开设置都多一次请求。
   if (name === "compact") openCompactConfigModal();
+  // 帮助里的斜杠指令表同理：点标签切换过来时才生成。
+  if (name === "help") {
+    try { fillHelpSlashCommands(); } catch (err) {}
+  }
 }
 
 document.querySelectorAll(".settings-tab").forEach(tab => {
@@ -38464,6 +40474,11 @@ async function openSettingsModal(tabName) {
   if (!document.querySelector('.settings-tab[data-tab="' + target + '"]')) target = "model";
   switchSettingsTab(target);
   await loadSettings();
+  // 帮助里的斜杠指令表由后端命令表生成，打开帮助页时再填，避免白打开
+  // 设置也要拉一次。
+  if (target === "help") {
+    try { await fillHelpSlashCommands(); } catch (err) {}
+  }
   // 打开设置面板时把模型列表刷新成全局默认连接的那一份。上次填的可能是
   // 当前会话的模型，用户在这里选的却是全局默认，列表不对就选不到想要的。
   await loadModels(defaultConnectionName());
@@ -39303,7 +41318,11 @@ async function useConnection() {
 
 async function deleteConnection() {
   if (!editingConnection) return;
-  if (!window.confirm("删除连接 " + editingConnection + "？")) return;
+  if (!(await askConfirm({
+    title: "删除连接",
+    body: "删除连接 " + editingConnection + "？",
+    okText: "删除",
+  }))) return;
   connDeleteEl.disabled = true;
   connectStatusEl.textContent = "正在删除…";
   try {
@@ -39957,6 +41976,205 @@ async function newSession(workspace, fromDialog = false, bot) {
   }
 }
 
+// ---- 自绘的确认框和输入框 ----
+// 浏览器原生的 confirm/prompt 有三个问题：样式和界面完全脱节、在移动端是
+// 阻塞式系统弹窗、无法放多行说明（删除工作区要解释会连带删掉多少会话）。
+// 这里用同一套 modal 结构做两个 Promise 版对话框，调用方写成
+// `if (!(await askConfirm({...}))) return;`，和原来的 window.confirm 一样顺手。
+const promptModalEl = document.getElementById("prompt-modal");
+const promptTitleEl = document.getElementById("prompt-title");
+const promptBodyEl = document.getElementById("prompt-body");
+const promptFieldRowEl = document.getElementById("prompt-field-row");
+const promptFieldEl = document.getElementById("prompt-field");
+const promptStatusEl = document.getElementById("prompt-status");
+const promptOkEl = document.getElementById("prompt-ok");
+const promptCancelEl = document.getElementById("prompt-cancel");
+
+// 当前打开着的对话框的收尾函数。同时只会有一个。
+let promptResolver = null;
+
+function _promptSettle(result) {
+  if (!promptResolver) return;
+  const resolve = promptResolver;
+  promptResolver = null;
+  promptModalEl.hidden = true;
+  resolve(result);
+}
+
+// kind: "confirm" 显示确定/取消；"prompt" 额外显示一个输入框。
+// 返回 Promise<boolean | string | null>：确认框给 true/false，
+// 输入框给字符串（取消给 null）。
+function askDialog({ title, body, kind = "confirm", value = "", okText = "确定",
+                     cancelText = "取消", placeholder = "", selectAll = false }) {
+  if (!promptModalEl) return Promise.resolve(kind === "prompt" ? null : false);
+  // 上一个还没关就当作取消，避免两个对话框抢同一个 resolver。
+  if (promptResolver) _promptSettle(kind === "prompt" ? null : false);
+  promptTitleEl.textContent = title || (kind === "prompt" ? "输入" : "请确认");
+  // 说明里允许换行（删除工作区会拼多段），所以用 pre-wrap。
+  promptBodyEl.textContent = body || "";
+  promptBodyEl.hidden = !body;
+  promptStatusEl.textContent = "";
+  const isPrompt = kind === "prompt";
+  promptFieldRowEl.hidden = !isPrompt;
+  promptFieldEl.value = isPrompt ? value : "";
+  promptFieldEl.placeholder = placeholder || "";
+  promptOkEl.textContent = okText;
+  promptCancelEl.textContent = cancelText;
+  promptModalEl.hidden = false;
+  if (isPrompt) {
+    promptFieldEl.focus();
+    if (selectAll) promptFieldEl.select();
+    else promptFieldEl.setSelectionRange(promptFieldEl.value.length, promptFieldEl.value.length);
+  } else {
+    promptOkEl.focus();
+  }
+  return new Promise((resolve) => {
+    promptResolver = resolve;
+  });
+}
+
+function askConfirm(options) {
+  return askDialog({ ...options, kind: "confirm" }).then((value) => value === true);
+}
+
+function askInput(options) {
+  return askDialog({ ...options, kind: "prompt" }).then((value) =>
+    typeof value === "string" ? value : null
+  );
+}
+
+function _promptSubmit() {
+  if (!promptResolver) return;
+  if (promptFieldRowEl.hidden) {
+    _promptSettle(true);
+    return;
+  }
+  // 输入框模式给回字符串；空字符串也照常返回，让调用方自己判断「不能为空」，
+  // 保持和 window.prompt 一样的语义。
+  _promptSettle(promptFieldEl.value);
+}
+
+if (promptModalEl) {
+  promptOkEl.onclick = _promptSubmit;
+  promptCancelEl.onclick = () => _promptSettle(promptFieldRowEl.hidden ? false : null);
+  const closeBtn = document.getElementById("prompt-close");
+  if (closeBtn) closeBtn.onclick = () => _promptSettle(promptFieldRowEl.hidden ? false : null);
+  promptModalEl.addEventListener("click", (event) => {
+    if (event.target === promptModalEl) {
+      _promptSettle(promptFieldRowEl.hidden ? false : null);
+    }
+  });
+  promptFieldEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      _promptSubmit();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !promptModalEl.hidden) {
+      event.preventDefault();
+      _promptSettle(promptFieldRowEl.hidden ? false : null);
+    }
+  });
+}
+
+// ---- 压缩档位选择弹窗 ----
+// 以前点「压缩」直接用固定的 keep=2 跑，用户没法选保留多少。这里给几档
+// 预设，默认仍停在 keep=2，和改动之前的行为一致；想多留就往上选。
+// 档位名和自动压缩那套（minimal…maximum）对齐，避免同一件事两套说法。
+const COMPACT_LEVELS = [
+  { keep: 16, name: "留最多", desc: "只压缩最早的对话，上下文降幅小" },
+  { keep: 8, name: "留较多", desc: "保留最近 8 个回合" },
+  { keep: 5, name: "留中等", desc: "保留最近 5 个回合" },
+  { keep: 2, name: "默认", desc: "保留最近 2 个回合，降幅明显" },
+  { keep: 1, name: "留最少", desc: "只保留最近 1 个回合" },
+  { keep: 0, name: "只留摘要", desc: "不保留回合，只保留摘要本身" },
+];
+// 弹窗打开时选中的档位；默认就是维持旧行为的 2。
+let compactChoice = 2;
+const compactModalEl = document.getElementById("compact-modal");
+const compactLevelsEl = document.getElementById("compact-levels");
+const compactPreviewEl = document.getElementById("compact-preview");
+const compactStatusEl = document.getElementById("compact-status");
+
+function renderCompactLevels() {
+  if (!compactLevelsEl) return;
+  compactLevelsEl.textContent = "";
+  for (const level of COMPACT_LEVELS) {
+    const row = document.createElement("div");
+    row.className = "compact-level";
+    row.setAttribute("role", "radio");
+    row.setAttribute("tabindex", "0");
+    row.setAttribute("aria-checked", level.keep === compactChoice ? "true" : "false");
+    const name = document.createElement("span");
+    name.className = "level-name";
+    name.textContent = level.name;
+    const keep = document.createElement("span");
+    keep.className = "level-keep";
+    keep.textContent = level.keep === 0 ? "keep 0" : "keep " + level.keep;
+    const desc = document.createElement("span");
+    desc.className = "level-desc";
+    desc.textContent = level.desc;
+    row.append(name, keep, desc);
+    const pick = () => {
+      compactChoice = level.keep;
+      renderCompactLevels();
+    };
+    row.addEventListener("click", pick);
+    // 键盘也能选：这个弹窗不想只靠鼠标。
+    row.addEventListener("keydown", (event) => {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        pick();
+      }
+    });
+    compactLevelsEl.appendChild(row);
+  }
+  if (compactPreviewEl) {
+    compactPreviewEl.textContent = compactChoice === 0
+      ? "压缩后只保留一段摘要，之前的回合不再进入上下文。"
+      : "压缩后保留最近 " + compactChoice + " 个用户回合，更早的内容合并成摘要。";
+  }
+}
+
+function openCompactModal() {
+  if (!compactModalEl) return;
+  // 每次打开都回到默认档，避免上次的选择悄悄留在下一次压缩里。
+  compactChoice = 2;
+  renderCompactLevels();
+  if (compactStatusEl) compactStatusEl.textContent = "";
+  compactModalEl.hidden = false;
+}
+
+function closeCompactModal() {
+  if (compactModalEl) compactModalEl.hidden = true;
+}
+
+if (compactModalEl) {
+  const closeBtn = document.getElementById("compact-close");
+  const cancelBtn = document.getElementById("compact-cancel");
+  const startBtn = document.getElementById("compact-start");
+  if (closeBtn) closeBtn.onclick = closeCompactModal;
+  if (cancelBtn) cancelBtn.onclick = closeCompactModal;
+  if (startBtn) {
+    startBtn.onclick = () => {
+      const keep = compactChoice;
+      closeCompactModal();
+      compactContext(keep);
+    };
+  }
+  // 点遮罩关闭，和别的弹窗一致。
+  compactModalEl.addEventListener("click", (event) => {
+    if (event.target === compactModalEl) closeCompactModal();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !compactModalEl.hidden) {
+      event.preventDefault();
+      closeCompactModal();
+    }
+  });
+}
+
 async function compactContext(keep) {
   if (reading > 0 || sendEl.disabled) return;
   // 不弹确认框：压缩只是把较早的对话换成摘要，原记录仍在会话文件里，
@@ -40432,7 +42650,11 @@ async function handleModelCommand(argument) {
       return;
     }
     const head = value.split(/\s+/)[0].toLowerCase();
-    if (head === "list" || head === "all") {
+    const tail = value.split(/\s+/).slice(1).join(" ").trim().toLowerCase();
+    // 两端统一成同一套语义：
+    //   /model list      列出已保存的连接
+    //   /model list all  列出网关可用模型（带编号，可直接 /model <编号> 切换）
+    if (head === "list" && tail !== "all") {
       const data = await api("/api/connections");
       const items = data.connections || [];
       if (!items.length) {
@@ -40446,6 +42668,34 @@ async function handleModelCommand(argument) {
         lines.push(marker + " " + item.name + active + " · " + (item.model || "?")
           + " · " + (item.provider || "?") + " · " + (item.api_format || "?"));
       }
+      lines.push("use /model list all to see models on this connection");
+      addLine("tool", lines.join("\n"));
+      return;
+    }
+    // /model all 和 /model list all 等价，都是看网关模型。
+    if ((head === "list" && tail === "all") || head === "all") {
+      const query = activeSessionId()
+        ? "?session=" + encodeURIComponent(activeSessionId())
+        : "";
+      let data;
+      try {
+        data = await api("/api/models" + query);
+      } catch (err) {
+        // 探测模型列表要联网；失败时把原因说清楚，不要静默给空表。
+        addLine("tool", "读取模型列表失败：" + String(err));
+        return;
+      }
+      const models = data.models || [];
+      if (!models.length) {
+        addLine("tool", "(no models returned)\nconnection: " + (data.connection || "(custom)"));
+        return;
+      }
+      const lines = ["available models:  connection: " + (data.connection || "(custom)")];
+      models.forEach((name, index) => {
+        const marker = name === data.current ? " *" : "";
+        lines.push(String(index + 1).padStart(3, " ") + ". " + name + marker);
+      });
+      lines.push("use /model <number> or /model <name> to switch");
       addLine("tool", lines.join("\n"));
       return;
     }
@@ -41005,7 +43255,11 @@ function renderMCPBrowserItems(rows, kind, server) {
         for (const arg of row.arguments || []) {
           const name = arg && arg.name;
           if (!name) continue;
-          const value = window.prompt("参数 " + name + (arg.required ? "（必填）" : ""), "");
+          const value = await askInput({
+            title: "参数 " + name,
+            body: arg.required ? "必填" : "可选，留空则不传",
+            placeholder: name,
+          });
           if (value === null) return;
           if (value !== "" || arg.required) values[name] = value;
         }
@@ -41440,7 +43694,11 @@ async function saveSkillUpdate() {
 
 async function deleteSkill(row) {
   const label = row.name + "（" + (row.scope_label || row.scope) + "）";
-  if (!window.confirm("确定删除技能 " + label + "？会先移动到备份目录。")) {
+  if (!(await askConfirm({
+    title: "删除技能",
+    body: "确定删除技能 " + label + "？会先移动到备份目录。",
+    okText: "删除",
+  }))) {
     return;
   }
   try {
@@ -41805,6 +44063,16 @@ async function send(explicitText) {
   const auto = typeof explicitText === "string";
   const text = auto ? explicitText : inputEl.value.trim();
   if ((!text && uploads.length === 0) || reading > 0 || sendEl.disabled) return;
+  // 斜杠指令的输出是一张卡片，但卡片里只有结果、没有「执行了什么」。
+  // 回看历史时几段输出连在一起就分不清来源，所以先把命令本身回显成一条
+  // 普通用户消息。下面每个分支都会 return，不会走到模型那一侧，所以在这里
+  // 加一次就够了（真正的模型对话由后面的 addUserMessage 负责）。
+  if (!auto && text.startsWith("/")) {
+    addUserMessage(text, []);
+  }
+  // 发出去的内容都进输入历史，↑ 能翻回来。斜杠指令也算：
+  // 反复执行同一个命令时不用重打。
+  if (!auto) rememberInput(text);
   if (!auto && /^\/help\s*$/.test(text)) {
     clearInput();
     openHelpModal();
@@ -42184,7 +44452,7 @@ newSessionWorkspaceEl.addEventListener("input", () => {
   const hit = options.some(option => option.value && option.value === typed);
   newSessionWorkspacePickEl.value = hit ? typed : "";
 });
-compactEl.onclick = () => compactContext(2);
+compactEl.onclick = () => openCompactModal();
 sendEl.onclick = send;
 stopEl.onclick = async () => {
   // 不能因为 chatController 为空就返回：刷新页面或重启浏览器之后，那个
@@ -42222,6 +44490,78 @@ stopEl.onclick = async () => {
   }
 };
 inputEl.addEventListener("keydown", (event) => {
+  // 候选浮层打开时先接管导航键，避免和发送、换行抢按键。
+  if (slashState.open && slashState.items.length) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      slashMove(1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      slashMove(-1);
+      return;
+    }
+    if (event.key === "Tab") {
+      // Tab 补全当前高亮项。这里必须 preventDefault，否则焦点会跳走。
+      event.preventDefault();
+      slashAccept();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      slashClose();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      // Enter 在这里有两种含义，按「用户到底想干什么」来分：
+      //
+      // * 输入已经是一条完整命令（例如 /session），并且用户没动过方向键
+      //   ——他要的是执行这条命令。一级命令大多能单独使用，不能被候选
+      //   列表劫持成「补全成 /session list」。
+      // * 其余情况（正在补参数、或已经用方向键选了某一项）——他要的是
+      //   选中当前候选项。
+      //
+      // 想在完整命令上选候选，按方向键或用 Tab 即可，仍然可用。
+      const wantsSend = slashState.complete && !slashState.navigated;
+      if (!wantsSend) {
+        event.preventDefault();
+        slashAccept();
+        return;
+      }
+      // 落到下面按普通发送处理：先收起浮层，避免它挂在界面上。
+      slashClose();
+    }
+  }
+  if (event.key === "Tab") {
+    // 浮层没打开时，Tab 在斜杠行上等同于「打开候选」，这是用户说的
+    // 「按 Tab 也能补全」。
+    const line = inputEl.value;
+    const cursor = inputEl.selectionStart ?? line.length;
+    const head = line.slice(0, cursor);
+    const currentLine = head.includes("\n") ? head.slice(head.lastIndexOf("\n") + 1) : head;
+    if (currentLine.startsWith("/")) {
+      event.preventDefault();
+      slashFetch();
+      return;
+    }
+  }
+  // 浮层没开时 ↑ / ↓ 翻输入历史。放在 Tab 之后是因为浮层分支已经在
+  // 上面 return 了，走到这里说明方向键不该给候选列表用。
+  if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+    // 只有光标在行首/行尾时才翻历史，否则优先让方向键在正文里移动：
+    // 多行输入时光标上下移动是更常见的意图。
+    const multiLine = inputEl.value.includes("\n");
+    const atBoundary = event.key === "ArrowUp"
+      ? (inputEl.selectionStart ?? 0) === 0
+      : (inputEl.selectionStart ?? 0) === inputEl.value.length;
+    if (!multiLine || atBoundary) {
+      if (inputHistoryStep(event.key === "ArrowUp" ? -1 : 1)) {
+        event.preventDefault();
+        return;
+      }
+    }
+  }
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     send();
@@ -44166,12 +46506,24 @@ def run_web(
                 )
                 return
 
-            events: list[dict[str, str]] = []
+            events: list[dict[str, Any]] = []
             if not message.strip() and not loaded:
                 self._error(400, "empty message")
                 return
+            # 上传的图片先落盘，这样消息里能带上它们的本地路径：
+            # 图片是以内联 base64 发给模型的，base64 里没有路径，模型想用
+            # describe_image 再看一遍就只能编一个，然后报 "not a file"。
+            image_paths: list[str] = []
+            image_refs: list[str] = []
+            if loaded and not image_degraded:
+                stored = store_uploaded_images(session.uuid, loaded)
+                loaded = [(url, name) for url, name, _path, _ref in stored]
+                image_paths = [path for _url, _name, path, _ref in stored if path]
+                image_refs = [ref for _url, _name, _path, ref in stored if ref]
             try:
-                user_message = build_user_message(message, loaded)
+                user_message = build_user_message(
+                    message, loaded, image_paths, image_refs
+                )
             except ImageError as exc:
                 self._error(400, str(exc))
                 return
@@ -44908,6 +47260,22 @@ def run_web(
                     "prompt": build_system_message(None, preview_bot=bot)["content"],
                 })
                 return
+            if parsed.path == "/api/slash-spec":
+                # 斜杠命令表的单一来源；前端读一次就够，动态候选值另外按需取。
+                uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+                session = registry.ensure(uuid)
+                target_workspace = (
+                    session.workspace
+                    if session is not None and session.workspace is not None
+                    else default_workspace
+                )
+                self._json(200, {
+                    "commands": [cmd.to_dict() for cmd in slash_commands_for("web")],
+                    "help": slash_help_lines("web"),
+                    "has_session": session is not None,
+                    "workspace": getattr(target_workspace, "root", ""),
+                })
+                return
             if parsed.path == "/api/settings":
                 self._json(200, settings_snapshot())
                 return
@@ -45155,6 +47523,31 @@ def run_web(
                     "ok": True,
                     "id": approval_id,
                     "allow": allow,
+                })
+                return
+
+            if parsed.path == "/api/slash-complete":
+                # 补全候选。用 POST 是因为要带整行文本，GET 的 URL 会被输入
+                # 撑爆；候选值全部来自本地数据，不联网。
+                uuid = str(payload.get("session") or "").strip()
+                session = registry.ensure(uuid)
+                target_workspace = (
+                    session.workspace
+                    if session is not None and session.workspace is not None
+                    else default_workspace
+                )
+                line = str(payload.get("line") or "")
+                raw_cursor = payload.get("cursor")
+                cursor = raw_cursor if isinstance(raw_cursor, int) and not isinstance(raw_cursor, bool) else None
+                candidates = slash_candidates(
+                    line, cursor, scope="web", workspace=target_workspace
+                )[:60]
+                self._json(200, {
+                    "candidates": [cand.to_dict() for cand in candidates],
+                    # 前端据此决定 Enter 是「选中候选」还是「直接发送」：
+                    # 一级命令本身就能用，不该被浮层抢走回车。
+                    "level": slash_level(line, cursor),
+                    "complete": slash_is_complete(line, cursor),
                 })
                 return
 
@@ -48480,7 +50873,11 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     loaded_cli = []
             try:
-                message = build_user_message(task, loaded_cli)
+                message = build_user_message(
+                    task,
+                    loaded_cli,
+                    _local_image_paths(args.image),
+                )
             except ImageError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
@@ -48574,6 +50971,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"confirm: {'on' if workspace.confirm else 'off'} | thinking: {'on' if show_thinking else 'off'} | skills: {'on' if args.skills else 'off'} | schedule: {'on' if scheduler is not None else 'off'} | memory: {'on' if memory is not None else 'off'} | reasoning: {reasoning_label}")
         # 启动时不再打印整份命令清单，需要时用 /help 查看。
         enable_utf8_input()
+        _install_slash_completer(workspace)
         guard = InterruptGuard()
         last_activity = time.monotonic()
         while True:
@@ -49651,7 +52049,35 @@ def main(argv: list[str] | None = None) -> int:
                     if warning:
                         print(f"warning: {warning}", file=sys.stderr)
                     continue
-                if " ".join(argument.lower().split()) in ("list all", "all"):
+                if " ".join(argument.lower().split()) in ("all", "list all"):
+                    try:
+                        models = client.list_models()
+                    except ChatError as exc:
+                        print(f"error: {exc}", file=sys.stderr)
+                        continue
+                    model_registry.merge_remote(client.last_models_payload)
+                    if not models:
+                        print("(no models returned)")
+                        continue
+                    print("available models:")
+                    for index, name in enumerate(models, 1):
+                        marker = "  *" if name == client.model else ""
+                        info = model_registry.resolve(
+                            connection.provider,
+                            name,
+                            connection.api_format,
+                            connection.model_info if name == client.model else None,
+                        )
+                        inputs = "/".join(info.input) + (
+                            "" if info.input_known else "?"
+                        )
+                        print(
+                            f"{index:3d}. {name}{marker}  "
+                            f"{info.context_window // 1000}k  {inputs}"
+                        )
+                    print("use /model <number> or /model <name> to switch")
+                    continue
+                if argument.lower() == "list" or argument.isdigit():
                     profiles = config.get("connections") or {}
                     if not profiles:
                         print("no saved connections; use /connect to create one")
@@ -49676,43 +52102,27 @@ def main(argv: list[str] | None = None) -> int:
                             f"{profile.get('model') or '?'} "
                             f"[{info.context_window // 1000}k]"
                         )
-                    print("use /model use <connection> [model] to switch")
-                    continue
-                if argument.lower() == "list" or argument.isdigit():
+                    print("use /model list all to see models on this connection")
+                    if not argument.isdigit():
+                        continue
+                    # 数字是「用第几个模型」，需要在网关模型表里查，这里补一次。
                     try:
                         models = client.list_models()
                     except ChatError as exc:
                         print(f"error: {exc}", file=sys.stderr)
                         continue
                     model_registry.merge_remote(client.last_models_payload)
-                    if argument.isdigit():
-                        index = int(argument)
-                        if not 1 <= index <= len(models):
-                            print(f"error: choose 1-{len(models)}; use /model list to see the list", file=sys.stderr)
-                            continue
-                        argument = models[index - 1]
-                    else:
-                        if not models:
-                            print("(no models returned)")
-                            continue
-                        print("available models:")
-                        for index, name in enumerate(models, 1):
-                            marker = "  *" if name == client.model else ""
-                            info = model_registry.resolve(
-                                connection.provider,
-                                name,
-                                connection.api_format,
-                                connection.model_info if name == client.model else None,
-                            )
-                            inputs = "/".join(info.input) + (
-                                "" if info.input_known else "?"
-                            )
-                            print(
-                                f"{index:3d}. {name}{marker}  "
-                                f"{info.context_window // 1000}k  {inputs}"
-                            )
-                        print("use /model <number> or /model <name> to switch")
+                    if not models:
+                        print("(no models returned)")
                         continue
+                    index = int(argument)
+                    if not 1 <= index <= len(models):
+                        print(
+                            f"error: choose 1-{len(models)}; use /model list all to see the list",
+                            file=sys.stderr,
+                        )
+                        continue
+                    argument = models[index - 1]
                 client.model = argument
                 if scheduler is not None:
                     scheduler.update_context(connection, client.model)
@@ -49818,6 +52228,7 @@ def main(argv: list[str] | None = None) -> int:
                     user_input,
                     [] if model_supports_images(model_info) is False
                     else load_images(pending_images),
+                    _local_image_paths(pending_images),
                 )
             except ImageError as exc:
                 print(f"error: {exc}", file=sys.stderr)

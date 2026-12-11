@@ -63,6 +63,9 @@ python3 tests/test_mcp.py
 python3 tests/test_skills_manage.py
 python3 tests/test_skills_web.py
 python3 tests/test_web_js.py
+python3 tests/test_slash_completion.py
+python3 tests/test_windows_editor.py
+python3 tests/test_uploaded_image_paths.py
 python3 tests/test_web_approval.py
 python3 tests/test_approval_diff.py
 python3 tests/test_settings_web.py
@@ -203,4 +206,5 @@ python3 tests/test_bots.py
 | `test_confirm_skip_paths.py` | 免确认目录：默认包含 /tmp 与 /var/tmp、`write_file`/`edit_file`/`multi_edit` 命中时不再询问、`..` 与符号链接不能逃出白名单、同前缀目录不误匹配、空列表等于全部询问、`multi_edit` 有一个文件在外就询问、只读运行仍然拒绝写入、不影响 shell 重定向的只读判定 |
 | `test_parallel_tools.py` | 性能改动的等价性：`tool_schemas` 按签名缓存及失效（含 MCP 同数量换 schema）、同回合工具按「连续读取段」调度（段内只读工具并发且结果顺序/内容与串行一致、写操作是切断点且段间严格串行、写完之后的读取重新执行不被去重、段内取消不产生 tool_call 缺项）、重复 `(tool, args)` 去重返回指向而非副本且不跨越写操作、每个 `tool_call` 都有对应 tool 消息（`submit_plan` 后跳过但占位、中途取消占位、拒绝计划后下一回合不受影响、`submit_plan` 失败不算提交）、并发路径单个工具意外异常不丢整批结果、`search` 字面量预过滤与无预过滤参照逐 pattern 输出一致（含内联 `(?i)`、非 ASCII、VERBOSE、可选量词）、`IncrementalTokenCounter` 与全量 `estimate_tokens` 等价、`compact_history` 原地改写及各类原地修改均被检测、append 保持增量、HTTP 端到端 tool 消息序列 |
 | `test_tool_fixes.py` | 基于历史会话统计的工具修补：`cd`/`pushd`/`popd`/`dirs` 前缀的复合命令算只读（confirm 模式不再弹窗，带变量/命令替换/未知选项的仍不算）、`run_command` 描述明确不要 `cd`、工具名/参数名别名（`read_command`、`cmd`/`timeout`/`timeout_ms`、`file`/`file_path`、`query`/`dir` 等）映射后仍走原审批与只读检查、正确拼写的参数不被覆盖、`job_output(wait_seconds)` 阻塞等任务退出且可被取消/上限封顶/非法值忽略 |
+| `test_uploaded_image_paths.py` | 上传图片的路径要告诉模型：上传即落盘、消息里带真实路径、落盘时复用已写好的文件不写第二遍、重复落盘幂等、`describe_image` 能吃会话图片引用、工具描述不再说「你不能看图」、CLI 用用户原路径、重新加载后路径仍在、没有图片时不加任何东西 |
 | `test_bots.py` | 机器人（bot）：内置默认 bot 不落盘也有出厂人设与准则、Markdown 渲染与解析往返一致、frontmatter 缺失也能解析、保存/删除/复制/恢复出厂、名称与长度校验、会话 meta 记录 bot、切换 bot 追加记录且后写的赢、升级前的旧会话回落到默认 bot、提示词按「身份→平台事实→行为准则→工具指引」分层、bot 的标题被降级因而伪造不了系统段落 |
