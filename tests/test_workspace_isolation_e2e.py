@@ -79,8 +79,9 @@ def main():
     )
     proc = subprocess.Popen(
         [
-            sys.executable, AGENT, "--web", "--no-env", "--no-config",
-            "--port", str(port), "--host", "127.0.0.1", "--cwd", ws_a,
+            sys.executable, AGENT, "--web", "--no-web-token", "--no-env",
+            "--no-config", "--port", str(port), "--host", "127.0.0.1",
+            "--cwd", ws_a,
         ],
         cwd=_root,
         env=env,

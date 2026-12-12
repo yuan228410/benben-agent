@@ -877,11 +877,11 @@ try:
 
     # Web：有当前会话，没有 workspace.session_uuid
     edit_ws.session_uuid = ""
-    token = agent._current_session.set(_Sess())
+    token = agent._turn.set(agent.TurnContext(session=_Sess()))
     try:
         web_out = _capture_paths()
     finally:
-        agent._current_session.reset(token)
+        agent._turn.reset(token)
     check(
         "Web 会话能拿到生成图的路径",
         "文件：" in web_out and "abcd1234" in web_out,

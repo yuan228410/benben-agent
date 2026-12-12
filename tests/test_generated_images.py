@@ -884,7 +884,7 @@ _barrier = threading.Barrier(2)
 
 
 def _worker(name, payload):
-    token = agent._current_pending_images.set([])
+    token = agent._turn.set(agent.TurnContext(pending_images=[]))
     try:
         _barrier.wait()
         current = _ws.pending_images
@@ -893,7 +893,7 @@ def _worker(name, payload):
         time.sleep(0.05)
         _seen[name] = list(_ws.pending_images)
     finally:
-        agent._current_pending_images.reset(token)
+        agent._turn.reset(token)
 
 
 _ta = threading.Thread(target=_worker, args=("a", {"url": "A"}))

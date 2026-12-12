@@ -328,7 +328,7 @@ Windows 乱码处理：
 | `--web` | 关 | 启动浏览器界面；默认免确认，加 `--confirm` 后启用审批弹窗 |
 | `--host` | `127.0.0.1` | 网页监听地址 |
 | `--port` | `8765` | 网页端口，`0` 表示由系统分配 |
-| `--web-token` / `--no-web-token` | 关 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。默认不开，本机打开 UI 不用带随机串。**绑到非回环 `--host` 时应开启**：没有 token 时，任何能访问该端口的人都能以你的身份执行命令 |
+| `--web-token` / `--no-web-token` | 开 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。默认开启并打印带 token 的 URL；只有本机可信环境才建议 `--no-web-token`。非回环 `--host` 没有 token 会拒绝启动 |
 | `--connect` | 关 | 打开连接配置向导；没有 prompt/`--web` 时配置完退出 |
 | `--profile NAME` | 无 | 使用指定保存连接，不修改配置里的 active |
 | `--config PATH` | `$BENBEN_CONFIG` 或 `~/.benben-agent/config.json` | 配置文件路径；文件不存在时写入完整默认值 |

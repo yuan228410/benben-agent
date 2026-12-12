@@ -172,12 +172,12 @@ check("而且能按会话删掉",
 class _FakeWebSession:
     uuid = "beefcafe"
 ws_ns.session_uuid = CLI_UUID
-token = ba._current_session.set(_FakeWebSession())
+token = ba._turn.set(ba.TurnContext(session=_FakeWebSession()))
 try:
     check("Web 上下文优先于 workspace",
           ws_ns._offload_namespace() == "beefcafe", ws_ns._offload_namespace())
 finally:
-    ba._current_session.reset(token)
+    ba._turn.reset(token)
 check("退出 Web 上下文后回落 workspace",
       ws_ns._offload_namespace() == CLI_UUID, ws_ns._offload_namespace())
 

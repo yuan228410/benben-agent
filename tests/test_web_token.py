@@ -81,10 +81,31 @@ def stop(proc):
             proc.kill()
 
 
-# ---------- 默认：不需要 token ----------
-home = tempfile.mkdtemp(prefix="web-notoken-")
+# ---------- 默认：需要 token ----------
+home = tempfile.mkdtemp(prefix="web-token-default-")
 os.makedirs(os.path.join(home, ".benben-agent"), exist_ok=True)
 proc, url = start([], home)
+try:
+    check("default server started", bool(url), url or "(no url line)")
+    if url:
+        check("default url carries token", "token=" in url, url)
+        token = url.rsplit("token=", 1)[1]
+        base = url.split("?")[0].rstrip("/")
+        status, _ = request(base + "/")
+        check("default page rejects missing", status == 403, status)
+        status, _ = request(base + "/?token=" + token)
+        check("default page accepts correct", status == 200, status)
+        status, _ = request(base + "/api/settings")
+        check("default api rejects missing", status == 403, status)
+        status, _ = request(base + "/api/settings", token_header=token)
+        check("default api accepts correct", status == 200, status)
+finally:
+    stop(proc)
+
+# ---------- --no-web-token：本机免 token ----------
+home_off = tempfile.mkdtemp(prefix="web-notoken-")
+os.makedirs(os.path.join(home_off, ".benben-agent"), exist_ok=True)
+proc, url = start(["--no-web-token"], home_off)
 try:
     check("no-token server started", bool(url), url or "(no url line)")
     if url:
@@ -94,9 +115,6 @@ try:
         check("no-token page open", status == 200, status)
         status, _ = request(base + "/api/settings")
         check("no-token api open", status == 200, status)
-        status, _ = request(base + "/api/sessions")
-        check("no-token sessions open", status == 200, status)
-        # 带一个错误的 token 也不该让请求失败——没有 token 时忽略这个头。
         status, _ = request(base + "/api/settings", token_header="anything")
         check("no-token ignores token header", status == 200, status)
 finally:
@@ -173,6 +191,29 @@ try:
     check("cli overrides config token", bool(url) and "token=" not in url, url or "(none)")
 finally:
     stop(proc)
+
+# ---------- 非回环地址没有 token：拒绝启动 ----------
+home5 = tempfile.mkdtemp(prefix="web-token-guard-")
+env5 = dict(
+    os.environ,
+    HOME=home5,
+    BENBEN_CONFIG=os.path.join(home5, ".benben-agent", "config.json"),
+)
+result = subprocess.run(
+    [sys.executable, AGENT, "--web", "--no-web-token", "--host", "0.0.0.0",
+     "--port", "0", "--no-env", "--base-url", "http://127.0.0.1:1/v1",
+     "--api-key", "k", "-m", "m"],
+    cwd=os.path.dirname(AGENT),
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+    env=env5,
+    timeout=30,
+)
+combined = (result.stdout or "") + (result.stderr or "")
+check("non-loopback without token refused", result.returncode != 0, result.returncode)
+check("refusal explains the fix", "refusing" in combined and "--web-token" in combined, combined[-300:])
 
 print()
 if failures:

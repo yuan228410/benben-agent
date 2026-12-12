@@ -47,7 +47,7 @@ if schemas is not None:
     body = ast.get_source_segment(source, schemas) or ""
     check(
         "cache follows the bound session",
-        "_current_session.get()" in body and "owner" in body,
+        "_turn_context().session" in body and "owner" in body,
         body[:200],
     )
     check(

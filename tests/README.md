@@ -81,6 +81,10 @@ python3 tests/test_workspace_isolation_e2e.py
 python3 tests/test_web_markdown.py
 python3 tests/test_web_stream_render.py
 python3 tests/test_web_token.py
+python3 tests/test_web_router.py
+python3 tests/test_tool_registry.py
+python3 tests/test_tool_error_containment.py
+python3 tests/test_message_model.py
 python3 tests/test_docs_consistency.py
 python3 tests/test_plan_controller.py
 python3 tests/test_parallel_sessions.py
@@ -208,3 +212,7 @@ python3 tests/test_bots.py
 | `test_tool_fixes.py` | 基于历史会话统计的工具修补：`cd`/`pushd`/`popd`/`dirs` 前缀的复合命令算只读（confirm 模式不再弹窗，带变量/命令替换/未知选项的仍不算）、`run_command` 描述明确不要 `cd`、工具名/参数名别名（`read_command`、`cmd`/`timeout`/`timeout_ms`、`file`/`file_path`、`query`/`dir` 等）映射后仍走原审批与只读检查、正确拼写的参数不被覆盖、`job_output(wait_seconds)` 阻塞等任务退出且可被取消/上限封顶/非法值忽略 |
 | `test_uploaded_image_paths.py` | 上传图片的路径要告诉模型：上传即落盘、消息里带真实路径、落盘时复用已写好的文件不写第二遍、重复落盘幂等、`describe_image` 能吃会话图片引用、工具描述不再说「你不能看图」、CLI 用用户原路径、重新加载后路径仍在、没有图片时不加任何东西 |
 | `test_bots.py` | 机器人（bot）：内置默认 bot 不落盘也有出厂人设与准则、Markdown 渲染与解析往返一致、frontmatter 缺失也能解析、保存/删除/复制/恢复出厂、名称与长度校验、会话 meta 记录 bot、切换 bot 追加记录且后写的赢、升级前的旧会话回落到默认 bot、提示词按「身份→平台事实→行为准则→工具指引」分层、bot 的标题被降级因而伪造不了系统段落 |
+| `test_web_router.py` | Web 路由框架：精确/参数匹配、重复注册拒绝、405 + Allow、do_GET/do_POST 只调用 `_dispatch`、路由表无重复、WEB_HTML 的 `/api` 路径与注册表双向一致、端到端 405/404 |
+| `test_tool_registry.py` | 工具元数据单一事实源：schema 与 `TOOL_METADATA` 双向覆盖、只读/并行/写/GUI/计划守卫/SSH/记忆集合均由元数据派生、dispatch 从元数据生成、条件工具与 MCP 资源单独处理 |
+| `test_tool_error_containment.py` | 单个工具的意外异常被限制在该次调用：串行路径也捕获 `Exception`、回填 error tool 结果、traceback 到 stderr、回合继续并产出最终回答 |
+| `test_message_model.py` | 规范化 `Message`：wire 往返保留 tool_calls/name/私有字段、空可选字段不落 wire、`build_user_message`/`clean_assistant_message` 走同一模型 |

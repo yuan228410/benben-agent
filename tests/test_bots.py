@@ -215,7 +215,7 @@ class _ReadOnlySession:
     bot_id = "ro"
 
 
-token = agent._current_session.set(_ReadOnlySession())
+token = agent._turn.set(agent.TurnContext(session=_ReadOnlySession()))
 try:
     check(
         "the session in flight decides",
@@ -227,7 +227,7 @@ try:
     except agent.ToolError as exc:
         check("a read-only session cannot write", True, str(exc))
 finally:
-    agent._current_session.reset(token)
+    agent._turn.reset(token)
 check("the check is scoped to the request", agent.session_read_only(workspace) is False)
 
 # ---------- 10. Web 端 ----------

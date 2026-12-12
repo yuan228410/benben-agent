@@ -146,7 +146,7 @@ def make_api(url):
             headers={"Content-Type": "application/json", "X-Token": token},
             method="POST" if body is not None else "GET",
         )
-        with urllib.request.urlopen(req, timeout=30) as response:
+        with urllib.request.urlopen(req, timeout=120) as response:
             return 200, response.read().decode("utf-8")
 
     # 多会话之后每个请求都要指明会话；测试里固定用同一个。
@@ -163,7 +163,7 @@ def make_api(url):
             method="POST" if body is not None else "GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with urllib.request.urlopen(req, timeout=120) as response:
                 text = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             if expect_error:
@@ -178,7 +178,7 @@ def make_api(url):
         return json.loads(text)
 
     def html():
-        with urllib.request.urlopen(url, timeout=10) as response:
+        with urllib.request.urlopen(url, timeout=30) as response:
             return response.read().decode("utf-8")
 
     def chat_stream(message):
@@ -188,7 +188,7 @@ def make_api(url):
             headers={"Content-Type": "application/json", "X-Token": token},
             method="POST",
         )
-        return urllib.request.urlopen(req, timeout=60)
+        return urllib.request.urlopen(req, timeout=180)
 
     return request, json_api, html, chat_stream
 

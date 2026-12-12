@@ -68,11 +68,11 @@ def test_bound_scope_wins():
     ws = make_workspace(default)
     scope = ba.SessionWorkspace(other)
 
-    token = ba._current_workspace.set(scope)
+    token = ba._turn.set(ba.TurnContext(workspace=scope))
     try:
         bound = ws.root
     finally:
-        ba._current_workspace.reset(token)
+        ba._turn.reset(token)
 
     check("bound root is session root", bound == os.path.realpath(other), bound)
     check("unbound returns to default", ws.root == os.path.realpath(default), ws.root)
@@ -87,11 +87,11 @@ def test_two_scopes_alternate():
 
     seen = {}
     for label, scope in (("a1", sa), ("b1", sb), ("a2", sa), ("b2", sb)):
-        token = ba._current_workspace.set(scope)
+        token = ba._turn.set(ba.TurnContext(workspace=scope))
         try:
             seen[label] = ws.root
         finally:
-            ba._current_workspace.reset(token)
+            ba._turn.reset(token)
 
     check("a1 sees a", seen["a1"] == os.path.realpath(a), seen["a1"])
     check("b1 sees b", seen["b1"] == os.path.realpath(b), seen["b1"])
@@ -110,11 +110,11 @@ def test_tool_reads_relative_path_in_bound_scope():
 
     ws = make_workspace(a)
     scope = ba.SessionWorkspace(b)
-    token = ba._current_workspace.set(scope)
+    token = ba._turn.set(ba.TurnContext(workspace=scope))
     try:
         bound_text = ws.read_file("marker.txt")
     finally:
-        ba._current_workspace.reset(token)
+        ba._turn.reset(token)
     plain_text = ws.read_file("marker.txt")
 
     check("bound read hits session root", "BBB" in bound_text, bound_text[:80])
@@ -166,11 +166,11 @@ def test_memory_workspace_follows_scope():
     memory._workspace_default = os.path.realpath(a)
 
     scope = ba.SessionWorkspace(b)
-    token = ba._current_workspace.set(scope)
+    token = ba._turn.set(ba.TurnContext(workspace=scope))
     try:
         inside = memory.workspace
     finally:
-        ba._current_workspace.reset(token)
+        ba._turn.reset(token)
 
     check("inside scope sees session root", inside == os.path.realpath(b), inside)
     check("outside sees default", memory.workspace == os.path.realpath(a), memory.workspace)

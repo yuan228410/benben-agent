@@ -203,12 +203,24 @@ else:
 start = get_body.find("def do_GET")
 check("找到 do_GET", start > 0)
 if start > 0:
-    end = get_body.find("def do_POST", start)
+    end = get_body.find("def _dispatch", start)
     segment = get_body[start:end if end > 0 else len(get_body)]
     # 模块级 lock 在 do_GET 外面；函数内一旦给它赋值就变成局部变量。
     shadow = _re.findall(r"^\s+lock\s*=\s*", segment, _re.MULTILINE)
     check("do_GET 内没有给 lock 赋值", not shadow, f"{len(shadow)} 处")
-    check("attach 端点用的是独立名字", "write_lock" in segment)
+
+# attach 已从 do_GET 拆成独立路由函数，检查它仍在用的是 write_lock 而不是
+# 模块级的 lock（赋值同名会遮蔽整个函数作用域）。
+attach = _re.search(
+    r"def route_get_api_chat_attach\(.*?\n(?=    def |\n    # ----)",
+    get_body,
+    _re.S,
+)
+attach_src = attach.group(0) if attach else ""
+check("找到 attach 路由函数", bool(attach_src))
+check("attach 端点用的是独立名字", "write_lock" in attach_src, attach_src[:200])
+attach_shadow = _re.findall(r"^\s+lock\s*=\s*", attach_src, _re.MULTILINE)
+check("attach 路由函数没有遮蔽 lock", not attach_shadow, attach_shadow)
 
 # ---------------------------------------------------------------------------
 print()

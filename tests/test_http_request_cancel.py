@@ -113,7 +113,7 @@ def run_cancelled(url, stop_after, timeout=60.0, budget=5.0):
     box = {}
 
     def run():
-        token = agent._current_cancel_event.set(cancel)
+        token = agent._turn.set(agent.TurnContext(cancel=cancel))
         try:
             try:
                 result = workspace.http_request(url=url, timeout_seconds=timeout)
@@ -121,7 +121,7 @@ def run_cancelled(url, stop_after, timeout=60.0, budget=5.0):
             except Exception as exc:  # noqa: BLE001 - the point is what it raises
                 box["result"] = f"{type(exc).__name__}: {exc}"
         finally:
-            agent._current_cancel_event.reset(token)
+            agent._turn.reset(token)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
