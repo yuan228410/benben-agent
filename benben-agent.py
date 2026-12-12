@@ -252,6 +252,8 @@ import base64
 import binascii
 import codecs
 from collections import deque, OrderedDict
+import contextlib
+import io
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timedelta
@@ -285,6 +287,7 @@ import traceback
 import unicodedata
 import urllib.error
 import urllib.request
+import webbrowser
 import zipfile
 from contextvars import ContextVar, copy_context
 from http.client import HTTPException
@@ -533,8 +536,23 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.62.0"
-CONFIG_VERSION = 3
+AGENT_VERSION = "0.63.0"
+CONFIG_VERSION = 4
+TRACE_DIR = os.path.join(SESSION_DIR, "traces")
+AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
+COMMANDS_DIR = os.path.join(SESSION_DIR, "commands")
+HOOKS_DIR = os.path.join(SESSION_DIR, "hooks")
+CHECKPOINT_INDEX_FILE = "index.jsonl"
+PERMISSION_MODES = ("ask", "auto", "read-only", "plan", "bypass")
+PERMISSION_DECISIONS = ("allow", "ask", "deny")
+SANDBOX_MODES = ("off", "auto", "bwrap", "seatbelt")
+SANDBOX_BACKENDS = ("bwrap", "seatbelt")
+SANDBOX_ON_DENIAL = ("deny", "ask")
+TURN_BUDGET_DEFAULTS = {
+    "max_seconds": 900,
+    "max_tool_calls": 500,
+    "max_model_calls": 0,
+}
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
 # 工作区显示名的覆盖表。工作区的真实路径才是标识，这里只存「路径 -> 想显示成
@@ -3848,6 +3866,29 @@ def default_settings() -> dict[str, Any]:
         "gui_ocr_lang": "eng",
         "web": {"host": "127.0.0.1", "port": WEB_PORT, "token": True},
         "resume_history_turns": RESUME_HISTORY_TURNS,
+        "permissions": {"mode": "auto", "rules": []},
+        "sandbox": {
+            "mode": "off",
+            "network": True,
+            "writable_roots": [],
+            "allow_unsandboxed": False,
+            "on_denial": "ask",
+        },
+        "budget": dict(TURN_BUDGET_DEFAULTS),
+        "trace": {"enabled": False},
+        "commands": {"enabled": True},
+        "hooks": {"enabled": False, "hooks": []},
+        "notifications": {
+            "enabled": True,
+            "desktop": False,
+            "min_seconds": 30,
+        },
+        "retention": {
+            "trace_days": 30,
+            "checkpoint_days": 30,
+            "notification_days": 30,
+            "audit_days": 90,
+        },
     }
 
 
@@ -3884,6 +3925,14 @@ LIVE_DEFAULT_KEYS = frozenset({
     "gui_mask_sensitive",
     "gui_ocr_lang",
     "gui_sensitive_patterns",
+    "permissions",
+    "sandbox",
+    "budget",
+    "trace",
+    "commands",
+    "hooks",
+    "notifications",
+    "retention",
 })
 
 
@@ -3894,7 +3943,11 @@ def merge_defaults_patch(
     merged = copy.deepcopy(current)
     for key, value in patch.items():
         if (
-            key in ("web", "auto_compact", "idle_compact")
+            key in (
+                "web", "auto_compact", "idle_compact", "permissions",
+                "sandbox", "budget", "trace", "commands", "hooks",
+                "notifications", "retention",
+            )
             and isinstance(value, dict)
             and isinstance(merged.get(key), dict)
         ):
@@ -3961,6 +4014,16 @@ def _normalize_mcp_servers(raw: Any) -> dict[str, dict[str, Any]]:
                     for key, item in headers.items()
                     if isinstance(key, str) and isinstance(item, str)
                 }
+            oauth = value.get("oauth")
+            if isinstance(oauth, dict):
+                entry["oauth"] = {
+                    str(key): item
+                    for key, item in oauth.items()
+                    if isinstance(key, str) and isinstance(item, (str, int, float, bool, list))
+                }
+            access_token = value.get("access_token")
+            if isinstance(access_token, str) and access_token.strip():
+                entry["access_token"] = access_token.strip()
         else:
             print(
                 f"warning: MCP server {clean_name!r} needs command or url; skipping",
@@ -3995,6 +4058,7 @@ def public_mcp_server(name: str, config: dict[str, Any]) -> dict[str, Any]:
     if result["type"] == "http":
         result["url"] = config.get("url") or ""
         result["header_keys"] = sorted((config.get("headers") or {}).keys())
+        result["oauth"] = bool(config.get("oauth"))
     else:
         result["command"] = config.get("command") or ""
         result["args"] = list(config.get("args") or [])
@@ -4679,6 +4743,125 @@ def _normalize_defaults(
                 )
     elif compress is not None:
         warn("compress must be an object")
+
+    permissions = raw.get("permissions")
+    if isinstance(permissions, dict):
+        mode = permissions.get("mode")
+        if isinstance(mode, str) and mode.strip().lower() in PERMISSION_MODES:
+            defaults["permissions"]["mode"] = mode.strip().lower()
+        elif mode is not None:
+            warn("permissions.mode must be one of: " + ", ".join(PERMISSION_MODES))
+        rules = permissions.get("rules")
+        if isinstance(rules, list):
+            defaults["permissions"]["rules"] = PermissionManager._normalize_rules(rules)
+        elif rules is not None:
+            warn("permissions.rules must be a list")
+    elif permissions is not None:
+        warn("permissions must be an object")
+
+    sandbox = raw.get("sandbox")
+    if isinstance(sandbox, dict):
+        mode = sandbox.get("mode")
+        if isinstance(mode, str) and mode.strip().lower() in SANDBOX_MODES:
+            defaults["sandbox"]["mode"] = mode.strip().lower()
+        elif mode is not None:
+            warn("sandbox.mode must be one of: " + ", ".join(SANDBOX_MODES))
+        denial = sandbox.get("on_denial")
+        if isinstance(denial, str) and denial.strip().lower() in SANDBOX_ON_DENIAL:
+            defaults["sandbox"]["on_denial"] = denial.strip().lower()
+        elif denial is not None:
+            warn("sandbox.on_denial must be deny or ask")
+        for key in ("network", "allow_unsandboxed"):
+            value = sandbox.get(key)
+            if isinstance(value, bool):
+                defaults["sandbox"][key] = value
+            elif value is not None:
+                warn(f"sandbox.{key} must be true or false")
+        roots = sandbox.get("writable_roots")
+        if isinstance(roots, list):
+            defaults["sandbox"]["writable_roots"] = [
+                item.strip() for item in roots
+                if isinstance(item, str) and item.strip()
+            ]
+        elif roots is not None:
+            warn("sandbox.writable_roots must be a list of paths")
+    elif sandbox is not None:
+        warn("sandbox must be an object")
+
+    budget = raw.get("budget")
+    if isinstance(budget, dict):
+        for key, minimum, maximum in (
+            ("max_seconds", 0, 86400),
+            ("max_tool_calls", 0, 100000),
+            ("max_model_calls", 0, 10000),
+        ):
+            if key not in budget:
+                continue
+            value = budget[key]
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and minimum <= value <= maximum
+            ):
+                defaults["budget"][key] = value
+            elif value is not None:
+                warn(f"budget.{key} must be between {minimum} and {maximum}")
+    elif budget is not None:
+        warn("budget must be an object")
+
+    for section in ("trace", "commands", "hooks"):
+        value = raw.get(section)
+        if not isinstance(value, dict):
+            if value is not None:
+                warn(f"{section} must be an object")
+            continue
+        if "enabled" in value:
+            if isinstance(value["enabled"], bool):
+                defaults[section]["enabled"] = value["enabled"]
+            elif value["enabled"] is not None:
+                warn(f"{section}.enabled must be true or false")
+    hooks = raw.get("hooks")
+    if isinstance(hooks, dict):
+        normalized_hooks = HookManager._normalize(hooks)
+        defaults["hooks"]["hooks"] = normalized_hooks
+
+    notifications = raw.get("notifications")
+    if isinstance(notifications, dict):
+        for key in ("enabled", "desktop"):
+            value = notifications.get(key)
+            if isinstance(value, bool):
+                defaults["notifications"][key] = value
+            elif value is not None:
+                warn(f"notifications.{key} must be true or false")
+        value = notifications.get("min_seconds")
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and 0 <= value <= 3600
+        ):
+            defaults["notifications"]["min_seconds"] = float(value)
+        elif value is not None:
+            warn("notifications.min_seconds must be between 0 and 3600")
+    elif notifications is not None:
+        warn("notifications must be an object")
+
+    retention = raw.get("retention")
+    if isinstance(retention, dict):
+        for key in (
+            "trace_days", "checkpoint_days", "notification_days", "audit_days"
+        ):
+            if key not in retention:
+                continue
+            value = retention[key]
+            if (
+                isinstance(value, int) and not isinstance(value, bool)
+                and 0 <= value <= 3650
+            ):
+                defaults["retention"][key] = value
+            elif value is not None:
+                warn(f"retention.{key} must be an integer between 0 and 3650")
+    elif retention is not None:
+        warn("retention must be an object")
 
     for key, minimum, maximum, label in (
         ("command_timeout", 1, 86400, "seconds"),
@@ -5807,6 +5990,100 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.plan_guard = str(pick("plan_guard", "off") or "off")
     if args.plan_guard not in PLAN_GUARD_MODES:
         args.plan_guard = "off"
+    permissions = defaults.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+    mode = getattr(args, "permissions_mode", None) or permissions.get("mode", "auto")
+    args.permissions_mode = (
+        str(mode).strip().lower()
+        if str(mode).strip().lower() in PERMISSION_MODES else "auto"
+    )
+    args.permission_rules = list(permissions.get("rules") or [])
+    sandbox = defaults.get("sandbox")
+    if not isinstance(sandbox, dict):
+        sandbox = {}
+    sandbox_mode = getattr(args, "sandbox_mode", None) or sandbox.get("mode", "off")
+    args.sandbox_mode = (
+        str(sandbox_mode).strip().lower()
+        if str(sandbox_mode).strip().lower() in SANDBOX_MODES else "off"
+    )
+    args.sandbox_network = bool(
+        getattr(args, "sandbox_network", None)
+        if getattr(args, "sandbox_network", None) is not None
+        else sandbox.get("network", True)
+    )
+    roots = sandbox.get("writable_roots")
+    args.sandbox_writable_roots = roots if isinstance(roots, list) else []
+    allow_unsandboxed = getattr(args, "sandbox_allow_unsandboxed", None)
+    if allow_unsandboxed is None:
+        allow_unsandboxed = sandbox.get("allow_unsandboxed", False)
+    args.sandbox_allow_unsandboxed = bool(allow_unsandboxed)
+    on_denial = getattr(args, "sandbox_on_denial", None) or sandbox.get("on_denial", "ask")
+    args.sandbox_on_denial = (
+        str(on_denial).strip().lower()
+        if str(on_denial).strip().lower() in SANDBOX_ON_DENIAL else "ask"
+    )
+    budget = defaults.get("budget")
+    if not isinstance(budget, dict):
+        budget = {}
+    args.budget_max_seconds = float(
+        getattr(args, "budget_max_seconds", None)
+        if getattr(args, "budget_max_seconds", None) is not None
+        else budget.get("max_seconds", 0)
+    )
+    args.budget_max_tool_calls = int(
+        getattr(args, "budget_max_tool_calls", None)
+        if getattr(args, "budget_max_tool_calls", None) is not None
+        else budget.get("max_tool_calls", 0)
+    )
+    args.budget_max_model_calls = int(
+        getattr(args, "budget_max_model_calls", None)
+        if getattr(args, "budget_max_model_calls", None) is not None
+        else budget.get("max_model_calls", 0)
+    )
+    trace = defaults.get("trace")
+    if not isinstance(trace, dict):
+        trace = {}
+    args.trace_enabled = bool(
+        getattr(args, "trace_enabled", None)
+        if getattr(args, "trace_enabled", None) is not None
+        else trace.get("enabled", False)
+    )
+    commands = defaults.get("commands")
+    if not isinstance(commands, dict):
+        commands = {}
+    args.commands_enabled = bool(
+        getattr(args, "commands_enabled", None)
+        if getattr(args, "commands_enabled", None) is not None
+        else commands.get("enabled", True)
+    )
+    hooks = defaults.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+    args.hooks_enabled = bool(
+        getattr(args, "hooks_enabled", None)
+        if getattr(args, "hooks_enabled", None) is not None
+        else hooks.get("enabled", False)
+    )
+    args.hooks_config = hooks.get("hooks", [])
+    notifications = defaults.get("notifications")
+    if not isinstance(notifications, dict):
+        notifications = {}
+    args.notifications_enabled = bool(
+        getattr(args, "notifications_enabled", None)
+        if getattr(args, "notifications_enabled", None) is not None
+        else notifications.get("enabled", True)
+    )
+    args.notifications_desktop = bool(
+        getattr(args, "notifications_desktop", None)
+        if getattr(args, "notifications_desktop", None) is not None
+        else notifications.get("desktop", False)
+    )
+    args.notifications_min_seconds = float(
+        getattr(args, "notifications_min_seconds", None)
+        if getattr(args, "notifications_min_seconds", None) is not None
+        else notifications.get("min_seconds", 30)
+    )
     args.max_steps = int(pick("max_steps", 200))
     args.timeout = float(pick("timeout", 120.0))
     args.temperature = pick("temperature", None)
@@ -7616,6 +7893,169 @@ def remove_session_checkpoints(session_uuid: str) -> int:
     except OSError:
         pass
     return removed
+
+
+def remove_session_traces(session_uuid: str) -> int:
+    """Drop the JSONL trace file belonging to a permanently deleted session."""
+    safe = re.sub(r"[^0-9a-f]", "", (session_uuid or "").lower())
+    if not safe:
+        return 0
+    path = os.path.join(TRACE_DIR, f"{safe}.jsonl")
+    try:
+        os.remove(path)
+        return 1
+    except OSError:
+        return 0
+
+
+
+def _retention_cutoff(days: Any, now: float | None = None) -> "float | None":
+    try:
+        value = int(days or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return None
+    return (now if now is not None else time.time()) - value * 86400
+
+
+def _prune_jsonl_by_age(path: str, days: Any, now: float | None = None) -> int:
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None or not os.path.isfile(path):
+        return 0
+    kept: list[str] = []
+    removed = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    kept.append(line)
+                    continue
+                stamp = payload.get("time") if isinstance(payload, dict) else None
+                older = False
+                if isinstance(stamp, str):
+                    try:
+                        older = datetime.fromisoformat(stamp).timestamp() < cutoff
+                    except ValueError:
+                        older = False
+                if older:
+                    removed += 1
+                else:
+                    kept.append(line)
+        if removed:
+            directory = os.path.dirname(path)
+            fd, temp = tempfile.mkstemp(prefix=".benben-retention-", dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.writelines(kept)
+                os.chmod(temp, 0o600)
+                os.replace(temp, path)
+            finally:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+    except OSError:
+        return 0
+    return removed
+
+
+def prune_trace_files(
+    days: Any,
+    now: float | None = None,
+    directory: str | None = None,
+) -> int:
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    removed = 0
+    try:
+        names = os.listdir(directory or TRACE_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        path = os.path.join(directory or TRACE_DIR, name)
+        try:
+            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def prune_checkpoint_files(
+    days: Any,
+    now: float | None = None,
+    directory: str | None = None,
+) -> int:
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or CHECKPOINTS_DIR
+    removed = 0
+    try:
+        groups = os.listdir(root)
+    except OSError:
+        return 0
+    for group in groups:
+        group_dir = os.path.join(root, group)
+        if not os.path.isdir(group_dir):
+            continue
+        try:
+            names = os.listdir(group_dir)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(group_dir, name)
+            try:
+                if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+        try:
+            if not os.listdir(group_dir):
+                os.rmdir(group_dir)
+        except OSError:
+            pass
+    return removed
+
+
+def prune_data_retention(
+    retention: Any,
+    *,
+    now: float | None = None,
+    trace_dir: str | None = None,
+    checkpoint_dir: str | None = None,
+    notifications_path: str | None = None,
+    audit_path: str | None = None,
+) -> dict[str, int]:
+    """Apply the configured age limits to traces, checkpoints and audit logs."""
+    if not isinstance(retention, dict):
+        retention = default_settings()["retention"]
+    return {
+        "traces": prune_trace_files(
+            retention.get("trace_days", 30), now, trace_dir
+        ),
+        "checkpoints": prune_checkpoint_files(
+            retention.get("checkpoint_days", 30), now, checkpoint_dir
+        ),
+        "notifications": _prune_jsonl_by_age(
+            notifications_path or NOTIFICATIONS_FILE,
+            retention.get("notification_days", 30),
+            now,
+        ),
+        "audit": _prune_jsonl_by_age(
+            audit_path or os.path.join(AUDIT_DIR, "decisions.jsonl"),
+            retention.get("audit_days", 90),
+            now,
+        ),
+    }
 
 
 def remove_session_images(session_uuid: str) -> int:
@@ -10122,6 +10562,7 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
         remove_session_images(uuid)
         remove_session_offloads(uuid)
         remove_session_checkpoints(uuid)
+        remove_session_traces(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -10505,6 +10946,7 @@ def delete_trashed_session(uuid: str) -> str:
     remove_session_images(uuid)
     remove_session_offloads(uuid)
     remove_session_checkpoints(uuid)
+    remove_session_traces(uuid)
     return path
 
 
@@ -10527,6 +10969,8 @@ def purge_trash(days: int | None = None) -> list[str]:
         if match:
             remove_session_images(match.group(3))
             remove_session_offloads(match.group(3))
+            remove_session_checkpoints(match.group(3))
+            remove_session_traces(match.group(3))
         removed.append(path)
     return removed
 
@@ -11159,6 +11603,44 @@ class Session:
             raise SessionError(str(exc)) from exc
         self.saved = len(messages)
 
+    def append_rewind(
+        self,
+        tail: list[dict[str, Any]],
+        *,
+        turn: int = 0,
+        note: str = "",
+    ) -> None:
+        """Append a rewind marker followed by the retained messages.
+
+        The transcript is append-only: a rewind never deletes the old tail,
+        it records a new starting point so replay can drop it. That keeps the
+        audit trail and makes a bad rewind recoverable by replaying the file.
+        """
+        record = {
+            "_type": "rewind",
+            "turn": max(0, int(turn)),
+            "note": str(note)[:1000],
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        lines = [json.dumps(record, ensure_ascii=False)]
+        for offset, message in enumerate(tail):
+            lines.append(
+                json.dumps(
+                    _session_message_record(
+                        message,
+                        session_uuid=self.uuid,
+                        message_index=offset + 1,
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+        try:
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            raise SessionError(str(exc)) from exc
+        self.saved = len(tail) + 1
+
     def append_compact(self, record: dict[str, Any], tail: list[dict[str, Any]]) -> None:
         """Append a compact marker followed by the retained tail (one write)."""
         lines = [json.dumps(record, ensure_ascii=False)]
@@ -11181,6 +11663,45 @@ class Session:
         except OSError as exc:
             raise SessionError(str(exc)) from exc
 
+
+def _rewind_tail(
+    messages: "list[dict[str, Any]]",
+    keep_turns: int,
+) -> "list[dict[str, Any]]":
+    """Return transcript messages from the start of the Nth-last user turn."""
+    user_indices = [
+        index for index, message in enumerate(messages)
+        if isinstance(message, dict) and message.get("role") == "user"
+    ]
+    if not user_indices:
+        return []
+    keep = max(1, int(keep_turns))
+    start = user_indices[-keep] if len(user_indices) >= keep else user_indices[0]
+    return list(messages[start:])
+
+
+def _fork_session(
+    source_uuid: str,
+    messages: "list[dict[str, Any]]",
+    model: str,
+    workspace: str,
+) -> "Session":
+    """Create a new transcript containing the messages currently in memory."""
+    session = create_session(model, workspace)
+    body = [
+        message for message in messages
+        if isinstance(message, dict) and message.get("role") != "system"
+    ]
+    if body:
+        session.log(body)
+    try:
+        _append_session_title(
+            session.path,
+            f"fork of {source_uuid}"[:MAX_SESSION_TITLE],
+        )
+    except OSError:
+        pass
+    return session
 
 def create_session(
     model: str,
@@ -11339,6 +11860,11 @@ def _replay_session_records(
                 loaded.append(_summary_message(record))
             else:
                 loaded = [_summary_message(record)]
+            continue
+        if record.get("_type") == "rewind":
+            # The retained tail immediately follows this marker. Reset here so
+            # loading sees exactly what the user chose to keep.
+            loaded = []
             continue
         if record.get("role"):
             loaded.append(_reattach_images(Message.from_wire(record).to_wire()))
@@ -11517,10 +12043,11 @@ def destroy_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
-    # 不经过回收站就没有恢复的机会，图片、落盘的大输出和写文件快照留着只会变成孤儿。
+    # 不经过回收站就没有恢复的机会，图片、落盘的大输出、写文件快照和 trace 留着只会变成孤儿。
     remove_session_images(uuid)
     remove_session_offloads(uuid)
     remove_session_checkpoints(uuid)
+    remove_session_traces(uuid)
     return path
 
 
@@ -15324,6 +15851,880 @@ class CheckpointStore:
                 continue
 
 
+
+# --------------------------------------------------------------------------- #
+# Agent events, tracing, permissions, sandboxing and turn budgets
+# --------------------------------------------------------------------------- #
+
+
+AGENT_EVENT_VERSION = 1
+AGENT_EVENT_KINDS = frozenset({
+    # turn lifecycle
+    "turn_start", "turn_end", "model_start", "model_end",
+    # streaming content and reasoning
+    "content_start", "content_delta", "content",
+    "thinking_delta", "thinking_end", "thinking",
+    # tools, plans, commands
+    "tool_start", "tool_end", "tool", "tool_result",
+    "plan", "command_output", "command_tick",
+    # diagnostics, approvals and usage
+    "warning", "error", "usage_live", "usage",
+    "permission", "hook", "approval", "done",
+})
+
+
+class AgentEvent(NamedTuple):
+    """One observable thing the agent did, for traces and frontends."""
+
+    seq: int
+    name: str
+    timestamp: float
+    turn_id: str
+    data: dict[str, Any]
+    version: int = AGENT_EVENT_VERSION
+
+
+class EventBus:
+    """Tiny in-process pub/sub with isolated subscribers.
+
+    A UI or trace sink must never be able to break the agent loop. Every
+    subscriber is called from the publishing thread inside its own try/except;
+    slow subscribers should queue work instead of blocking here.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._next_id = 1
+        self._seq = 0
+        self._subscribers: dict[int, Callable[[AgentEvent], None]] = {}
+
+    def subscribe(self, callback: Callable[[AgentEvent], None]) -> int:
+        with self._lock:
+            token = self._next_id
+            self._next_id += 1
+            self._subscribers[token] = callback
+            return token
+
+    def unsubscribe(self, token: int) -> None:
+        with self._lock:
+            self._subscribers.pop(token, None)
+
+    def emit(
+        self,
+        name: str,
+        data: dict[str, Any] | None = None,
+        turn_id: str = "",
+    ) -> AgentEvent:
+        with self._lock:
+            self._seq += 1
+            event = AgentEvent(
+                seq=self._seq,
+                name=str(name),
+                timestamp=time.time(),
+                turn_id=turn_id,
+                data=dict(data or {}),
+            )
+            subscribers = list(self._subscribers.values())
+        for callback in subscribers:
+            try:
+                callback(event)
+            except Exception:  # noqa: BLE001 - observers must not kill the turn
+                traceback.print_exc()
+        return event
+
+
+_TRACE_REDACT_KEYS = frozenset({
+    "api_key", "apikey", "authorization", "bearer", "cookie", "cookies",
+    "password", "passwd", "secret", "token", "access_token",
+    "refresh_token", "client_secret", "set-cookie", "x-api-key",
+})
+
+
+def _redact_trace(value: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return "<max-depth>"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            folded = str(key).lower().replace("-", "_")
+            if folded in _TRACE_REDACT_KEYS:
+                out[str(key)] = "<redacted>"
+            else:
+                out[str(key)] = _redact_trace(item, depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_redact_trace(item, depth + 1) for item in value[:200]]
+    if isinstance(value, str):
+        return value if len(value) <= 4000 else value[:4000] + "...[truncated]"
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return repr(value)[:1000]
+
+
+class TraceSink:
+    """Append-only JSONL trace, one file per session/day.
+
+    Traces are for debugging, so they are best-effort: a disk error must not
+    break a turn. Sensitive keys are redacted before anything hits the file.
+    """
+
+    def __init__(
+        self,
+        session_uuid: str = "",
+        directory: str | None = None,
+        *,
+        redact: bool = True,
+    ) -> None:
+        self.session_uuid = session_uuid or "global"
+        self.directory = directory or TRACE_DIR
+        self.redact = redact
+        self._lock = threading.RLock()
+        self.path = os.path.join(
+            self.directory,
+            f"{self.session_uuid or 'global'}.jsonl",
+        )
+
+    def _ensure(self) -> None:
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.directory, 0o700)
+        except OSError:
+            pass
+
+    def record(self, event: "AgentEvent | dict[str, Any]") -> None:
+        if isinstance(event, AgentEvent):
+            payload: dict[str, Any] = {
+                "version": event.version,
+                "seq": event.seq,
+                "ts": event.timestamp,
+                "time": datetime.fromtimestamp(event.timestamp).isoformat(),
+                "turn": event.turn_id,
+                "event": event.name,
+                "data": event.data,
+            }
+        else:
+            payload = dict(event)
+        if self.redact:
+            payload = _redact_trace(payload)
+        try:
+            with self._lock:
+                self._ensure()
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            return
+
+    def recent(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict):
+                        rows.append(item)
+        except OSError:
+            return []
+        return rows[-max(1, min(int(limit or 100), 10000)):]
+
+    def close(self) -> None:
+        return
+
+
+class ToolOutcome:
+    """Structured result of one tool call.
+
+    Tools still return plain text to the model, but the loop, trace and UI get
+    a stable envelope with an error flag, duration and optional structured data.
+    """
+
+    __slots__ = ("text", "data", "error", "duration_ms", "images", "image")
+
+    def __init__(
+        self,
+        text: str = "",
+        data: dict[str, Any] | None = None,
+        error: str | None = None,
+        duration_ms: float = 0.0,
+        images: list[dict[str, Any]] | None = None,
+        image: Any = None,
+    ) -> None:
+        self.text = text if isinstance(text, str) else str(text)
+        self.data = dict(data or {})
+        self.error = error
+        self.duration_ms = max(0.0, float(duration_ms))
+        self.images = list(images or [])
+        self.image = image
+
+    @property
+    def ok(self) -> bool:
+        return not self.error
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "data": self.data,
+            "error": self.error,
+            "duration_ms": round(self.duration_ms, 3),
+            "images": self.images,
+        }
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class TurnBudget:
+    """Wall-clock, tool-call and model-call limits for one turn.
+
+    ``0`` disables a limit. Exceeding a budget is reported to the model/user
+    instead of silently truncating work, so the next turn can resume.
+    """
+
+    def __init__(
+        self,
+        max_seconds: float = 0,
+        max_tool_calls: int = 0,
+        max_model_calls: int = 0,
+    ) -> None:
+        self.max_seconds = max(0.0, float(max_seconds or 0))
+        self.max_tool_calls = max(0, int(max_tool_calls or 0))
+        self.max_model_calls = max(0, int(max_model_calls or 0))
+        self.tool_calls = 0
+        self.model_calls = 0
+        self.started = time.monotonic()
+
+    def reset(self) -> None:
+        self.tool_calls = 0
+        self.model_calls = 0
+        self.started = time.monotonic()
+
+    def expired(self) -> str | None:
+        if self.max_seconds and time.monotonic() - self.started > self.max_seconds:
+            return f"wall-clock budget of {self.max_seconds:g}s exceeded"
+        return None
+
+    def check_model(self) -> str | None:
+        expired = self.expired()
+        if expired:
+            return expired
+        if self.max_model_calls and self.model_calls >= self.max_model_calls:
+            return f"model-call budget of {self.max_model_calls} exceeded"
+        self.model_calls += 1
+        return None
+
+    def check_tools(self, count: int = 1) -> str | None:
+        expired = self.expired()
+        if expired:
+            return expired
+        if (
+            self.max_tool_calls
+            and self.tool_calls + max(0, count) > self.max_tool_calls
+        ):
+            return f"tool-call budget of {self.max_tool_calls} exceeded"
+        return None
+
+    def consume_tools(self, count: int = 1) -> None:
+        self.tool_calls += max(0, int(count))
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "max_seconds": self.max_seconds,
+            "max_tool_calls": self.max_tool_calls,
+            "max_model_calls": self.max_model_calls,
+            "tool_calls": self.tool_calls,
+            "model_calls": self.model_calls,
+            "elapsed": round(time.monotonic() - self.started, 3),
+        }
+
+
+def _rule_pattern_matches(pattern: str, value: str) -> bool:
+    if not pattern:
+        return True
+    return fnmatch.fnmatchcase(value, pattern) or fnmatch.fnmatchcase(value.lower(), pattern.lower())
+
+
+class PermissionManager:
+    """Authorization decisions, remembered rules and an audit trail.
+
+    This is *not* the sandbox. It decides whether an action is allowed (and
+    asks a human when needed); the sandbox enforces what the OS will permit
+    once an action is approved. Keeping them separate means a denial rule
+    cannot be bypassed by a permissive sandbox mode.
+    """
+
+    def __init__(
+        self,
+        mode: str = "auto",
+        rules: Any = None,
+        *,
+        confirm: bool = False,
+        workspace_root: str = "",
+        audit_path: str | None = None,
+    ) -> None:
+        self.mode = mode if mode in PERMISSION_MODES else "auto"
+        self.confirm = bool(confirm)
+        self.workspace_root = os.path.realpath(workspace_root or os.getcwd())
+        self.rules = self._normalize_rules(rules)
+        self.audit_path = audit_path or os.path.join(AUDIT_DIR, "decisions.jsonl")
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _normalize_rules(raw: Any) -> list[dict[str, str]]:
+        rules: list[dict[str, str]] = []
+        if isinstance(raw, dict):
+            raw = raw.get("rules") if isinstance(raw.get("rules"), list) else raw
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return rules
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            decision = str(item.get("decision") or "").strip().lower()
+            if decision not in ("allow", "deny"):
+                continue
+            rules.append({
+                "decision": decision,
+                "action": str(item.get("action") or "*").strip() or "*",
+                "pattern": str(item.get("pattern") or item.get("path") or "").strip(),
+                "path": str(item.get("path") or "").strip(),
+            })
+        return rules
+
+    def _match_rule(
+        self,
+        action: str,
+        detail: str,
+        path: str,
+    ) -> dict[str, str] | None:
+        target = path or detail
+        for rule in self.rules:
+            if not _rule_pattern_matches(rule.get("action", "*"), action):
+                continue
+            pattern = rule.get("path") or rule.get("pattern") or ""
+            if pattern and not (
+                _rule_pattern_matches(pattern, target)
+                or _rule_pattern_matches(pattern, detail.splitlines()[0] if detail else target)
+            ):
+                continue
+            return rule
+        return None
+
+    def decide(
+        self,
+        action: str,
+        detail: str = "",
+        *,
+        read_only: bool = False,
+        require_confirm: bool | None = None,
+        path: str = "",
+    ) -> tuple[str, str]:
+        if require_confirm is None:
+            require_confirm = self.confirm
+        rule = self._match_rule(action, detail, path)
+        if rule and rule.get("decision") == "deny":
+            decision, reason = "deny", f"permission rule denied {action}"
+        elif rule and rule.get("decision") == "allow":
+            decision, reason = "allow", f"permission rule allowed {action}"
+        elif self.mode == "bypass":
+            decision, reason = "allow", "permission mode is bypass"
+        elif self.mode == "read-only":
+            decision, reason = (
+                ("allow", "read-only action")
+                if read_only
+                else ("deny", "permission mode is read-only")
+            )
+        elif self.mode == "plan":
+            decision, reason = (
+                ("allow", "plan mode read-only action")
+                if read_only
+                else ("ask", "plan mode needs approval for changes")
+            )
+        elif self.mode == "ask":
+            decision, reason = (
+                ("allow", "read-only action")
+                if read_only
+                else ("ask", "permission mode is ask")
+            )
+        else:  # auto
+            decision, reason = (
+                ("allow", "automatic mode")
+                if not require_confirm
+                else ("ask", "confirmation is enabled")
+            )
+        self._audit(action, detail, path, decision, reason)
+        return decision, reason
+
+    def _audit(
+        self,
+        action: str,
+        detail: str,
+        path: str,
+        decision: str,
+        reason: str,
+    ) -> None:
+        payload = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "action": action,
+            "decision": decision,
+            "reason": reason,
+            "path": path,
+            "detail": (detail or "")[:2000],
+            "mode": self.mode,
+        }
+        try:
+            with self._lock:
+                os.makedirs(os.path.dirname(self.audit_path), mode=0o700, exist_ok=True)
+                with open(self.audit_path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                try:
+                    os.chmod(self.audit_path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            return
+
+
+def _sandbox_backend_available(name: str) -> bool:
+    executable = "bwrap" if name == "bwrap" else "sandbox-exec"
+    return bool(shutil.which(executable))
+
+
+class SandboxRunner:
+    """Build OS-level command wrappers (bubblewrap / macOS Seatbelt).
+
+    The runner never decides *whether* an action is allowed -- that belongs to
+    PermissionManager. It only constrains what the approved process can reach.
+    If a requested backend is unavailable the default is fail-closed; callers
+    can explicitly opt into unsandboxed execution for compatibility.
+    """
+
+    def __init__(
+        self,
+        mode: str = "off",
+        *,
+        network: bool = True,
+        workspace_root: str = "",
+        writable_roots: Any = None,
+        read_only: bool = False,
+        allow_unsandboxed: bool = False,
+        on_denial: str = "ask",
+    ) -> None:
+        self.mode = mode if mode in SANDBOX_MODES else "off"
+        self.on_denial = on_denial if on_denial in SANDBOX_ON_DENIAL else "ask"
+        self.network = bool(network)
+        self.workspace_root = os.path.realpath(workspace_root or os.getcwd())
+        self.writable_roots = [
+            os.path.realpath(str(item))
+            for item in (writable_roots or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        self.read_only = bool(read_only)
+        self.allow_unsandboxed = bool(allow_unsandboxed)
+
+    def backend(self) -> str:
+        if self.mode in ("bwrap", "seatbelt"):
+            return self.mode if _sandbox_backend_available(self.mode) else ""
+        if self.mode != "auto":
+            return ""
+        if sys.platform.startswith("linux") and _sandbox_backend_available("bwrap"):
+            return "bwrap"
+        if sys.platform == "darwin" and _sandbox_backend_available("seatbelt"):
+            return "seatbelt"
+        return ""
+
+    def status(self) -> dict[str, Any]:
+        backend = self.backend()
+        return {
+            "mode": self.mode,
+            "backend": backend or "none",
+            "available": bool(backend),
+            "network": self.network,
+            "read_only": self.read_only,
+            "writable_roots": list(self.writable_roots),
+            "allow_unsandboxed": self.allow_unsandboxed,
+            "on_denial": self.on_denial,
+        }
+
+    def wrap(self, argv: list[str], cwd: str | None = None) -> list[str]:
+        if self.mode == "off":
+            return argv
+        backend = self.backend()
+        if not backend:
+            if self.allow_unsandboxed:
+                return argv
+            raise ToolError(
+                "sandbox is enabled but no supported backend is available "
+                "(install bubblewrap on Linux, use --sandbox off, or set "
+                "sandbox.allow_unsandboxed=true in config)"
+            )
+        workdir = os.path.realpath(cwd or self.workspace_root)
+        roots = [workdir] if not self.read_only else []
+        roots.extend(self.writable_roots)
+        if backend == "bwrap":
+            wrapped = [
+                "bwrap",
+                "--die-with-parent",
+                "--new-session",
+                "--unshare-all",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--ro-bind", "/", "/",
+                "--tmpfs", "/tmp",
+            ]
+            if self.network:
+                wrapped.append("--share-net")
+            for root in roots:
+                if os.path.isdir(root):
+                    wrapped.extend(["--bind", root, root])
+            wrapped.extend(["--chdir", workdir, "--"])
+            return wrapped + argv
+        profile = [
+            "(version 1)",
+            "(deny default)",
+            "(allow process-exec process-fork)",
+            "(allow file-read*)",
+            "(allow sysctl-read)",
+            "(allow mach-lookup)",
+            "(allow signal (target self))",
+        ]
+        if self.network:
+            profile.append("(allow network*)")
+        for root in roots:
+            if os.path.isdir(root):
+                escaped = root.replace("\\", "\\\\").replace('"', '\\"')
+                profile.append(f'(allow file-write* (subpath "{escaped}"))')
+        return ["sandbox-exec", "-p", "\n".join(profile), "--", *argv]
+
+
+class CommandStore:
+    """User-defined prompt commands stored as Markdown files.
+
+    A file named ``review.md`` becomes ``/review``. The body is a prompt
+    template; ``$ARGUMENTS``, ``$WORKSPACE`` and ``$SESSION`` are substituted
+    literally, no shell evaluation happens here.
+    """
+
+    def __init__(
+        self,
+        workspace_root: str = "",
+        directories: Any = None,
+    ) -> None:
+        self.workspace_root = os.path.realpath(workspace_root or os.getcwd())
+        if directories is None:
+            directories = [
+                os.path.join(self.workspace_root, ".benben-agent", "commands"),
+                COMMANDS_DIR,
+            ]
+        self.directories = [str(item) for item in directories if isinstance(item, str)]
+        self._lock = threading.RLock()
+        self._commands: dict[str, dict[str, Any]] = {}
+        self.refresh()
+
+    def _scan(self) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for directory in self.directories:
+            try:
+                names = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(directory, name)
+                if not os.path.isfile(path):
+                    continue
+                if not name.lower().endswith((".md", ".txt")):
+                    continue
+                command = os.path.splitext(name)[0].strip().lower()
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", command):
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                        body = handle.read(MAX_SKILL_BYTES + 1)
+                except OSError:
+                    continue
+                if len(body) > MAX_SKILL_BYTES:
+                    continue
+                meta = _parse_frontmatter(body)
+                description = ""
+                if meta is not None:
+                    description = str(meta.get("description") or "").strip()
+                    _front, body = _split_frontmatter(body)
+                if not description:
+                    for line in body.splitlines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        if stripped.startswith("#"):
+                            description = stripped.lstrip("#").strip()
+                        break
+                found[command] = {
+                    "name": command,
+                    "path": path,
+                    "description": description[:300],
+                    "body": body.strip(),
+                }
+        return found
+
+    def refresh(self) -> None:
+        scanned = self._scan()
+        with self._lock:
+            self._commands = scanned
+
+    def names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._commands)
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._commands.get(str(name or "").strip().lower())
+            return dict(item) if item else None
+
+    def render(self, name: str, arguments: str = "", session_uuid: str = "") -> dict[str, Any] | None:
+        item = self.get(name)
+        if item is None:
+            return None
+        body = str(item.get("body") or "")
+        body = body.replace("$ARGUMENTS", arguments or "")
+        body = body.replace("$WORKSPACE", self.workspace_root)
+        body = body.replace("$SESSION", session_uuid or "")
+        if arguments and "$ARGUMENTS" not in str(item.get("body") or ""):
+            body += "\n\n" + arguments
+        return {
+            "name": item["name"],
+            "description": item.get("description", ""),
+            "prompt": body.strip(),
+            "path": item.get("path", ""),
+        }
+
+    def list_text(self) -> str:
+        rows = []
+        with self._lock:
+            for name in sorted(self._commands):
+                item = self._commands[name]
+                rows.append(f"/{name}  {item.get('description') or ''}".rstrip())
+        return "\n".join(rows) or "(no custom commands)"
+
+
+class HookManager:
+    """Config-driven shell hooks around tools and turns.
+
+    Hooks are shell commands supplied by the user in config, so their trust is
+    the user's trust. A non-zero ``pre_tool`` hook with ``block: true`` vetoes
+    the tool call; every other failure is reported and ignored.
+    """
+
+    def __init__(
+        self,
+        hooks: Any = None,
+        *,
+        root: str = "",
+        enabled: bool = True,
+        timeout: float = 30.0,
+    ) -> None:
+        self.root = os.path.realpath(root or os.getcwd())
+        self.enabled = bool(enabled)
+        self.timeout = max(1.0, min(float(timeout or 30.0), 600.0))
+        self.hooks = self._normalize(hooks)
+
+    @staticmethod
+    def _normalize(raw: Any) -> list[dict[str, Any]]:
+        if isinstance(raw, dict):
+            raw = raw.get("hooks")
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            event = str(item.get("event") or "").strip()
+            command = str(item.get("command") or "").strip()
+            if not event or not command:
+                continue
+            out.append({
+                "event": event,
+                "command": command,
+                "block": bool(item.get("block", False)),
+                "timeout": item.get("timeout"),
+                "name": str(item.get("name") or ""),
+            })
+        return out
+
+    def status_text(self) -> str:
+        if not self.enabled:
+            return "hooks disabled"
+        if not self.hooks:
+            return "no hooks configured"
+        return "\n".join(
+            f"{item['event']}: {item['command'][:100]}" for item in self.hooks
+        )
+
+    def run(self, event: str, payload: dict[str, Any]) -> list[tuple[dict[str, Any], str, int]]:
+        """Run matching hooks, returning (hook, output, rc) for every failure."""
+        if not self.enabled or not self.hooks:
+            return []
+        failures: list[tuple[dict[str, Any], str, int]] = []
+        for hook in self.hooks:
+            if hook["event"] not in (event, "*"):
+                continue
+            try:
+                timeout = float(hook.get("timeout") or self.timeout)
+            except (TypeError, ValueError):
+                timeout = self.timeout
+            env = os.environ.copy()
+            env.update({
+                "BENBEN_HOOK_EVENT": event,
+                "BENBEN_HOOK_PAYLOAD": json.dumps(payload, ensure_ascii=False)[:20000],
+                "BENBEN_WORKSPACE": self.root,
+            })
+            try:
+                proc = subprocess.run(
+                    hook["command"],
+                    shell=True,
+                    cwd=self.root,
+                    env=env,
+                    input=json.dumps(payload, ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    timeout=max(1.0, min(timeout, 600.0)),
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                failures.append((hook, str(exc), 1))
+                continue
+            if proc.returncode != 0:
+                failures.append((hook, (proc.stderr or proc.stdout or "").strip(), proc.returncode))
+            elif hook.get("block") and event == "pre_tool":
+                # A successful hook does not block; only non-zero does.
+                continue
+        return failures
+
+
+NOTIFICATIONS_FILE = os.path.join(SESSION_DIR, "notifications.jsonl")
+
+
+class Notifier:
+    """Best-effort desktop + JSONL notifications for long-running work."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        desktop: bool = True,
+        min_seconds: float = 30.0,
+        path: str | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.desktop = bool(desktop)
+        self.min_seconds = max(0.0, float(min_seconds or 0.0))
+        self.path = path or NOTIFICATIONS_FILE
+        self._lock = threading.RLock()
+
+    def _desktop(self, title: str, body: str) -> None:
+        if not self.desktop:
+            return
+        try:
+            if sys.platform == "darwin":
+                script = (
+                    f'display notification {json.dumps(body)} '
+                    f'with title {json.dumps(title)}'
+                )
+                command = ["osascript", "-e", script]
+            elif sys.platform.startswith("win"):
+                safe_title = title.replace("'", "''")
+                safe_body = body.replace("'", "''")
+                script = (
+                    "[Windows.UI.Notifications.ToastNotificationManager, "
+                    "Windows.UI.Notifications, ContentType=WindowsRuntime] | "
+                    "Out-Null; $t=[Windows.UI.Notifications.ToastNotificationManager]"
+                    "::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]"
+                    "::ToastText02); $x=$t.GetElementsByTagName('text'); "
+                    f"$x.Item(0).AppendChild($t.CreateTextNode('{safe_title}'))|Out-Null; "
+                    f"$x.Item(1).AppendChild($t.CreateTextNode('{safe_body}'))|Out-Null; "
+                    "[Windows.UI.Notifications.ToastNotificationManager]"
+                    "::CreateToastNotifier('benben-agent').Show("
+                    "[Windows.UI.Notifications.ToastNotification]::new($t))"
+                )
+                command = ["powershell", "-NoProfile", "-Command", script]
+            else:
+                command = ["notify-send", title, body]
+            subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (OSError, ValueError):
+            return
+
+    def notify(
+        self,
+        title: str,
+        body: str = "",
+        *,
+        kind: str = "info",
+        session_uuid: str = "",
+    ) -> bool:
+        if not self.enabled:
+            return False
+        payload = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "title": str(title)[:300],
+            "body": str(body)[:2000],
+            "kind": str(kind)[:40],
+            "session": session_uuid,
+        }
+        try:
+            with self._lock:
+                os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        self._desktop(payload["title"], payload["body"])
+        return True
+
+    def pending(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict):
+                        rows.append(item)
+        except OSError:
+            return []
+        return rows[-max(1, int(limit)):]
+
+    def status_text(self) -> str:
+        if not self.enabled:
+            return "notifications disabled"
+        rows = self.pending(5)
+        head = (
+            f"notifications: {'on' if self.desktop else 'log-only'} | "
+            f"minimum {self.min_seconds:g}s | {self.path}"
+        )
+        if not rows:
+            return head + "\n(no notifications)"
+        return head + "\n" + "\n".join(
+            f"- {row.get('time', '?')} {row.get('title', '')}: {row.get('body', '')}"
+            for row in rows
+        )
+
+
 def _public_bot(bot: dict[str, Any]) -> dict[str, Any]:
     """The bot fields the browser needs. The on-disk path stays local."""
     return {
@@ -16064,6 +17465,8 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'search': ('readonly', 'parallel'),
     'sftp': ('ssh',),
     'spawn_task': ('readonly',),
+    'spawn_tasks': ('readonly',),
+    'search_tools': ('readonly', 'parallel'),
     'ssh_exec': ('ssh',),
     'ssh_hosts': ('readonly', 'ssh'),
     'submit_plan': (),
@@ -16457,9 +17860,15 @@ def session_read_only(workspace: "Workspace") -> bool:
 
     A bot can forbid changes for its own conversations. That is per session:
     one conversation may be read-only while the one next to it is not, so the
-    check reads the session in flight instead of the shared workspace.
+    check reads the session in flight instead of the shared workspace. A
+    workspace-wide ``permissions.mode = read-only`` applies to every session
+    and hides write tools entirely, which is stronger than merely denying the
+    calls at dispatch time.
     """
     if workspace.read_only:
+        return True
+    manager = getattr(workspace, "permissions", None)
+    if manager is not None and manager.mode == "read-only":
         return True
     session = _turn_context().session
     if session is None:
@@ -16529,7 +17938,7 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             name = tool["function"]["name"]
             if name not in READ_ONLY_TOOL_NAMES:
                 continue
-            if skip_spawn and name == "spawn_task":
+            if skip_spawn and name in ("spawn_task", "spawn_tasks"):
                 continue
             if name == "spawn_task":
                 tool = _with_profile_hint(tool, workspace)
@@ -16558,7 +17967,7 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         tools = []
         for tool in TOOL_SCHEMAS:
             name = tool["function"]["name"]
-            if name == "spawn_task" and workspace.scheduled_run:
+            if name in ("spawn_task", "spawn_tasks") and workspace.scheduled_run:
                 continue
             if name == "spawn_task":
                 # 预设清单是运行时才知道的，写死在 TOOL_SCHEMAS 里就只能看到
@@ -17273,6 +18682,75 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_tasks",
+            "description": (
+                "Run several independent subtasks in parallel, each in its own "
+                "isolated context, and return all final results together. Use "
+                "this for fan-out work such as reviewing multiple modules or "
+                "investigating several hypotheses at once. Parallelism is "
+                "bounded; every subtask is cancelled if the parent turn is "
+                "cancelled."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string"},
+                                "profile": {"type": "string"},
+                                "model": {"type": "string"},
+                                "read_only": {"type": "boolean"},
+                                "max_steps": {"type": "integer"},
+                            },
+                            "required": ["task"],
+                        },
+                        "description": "Up to 8 independent subtask specs.",
+                    },
+                    "max_parallel": {
+                        "type": "integer",
+                        "description": "Workers to use (default 4, max 8).",
+                    },
+                },
+                "required": ["tasks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_tools",
+            "description": (
+                "Search the available tools by name and description. Use it "
+                "when the tool list is large and you need to find the right "
+                "tool or inspect its exact arguments before calling it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Substring or words to match; empty lists all.",
+                    },
+                    "include_schemas": {
+                        "type": "boolean",
+                        "description": "Include full JSON schemas (default false).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum results (default 20, max 100).",
+                    },
+                },
+                "required": [],
             },
         },
     },
@@ -19477,6 +20955,30 @@ def _short_error(stderr: str, stdout: str, limit: int = 160) -> str:
     return line[:limit]
 
 
+_SANDBOX_DENIAL_MARKERS = (
+    "read-only file system",
+    "network is unreachable",
+    "operation not permitted",
+    "permission denied",
+    "no such file or directory",
+)
+
+
+def _sandbox_denial_marker(stdout: str, stderr: str, returncode: int) -> bool:
+    """Conservative hint that the sandbox, not the command, caused a failure."""
+    if returncode == 0:
+        return False
+    combined = (stdout + "\n" + stderr).lower()
+    return any(marker in combined for marker in _SANDBOX_DENIAL_MARKERS)
+
+
+def _sandbox_failure_summary(stderr: str, stdout: str, limit: int = 300) -> str:
+    text = (stderr or stdout or "").strip()
+    if not text:
+        return "(no error output)"
+    return text[-limit:]
+
+
 def _shell_mismatch(kind: str, returncode: int, stdout: str, stderr: str) -> bool:
     """True only when the shell clearly did not recognize the command itself."""
     text = (stderr + "\n" + stdout).lower()
@@ -19906,6 +21408,406 @@ class McpStdioTransport:
                 pass
 
 
+
+_MCP_TOKENS_FILE = os.path.join(SESSION_DIR, "mcp_tokens.json")
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _oauth_http_json(
+    url: str,
+    *,
+    data: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    encoded = None
+    request_headers = {"Accept": "application/json"}
+    if data is not None:
+        encoded = urllib.parse.urlencode(data).encode("utf-8")
+        request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(
+        url, data=encoded, headers=request_headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise McpError(f"OAuth endpoint {url} returned {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise McpError(f"OAuth request to {url} failed: {exc}") from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise McpError(f"OAuth endpoint returned invalid JSON: {raw[:300]}") from exc
+    if not isinstance(payload, dict):
+        raise McpError("OAuth endpoint returned a non-object response")
+    return payload
+
+
+def _origin(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+class McpOAuthTokenStore:
+    """0600 JSON token cache for MCP HTTP servers."""
+
+    def __init__(self, path: str | None = None) -> None:
+        self.path = path or _MCP_TOKENS_FILE
+        self._lock = threading.RLock()
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            value = self._load().get(key)
+            return dict(value) if isinstance(value, dict) else None
+
+    def set(self, key: str, token: dict[str, Any]) -> None:
+        with self._lock:
+            payload = self._load()
+            payload[key] = token
+            try:
+                os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+                fd, temp = tempfile.mkstemp(prefix=".benben-mcp-token-", dir=os.path.dirname(self.path))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(payload, handle, ensure_ascii=False, indent=2)
+                    os.chmod(temp, 0o600)
+                    os.replace(temp, self.path)
+                finally:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+            except OSError as exc:
+                raise McpError(f"cannot save MCP OAuth token: {exc}") from exc
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            payload = self._load()
+            payload.pop(key, None)
+            try:
+                with open(self.path, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                os.chmod(self.path, 0o600)
+            except OSError:
+                return
+
+
+class McpOAuth:
+    """OAuth 2.1 authorization-code+PKCE helper for one MCP server.
+
+    The flow follows the MCP authorization spec: protected-resource and
+    authorization-server metadata discovery, dynamic client registration when
+    no client_id is configured, PKCE with a loopback redirect, and refresh
+    tokens. Static bearer tokens remain the simplest fallback.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        server_url: str,
+        config: dict[str, Any],
+    ) -> None:
+        self.name = name
+        self.server_url = server_url
+        self.config = dict(config or {})
+        self.store = McpOAuthTokenStore()
+        self._lock = threading.RLock()
+
+    def _key(self, token_url: str) -> str:
+        return f"{self.name}|{token_url or self.server_url}"
+
+    def _discover(self) -> dict[str, Any]:
+        oauth = self.config.get("oauth")
+        if not isinstance(oauth, dict):
+            oauth = {}
+        result = dict(oauth)
+        origin = _origin(self.server_url)
+        resource_meta = result.get("resource_metadata_url")
+        candidates = []
+        if isinstance(resource_meta, str) and resource_meta:
+            candidates.append(resource_meta)
+        candidates.extend([
+            origin + "/.well-known/oauth-protected-resource",
+            origin + "/.well-known/oauth-authorization-server",
+        ])
+        metadata: dict[str, Any] = {}
+        for url in candidates:
+            try:
+                metadata = _oauth_http_json(url)
+                break
+            except McpError:
+                continue
+        if metadata:
+            server_meta = metadata.get("authorization_servers")
+            if isinstance(server_meta, list) and server_meta:
+                issuer = str(server_meta[0])
+                for suffix in (
+                    "/.well-known/oauth-authorization-server",
+                    "/.well-known/openid-configuration",
+                ):
+                    try:
+                        meta = _oauth_http_json(issuer.rstrip("/") + suffix)
+                    except McpError:
+                        continue
+                    if meta:
+                        metadata.update(meta)
+                        break
+            for key in (
+                "authorization_endpoint", "token_endpoint",
+                "registration_endpoint", "device_authorization_endpoint",
+            ):
+                if isinstance(metadata.get(key), str):
+                    result[key] = metadata[key]
+            resource = metadata.get("resource")
+            if isinstance(resource, str) and resource:
+                result.setdefault("resource", resource)
+        return result
+
+    def _register(self, meta: dict[str, Any], redirect_uri: str) -> str:
+        existing = str(meta.get("client_id") or "").strip()
+        if existing:
+            return existing
+        endpoint = meta.get("registration_endpoint")
+        if not isinstance(endpoint, str) or not endpoint:
+            return ""
+        payload = {
+            "client_name": f"benben-agent ({self.name})",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+        if isinstance(meta.get("scopes") or meta.get("scope"), (list, str)):
+            scopes = meta.get("scopes") or meta.get("scope")
+            if isinstance(scopes, str):
+                payload["scope"] = scopes
+            else:
+                payload["scope"] = " ".join(str(item) for item in scopes)
+        try:
+            response = _oauth_http_json(
+                endpoint, data=payload, method="POST"
+            )
+        except McpError:
+            return ""
+        client_id = response.get("client_id")
+        return str(client_id) if isinstance(client_id, str) else ""
+
+    def _refresh(
+        self,
+        token_url: str,
+        token: dict[str, Any],
+        client_id: str,
+    ) -> dict[str, Any] | None:
+        refresh_token = token.get("refresh_token")
+        if not isinstance(refresh_token, str) or not refresh_token:
+            return None
+        payload = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }
+        try:
+            response = _oauth_http_json(token_url, data=payload, method="POST")
+        except McpError:
+            return None
+        if "access_token" in response:
+            response.setdefault("refresh_token", refresh_token)
+            return response
+        return None
+
+    def _device_flow(self, meta: dict[str, Any]) -> dict[str, Any] | None:
+        endpoint = meta.get("device_authorization_endpoint")
+        token_url = meta.get("token_endpoint")
+        client_id = str(meta.get("client_id") or "")
+        if not isinstance(endpoint, str) or not endpoint or not token_url:
+            return None
+        payload = {"client_id": client_id, "scope": str(meta.get("scope") or "")}
+        try:
+            device = _oauth_http_json(endpoint, data=payload, method="POST")
+        except McpError:
+            return None
+        verification = device.get("verification_uri_complete") or device.get("verification_uri")
+        if isinstance(verification, str) and verification:
+            print(
+                f"[mcp oauth] open {verification} and approve access for {self.name}",
+                file=sys.stderr,
+            )
+        interval = max(1, int(device.get("interval") or 5))
+        expires = max(1, int(device.get("expires_in") or 300))
+        deadline = time.monotonic() + expires
+        device_code = device.get("device_code")
+        if not isinstance(device_code, str) or not device_code:
+            return None
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            try:
+                response = _oauth_http_json(
+                    token_url,
+                    data={
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                        "device_code": device_code,
+                        "client_id": client_id,
+                    },
+                    method="POST",
+                )
+            except McpError as exc:
+                text = str(exc).lower()
+                if "authorization_pending" in text:
+                    continue
+                if "slow_down" in text:
+                    interval += 5
+                    continue
+                return None
+            if response.get("access_token"):
+                return response
+        return None
+
+    def _authorization_code(self, meta: dict[str, Any]) -> dict[str, Any] | None:
+        auth_url = meta.get("authorization_endpoint")
+        token_url = meta.get("token_endpoint")
+        if not isinstance(auth_url, str) or not isinstance(token_url, str):
+            return None
+        verifier = _b64url(secrets.token_bytes(64))
+        challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+        state = _b64url(secrets.token_bytes(24))
+        result: dict[str, Any] = {"code": "", "error": ""}
+        event = threading.Event()
+
+        class _Callback(BaseHTTPRequestHandler):
+            def _oauth_get(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/callback":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                values = urllib.parse.parse_qs(parsed.query)
+                if values.get("state", [""])[0] != state:
+                    result["error"] = "OAuth state mismatch"
+                elif values.get("error"):
+                    result["error"] = values["error"][0]
+                else:
+                    result["code"] = values.get("code", [""])[0]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"benben-agent: OAuth callback received. You may close this tab.\n")
+                event.set()
+
+            def log_message(self, *args: Any) -> None:
+                return
+
+            do_GET = _oauth_get
+
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", int(meta.get("redirect_port") or 0)), _Callback)
+        except OSError as exc:
+            raise McpError(f"cannot start OAuth callback server: {exc}") from exc
+        port = server.server_address[1]
+        redirect_uri = f"http://127.0.0.1:{port}/callback"
+        client_id = self._register(meta, redirect_uri)
+        server.timeout = 1.0
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            params = {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+            scopes = meta.get("scopes") or meta.get("scope")
+            if isinstance(scopes, list):
+                params["scope"] = " ".join(str(item) for item in scopes)
+            elif isinstance(scopes, str) and scopes:
+                params["scope"] = scopes
+            resource = meta.get("resource")
+            if isinstance(resource, str) and resource:
+                params["resource"] = resource
+            url = auth_url + ("&" if "?" in auth_url else "?") + urllib.parse.urlencode(params)
+            print(f"[mcp oauth] open this URL to authorize {self.name}:\n{url}", file=sys.stderr)
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+            if not event.wait(timeout=300):
+                raise McpError("OAuth authorization timed out after 300s")
+        finally:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        if result.get("error"):
+            raise McpError(str(result["error"]))
+        code = str(result.get("code") or "")
+        if not code:
+            raise McpError("OAuth callback returned no code")
+        payload = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": client_id,
+            "code_verifier": verifier,
+        }
+        response = _oauth_http_json(token_url, data=payload, method="POST")
+        return response if response.get("access_token") else None
+
+    def get_token(self, *, interactive: bool = False) -> str:
+        with self._lock:
+            meta = self._discover()
+            token_url = str(meta.get("token_endpoint") or "")
+            client_id = str(meta.get("client_id") or "")
+            if not token_url:
+                token_url = str(self.config.get("token_url") or "")
+            static = str(self.config.get("access_token") or "").strip()
+            if static:
+                return static
+            key = self._key(token_url)
+            token = self.store.get(key) or {}
+            access = str(token.get("access_token") or "")
+            expires = token.get("expires_at")
+            if access and (not isinstance(expires, (int, float)) or expires > time.time() + 30):
+                return access
+            if access and isinstance(token.get("refresh_token"), str) and token_url:
+                refreshed = self._refresh(token_url, token, client_id)
+                if refreshed:
+                    refreshed["expires_at"] = time.time() + float(refreshed.get("expires_in") or 3600)
+                    self.store.set(key, refreshed)
+                    return str(refreshed["access_token"])
+            if not interactive:
+                raise McpError(
+                    f"MCP server {self.name!r} needs OAuth authorization; "
+                    f"run /mcp auth {self.name} in an interactive terminal"
+                )
+            response = None
+            if token_url:
+                response = self._device_flow(meta) or self._authorization_code(meta)
+            if not response:
+                raise McpError(f"OAuth token acquisition failed for {self.name!r}")
+            response.setdefault("refresh_token", "")
+            response["expires_at"] = time.time() + float(response.get("expires_in") or 3600)
+            self.store.set(key, response)
+            return str(response["access_token"])
+
+
 class McpHttpTransport:
     def __init__(self, name: str, config: dict[str, Any], timeout: float) -> None:
         self.name = name
@@ -19919,6 +21821,13 @@ class McpHttpTransport:
         self.timeout = float(timeout)
         self.session_id = ""
         self.protocol_version = MCP_PROTOCOL_VERSION
+        oauth = config.get("oauth")
+        if isinstance(oauth, dict) and bool(oauth.get("enabled", True)):
+            bearer = McpOAuth(name, self.url, config).get_token(
+                interactive=bool(sys.stdin.isatty())
+            )
+            if bearer and not any(k.lower() == "authorization" for k in self.headers):
+                self.headers["Authorization"] = "Bearer " + bearer
         self.on_notification: Callable[[dict[str, Any]], None] | None = None
         self._next_id = 0
         self._lock = threading.RLock()
@@ -21996,6 +23905,7 @@ class FileToolsMixin:
             "undo",
             f"{self._display(target['path'])}\n{content_preview}...",
             read_only=skipped,
+            path=target["path"],
         ):
             raise ToolError("permission denied by user")
         try:
@@ -22079,6 +23989,7 @@ class FileToolsMixin:
             "write_file",
             detail,
             read_only=skipped,
+            path=full,
         ):
             raise ToolError("permission denied by user")
         # 快照在写入之前存：write_file 是覆盖，改完就看不到原文了。
@@ -22129,7 +24040,7 @@ class FileToolsMixin:
         else:
             detail += f"\n- {applied_old[:200]}\n+ {applied_new[:200]}"
         skipped = self._writes_without_asking(full)
-        if not self._approve("edit_file", detail, read_only=skipped):
+        if not self._approve("edit_file", detail, read_only=skipped, path=full):
             raise ToolError("permission denied by user")
         # original 已经在上面读出来了，直接复用它做快照，不用再读一遍。
         self._snapshot(full, original)
@@ -22235,7 +24146,10 @@ class FileToolsMixin:
         skipped = bool(pending) and all(
             self._writes_without_asking(path) for path, _original, _updated in pending
         )
-        if not self._approve("multi_edit", detail, read_only=skipped):
+        if not self._approve(
+            "multi_edit", detail, read_only=skipped,
+            path=pending[0][0] if pending else "",
+        ):
             raise ToolError("permission denied by user")
         # 整批快照：undo 一次只回滚一个文件，所以要逐文件存，而不是存一个
         # 「这批改动前」的合并状态。
@@ -22435,12 +24349,42 @@ class SkillToolsMixin:
         preview = f"{name}/{script}" + (" " + " ".join(args[:10]) if args else "")
         if not self._approve("run_skill_script", preview):
             raise ToolError("permission denied by user")
+        sandbox_runner = self.sandbox
+        if (
+            sandbox_runner.mode != "off"
+            and not sandbox_runner.backend()
+            and not sandbox_runner.allow_unsandboxed
+        ):
+            approved = self._approve(
+                "sandbox_escalation",
+                f"sandbox backend is unavailable; run skill script {preview} without it?",
+                require_confirm=True,
+            )
+            if not approved:
+                raise ToolError(
+                    "sandbox backend is unavailable; skill script not run "
+                    "(install bubblewrap/sandbox-exec, use --sandbox off, "
+                    "or set sandbox.allow_unsandboxed=true in config)"
+                )
+            sandbox_runner = SandboxRunner(
+                sandbox_runner.mode,
+                network=sandbox_runner.network,
+                workspace_root=sandbox_runner.workspace_root,
+                writable_roots=sandbox_runner.writable_roots,
+                allow_unsandboxed=True,
+                on_denial=sandbox_runner.on_denial,
+            )
         timeout = max(1, min(int(timeout_seconds), self.max_command_timeout))
         env = os.environ.copy()
         env["BENBEN_SKILL_DIR"] = skill["dir"]
         env["BENBEN_WORKSPACE"] = self.root
+        try:
+            script_command = sandbox_runner.wrap(command + args, self.root)
+        except ToolError as exc:
+            raise ToolError(f"sandbox unavailable: {exc}") from exc
+        sandbox_applied = script_command != command + args
         returncode, stdout, stderr, truncated, timed_out, _cancelled = _capture_process(
-            command + args,
+            script_command,
             self.root,
             timeout,
             env=env,
@@ -22452,7 +24396,52 @@ class SkillToolsMixin:
             live_flush_ms=self.live_flush_ms,
             live_tick_seconds=self.live_tick_seconds,
         )
+        sandbox_note = ""
+        if (
+            sandbox_applied
+            and self.sandbox.on_denial == "ask"
+            and not timed_out
+            and not _cancelled
+            and _sandbox_denial_marker(stdout, stderr, returncode)
+        ):
+            summary = _sandbox_failure_summary(stderr, stdout)
+            approved = self._approve(
+                "sandbox_denial",
+                f"sandbox blocked skill script {preview}; retry without sandbox?\n{summary}",
+                require_confirm=True,
+            )
+            if approved:
+                retry_runner = SandboxRunner(
+                    "off",
+                    workspace_root=sandbox_runner.workspace_root,
+                    on_denial=sandbox_runner.on_denial,
+                )
+                retry_command = retry_runner.wrap(command + args, self.root)
+                returncode, stdout, stderr, truncated, timed_out, _cancelled = _capture_process(
+                    retry_command,
+                    self.root,
+                    timeout,
+                    env=env,
+                    encoding=encoding,
+                    fallback_encodings=fallbacks,
+                    cancel_event=self.cancel_event,
+                    on_output=self.command_output,
+                    on_tick=self.command_tick,
+                    live_flush_ms=self.live_flush_ms,
+                    live_tick_seconds=self.live_tick_seconds,
+                )
+                sandbox_note = (
+                    "[sandbox] the first attempt was blocked; the user approved "
+                    "one unsandboxed retry. Restriction: " + summary
+                )
+            else:
+                sandbox_note = (
+                    "[sandbox] the user declined an unsandboxed retry; "
+                    "the script was not run again"
+                )
         parts = [f"exit code: {returncode}"]
+        if sandbox_note:
+            parts.append(sandbox_note)
         if timed_out:
             parts.append(
                 f"[timeout] script timed out after {timeout}s; "
@@ -22697,6 +24686,19 @@ class ShellToolsMixin:
             parts.append("stdout:\n" + _structure_git_output(command, stdout))
         if stderr:
             parts.append("stderr:\n" + stderr)
+        if returncode != 0 and self.sandbox.mode != "off":
+            combined = (stdout + "\n" + stderr).lower()
+            markers = (
+                "read-only file system", "network is unreachable",
+                "operation not permitted", "permission denied",
+                "no such file or directory",
+            )
+            if any(marker in combined for marker in markers):
+                parts.append(
+                    "[sandbox] the command failed with a restriction-like error. "
+                    "If the sandbox blocked it, tell the user and ask before "
+                    "retrying with broader permissions; do not silently retry."
+                )
         output = "\n".join(parts)
         # Truncation is centralised: offload over the budget, keep head+tail so
         # the conclusion at the end of a build log survives.
@@ -22758,11 +24760,42 @@ class ShellToolsMixin:
         )
         if not self._approve("run_command", command, read_only=read_only):
             raise ToolError("permission denied by user")
+        sandbox_runner = self.sandbox
+        if (
+            sandbox_runner.mode != "off"
+            and not sandbox_runner.backend()
+            and not sandbox_runner.allow_unsandboxed
+        ):
+            approved = self._approve(
+                "sandbox_escalation",
+                "sandbox backend is unavailable; run this command without the sandbox?",
+                require_confirm=True,
+            )
+            if not approved:
+                raise ToolError(
+                    "sandbox backend is unavailable; command not run "
+                    "(install bubblewrap/sandbox-exec, use --sandbox off, "
+                    "or set sandbox.allow_unsandboxed=true in config)"
+                )
+            sandbox_runner = SandboxRunner(
+                sandbox_runner.mode,
+                network=sandbox_runner.network,
+                workspace_root=sandbox_runner.workspace_root,
+                writable_roots=sandbox_runner.writable_roots,
+                allow_unsandboxed=True,
+                on_denial=sandbox_runner.on_denial,
+            )
         if background:
             # 后台任务不走超时重试链：起不来就是起不来，换个 shell 重试
             # 会让模型难以判断到底哪个在跑。
+            try:
+                background_argv = sandbox_runner.wrap(
+                    current.command_argv(command), self.root
+                )
+            except ToolError as exc:
+                raise ToolError(f"sandbox unavailable: {exc}") from exc
             job = self.background_jobs.start(
-                current.command_argv(command),
+                background_argv,
                 self.root,
                 command,
                 current.name,
@@ -22809,8 +24842,16 @@ class ShellToolsMixin:
                 continue
 
             try:
+                sandboxed_argv = sandbox_runner.wrap(
+                    candidate.command_argv(command), self.root
+                )
+            except ToolError as exc:
+                launch_errors.append((candidate, f"sandbox: {exc}"))
+                continue
+            sandbox_applied = sandboxed_argv != candidate.command_argv(command)
+            try:
                 result = _capture_process(
-                    candidate.command_argv(command),
+                    sandboxed_argv,
                     self.root,
                     timeout,
                     encoding=candidate.encoding,
@@ -22824,6 +24865,62 @@ class ShellToolsMixin:
             except ToolError as exc:
                 launch_errors.append((candidate, str(exc)))
                 continue
+
+            if (
+                sandbox_applied
+                and self.sandbox.on_denial == "ask"
+                and not result[4]
+                and not result[5]
+                and _sandbox_denial_marker(result[1], result[2], result[0])
+            ):
+                summary = _sandbox_failure_summary(result[2], result[1])
+                approved = self._approve(
+                    "sandbox_denial",
+                    f"sandbox blocked the command; retry without sandbox?\n{summary}",
+                    require_confirm=True,
+                )
+                if approved:
+                    retry_runner = SandboxRunner(
+                        "off",
+                        workspace_root=sandbox_runner.workspace_root,
+                        on_denial=sandbox_runner.on_denial,
+                    )
+                    try:
+                        retry_argv = retry_runner.wrap(
+                            candidate.command_argv(command), self.root
+                        )
+                        retry_result = _capture_process(
+                            retry_argv,
+                            self.root,
+                            timeout,
+                            encoding=candidate.encoding,
+                            fallback_encodings=candidate.fallback_encodings,
+                            cancel_event=self.cancel_event,
+                            on_output=self.command_output,
+                            on_tick=self.command_tick,
+                            live_flush_ms=self.live_flush_ms,
+                            live_tick_seconds=self.live_tick_seconds,
+                        )
+                    except ToolError as exc:
+                        return cd_note + self._format_command_result(
+                            candidate, result[:4],
+                            note=f"[sandbox] retry failed: {exc}",
+                            command=command,
+                        )
+                    note = (
+                        "[sandbox] the first attempt was blocked; the user "
+                        "approved one unsandboxed retry. Restriction: "
+                        + summary
+                    )
+                    return cd_note + self._format_command_result(
+                        candidate, retry_result[:4], note=note, command=command
+                    )
+                return cd_note + self._format_command_result(
+                    candidate, result[:4],
+                    note="[sandbox] the user declined an unsandboxed retry; "
+                         "the command was not run again",
+                    command=command,
+                )
 
             attempts.append((candidate, result))
             if result[5]:
@@ -23369,6 +25466,107 @@ class SubagentToolsMixin:
         # Failed/cancelled/stepped-out all return their reason as text too, so
         # the main model can decide whether to retry or change approach.
         return result.text + self._spawn_task_usage_note(result)
+
+    def spawn_tasks(
+        self,
+        tasks: list[dict[str, Any]] | None = None,
+        max_parallel: int = 4,
+    ) -> str:
+        """Run several independent subtasks concurrently."""
+        if not isinstance(tasks, list) or not tasks:
+            raise ToolError("tasks must be a non-empty list")
+        if len(tasks) > 8:
+            raise ToolError("at most 8 subtasks per call")
+        if self.config_loader is None:
+            raise ToolError(
+                "spawn_tasks requires a config loader (not available here)"
+            )
+        workers = max(1, min(int(max_parallel or 4), 8, len(tasks)))
+        parent_connection = self._active_connection_name()
+        parent_cancel = self.cancel_event
+
+        def run_one(spec: dict[str, Any]) -> "TaskSubagentResult":
+            if not isinstance(spec, dict):
+                raise ToolError("each task must be an object")
+            task = str(spec.get("task") or "")
+            if not task.strip():
+                raise ToolError("every task needs a non-empty task field")
+            runner = TaskSubagentRunner(
+                workspace=self,
+                client_factory=self._make_subagent_client,
+                config_loader=self.config_loader,
+                profile_store=self.task_profile_store,
+            )
+            read_only = spec.get("read_only")
+            if read_only is not None and not isinstance(read_only, bool):
+                read_only = bool(read_only)
+            return runner.run(
+                task,
+                profile=str(spec.get("profile") or ""),
+                model=str(spec.get("model") or ""),
+                read_only=read_only,
+                max_steps=spec.get("max_steps"),
+                parent_cancel=parent_cancel,
+                parent_connection=parent_connection,
+            )
+
+        def safe_run(spec: dict[str, Any]) -> "TaskSubagentResult":
+            try:
+                return run_one(spec)
+            except ToolError as exc:
+                return TaskSubagentResult(
+                    ok=False, text=f"error: {exc}", steps=0, usage={}
+                )
+            except Exception as exc:  # noqa: BLE001 - one task must not abort the batch
+                traceback.print_exc()
+                return TaskSubagentResult(
+                    ok=False,
+                    text=f"error: {type(exc).__name__}: {exc}",
+                    steps=0,
+                    usage={},
+                )
+
+        results: list[TaskSubagentResult | None] = [None] * len(tasks)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {}
+            for index, spec in enumerate(tasks):
+                ctx = copy_context()
+                future_map[pool.submit(ctx.run, safe_run, spec)] = index
+            for future, index in future_map.items():
+                try:
+                    results[index] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    traceback.print_exc()
+                    results[index] = TaskSubagentResult(
+                        ok=False,
+                        text=f"error: {type(exc).__name__}: {exc}",
+                        steps=0,
+                        usage={},
+                    )
+        parts: list[str] = []
+        total_prompt = total_completion = total_tokens = 0
+        for index, result in enumerate(results, start=1):
+            item = result or TaskSubagentResult(
+                ok=False, text="(no result)", steps=0, usage={}
+            )
+            usage = item.usage or {}
+            total_prompt += int(usage.get("prompt_tokens") or 0)
+            total_completion += int(usage.get("completion_tokens") or 0)
+            tokens = int(usage.get("total_tokens") or 0) or (
+                int(usage.get("prompt_tokens") or 0)
+                + int(usage.get("completion_tokens") or 0)
+            )
+            total_tokens += tokens
+            status = "ok" if item.ok else ("cancelled" if item.cancelled else "failed")
+            parts.append(
+                f"## Task {index} ({status}, {item.steps} steps)\n{item.text}"
+            )
+        if total_tokens:
+            parts.append(
+                f"[parallel subtask usage] input {total_prompt} / "
+                f"output {total_completion} / total {total_tokens} token"
+            )
+        return "\n\n".join(parts)
 
     def _spawn_task_usage_note(self, result: "TaskSubagentResult") -> str:
         """One-line usage report for a finished subtask.
@@ -24428,6 +26626,19 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         self.live_max_lines = max(1, int(live_max_lines))
         self.live_tick_seconds = max(1.0, float(live_tick_seconds))
         self.approval_handler: "ApprovalService | None" = None
+        # Authorization and enforcement are separate on purpose. Defaults keep
+        # the pre-0.63 behaviour (automatic approval, no OS sandbox), while the
+        # CLI/config can opt into ask/read-only/plan modes and bwrap/Seatbelt.
+        self.permissions: "PermissionManager | None" = None
+        self.sandbox: "SandboxRunner" = SandboxRunner("off")
+        self.events: "EventBus" = EventBus()
+        self.trace_sink: "TraceSink | None" = None
+        self.command_store: "CommandStore | None" = None
+        self.hook_manager: "HookManager | None" = None
+        self.notifier: "Notifier" = Notifier(
+            enabled=True, desktop=False, min_seconds=30
+        )
+        self.budget_config: dict[str, Any] = dict(TURN_BUDGET_DEFAULTS)
         self.prompt_mode = "interactive"
         self.interactive = sys.stdin.isatty()
         self.read_only = False
@@ -24691,20 +26902,112 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         detail: str,
         read_only: bool = False,
         require_confirm: bool | None = None,
+        path: str = "",
     ) -> bool:
-        if read_only:
-            return True
-        if self.plan_mode and self.plan_guard != "off":
+        if not read_only and self.plan_mode and self.plan_guard != "off":
             return self._plan_guard(action, detail)
-        if require_confirm is None:
+        manager = self.permissions
+        if manager is None and read_only:
+            self._audit_event("permission", action, "allow", detail, path)
+            return True
+        if manager is not None:
+            decision, reason = manager.decide(
+                action,
+                detail,
+                read_only=read_only,
+                require_confirm=require_confirm,
+                path=path,
+            )
+            if decision == "deny":
+                self._audit_event("permission", action, "deny", reason, path)
+                raise ToolError(f"permission denied: {reason}")
+            if decision == "allow":
+                self._audit_event("permission", action, "allow", reason, path)
+                return True
+        elif require_confirm is None:
             require_confirm = self.confirm
-        if not require_confirm:
+        elif require_confirm is False and manager is None:
+            self._audit_event("permission", action, "allow", "confirm disabled", path)
+            return True
+        if manager is None and not require_confirm:
             return True
         scoped = _turn_context().approval
         handler = scoped if scoped is not None else self.approval_handler
         if handler is not None:
-            return bool(handler(action, detail))
+            allowed = bool(handler(action, detail))
+            self._audit_event(
+                "permission", action,
+                "allow" if allowed else "deny",
+                "human decision", path,
+            )
+            return allowed
+        self._audit_event("permission", action, "deny", "no approver available", path)
         return False
+
+    def _audit_event(
+        self,
+        event: str,
+        action: str,
+        decision: str,
+        detail: str = "",
+        path: str = "",
+    ) -> None:
+        try:
+            self.events.emit(event, {
+                "action": action,
+                "decision": decision,
+                "detail": detail[:300],
+                "path": path,
+            })
+        except Exception:  # noqa: BLE001 - auditing is best effort
+            return
+
+    def run_tool(self, name: str, arguments: dict[str, Any]) -> "ToolOutcome":
+        """Run one tool and wrap its result in a structured envelope.
+
+        This is the path the agent loop uses. ``dispatch`` remains the raw
+        tool API for callers that only need the string result.
+        """
+        started = time.monotonic()
+        try:
+            result = self.dispatch(name, arguments)
+        except ChatCancelled:
+            return ToolOutcome(
+                text="error: cancelled by user",
+                data={"tool": name},
+                error="cancelled by user",
+                duration_ms=(time.monotonic() - started) * 1000,
+            )
+        except (ToolError, TypeError, ValueError, KeyError, OSError) as exc:
+            return ToolOutcome(
+                text=f"error: {exc}",
+                data={"tool": name},
+                error=str(exc),
+                duration_ms=(time.monotonic() - started) * 1000,
+            )
+        except Exception as exc:  # noqa: BLE001 - one tool must not kill the turn
+            traceback.print_exc()
+            return ToolOutcome(
+                text=f"error: {type(exc).__name__}: {exc}",
+                data={"tool": name},
+                error=f"{type(exc).__name__}: {exc}",
+                duration_ms=(time.monotonic() - started) * 1000,
+            )
+        images: list[dict[str, Any]] = []
+        image: Any = None
+        if isinstance(result, ToolImage):
+            image = result
+            images.append({"name": result.name})
+            result = result.text
+        elif not isinstance(result, str):
+            result = str(result)
+        return ToolOutcome(
+            text=result,
+            data={"tool": name},
+            duration_ms=(time.monotonic() - started) * 1000,
+            images=images,
+            image=image,
+        )
 
     def _plan_guard(self, action: str, detail: str) -> bool:
         """Gate state-changing actions while plan mode is on."""
@@ -24813,6 +27116,42 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         if self.mcp is not None:
             self.mcp.close()
 
+    def search_tools(
+        self,
+        query: str = "",
+        include_schemas: bool = False,
+        limit: int = 20,
+    ) -> str:
+        """Search the live tool list by name and description."""
+        words = [part.lower() for part in str(query or "").split() if part.strip()]
+        limit = max(1, min(int(limit or 20), 100))
+        matches: list[dict[str, Any]] = []
+        for schema in tool_schemas(self):
+            function = schema.get("function") or {}
+            name = str(function.get("name") or "")
+            description = str(function.get("description") or "")
+            haystack = (name + " " + description).lower()
+            if words and not any(word in haystack for word in words):
+                continue
+            matches.append(schema)
+            if len(matches) >= limit:
+                break
+        if not matches:
+            return "(no matching tools)"
+        rows: list[str] = []
+        for schema in matches:
+            function = schema["function"]
+            row = f"{function['name']}: {function.get('description', '')}"
+            if include_schemas:
+                row += "\n" + json.dumps(
+                    function.get("parameters") or {}, ensure_ascii=False
+                )
+            rows.append(row)
+        suffix = ""
+        if len(matches) >= limit:
+            suffix = f"\n(stopped at {limit} results)"
+        return "\n\n".join(rows) + suffix
+
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
         name, arguments = _normalize_tool_call(name, arguments)
         if self.memory_only and name not in MEMORY_TOOL_NAMES:
@@ -24903,7 +27242,48 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             self._validate_gui_arguments(name, arguments)
         if name in SSH_TOOL_NAMES and isinstance(arguments, dict):
             self._validate_ssh_arguments(name, arguments)
-        return handler(**arguments)
+        self._run_hooks("pre_tool", {"name": name, "arguments": arguments}, block=True)
+        try:
+            result = handler(**arguments)
+        except Exception as exc:
+            self._run_hooks(
+                "post_tool",
+                {"name": name, "arguments": arguments, "error": str(exc), "ok": False},
+            )
+            raise
+        self._run_hooks(
+            "post_tool",
+            {"name": name, "arguments": arguments, "ok": True},
+        )
+        return result
+
+    def _run_hooks(
+        self, event: str, payload: dict[str, Any], *, block: bool = False
+    ) -> None:
+        manager = self.hook_manager
+        if manager is None or not manager.enabled:
+            return
+        failures = manager.run(event, payload)
+        blocking = [
+            (hook, output) for hook, output, _rc in failures
+            if block and bool(hook.get("block"))
+        ]
+        for hook, output, rc in failures:
+            self.events.emit(
+                "hook",
+                {
+                    "event": event,
+                    "name": hook.get("name") or hook.get("command", "")[:80],
+                    "ok": rc == 0,
+                    "rc": rc,
+                    "output": output[:1000],
+                },
+            )
+        if blocking:
+            raise ToolError(
+                "pre_tool hook blocked the call: "
+                + "; ".join(str(output or "non-zero exit")[:300] for _h, output in blocking)
+            )
 
     def _validate_gui_arguments(self, name: str, arguments: dict[str, Any]) -> None:
         schema = next(
@@ -27148,6 +29528,7 @@ def run_turn(
     verbose_tools: bool = False,
     context_window: int | None = None,
     stream: bool = False,
+    budget: "TurnBudget | None" = None,
 ) -> bool:
     # CLI/scheduled callers have no request scope; give each turn its own
     # context instead of sharing the process-wide fallback.
@@ -27155,7 +29536,7 @@ def run_turn(
         return _run_turn_impl(
             client, workspace, messages, max_steps, show_thinking,
             session, emit, emit_data, tools, cancel_event, verbose_tools,
-            context_window, stream,
+            context_window, stream, budget,
         )
     scope = SessionWorkspace(
         workspace.root,
@@ -27173,7 +29554,7 @@ def run_turn(
         return _run_turn_impl(
             client, workspace, messages, max_steps, show_thinking,
             session, emit, emit_data, tools, cancel_event, verbose_tools,
-            context_window, stream,
+            context_window, stream, budget,
         )
     finally:
         _turn.reset(token)
@@ -27193,6 +29574,7 @@ def _run_turn_impl(
     verbose_tools: bool = False,
     context_window: int | None = None,
     stream: bool = False,
+    budget: "TurnBudget | None" = None,
 ) -> bool:
     """Let the model call tools until it produces a final answer. Returns True if it did."""
 
@@ -27207,6 +29589,30 @@ def _run_turn_impl(
     # 不能让它混进这一轮的 assistant 消息。
     workspace.pending_images = []
     reply_index = 0
+    turn_id = f"{int(time.time())}-{secrets.token_hex(4)}"
+    turn_started = time.monotonic()
+    turn_budget = budget
+    if turn_budget is None:
+        cfg = workspace.budget_config if isinstance(workspace.budget_config, dict) else {}
+        turn_budget = TurnBudget(
+            max_seconds=cfg.get("max_seconds", 0),
+            max_tool_calls=cfg.get("max_tool_calls", 0),
+            max_model_calls=cfg.get("max_model_calls", 0),
+        )
+    budget_exceeded = {"reason": ""}
+    workspace.events.emit(
+        "turn_start",
+        {
+            "max_steps": max_steps,
+            "workspace": workspace.root,
+            "budget": turn_budget.snapshot(),
+        },
+        turn_id,
+    )
+    workspace._run_hooks(
+        "turn_start",
+        {"turn": turn_id, "workspace": workspace.root, "max_steps": max_steps},
+    )
 
     def tool_payload(name: str, raw_arguments: Any) -> dict[str, Any] | None:
         """Structured fields for a tool event, so the web UI does not have to
@@ -27224,6 +29630,14 @@ def _run_turn_impl(
         return {"name": name, "arguments": args if isinstance(args, dict) else None}
 
     def report(kind: str, text: str, data: dict[str, Any] | None = None) -> None:
+        if kind not in (
+            "content_delta", "thinking_delta", "command_output", "command_tick"
+        ):
+            workspace.events.emit(
+                kind,
+                {"text": text if len(str(text)) <= 4000 else str(text)[:4000], "data": data or {}},
+                turn_id,
+            )
         if kind == "thinking" and stream_state["thinking"]:
             stream_state["thinking"] = False
             if emit is not None:
@@ -27357,6 +29771,9 @@ def _run_turn_impl(
         to the ``last`` block, so it is dropped to keep the line short.
         """
         parts = []
+        model_name = str(getattr(client, "model", "") or "")
+        if model_name:
+            parts.append(f"model:{model_name}")
         # last: 最后一次模型调用；total: 整轮所有调用累计。
         if last_call_usage:
             last_cached = max(
@@ -27423,6 +29840,10 @@ def _run_turn_impl(
         for _ in range(max_steps):
             if cancel_event is not None and cancel_event.is_set():
                 report("warning", "已停止")
+                return False
+            exhausted = turn_budget.check_model()
+            if exhausted:
+                report("warning", f"[budget] {exhausted}; stopping this turn")
                 return False
             reply_index += 1
             stream_state["content"] = False
@@ -27580,34 +30001,44 @@ def _run_turn_impl(
 
             def execute_tool(name: str, raw_arguments: str) -> tuple[Any, ToolImage | None]:
                 """Run one tool; returns (text result, optional image)."""
+                exhausted = turn_budget.check_tools(1)
+                if exhausted:
+                    budget_exceeded["reason"] = exhausted
+                    return f"error: [budget] {exhausted}", None
+                turn_budget.consume_tools(1)
                 try:
                     arguments = json.loads(raw_arguments)
                     if not isinstance(arguments, dict):
                         raise TypeError("arguments must be a JSON object")
-                    result = workspace.dispatch(name, arguments)
-                except (
-                    json.JSONDecodeError,
-                    ToolError,
-                    TypeError,
-                    ValueError,
-                    KeyError,
-                    OSError,
-                ) as exc:
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    workspace.events.emit(
+                        "tool_end",
+                        {"name": name, "ok": False, "error": str(exc)},
+                        turn_id,
+                    )
                     return f"error: {exc}", None
-                except Exception as exc:  # noqa: BLE001 - one tool must not kill the turn
-                    # An unexpected bug inside a tool implementation is contained
-                    # to that call: the traceback still reaches stderr, but the
-                    # model gets a normal error result instead of the whole turn
-                    # aborting (and every later tool_call going unanswered).
-                    traceback.print_exc()
-                    return f"error: {type(exc).__name__}: {exc}", None
-                tool_image: ToolImage | None = None
-                if isinstance(result, ToolImage):
-                    tool_image = result
-                    result = result.text
-                elif not isinstance(result, str):
-                    result = str(result)
-                return result, tool_image
+                started = time.monotonic()
+                workspace.events.emit(
+                    "tool_start",
+                    {"name": name, "arguments": arguments},
+                    turn_id,
+                )
+                outcome = workspace.run_tool(name, arguments)
+                elapsed_ms = (time.monotonic() - started) * 1000
+                workspace.events.emit(
+                    "tool_end",
+                    {
+                        "name": name,
+                        "ok": outcome.ok,
+                        "error": outcome.error,
+                        "duration_ms": round(elapsed_ms, 3),
+                    },
+                    turn_id,
+                )
+                tool_image: ToolImage | None = (
+                    outcome.image if isinstance(outcome.image, ToolImage) else None
+                )
+                return outcome.text, tool_image
 
             # 同一回合里模型经常重复请求同一个文件/搜索（尤其是并行调用时），
             # 结果已经要回到上下文里了，再执行一次只是浪费 I/O 和 token。
@@ -27776,6 +30207,10 @@ def _run_turn_impl(
                 conversation.append(Message.from_wire(shot))
             pending_images.clear()
 
+            if budget_exceeded["reason"]:
+                report("warning", f"[budget] {budget_exceeded['reason']}; stopping this turn")
+                return False
+
             if workspace.plan_result is not None:
                 report("plan", workspace.plan_result.get("plan", ""))
                 return True
@@ -27799,6 +30234,39 @@ def _run_turn_impl(
         )
         return False
     finally:
+        end_payload = {
+            "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
+            "budget": turn_budget.snapshot(),
+            "usage": dict(usage_total),
+            "truncated": truncated,
+        }
+        workspace.events.emit("turn_end", end_payload, turn_id)
+        workspace._run_hooks("turn_end", {"turn": turn_id, **end_payload})
+        elapsed = time.monotonic() - turn_started
+        notifier = getattr(workspace, "notifier", None)
+        if (
+            isinstance(notifier, Notifier)
+            and notifier.enabled
+            and elapsed >= notifier.min_seconds
+            and not end_payload["cancelled"]
+        ):
+            body = ""
+            if isinstance(last_reply, dict):
+                content = last_reply.get("content")
+                if isinstance(content, str):
+                    body = content.strip()
+            title = "benben-agent: done"
+            if truncated:
+                title = "benben-agent: output truncated"
+            notifier.notify(
+                title,
+                body or f"Turn completed in {elapsed:.0f}s",
+                kind="turn",
+                session_uuid=(
+                    getattr(_turn_context().session, "uuid", "")
+                    or getattr(workspace, "session_uuid", "")
+                ),
+            )
         workspace.cancel_event = None
         workspace.command_output = None
         workspace.command_tick = None
@@ -27919,7 +30387,9 @@ TASK_SUBAGENT_READ_ONLY_TOOLS = frozenset(
 )
 # 子代理一律拿不到的工具，不分读写。spawn_task 是禁止嵌套；
 # manage_task_profile 是禁止子代理重写它自己（或后续子代理）的行为定义。
-TASK_SUBAGENT_BLOCKED_TOOLS = frozenset({"spawn_task", "manage_task_profile"})
+TASK_SUBAGENT_BLOCKED_TOOLS = frozenset({
+    "spawn_task", "spawn_tasks", "manage_task_profile", "search_tools"
+})
 
 
 class TaskSubagentResult(NamedTuple):
@@ -29458,7 +31928,8 @@ def run_mcp_command(
             "usage: /mcp [on|off|add [name]|edit <name>|remove <name>|"
             "enable|disable <name>|test <name>|tools [server]|"
             "resources [server]|resource <server> <uri>|prompts [server]|"
-            "prompt <server> <name> [key=value]|logs <server>|restart <server>]"
+            "prompt <server> <name> [key=value]|logs <server>|restart <server>|"
+            "auth <server>]"
         )
         return
     if action in ("on", "off"):
@@ -29610,6 +32081,22 @@ def run_mcp_command(
             return
         print(manager.logs_text(rest))
         return
+    if action == "auth":
+        if not rest:
+            print("usage: /mcp auth <server>")
+            return
+        raw = (config.get("mcpServers") or {}).get(rest) if config is not None else None
+        if not isinstance(raw, dict) or not raw.get("url"):
+            print(f"error: MCP server {rest} is not an HTTP server", file=sys.stderr)
+            return
+        try:
+            token = McpOAuth(rest, str(raw.get("url")), raw).get_token(interactive=True)
+        except McpError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return
+        print(f"OAuth token acquired for {rest} ({len(token)} chars); restarting server")
+        print(manager.restart(rest))
+        return
     if action == "restart":
         if not rest:
             print("usage: /mcp restart <server>")
@@ -29620,7 +32107,8 @@ def run_mcp_command(
         "usage: /mcp [on|off|add [name]|edit <name>|remove <name>|"
         "enable|disable <name>|test <name>|tools [server]|"
         "resources [server]|resource <server> <uri>|prompts [server]|"
-        "prompt <server> <name> [key=value]|logs <server>|restart <server>]"
+        "prompt <server> <name> [key=value]|logs <server>|restart <server>|"
+        "auth <server>]"
     )
 
 
@@ -31489,6 +33977,27 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
         freeform="路径",
     ),
     SlashCommand("context", "查看上下文估算用量", scopes=CLI_ONLY),
+    SlashCommand("commands", "列出用户自定义命令", scopes=CLI_ONLY, aliases=("custom",)),
+    SlashCommand(
+        "permissions", "授权模式与规则", scopes=CLI_ONLY,
+        children=[
+            _lit("mode", "切换授权模式", children=[_free("模式")]),
+            _lit("allow", "添加允许规则", children=[_free("action", repeat=True)]),
+            _lit("deny", "添加拒绝规则", children=[_free("action", repeat=True)]),
+            _lit("clear", "清空规则"),
+        ],
+    ),
+    SlashCommand(
+        "sandbox", "命令沙箱", scopes=CLI_ONLY,
+        children=[
+            _lit("mode", "切换沙箱后端", children=[_free("模式")]),
+            _lit("network", "允许/禁止沙箱网络", children=[_free("on|off")]),
+        ],
+    ),
+    SlashCommand("notifications", "长任务完成通知", scopes=CLI_ONLY),
+    SlashCommand("trace", "事件追踪与回放", scopes=CLI_ONLY, freeform="on|off|replay"),
+    SlashCommand("rewind", "回退最近 N 个用户回合（只改对话）", scopes=CLI_ONLY, freeform="N"),
+    SlashCommand("fork", "从当前上下文复制新会话", scopes=CLI_ONLY, freeform="标题"),
     SlashCommand(
         "compact", "压缩上下文，保留最近 N 个用户回合", scopes=BOTH,
         children=[
@@ -31567,6 +34076,7 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
             _lit("prompt", "渲染提示词", children=[_dyn("mcp", children=[_free("名称")])]),
             _lit("logs", "查看日志", children=[_dyn("mcp")]),
             _lit("restart", "重启服务", children=[_dyn("mcp")]),
+            _lit("auth", "OAuth 授权", children=[_dyn("mcp")]),
         ],
     ),
     SlashCommand(
@@ -32531,11 +35041,71 @@ def _replay_block(prefix: str, text: str, color: bool) -> str:
     """
     rendered = render_markdown(text, color=color).strip("\n")
     lines = rendered.split("\n") if rendered else [""]
-    indent = " " * max(2, _display_width(prefix))
+    # Continuation lines stay at two spaces instead of lining up under the
+    # "agent> " prompt. Long answers read better with a small fixed indent than
+    # with a seven-column text block, and it matches the streaming renderer.
+    indent = "  "
     out = [prefix + lines[0]]
     for line in lines[1:]:
         out.append((indent + line) if line else "")
     return "\n".join(out)
+
+
+def _tui_history_entries(
+    messages: list[dict[str, Any]],
+    turns: int,
+) -> list[tuple[str, str]]:
+    """Rebuild TUI transcript entries for the last N user turns.
+
+    Unlike the CLI replay, the TUI keeps tool calls and tool results as
+    separate rows so they can be expanded and collapsed individually.
+    """
+    if turns <= 0 or not messages:
+        return []
+    starts = [
+        index for index, message in enumerate(messages)
+        if message.get("role") == "user"
+        and not message.get("_compact")
+        and not message.get("_tool_image")
+    ]
+    if not starts:
+        return []
+    start = starts[-turns] if len(starts) >= turns else starts[0]
+    entries: list[tuple[str, str]] = []
+    for message in messages[start:]:
+        if message.get("_tool_image"):
+            continue
+        role = message.get("role")
+        if message.get("_compact"):
+            text = _replay_text(message.get("content")).strip()
+            entries.append(("system", "\u2500\u2500 context summary \u2500\u2500"))
+            if text:
+                entries.append(("system", text))
+            continue
+        if role == "user":
+            text = _replay_text(message.get("content")).strip()
+            if text:
+                entries.append(("user", text))
+            continue
+        if role == "assistant":
+            thinking = message.get("_thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                entries.append(("thinking", thinking.strip()))
+            text = _replay_text(message.get("content")).strip()
+            if text:
+                entries.append(("assistant", text))
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                name = str(function.get("name") or "tool")
+                arguments = str(function.get("arguments") or "")
+                arguments = arguments.replace("\n", " ")[:500]
+                entries.append(("tool", f"\u2699 [{name}] {arguments}".rstrip()))
+            continue
+        if role == "tool":
+            text = _replay_text(message.get("content")).strip()
+            if text:
+                entries.append(("tool_result", text))
+    return entries
 
 
 def replay_history(
@@ -35210,6 +37780,107 @@ option { background: var(--surface); color: var(--text); }
             <option value="approve">approve</option>
             <option value="deny">deny</option>
           </select>
+        </div>
+      </div>
+    </details>
+
+    <details class="settings-section">
+      <summary>授权与沙箱</summary>
+      <div class="settings-hint">授权决定能不能做，沙箱决定做坏时最多影响多大范围；保存后立即生效。</div>
+      <div class="settings-grid">
+        <div class="form-row">
+          <label for="set-permissions-mode">权限模式</label>
+          <select id="set-permissions-mode">
+            <option value="ask">ask（写操作询问）</option>
+            <option value="auto">auto（自动放行）</option>
+            <option value="read-only">read-only（只读）</option>
+            <option value="plan">plan（计划审批）</option>
+            <option value="bypass">bypass（跳过审批）</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="set-sandbox-mode">命令沙箱</label>
+          <select id="set-sandbox-mode">
+            <option value="off">off</option>
+            <option value="auto">auto（自动选择后端）</option>
+            <option value="bwrap">bwrap（Linux）</option>
+            <option value="seatbelt">seatbelt（macOS）</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="set-sandbox-on-denial">沙箱拦截后</label>
+          <select id="set-sandbox-on-denial">
+            <option value="ask">ask（询问是否无沙箱重试一次）</option>
+            <option value="deny">deny（直接返回错误）</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-sandbox-network" type="checkbox"> 沙箱内允许网络</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-sandbox-allow-unsandboxed" type="checkbox"> 后端不可用时允许无沙箱执行</label>
+        </div>
+      </div>
+      <div class="form-row">
+        <label for="set-permission-rules">权限规则（每行：allow/deny action pattern）</label>
+        <textarea id="set-permission-rules" rows="4" placeholder="deny write_file *.pem&#10;allow run_command ls*"></textarea>
+      </div>
+      <div class="form-row">
+        <label for="set-sandbox-writable">额外可写目录（每行一个）</label>
+        <textarea id="set-sandbox-writable" rows="3" placeholder="/home/me/cache"></textarea>
+      </div>
+    </details>
+
+    <details class="settings-section">
+      <summary>预算、追踪与通知</summary>
+      <div class="settings-hint">0 表示该预算不限制；追踪和通知立即生效。</div>
+      <div class="settings-grid">
+        <div class="form-row">
+          <label for="set-budget-seconds">单回合墙钟预算（秒）</label>
+          <input id="set-budget-seconds" type="number" min="0" max="86400">
+        </div>
+        <div class="form-row">
+          <label for="set-budget-tool-calls">单回合工具调用上限</label>
+          <input id="set-budget-tool-calls" type="number" min="0" max="100000">
+        </div>
+        <div class="form-row">
+          <label for="set-budget-model-calls">单回合模型调用上限</label>
+          <input id="set-budget-model-calls" type="number" min="0" max="10000">
+        </div>
+        <div class="form-row">
+          <label for="set-notify-after">完成通知最短时长（秒）</label>
+          <input id="set-notify-after" type="number" min="0" max="3600">
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-trace-enabled" type="checkbox"> 写事件追踪 trace</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-commands-enabled" type="checkbox"> 加载自定义命令</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-notifications-enabled" type="checkbox"> 启用完成通知</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-notifications-desktop" type="checkbox"> 发送桌面通知</label>
+        </div>
+      </div>
+      <div class="settings-hint">数据保留：0 表示不自动清理；保存后立即执行一次。</div>
+      <div class="settings-grid">
+        <div class="form-row">
+          <label for="set-trace-days">trace 保留天数</label>
+          <input id="set-trace-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
+          <label for="set-checkpoint-days">checkpoint 保留天数</label>
+          <input id="set-checkpoint-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
+          <label for="set-notification-days">通知保留天数</label>
+          <input id="set-notification-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
+          <label for="set-audit-days">审计保留天数</label>
+          <input id="set-audit-days" type="number" min="0" max="3650">
         </div>
       </div>
     </details>
@@ -40321,6 +42992,28 @@ function settingsLines(name) {
     .filter(Boolean);
 }
 
+function formatPermissionRules(rules) {
+  return (rules || []).map(rule => {
+    const pattern = rule.path || rule.pattern || "*";
+    return [rule.decision, rule.action, pattern].filter(Boolean).join(" ");
+  }).join("\n");
+}
+
+function parsePermissionRules(text) {
+  return String(text || "")
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => {
+      const parts = line.split(/\s+/);
+      const decision = (parts[0] || "").toLowerCase();
+      const action = parts[1] || "";
+      const pattern = parts.slice(2).join(" ");
+      return { decision, action, pattern, path: "" };
+    })
+    .filter(rule => (rule.decision === "allow" || rule.decision === "deny") && rule.action);
+}
+
 function populateSettings(defaults) {
   const d = defaults || {};
   const web = d.web || {};
@@ -40377,6 +43070,32 @@ function populateSettings(defaults) {
   settingsSet("stream-idle", d.stream_idle_timeout);
   settingsSet("stream-connect", d.stream_connect_timeout);
   settingsSet("stream-flush", d.stream_flush_ms);
+  const permissions = d.permissions || {};
+  settingsSet("permissions-mode", permissions.mode || "auto");
+  settingsSet("permission-rules", formatPermissionRules(permissions.rules || []));
+  const sandbox = d.sandbox || {};
+  settingsSet("sandbox-mode", sandbox.mode || "off");
+  settingsSet("sandbox-network", sandbox.network !== false);
+  settingsSet("sandbox-on-denial", sandbox.on_denial || "ask");
+  settingsSet("sandbox-allow-unsandboxed", sandbox.allow_unsandboxed);
+  settingsSet("sandbox-writable", sandbox.writable_roots || []);
+  const budget = d.budget || {};
+  settingsSet("budget-seconds", budget.max_seconds);
+  settingsSet("budget-tool-calls", budget.max_tool_calls);
+  settingsSet("budget-model-calls", budget.max_model_calls);
+  const trace = d.trace || {};
+  settingsSet("trace-enabled", trace.enabled);
+  const commands = d.commands || {};
+  settingsSet("commands-enabled", commands.enabled !== false);
+  const notifications = d.notifications || {};
+  settingsSet("notifications-enabled", notifications.enabled !== false);
+  settingsSet("notifications-desktop", notifications.desktop);
+  settingsSet("notify-after", notifications.min_seconds);
+  const retention = d.retention || {};
+  settingsSet("trace-days", retention.trace_days);
+  settingsSet("checkpoint-days", retention.checkpoint_days);
+  settingsSet("notification-days", retention.notification_days);
+  settingsSet("audit-days", retention.audit_days);
 }
 
 function collectSettings() {
@@ -40436,6 +43155,35 @@ function collectSettings() {
     stream_idle_timeout: settingsNumber("stream-idle"),
     stream_connect_timeout: settingsNumber("stream-connect"),
     stream_flush_ms: settingsNumber("stream-flush"),
+    permissions: {
+      mode: settingsText("permissions-mode") || "auto",
+      rules: parsePermissionRules(settingsText("permission-rules")),
+    },
+    sandbox: {
+      mode: settingsText("sandbox-mode") || "off",
+      network: settingsBool("sandbox-network"),
+      on_denial: settingsText("sandbox-on-denial") || "ask",
+      allow_unsandboxed: settingsBool("sandbox-allow-unsandboxed"),
+      writable_roots: settingsLines("sandbox-writable"),
+    },
+    budget: {
+      max_seconds: settingsNumber("budget-seconds"),
+      max_tool_calls: settingsNumber("budget-tool-calls"),
+      max_model_calls: settingsNumber("budget-model-calls"),
+    },
+    trace: { enabled: settingsBool("trace-enabled") },
+    commands: { enabled: settingsBool("commands-enabled") },
+    notifications: {
+      enabled: settingsBool("notifications-enabled"),
+      desktop: settingsBool("notifications-desktop"),
+      min_seconds: settingsNumber("notify-after"),
+    },
+    retention: {
+      trace_days: settingsNumber("trace-days"),
+      checkpoint_days: settingsNumber("checkpoint-days"),
+      notification_days: settingsNumber("notification-days"),
+      audit_days: settingsNumber("audit-days"),
+    },
   };
 }
 
@@ -46720,6 +49468,89 @@ class WebApp:
                         if isinstance(item, str) and str(item).strip()
                     )
                     applied.append("confirm_skip_paths")
+            if "permissions" in values and isinstance(values["permissions"], dict):
+                manager = workspace.permissions
+                if manager is None:
+                    manager = PermissionManager(
+                        "auto", workspace_root=workspace.root
+                    )
+                    workspace.permissions = manager
+                manager.mode = str(values["permissions"].get("mode") or manager.mode)
+                manager.rules = PermissionManager._normalize_rules(
+                    values["permissions"].get("rules")
+                )
+                workspace.invalidate_tool_schemas()
+                applied.append("permissions")
+                prompt_inputs_changed = True
+            if "sandbox" in values and isinstance(values["sandbox"], dict):
+                sandbox_values = values["sandbox"]
+                runner = workspace.sandbox
+                runner.mode = str(sandbox_values.get("mode") or runner.mode)
+                runner.network = bool(sandbox_values.get("network", runner.network))
+                runner.writable_roots = [
+                    os.path.realpath(str(item))
+                    for item in (sandbox_values.get("writable_roots") or [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                runner.allow_unsandboxed = bool(
+                    sandbox_values.get("allow_unsandboxed", runner.allow_unsandboxed)
+                )
+                on_denial = str(
+                    sandbox_values.get("on_denial", runner.on_denial)
+                ).strip().lower()
+                if on_denial in SANDBOX_ON_DENIAL:
+                    runner.on_denial = on_denial
+                applied.append("sandbox")
+            if "budget" in values and isinstance(values["budget"], dict):
+                workspace.budget_config = {
+                    "max_seconds": float(values["budget"].get("max_seconds", 0) or 0),
+                    "max_tool_calls": int(values["budget"].get("max_tool_calls", 0) or 0),
+                    "max_model_calls": int(values["budget"].get("max_model_calls", 0) or 0),
+                }
+                applied.append("budget")
+            if "trace" in values and isinstance(values["trace"], dict):
+                if bool(values["trace"].get("enabled")):
+                    if workspace.trace_sink is None:
+                        workspace.trace_sink = TraceSink(workspace.session_uuid or "")
+                        workspace._trace_token = workspace.events.subscribe(
+                            workspace.trace_sink.record
+                        )
+                else:
+                    if workspace.trace_sink is not None:
+                        workspace.events.unsubscribe(
+                            getattr(workspace, "_trace_token", 0)
+                        )
+                        workspace.trace_sink = None
+                applied.append("trace")
+            if "commands" in values and isinstance(values["commands"], dict):
+                if bool(values["commands"].get("enabled")):
+                    if workspace.command_store is None:
+                        workspace.command_store = CommandStore(workspace.root)
+                else:
+                    workspace.command_store = None
+                applied.append("commands")
+            if "hooks" in values and isinstance(values["hooks"], dict):
+                workspace.hook_manager = HookManager(
+                    values["hooks"].get("hooks"),
+                    root=workspace.root,
+                    enabled=bool(values["hooks"].get("enabled")),
+                )
+                applied.append("hooks")
+            if "notifications" in values and isinstance(values["notifications"], dict):
+                notifications = values["notifications"]
+                workspace.notifier.enabled = bool(
+                    notifications.get("enabled", workspace.notifier.enabled)
+                )
+                workspace.notifier.desktop = bool(
+                    notifications.get("desktop", workspace.notifier.desktop)
+                )
+                workspace.notifier.min_seconds = float(
+                    notifications.get("min_seconds", workspace.notifier.min_seconds)
+                )
+                applied.append("notifications")
+            if "retention" in values and isinstance(values["retention"], dict):
+                pruned = prune_data_retention(values["retention"])
+                applied.append("retention")
             if "thinking" in values:
                 # Settings only carry defaults now; a session keeps whatever it
                 # already chose, so flipping this cannot retarget a running turn.
@@ -50769,6 +53600,2771 @@ def route_post_api_chat(self, request):
     self._handle_chat(payload, parsed.path.endswith("/stream"))
     return
 
+
+
+
+def _enable_windows_vt() -> bool:
+    """Enable ANSI escape processing on the Windows console."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return bool(
+            kernel32.SetConsoleMode(
+                handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+
+
+class _WinVtInput:
+    """Read Windows console input in VT mode.
+
+    Newer consoles (including Windows Terminal/ConPTY) can expose input as a
+    VT stream. Reading that stream as UTF-8 is what makes Chinese IME commits
+    arrive as ordinary characters instead of disappearing between composition
+    and KEY_EVENT records.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        self.handle = self.kernel32.GetStdHandle(-10)
+        self.old_mode: int | None = None
+        mode = wintypes.DWORD()
+        if self.kernel32.GetConsoleMode(self.handle, ctypes.byref(mode)):
+            self.old_mode = int(mode.value)
+            new_mode = (
+                (mode.value | 0x0200 | 0x0080)
+                & ~(0x0040 | 0x0001 | 0x0002 | 0x0004)
+            )
+            if not self.kernel32.SetConsoleMode(self.handle, new_mode):
+                raise OSError("cannot enable virtual-terminal input")
+        else:
+            raise OSError("cannot read console input mode")
+        import codecs
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._buffer = ""
+        self._queue: "queue.Queue[bytes]" = queue.Queue()
+        self._stop = threading.Event()
+        self._fd = sys.stdin.fileno()
+        self._reader = threading.Thread(
+            target=self._read_loop, name="win-vt-input", daemon=True
+        )
+        self._reader.start()
+        # Kept for callers that look at mouse coordinates.
+        self.last_mouse_row = -1
+        self.last_mouse_col = -1
+
+    def _read_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data = os.read(self._fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            self._queue.put(data)
+
+    def read_key(self, timeout: "float | None") -> Any:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._buffer:
+            remaining = None
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    return None
+            try:
+                data = self._queue.get(timeout=remaining)
+            except queue.Empty:
+                return None
+            self._buffer += self._decoder.decode(data)
+        char = self._buffer[0]
+        self._buffer = self._buffer[1:]
+        return char
+
+    def close(self) -> None:
+        self._stop.set()
+        if self.old_mode is not None:
+            try:
+                self.kernel32.SetConsoleMode(self.handle, self.old_mode)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class _WinConsoleInput:
+    """Read console input natively on Windows.
+
+    ``msvcrt.getwch`` is line/IME-sensitive and can miss composition input.
+    ReadConsoleInputW gives us key events, committed Unicode characters,
+    mouse wheel/clicks and resize events in one place.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.wintypes = wintypes
+        self.kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        self.handle = self.kernel32.GetStdHandle(-10)
+        self.old_mode: int | None = None
+        mode = wintypes.DWORD()
+        if self.kernel32.GetConsoleMode(self.handle, ctypes.byref(mode)):
+            self.old_mode = int(mode.value)
+            # Enable mouse/extended flags and disable QuickEdit. Keep
+            # ENABLE_PROCESSED_INPUT on: the Windows console IME relies on it
+            # for composition/commit, and Ctrl+C is handled by our SIGINT
+            # handler instead of the normal key path.
+            # Console IME needs PROCESSED_INPUT, but line/echo/VT input modes
+            # can keep composition from reaching ReadConsoleInputW. Use raw
+            # key events while preserving IME processing.
+            new_mode = (
+                (mode.value | 0x0010 | 0x0080)
+                & ~(0x0040 | 0x0002 | 0x0004 | 0x0200)
+            )
+            self.kernel32.SetConsoleMode(self.handle, new_mode)
+        self.debug_path = (
+            os.path.join(SESSION_DIR, "tui-keys.log")
+            if os.environ.get("BENBEN_TUI_DEBUG_KEYS") else ""
+        )
+        self.last_mouse_row = -1
+        self.last_mouse_col = -1
+
+        class KEY_EVENT_RECORD(ctypes.Structure):
+            _fields_ = [
+                ("bKeyDown", wintypes.BOOL),
+                ("wRepeatCount", wintypes.WORD),
+                ("wVirtualKeyCode", wintypes.WORD),
+                ("wVirtualScanCode", wintypes.WORD),
+                ("uChar", wintypes.WCHAR),
+                ("dwControlKeyState", wintypes.DWORD),
+            ]
+
+        class MOUSE_EVENT_RECORD(ctypes.Structure):
+            _fields_ = [
+                ("dwMousePosition", wintypes.COORD),
+                ("dwButtonState", wintypes.DWORD),
+                ("dwControlKeyState", wintypes.DWORD),
+                ("dwEventFlags", wintypes.DWORD),
+            ]
+
+        class WINDOW_BUFFER_SIZE_RECORD(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.COORD)]
+
+        class EVENT_UNION(ctypes.Union):
+            _fields_ = [
+                ("KeyEvent", KEY_EVENT_RECORD),
+                ("MouseEvent", MOUSE_EVENT_RECORD),
+                ("WindowBufferSizeEvent", WINDOW_BUFFER_SIZE_RECORD),
+            ]
+
+        class INPUT_RECORD(ctypes.Structure):
+            _fields_ = [("EventType", wintypes.WORD), ("Event", EVENT_UNION)]
+
+        self.INPUT_RECORD = INPUT_RECORD
+
+    def _debug(self, message: str) -> None:
+        if not self.debug_path:
+            return
+        try:
+            with open(self.debug_path, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+        except OSError:
+            pass
+
+    def read_key(self, timeout: "float | None") -> Any:
+        ctypes = self.ctypes
+        wintypes = self.wintypes
+        WAIT_TIMEOUT = 258
+        KEY_EVENT = 1
+        MOUSE_EVENT = 2
+        WINDOW_BUFFER_SIZE_EVENT = 4
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            wait_ms = 0xFFFFFFFF if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+            if deadline is not None and wait_ms <= 0:
+                return None
+            result = self.kernel32.WaitForSingleObject(self.handle, wait_ms)
+            if result == WAIT_TIMEOUT:
+                return None
+            record = self.INPUT_RECORD()
+            read = wintypes.DWORD()
+            if not self.kernel32.ReadConsoleInputW(
+                self.handle, ctypes.byref(record), 1, ctypes.byref(read)
+            ):
+                return None
+            if read.value < 1:
+                continue
+            if record.EventType == WINDOW_BUFFER_SIZE_EVENT:
+                self._debug("resize")
+                return 1011  # curses.KEY_RESIZE equivalent
+            if record.EventType == MOUSE_EVENT:
+                event = record.Event.MouseEvent
+                self.last_mouse_col = int(event.dwMousePosition.X)
+                self.last_mouse_row = int(event.dwMousePosition.Y)
+                if event.dwEventFlags & 0x0004:
+                    delta = ctypes.c_short(event.dwButtonState >> 16).value
+                    self._debug(f"wheel delta={delta} y={self.last_mouse_row}")
+                    return 2003 if delta > 0 else 2004
+                if event.dwEventFlags == 0 and (event.dwButtonState & 0x0001):
+                    self._debug(f"click y={self.last_mouse_row} x={self.last_mouse_col}")
+                    return 2005
+                continue
+            if record.EventType != KEY_EVENT:
+                self._debug(f"event type={record.EventType}")
+                continue
+            event = record.Event.KeyEvent
+            char = event.uChar
+            self._debug(
+                f"key down={int(event.bKeyDown)} vk={int(event.wVirtualKeyCode)} "
+                f"scan={int(event.wVirtualScanCode)} char={char!r} "
+                f"ctrl={int(event.dwControlKeyState)}"
+            )
+            if not event.bKeyDown:
+                continue
+            if char and char != "\x00":
+                return char
+            vk = int(event.wVirtualKeyCode)
+            mapping = {
+                0x0D: "\r", 0x08: "\x7f", 0x09: "\t", 0x1B: "\x1b",
+                0x25: 1007, 0x27: 1008, 0x26: 1001, 0x28: 1002,
+                0x21: 1003, 0x22: 1004, 0x24: 1005, 0x23: 1006,
+                0x2E: 1009, 0x2D: 1010,
+            }
+            if vk in mapping:
+                return mapping[vk]
+            # Some terminals deliver Ctrl letters only via virtual key.
+            if event.dwControlKeyState & (0x0008 | 0x0004):
+                if 0x41 <= vk <= 0x5A:
+                    return chr(vk - 0x40)
+            continue
+
+    def close(self) -> None:
+        if self.old_mode is None:
+            return
+        try:
+            self.kernel32.SetConsoleMode(self.handle, self.old_mode)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class _AnsiCursesError(Exception):
+    pass
+
+
+class _AnsiWindow:
+    """A tiny modal window for the ANSI backend."""
+
+    def __init__(self, parent: "_AnsiScreen", height: int, width: int, top: int, left: int) -> None:
+        self.parent = parent
+        self.height = max(2, height)
+        self.width = max(2, width)
+        self.top = top
+        self.left = left
+        self._cells: list[list[tuple[str, int]]] = [
+            [(" ", 0) for _ in range(self.width)] for _ in range(self.height)
+        ]
+
+    def keypad(self, flag: bool) -> None:
+        return
+
+    def erase(self) -> None:
+        self._cells = [
+            [(" ", 0) for _ in range(self.width)] for _ in range(self.height)
+        ]
+
+    def box(self) -> None:
+        for x in range(self.width):
+            self._put(0, x, "─", 0)
+            self._put(self.height - 1, x, "─", 0)
+        for y in range(self.height):
+            self._put(y, 0, "│", 0)
+            self._put(y, self.width - 1, "│", 0)
+        self._put(0, 0, "┌", 0)
+        self._put(0, self.width - 1, "┐", 0)
+        self._put(self.height - 1, 0, "└", 0)
+        self._put(self.height - 1, self.width - 1, "┘", 0)
+
+    def _put(self, y: int, x: int, char: str, attr: int) -> None:
+        if 0 <= y < self.height and 0 <= x < self.width:
+            self._cells[y][x] = (char, attr)
+
+    def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
+        if y < 0 or y >= self.height:
+            return
+        limit = min(len(text), max(0, n), self.width - x - 1)
+        for offset, char in enumerate(text[:limit]):
+            self._put(y, x + offset, char, attr)
+
+    def refresh(self) -> None:
+        self.parent._flush_window(self._cells, self.top, self.left)
+
+    def getch(self) -> int:
+        while True:
+            key = self.parent._read_key(0.05)
+            if key is None:
+                continue
+            if isinstance(key, str) and len(key) == 1:
+                return ord(key)
+            return int(key)
+
+
+class _AnsiScreen:
+    """A small curses-compatible screen backed by ANSI escape sequences.
+
+    It exists so the same TUI loop can run on Windows, where Python does not
+    ship ``curses``. Windows 10+ terminals with virtual-terminal processing on
+    give near-identical behaviour to the POSIX curses path.
+    """
+
+    A_NORMAL = 0
+    A_BOLD = 1
+    A_DIM = 2
+    A_REVERSE = 4
+    A_ITALIC = 8
+    A_UNDERLINE = 16
+    KEY_UP = 1001
+    KEY_DOWN = 1002
+    KEY_PPAGE = 1003
+    KEY_NPAGE = 1004
+    KEY_HOME = 1005
+    KEY_END = 1006
+    KEY_LEFT = 1007
+    KEY_RIGHT = 1008
+    KEY_ENTER = 10
+    KEY_BACKSPACE = 8
+    KEY_DC = 1009
+    KEY_IC = 1010
+    A_CYAN = (36 << 16)
+    A_MAGENTA = (35 << 16)
+    A_YELLOW = (33 << 16)
+    A_RED = (31 << 16)
+    A_GREEN = (32 << 16)
+    A_WHITE = (37 << 16)
+    error = _AnsiCursesError
+
+    def __init__(self) -> None:
+        self._out = sys.stdout
+        self._fd = sys.stdin.fileno()
+        self._rows, self._cols = 24, 80
+        self._cells: list[list[tuple[str, int]]] = []
+        self._cursor_x = 0
+        self._cursor_y = 0
+        self._timeout: int | None = None
+        self._started = False
+        self._old_termios: Any = None
+        self._last_frame = ""
+        self._old_output_cp: int | None = None
+        self._old_input_cp: int | None = None
+        self._win_input: Any = None
+        self.last_mouse_row = -1
+        self.last_mouse_col = -1
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self) -> None:
+        try:
+            size = os.get_terminal_size(self._out.fileno())
+        except OSError:
+            size = shutil.get_terminal_size((80, 24))
+        self._cols = max(20, size.columns)
+        self._rows = max(6, size.lines)
+        self._cells = [
+            [(" ", self.A_NORMAL) for _ in range(self._cols)]
+            for _ in range(self._rows)
+        ]
+        self._last_frame = ""
+        if os.name == "nt":
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                self._old_output_cp = int(kernel32.GetConsoleOutputCP())
+                self._old_input_cp = int(kernel32.GetConsoleCP())
+                kernel32.SetConsoleOutputCP(65001)
+                kernel32.SetConsoleCP(65001)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._win_input = _WinVtInput()
+            except Exception:  # noqa: BLE001 - legacy console
+                try:
+                    self._win_input = _WinConsoleInput()
+                except Exception:  # noqa: BLE001 - msvcrt fallback
+                    self._win_input = None
+        else:
+            try:
+                self._old_termios = termios.tcgetattr(self._fd)
+                attrs = termios.tcgetattr(self._fd)
+                attrs[3] &= ~(termios.ICANON | termios.ECHO)
+                attrs[6][termios.VMIN] = 0
+                attrs[6][termios.VTIME] = 0
+                termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+            except (OSError, termios.error):
+                self._old_termios = None
+        self._out.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+        self._out.flush()
+        self._started = True
+
+    def stop(self) -> None:
+        if not self._started:
+            return
+        self._out.write("\x1b[?25h\x1b[?1049l")
+        self._out.flush()
+        if os.name != "nt" and self._old_termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSANOW, self._old_termios)
+            except (OSError, termios.error):
+                pass
+        if self._win_input is not None:
+            self._win_input.close()
+            self._win_input = None
+        if os.name == "nt" and self._old_output_cp is not None:
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                kernel32.SetConsoleOutputCP(self._old_output_cp)
+                if self._old_input_cp is not None:
+                    kernel32.SetConsoleCP(self._old_input_cp)
+            except Exception:  # noqa: BLE001
+                pass
+        self._started = False
+
+    # -- geometry and drawing ---------------------------------------------
+
+    def getmaxyx(self) -> "tuple[int, int]":
+        try:
+            size = os.get_terminal_size(self._out.fileno())
+            if size.columns != self._cols or size.lines != self._rows:
+                self._cols = max(20, size.columns)
+                self._rows = max(6, size.lines)
+                self._cells = [
+                    [(" ", self.A_NORMAL) for _ in range(self._cols)]
+                    for _ in range(self._rows)
+                ]
+        except OSError:
+            pass
+        return self._rows, self._cols
+
+    def erase(self) -> None:
+        self._cells = [
+            [(" ", self.A_NORMAL) for _ in range(self._cols)]
+            for _ in range(self._rows)
+        ]
+
+    def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
+        if y < 0 or y >= self._rows:
+            return
+        col = max(0, x)
+        limit = max(0, n)
+        for char in str(text)[:limit]:
+            if col >= self._cols:
+                break
+            width = max(1, _char_width(char))
+            if col + width > self._cols:
+                break
+            self._cells[y][col] = (char, attr)
+            for extra in range(1, width):
+                self._cells[y][col + extra] = ("", attr)
+            col += width
+
+    def move(self, y: int, x: int) -> None:
+        self._cursor_y = max(0, min(y, self._rows - 1))
+        self._cursor_x = max(0, min(x, self._cols - 1))
+
+    def refresh(self) -> None:
+        frame = "\r\n".join(self._render_row(row) for row in self._cells)
+        if frame != self._last_frame:
+            self._last_frame = frame
+            self._out.write("\x1b[H" + frame)
+        self._out.write(f"\x1b[{self._cursor_y + 1};{self._cursor_x + 1}H\x1b[?25h")
+        self._out.flush()
+
+    def _render_row(self, cells: list[tuple[str, int]]) -> str:
+        parts: list[str] = []
+        active = -1
+        for char, attr in cells:
+            if char == "":
+                continue
+            if attr != active:
+                parts.append("\x1b[0m")
+                color = (attr >> 16) & 0xFF
+                if color:
+                    parts.append(f"\x1b[{color}m")
+                if attr & self.A_BOLD:
+                    parts.append("\x1b[1m")
+                if attr & self.A_DIM:
+                    parts.append("\x1b[2m")
+                if attr & self.A_ITALIC:
+                    parts.append("\x1b[3m")
+                if attr & self.A_UNDERLINE:
+                    parts.append("\x1b[4m")
+                if attr & self.A_REVERSE:
+                    parts.append("\x1b[7m")
+                active = attr
+            parts.append(char)
+        parts.append("\x1b[0m")
+        return "".join(parts)
+
+    def _flush_window(self, cells: list[list[tuple[str, int]]], top: int, left: int) -> None:
+        # A modal painted over the main frame must force a full redraw when it
+        # closes, otherwise the cached main frame would not repaint the border.
+        self._last_frame = ""
+        lines = []
+        for offset, row in enumerate(cells):
+            lines.append(
+                f"\x1b[{top + offset + 1};{left + 1}H"
+                + self._render_row(row)
+            )
+        self._out.write("".join(lines))
+        self._out.flush()
+
+    # -- input -------------------------------------------------------------
+
+    def keypad(self, flag: bool) -> None:
+        return
+
+    def timeout(self, milliseconds: int) -> None:
+        self._timeout = max(0, int(milliseconds))
+
+    def nodelay(self, flag: bool) -> None:
+        self._timeout = 0 if flag else None
+
+    def newwin(self, height: int, width: int, top: int, left: int) -> _AnsiWindow:
+        return _AnsiWindow(self, height, width, max(0, top), max(0, left))
+
+    def get_wch(self) -> Any:
+        timeout = None if self._timeout is None else self._timeout / 1000.0
+        key = self._read_key(timeout)
+        if key is None:
+            raise self.error()
+        return key
+
+    def getch(self) -> int:
+        key = self.get_wch()
+        if isinstance(key, str) and len(key) == 1:
+            return ord(key)
+        return int(key)
+
+    def _read_key(self, timeout: "float | None") -> Any:
+        if os.name == "nt":
+            if self._win_input is not None:
+                key = self._win_input.read_key(timeout)
+                self.last_mouse_row = getattr(self._win_input, "last_mouse_row", -1)
+                self.last_mouse_col = getattr(self._win_input, "last_mouse_col", -1)
+                return key
+            import msvcrt
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key in ("\x00", "\xe0"):
+                        key = msvcrt.getwch()
+                        return {
+                            "H": self.KEY_UP, "P": self.KEY_DOWN,
+                            "I": self.KEY_PPAGE, "Q": self.KEY_NPAGE,
+                            "G": self.KEY_HOME, "O": self.KEY_END,
+                            "K": self.KEY_LEFT, "M": self.KEY_RIGHT,
+                            "S": self.KEY_DC, "R": self.KEY_IC,
+                        }.get(key, key)
+                    return key
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.005)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            wait = 0.05
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - time.monotonic()))
+                if wait <= 0:
+                    return None
+            try:
+                ready, _w, _x = select.select([self._fd], [], [], wait)
+            except (OSError, ValueError):
+                return None
+            if not ready:
+                return None
+            try:
+                data = os.read(self._fd, 1)
+            except OSError:
+                return None
+            if not data:
+                return None
+            try:
+                return data.decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                return data.decode("latin-1", "replace")
+
+
+class _AnsiCursesModule:
+    """Module-like shim exposing the small ``curses`` surface the TUI uses."""
+
+    A_NORMAL = _AnsiScreen.A_NORMAL
+    A_BOLD = _AnsiScreen.A_BOLD
+    A_DIM = _AnsiScreen.A_DIM
+    A_REVERSE = _AnsiScreen.A_REVERSE
+    A_ITALIC = _AnsiScreen.A_ITALIC
+    A_UNDERLINE = _AnsiScreen.A_UNDERLINE
+    KEY_UP = _AnsiScreen.KEY_UP
+    KEY_DOWN = _AnsiScreen.KEY_DOWN
+    KEY_PPAGE = _AnsiScreen.KEY_PPAGE
+    KEY_NPAGE = _AnsiScreen.KEY_NPAGE
+    KEY_HOME = _AnsiScreen.KEY_HOME
+    KEY_END = _AnsiScreen.KEY_END
+    KEY_ENTER = _AnsiScreen.KEY_ENTER
+    KEY_BACKSPACE = _AnsiScreen.KEY_BACKSPACE
+    KEY_LEFT = _AnsiScreen.KEY_LEFT
+    KEY_RIGHT = _AnsiScreen.KEY_RIGHT
+    KEY_DC = _AnsiScreen.KEY_DC
+    KEY_IC = _AnsiScreen.KEY_IC
+    A_CYAN = _AnsiScreen.A_CYAN
+    A_MAGENTA = _AnsiScreen.A_MAGENTA
+    A_YELLOW = _AnsiScreen.A_YELLOW
+    A_RED = _AnsiScreen.A_RED
+    A_GREEN = _AnsiScreen.A_GREEN
+    A_WHITE = _AnsiScreen.A_WHITE
+    KEY_RESIZE = 1011
+    error = _AnsiCursesError
+
+    def __init__(self) -> None:
+        self._screen: _AnsiScreen | None = None
+
+    def wrapper(self, callback: Callable[[_AnsiScreen], int]) -> int:
+        screen = _AnsiScreen()
+        self._screen = screen
+        try:
+            screen.start()
+            return callback(screen)
+        finally:
+            screen.stop()
+
+    def newwin(self, height: int, width: int, top: int, left: int) -> _AnsiWindow:
+        if self._screen is None:
+            raise _AnsiCursesError("screen is not started")
+        return self._screen.newwin(height, width, top, left)
+
+    def curs_set(self, value: int) -> int:
+        return 1
+
+    def use_default_colors(self) -> None:
+        return
+
+
+
+class TuiPalette:
+    """Semantic TUI styles translated to curses or ANSI attributes.
+
+    The TUI code names *what* a row is (user, agent, tool, warning...), never a
+    raw colour. This keeps the POSIX curses backend and the Windows ANSI
+    backend visually consistent, and gives terminals without colour a clean
+    bold/dim/reverse fallback.
+    """
+
+    def __init__(self, curses_module: Any, *, ansi: bool = False) -> None:
+        self.module = curses_module
+        self.ansi = ansi
+        self.attrs = self._build()
+
+    def _build(self) -> dict[str, int]:
+        c = self.module
+        bold = c.A_BOLD
+        dim = c.A_DIM
+        italic = getattr(c, "A_ITALIC", 0)
+        reverse = c.A_REVERSE
+        no_color = bool(os.environ.get("NO_COLOR"))
+        if self.ansi:
+            cyan = 0 if no_color else c.A_CYAN
+            magenta = 0 if no_color else c.A_MAGENTA
+            yellow = 0 if no_color else c.A_YELLOW
+            red = 0 if no_color else c.A_RED
+            green = 0 if no_color else c.A_GREEN
+            return {
+                "header": cyan | reverse | bold,
+                "user": cyan | bold,
+                "agent": magenta | bold,
+                "accent": cyan | bold,
+                "body": 0,
+                "system": dim,
+                "tool": dim,
+                "tool_name": dim | bold,
+                "thinking": dim | italic,
+                "thinking_label": dim | bold | italic,
+                "warning": yellow | bold,
+                "error": red | bold,
+                "success": green | bold,
+                "plan": 0,
+                "plan_label": cyan | bold,
+                "status": dim,
+                "border": cyan,
+                "selection": reverse | bold,
+                "code": cyan,
+                "code_keyword": magenta | bold,
+                "code_string": yellow,
+                "code_comment": dim,
+                "table": dim,
+            }
+        # curses: initialise a small palette of colour pairs. If the terminal
+        # is monochrome, everything falls back to attributes only.
+        pairs: dict[str, int] = {}
+        try:
+            if c.has_colors() and not no_color:
+                c.start_color()
+                try:
+                    c.use_default_colors()
+                    background = -1
+                except c.error:
+                    background = c.COLOR_BLACK
+                for index, (name, colour) in enumerate(
+                    (
+                        ("cyan", c.COLOR_CYAN),
+                        ("magenta", c.COLOR_MAGENTA),
+                        ("yellow", c.COLOR_YELLOW),
+                        ("red", c.COLOR_RED),
+                        ("green", c.COLOR_GREEN),
+                        ("white", c.COLOR_WHITE),
+                    ),
+                    start=1,
+                ):
+                    try:
+                        c.init_pair(index, colour, background)
+                    except c.error:
+                        continue
+                    pairs[name] = c.color_pair(index)
+        except c.error:
+            pairs = {}
+
+        def col(name: str) -> int:
+            return pairs.get(name, 0)
+
+        return {
+            "header": col("cyan") | reverse | bold,
+            "user": col("cyan") | bold,
+            "agent": col("magenta") | bold,
+            "accent": col("cyan") | bold,
+            "body": 0,
+            "system": dim,
+            "tool": dim,
+            "tool_name": dim | bold,
+            "thinking": dim | italic,
+            "thinking_label": dim | bold | italic,
+            "warning": col("yellow") | bold,
+            "error": col("red") | bold,
+            "success": col("green") | bold,
+            "plan": 0,
+            "plan_label": col("cyan") | bold,
+            "status": dim,
+            "border": col("cyan"),
+            "selection": reverse | bold,
+            "code": col("cyan"),
+            "code_keyword": col("magenta") | bold,
+            "code_string": col("yellow"),
+            "code_comment": dim,
+            "table": dim,
+        }
+
+    def __getitem__(self, token: str) -> int:
+        return self.attrs.get(token, self.attrs.get("body", 0))
+
+
+_TUI_CODE_TOKEN_RE = re.compile(
+    r"(#[^\n]*|//[^\n]*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|"
+    r"\b(?:def|class|return|if|elif|else|for|while|import|from|as|try|except|"
+    r"finally|with|lambda|and|or|not|in|is|None|True|False|const|let|var|"
+    r"function|async|await|public|private|static|void|int|string|bool|"
+    r"struct|enum|fn|use|pub|mod|match|impl|trait)\b)"
+)
+
+
+def _tui_row_token(role: str, line: str) -> str:
+    """Pick the semantic style for one displayed transcript row."""
+    if role == "system":
+        if line.startswith("you> "):
+            return "user"
+        if line.startswith("agent> "):
+            return "agent"
+        if line.startswith("── "):
+            return "status"
+        return "system"
+    if role == "assistant":
+        if line.startswith("agent> "):
+            return "agent"
+        if line.startswith("    "):
+            return "code"
+        if "│" in line or "─┼─" in line:
+            return "table"
+        return "body"
+    if role == "user":
+        return "user"
+    if role == "thinking":
+        return "thinking"
+    if role == "thinking_label":
+        return "thinking_label"
+    if role == "tool":
+        return "tool"
+    if role == "tool_result":
+        return "tool"
+    if role == "plan":
+        return "plan"
+    if role == "plan_label":
+        return "plan_label"
+    if role in ("warning",):
+        return "warning"
+    if role in ("error",):
+        return "error"
+    return "body"
+
+
+TUI_THINKING_COLLAPSE_CHARS = 600
+
+_TUI_COMMANDS = (
+    "/help", "/status", "/clear", "/new", "/model", "/permissions",
+    "/sandbox", "/trace", "/notifications", "/commands", "/context",
+    "/session", "/config", "/mcp", "/ssh", "/skill", "/memory",
+    "/schedule", "/compress", "/bot", "/confirm", "/plan", "/stream",
+    "/save", "/fork", "/rewind", "/copy", "/expand", "/exit",
+)
+
+
+def _tui_set_mouse(enabled: bool) -> None:
+    """Turn on/off SGR mouse reporting and bracketed paste."""
+    if enabled:
+        sequence = "\x1b[?1000h\x1b[?1006h\x1b[?2004h"
+        if os.name == "nt":
+            sequence += "\x1b[?9001h"
+    else:
+        sequence = "\x1b[?1000l\x1b[?1006l\x1b[?2004l"
+        if os.name == "nt":
+            sequence += "\x1b[?9001l"
+    try:
+        sys.stdout.write(sequence)
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _tui_wrap(text: str, width: int) -> list[str]:
+    if width <= 4:
+        return [text[:width]]
+    lines: list[str] = []
+    for raw in str(text or "").splitlines() or [""]:
+        current = ""
+        for char in raw:
+            if len(current) >= width:
+                lines.append(current)
+                current = ""
+            current += char
+        lines.append(current)
+    return lines or [""]
+
+
+def run_tui(
+    runtime: "AgentRuntime",
+    *,
+    show_thinking: bool = True,
+    resume: "str | None" = None,
+    history_turns: int = RESUME_HISTORY_TURNS,
+    args: Any = None,
+) -> int | None:
+    """Full-screen terminal UI with a live transcript and cancellable turns.
+
+    The turn runs on a worker thread so the main thread can keep drawing
+    streamed output, scroll the transcript, and deliver Ctrl+C cancellation.
+    Approval prompts are marshalled back to the main thread through a queue:
+    curses is only touched from the thread that called ``curses.wrapper``.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    # POSIX keeps the mature curses backend. Windows uses a curses-compatible
+    # ANSI screen over msvcrt; if the console cannot enable virtual-terminal
+    # processing we fall back to the REPL instead of drawing escape garbage.
+    backend = os.environ.get("BENBEN_TUI_BACKEND", "").strip().lower()
+    if backend == "ansi":
+        curses: Any = _AnsiCursesModule()
+    elif os.name == "nt":
+        if not _enable_windows_vt():
+            return None
+        curses = _AnsiCursesModule()
+    else:
+        try:
+            import curses
+        except ImportError:
+            return None
+
+    workspace = runtime.workspace
+    client = runtime.client
+    workspace.prompt_mode = "tui"
+    # The TUI is a persistent screen, so opening it onto the recent
+    # conversation is the useful default. ``-c`` wins; otherwise pick the
+    # newest session bound to the current workspace so two projects do not
+    # leak into one another. /new starts fresh.
+    # Like the CLI, a fresh TUI starts a new conversation. Only ``-c``
+    # resumes, and a bare ``-c`` means the latest saved session.
+    target_uuid: str | None = None
+    if resume is not None:
+        target_uuid = resume or latest_session_uuid()
+    resume_note = ""
+    if target_uuid:
+        saved_ws = session_workspace(target_uuid)
+        if saved_ws:
+            try:
+                saved_root = normalize_workspace(saved_ws, workspace.root)
+            except WorkspaceError:
+                saved_root = ""
+            if saved_root and saved_root != os.path.realpath(workspace.root):
+                workspace.root = saved_root
+                workspace.skills = (
+                    discover_skills(saved_root, only_own=bool(workspace.only_own_skills))
+                    if workspace.skills_enabled else {}
+                )
+                workspace.invalidate_tool_schemas()
+                resume_note = f" (switched workspace to {saved_root})"
+    state_lock = threading.RLock()
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": build_system_prompt(
+                workspace.root,
+                workspace.skills,
+                workspace.shell_state,
+                "interactive",
+                confirm=bool(workspace.confirm),
+                shell_enabled=bool(workspace.allow_shell),
+                write_enabled=not workspace.read_only,
+                read_only=bool(workspace.read_only),
+                plan_mode=workspace.plan_mode,
+                plan_guard=workspace.plan_guard,
+                skills_enabled=workspace.skills_enabled,
+                gui_enabled=bool(workspace.allow_gui),
+                ssh_enabled=bool(workspace.ssh_enabled),
+            ),
+        }
+    ]
+    tools = tool_schemas(workspace)
+    transcript: list[tuple[str, str]] = [
+        ("system", "benben-agent TUI. Type /help for commands.")
+    ]
+    resumed_session: "Session | None" = None
+    if target_uuid:
+        try:
+            resumed_session = load_session(target_uuid, messages)
+        except SessionError as exc:
+            transcript.append(("warning", f"could not resume {target_uuid}: {exc}"))
+    input_chars: list[str] = []
+    input_cursor = 0
+    input_undo: list[tuple[str, int]] = []
+    input_history: list[str] = []
+    history_pos = -1
+    history_draft = ""
+    status_note = ""
+    usage_text = ""
+    scroll_offset = 0
+    session = {"value": None}
+    turn = {
+        "thread": None,
+        "running": False,
+        "done": False,
+        "result": None,
+        "error": "",
+        "cancel": None,
+    }
+    approval_queue: "queue.Queue[tuple[str, str, queue.Queue]]" = queue.Queue()
+    render_cache: "OrderedDict[tuple[Any, ...], list[str]]" = OrderedDict()
+    interrupt_flag = threading.Event()
+    old_sigint = None
+    stdscr: Any = None
+    palette_holder: dict[str, Any] = {"value": None}
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        # Signal handlers must stay tiny and must not touch curses. The main
+        # loop notices the flag and cancels whatever turn is running.
+        interrupt_flag.set()
+
+    try:
+        old_sigint = signal.signal(signal.SIGINT, on_sigint)
+    except (ValueError, OSError):
+        old_sigint = None
+    streaming = {"active": False, "index": -1}
+    thinking_stream = {"active": False, "index": -1}
+    expand_all_tools = bool(getattr(args, "verbose_tools", False))
+    tool_overrides: dict[int, bool] = {}
+    thinking_overrides: dict[int, bool] = {}
+
+    def set_session(value: Any) -> None:
+        session["value"] = value
+        workspace.session_uuid = getattr(value, "uuid", "") or ""
+        sink = workspace.trace_sink
+        if sink is not None and workspace.session_uuid:
+            sink.session_uuid = workspace.session_uuid
+            sink.path = os.path.join(sink.directory, f"{workspace.session_uuid}.jsonl")
+
+    if resumed_session is not None:
+        set_session(resumed_session)
+        history_entries = _tui_history_entries(messages, max(0, int(history_turns)))
+        transcript.append((
+            "system",
+            f"── resumed {resumed_session.uuid}{resume_note}; "
+            f"showing the last {max(1, int(history_turns))} turn(s) ──",
+        ))
+        transcript.extend(history_entries)
+
+    def add(role: str, text: str) -> None:
+        with state_lock:
+            transcript.append((role, text))
+            if len(transcript) > 5000:
+                del transcript[:1000]
+                for mapping in (tool_overrides, thinking_overrides):
+                    shifted = {}
+                    for key, value in mapping.items():
+                        if key >= 1000:
+                            shifted[key - 1000] = value
+                    mapping.clear()
+                    mapping.update(shifted)
+
+    def capture_output(callback: Callable[..., Any], *call_args: Any, **call_kwargs: Any) -> str:
+        """Run a CLI helper and return what it printed, for the TUI transcript."""
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                callback(*call_args, **call_kwargs)
+        except Exception as exc:  # noqa: BLE001 - report errors in the pane
+            return f"error: {type(exc).__name__}: {exc}"
+        return buffer.getvalue().strip()
+
+    def copy_to_clipboard(text: str) -> bool:
+        if not text:
+            return False
+        try:
+            payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            sys.stdout.write(f"\x1b]52;c;{payload}\x07")
+            sys.stdout.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def approval_request(action: str, detail: str) -> bool:
+        waiter: queue.Queue = queue.Queue(maxsize=1)
+        approval_queue.put((action, detail, waiter))
+        try:
+            return bool(waiter.get(timeout=WEB_APPROVAL_TIMEOUT))
+        except queue.Empty:
+            return False
+
+    workspace.approval_handler = approval_request
+
+    def emit(kind: str, text: str) -> None:
+        # run_turn sends content_delta/thinking_delta through emit (not
+        # emit_data), because those events carry no structured payload. The
+        # TUI must handle both paths or it only shows the final content event
+        # and streaming looks disabled.
+        emit_data(kind, text, {})
+
+    def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
+        nonlocal status_note, usage_text
+        if kind == "content_start":
+            with state_lock:
+                streaming["active"] = False
+                streaming["index"] = -1
+            return
+        if kind == "content_delta":
+            with state_lock:
+                if not streaming["active"]:
+                    transcript.append(("assistant", ""))
+                    streaming["index"] = len(transcript) - 1
+                    streaming["active"] = True
+                index = streaming["index"]
+                role, old = transcript[index]
+                transcript[index] = (role, old + text)
+            return
+        if kind == "content":
+            with state_lock:
+                if streaming["active"] and streaming["index"] >= 0:
+                    transcript[streaming["index"]] = ("assistant", text)
+                else:
+                    transcript.append(("assistant", text))
+                streaming["active"] = False
+                streaming["index"] = -1
+            return
+        if kind == "thinking_delta":
+            with state_lock:
+                if not thinking_stream["active"]:
+                    transcript.append(("thinking", ""))
+                    thinking_stream["index"] = len(transcript) - 1
+                    thinking_stream["active"] = True
+                index = thinking_stream["index"]
+                role, old_text = transcript[index]
+                transcript[index] = (role, old_text + text)
+            return
+        if kind == "thinking_end":
+            with state_lock:
+                thinking_stream["active"] = False
+                thinking_stream["index"] = -1
+            return
+        if kind == "thinking":
+            with state_lock:
+                if thinking_stream["active"] and thinking_stream["index"] >= 0:
+                    transcript[thinking_stream["index"]] = ("thinking", text)
+                else:
+                    transcript.append(("thinking", text))
+                thinking_stream["active"] = False
+                thinking_stream["index"] = -1
+            return
+        if kind == "plan":
+            add("plan_label", "\u250c plan")
+            lines = str(text).splitlines() or [""]
+            for line in lines:
+                add("plan", "\u2502 " + line)
+            add("plan_label", "\u2514")
+            return
+        if kind == "tool":
+            add("tool", "\u2699 " + text)
+            return
+        if kind == "tool_result":
+            add("tool_result", text)
+            return
+        if kind == "warning":
+            add("warning", "! " + text)
+            return
+        if kind == "error":
+            add("error", "\u2717 " + text)
+            return
+        if kind == "usage":
+            usage_text = text
+            return
+        if kind == "command_output":
+            lines = [line for line in str(text).splitlines() if line.strip()]
+            if lines:
+                status_note = "command: " + lines[-1][:160]
+            return
+        if kind == "command_tick":
+            status_note = f"command running {text}s"
+            return
+        if kind == "usage_live":
+            usage_text = text
+
+    def start_turn(user_text: str) -> None:
+        nonlocal status_note, scroll_offset
+        with state_lock:
+            if turn["running"]:
+                status_note = "turn is still running; Ctrl+C cancels it"
+                return
+            add("user", user_text)
+            messages.append(build_user_message(user_text))
+            if session["value"] is None:
+                try:
+                    created = create_session(client.model, workspace.root)
+                except SessionError as exc:
+                    add("error", f"session: {exc}")
+                    return
+                set_session(created)
+            cancel = threading.Event()
+            turn.update({
+                "running": True,
+                "done": False,
+                "result": None,
+                "error": "",
+                "cancel": cancel,
+                "started": time.monotonic(),
+            })
+            status_note = "running..."
+            scroll_offset = 0
+            current_session = session["value"]
+            current_messages = messages
+
+        def work() -> None:
+            try:
+                info = runtime.model_registry.resolve(
+                    runtime.connection.provider, client.model,
+                    runtime.connection.api_format,
+                    runtime.connection.model_info,
+                )
+                ok = run_turn(
+                    client, workspace, current_messages, runtime.max_steps,
+                    True, current_session,
+                    emit=emit, emit_data=emit_data, tools=tools,
+                    cancel_event=cancel, stream=True,
+                    verbose_tools=True,
+                    context_window=info.context_window,
+                )
+                with state_lock:
+                    turn["result"] = bool(ok)
+            except BaseException as exc:  # noqa: BLE001 - report inside the TUI
+                with state_lock:
+                    turn["error"] = f"{type(exc).__name__}: {exc}"
+                    turn["result"] = False
+            finally:
+                with state_lock:
+                    turn["running"] = False
+                    turn["done"] = True
+
+        thread = threading.Thread(target=work, name="tui-turn", daemon=True)
+        turn["thread"] = thread
+        thread.start()
+
+    def approval_modal(action: str, detail: str) -> bool:
+        height, width = stdscr.getmaxyx()
+        box_h = min(max(9, height // 2), max(9, height - 2))
+        box_w = min(max(44, width - 8), max(44, width - 2))
+        top = max(1, (height - box_h) // 2)
+        left = max(1, (width - box_w) // 2)
+        win = curses.newwin(box_h, box_w, top, left)
+        win.keypad(True)
+        lines = _tui_wrap(f"{action}: {detail}", box_w - 4)
+        palette = palette_holder.get("value")
+        title_attr = palette["agent"] if palette is not None else curses.A_BOLD
+        hint_attr = palette["status"] if palette is not None else curses.A_DIM
+        body_attr = palette["body"] if palette is not None else curses.A_NORMAL
+        max_lines = max(1, box_h - 5)
+        scroll = 0
+        while True:
+            try:
+                win.erase()
+            except Exception:  # noqa: BLE001
+                pass
+            win.box()
+            win.addnstr(1, 2, "Approve this action?", box_w - 4, title_attr)
+            visible = lines[scroll:scroll + max_lines]
+            for index, line in enumerate(visible, start=2):
+                win.addnstr(index, 2, line, box_w - 4, body_attr)
+            first = min(len(lines), scroll + 1) if lines else 0
+            last = min(len(lines), scroll + max_lines)
+            hint = "[y] allow  [n] deny  [Esc] deny  Up/Down/PgUp/PgDn scroll"
+            if len(lines) > max_lines:
+                hint += f"  {first}-{last}/{len(lines)}"
+            win.addnstr(box_h - 2, 2, hint, box_w - 4, hint_attr)
+            win.refresh()
+            key = win.getch()
+            if key in (ord("y"), ord("Y")):
+                return True
+            if key in (ord("n"), ord("N"), 27, curses.KEY_ENTER, 10, 13):
+                return False
+            if key in (curses.KEY_UP, ord("k")):
+                scroll = max(0, scroll - 1)
+                continue
+            if key in (curses.KEY_DOWN, ord("j")):
+                scroll = min(max(0, len(lines) - max_lines), scroll + 1)
+                continue
+            if key in (curses.KEY_PPAGE,):
+                scroll = max(0, scroll - max_lines)
+                continue
+            if key in (curses.KEY_NPAGE,):
+                scroll = min(max(0, len(lines) - max_lines), scroll + max_lines)
+                continue
+
+    def run_curses(screen: Any) -> int:
+        nonlocal input_chars, input_cursor, input_undo, expand_all_tools
+        nonlocal status_note, scroll_offset, stdscr, usage_text
+        nonlocal history_pos, history_draft, client
+        stdscr = screen
+        palette = TuiPalette(curses, ansi=isinstance(curses, _AnsiCursesModule))
+        palette_holder["value"] = palette
+
+        def draw_code_line(y: int, line: str, limit: int) -> None:
+            x = 0
+            position = 0
+            for match in _TUI_CODE_TOKEN_RE.finditer(line):
+                pre = line[position:match.start()]
+                if x < limit and pre:
+                    screen.addnstr(y, x, pre, limit - x, palette["code"])
+                    x += _display_width(pre)
+                token = match.group(0)
+                if token.startswith(("#", "//")):
+                    attr = palette["code_comment"]
+                elif token.startswith(("\"", "'")):
+                    attr = palette["code_string"]
+                else:
+                    attr = palette["code_keyword"]
+                if x < limit:
+                    screen.addnstr(y, x, token, limit - x, attr)
+                    x += _display_width(token)
+                position = match.end()
+            tail = line[position:]
+            if x < limit and tail:
+                screen.addnstr(y, x, tail, limit - x, palette["code"])
+
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        screen.keypad(True)
+        screen.timeout(50)
+        suggestion = ""
+        # ``get_wch`` may hand back raw ESC, "[", "A" pieces depending on the
+        # terminal/terminfo build. Decode the common sequences ourselves so
+        # history and scrolling work everywhere.
+        NEWLINE_KEY = 2002
+        WHEEL_UP_KEY = 2003
+        WHEEL_DOWN_KEY = 2004
+        MOUSE_CLICK_KEY = 2005
+        escape_sequences = {
+            "\x1b[A": curses.KEY_UP, "\x1bOA": curses.KEY_UP,
+            "\x1b[B": curses.KEY_DOWN, "\x1bOB": curses.KEY_DOWN,
+            "\x1b[C": curses.KEY_RIGHT, "\x1bOC": curses.KEY_RIGHT,
+            "\x1b[D": curses.KEY_LEFT, "\x1bOD": curses.KEY_LEFT,
+            "\x1b[3~": curses.KEY_DC,
+            "\x1b[5~": curses.KEY_PPAGE, "\x1b[6~": curses.KEY_NPAGE,
+            "\x1b[H": curses.KEY_HOME, "\x1bOH": curses.KEY_HOME,
+            "\x1b[1~": curses.KEY_HOME, "\x1b[7~": curses.KEY_HOME,
+            "\x1b[F": curses.KEY_END, "\x1bOF": curses.KEY_END,
+            "\x1b[4~": curses.KEY_END, "\x1b[8~": curses.KEY_END,
+            "\x1b\r": NEWLINE_KEY, "\x1b\n": NEWLINE_KEY,
+        }
+        escape_buffer = ""
+        escape_at = 0.0
+        paste_mode = False
+        mouse_click = {"row": -1, "col": -1}
+        click_targets: dict[int, int] = {}
+        tab_cycle = None
+
+        def input_text() -> str:
+            return "".join(input_chars)
+
+        def set_input_text(value: str, cursor: "int | None" = None) -> None:
+            nonlocal input_chars, input_cursor, input_undo
+            text = str(value)
+            if text != input_text():
+                input_undo.append((input_text(), input_cursor))
+                if len(input_undo) > 100:
+                    del input_undo[:20]
+            input_chars = list(text)
+            input_cursor = len(input_chars) if cursor is None else max(0, min(cursor, len(input_chars)))
+
+        def insert_input(value: str) -> None:
+            nonlocal input_chars, input_cursor
+            if not value:
+                return
+            input_undo.append((input_text(), input_cursor))
+            if len(input_undo) > 100:
+                del input_undo[:20]
+            input_chars[input_cursor:input_cursor] = list(value)
+            input_cursor += len(value)
+
+        def delete_range(start: int, end: int) -> None:
+            nonlocal input_chars, input_cursor
+            start = max(0, min(start, len(input_chars)))
+            end = max(start, min(end, len(input_chars)))
+            if start == end:
+                return
+            input_undo.append((input_text(), input_cursor))
+            if len(input_undo) > 100:
+                del input_undo[:20]
+            del input_chars[start:end]
+            input_cursor = start
+
+        def undo_input() -> None:
+            nonlocal input_chars, input_cursor, input_undo
+            if not input_undo:
+                return
+            text, cursor = input_undo.pop()
+            input_chars = list(text)
+            input_cursor = max(0, min(cursor, len(input_chars)))
+
+        def effective_tool_expanded(index: int) -> bool:
+            return tool_overrides.get(index, expand_all_tools)
+
+        def toggle_tool_index(index: int) -> bool:
+            current = effective_tool_expanded(index)
+            tool_overrides[index] = not current
+            return not current
+
+        def effective_thinking_expanded(index: int, text: str = "") -> bool:
+            if index in thinking_overrides:
+                return thinking_overrides[index]
+            return len(str(text)) <= TUI_THINKING_COLLAPSE_CHARS
+
+        def toggle_thinking_index(index: int) -> bool:
+            current = effective_thinking_expanded(index)
+            thinking_overrides[index] = not current
+            return not current
+
+        def tool_indices() -> list[int]:
+            with state_lock:
+                return [
+                    index for index, (role, _text) in enumerate(transcript)
+                    if role == "tool_result"
+                ]
+
+        def tab_items(current: str) -> list[str]:
+            if not current.startswith("/"):
+                return []
+            if " " not in current:
+                return [cmd + " " for cmd in _TUI_COMMANDS if cmd.startswith(current)]
+            candidates = slash_candidates(
+                current, len(current), scope="cli", workspace=workspace
+            )
+            items: list[str] = []
+            for candidate in candidates:
+                completed, _cursor = apply_slash_completion(
+                    current, len(current), candidate.insert
+                )
+                if completed not in items:
+                    items.append(completed)
+            return items
+
+        while True:
+            if interrupt_flag.is_set():
+                interrupt_flag.clear()
+                cancel = turn.get("cancel")
+                if turn["running"] and cancel is not None:
+                    cancel.set()
+                    status_note = "cancelling..."
+                elif input_chars:
+                    input_chars = []
+                    input_cursor = 0
+                    status_note = "input cleared"
+                else:
+                    status_note = "press Ctrl+D to exit"
+            # Approval requests arrive from the turn worker; only this thread
+            # draws the modal, and the worker waits on the reply queue.
+            try:
+                action, detail, waiter = approval_queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                allowed = approval_modal(action, detail)
+                try:
+                    waiter.put_nowait(allowed)
+                except queue.Full:
+                    pass
+                continue
+
+            with state_lock:
+                if turn["done"]:
+                    turn["done"] = False
+                    if turn["error"]:
+                        transcript.append(("error", turn["error"]))
+                    status_note = ""
+                    if not turn["result"] and not (
+                        turn["cancel"] and turn["cancel"].is_set()
+                    ):
+                        status_note = "turn stopped"
+
+            height, width = screen.getmaxyx()
+            screen.erase()
+            header = (
+                f"benben-agent | {client.model} | {workspace.root} | "
+                f"session {getattr(session['value'], 'uuid', '(new)')}"
+            )
+            screen.addnstr(0, 0, header, width - 1, palette["header"])
+            text = input_text()
+            raw_lines = text.split("\n")
+            input_height = max(1, min(5, len(raw_lines)))
+            input_top = max(1, height - input_height)
+            footer_row = max(1, input_top - 1)
+            usage_row = footer_row - 1
+            usage_visible = bool(usage_text) and usage_row >= 1
+            content_bottom = (usage_row - 1) if usage_visible else (footer_row - 1)
+            footer_state = status_note
+            if turn["running"]:
+                elapsed = max(0.0, time.monotonic() - float(turn.get("started") or time.monotonic()))
+                spinner = "◐◓◑◒"[int(elapsed * 4) % 4]
+                if not footer_state or footer_state == "running...":
+                    footer_state = f"{spinner} running {elapsed:.0f}s"
+            footer = suggestion or footer_state or (
+                "Enter=send  Alt/Ctrl+O=newline  /help  Up/Down=history  "
+                "Left/Right=move  wheel/PgUp/PgDn=scroll  Ctrl+T=all tools  "
+                "Ctrl+G=last tool  Ctrl+D=exit"
+            )
+            screen.addnstr(footer_row, 0, footer, width - 1, palette["status"])
+            if usage_visible:
+                screen.addnstr(usage_row, 0, usage_text, width - 1, palette["status"])
+
+            before_cursor = text[:input_cursor]
+            cursor_line = before_cursor.count("\n")
+            cursor_text = before_cursor.rsplit("\n", 1)[-1]
+            cursor_col = _display_width(cursor_text)
+            line_start = max(0, cursor_line - input_height + 1)
+            visible_input = raw_lines[line_start:line_start + input_height]
+            cursor_x = 5
+            for offset, line in enumerate(visible_input):
+                row = input_top + offset
+                absolute_line = line_start + offset
+                prefix = "you> " if absolute_line == 0 else "     "
+                prefix_attr = palette["user"] if absolute_line == 0 else palette["status"]
+                screen.addnstr(row, 0, prefix, 5, prefix_attr)
+                shown_line = line
+                shown_cursor_col = cursor_col
+                available = max(1, width - 6)
+                if absolute_line == cursor_line and cursor_col >= available:
+                    cut = 0
+                    removed = 0
+                    while cut < len(line) and cursor_col - removed >= available:
+                        removed += _char_width(line[cut])
+                        cut += 1
+                    shown_line = line[cut:]
+                    shown_cursor_col = max(0, cursor_col - removed)
+                screen.addnstr(
+                    row, 5, shown_line, available, palette["body"]
+                )
+                if absolute_line == cursor_line:
+                    cursor_x = min(max(0, width - 1), 5 + shown_cursor_col)
+            body_top = 1
+            body_bottom = max(body_top, content_bottom)
+            body_width = max(10, width - 2)
+            with state_lock:
+                rows: list[tuple[str, str, int]] = []
+                for transcript_index, (role, text) in enumerate(transcript):
+                    expanded = (
+                        effective_tool_expanded(transcript_index)
+                        if role == "tool_result"
+                        else effective_thinking_expanded(transcript_index, text)
+                        if role == "thinking" else False
+                    )
+                    key = (role, text, body_width, expanded)
+                    cached = render_cache.get(key)
+                    if cached is None:
+                        if role == "tool_result":
+                            body_text = str(text)
+                            if body_text.startswith("\u21b3 "):
+                                body_text = body_text[2:]
+                            if not expanded:
+                                first = body_text.splitlines()[0] if body_text else ""
+                                shown = "\u25b8 " + first[:240] + (
+                                    "\u2026 Ctrl+G expand" if len(first) > 240 or "\n" in body_text else ""
+                                )
+                            else:
+                                shown = "\u25be " + body_text
+                            first_prefix, next_prefix = "  ", "  "
+                        elif role == "thinking":
+                            first_prefix = next_prefix = "  "
+                            if expanded:
+                                shown = "\u25be thinking\n" + str(text)
+                            else:
+                                shown = (
+                                    "\u25b8 thinking "
+                                    f"({len(str(text))} chars, click to expand)"
+                                )
+                        elif role == "assistant":
+                            first_prefix, next_prefix = "agent> ", "  "
+                            shown = render_markdown(text, color=False).strip("\n")
+                        elif role == "user":
+                            first_prefix, next_prefix = "you> ", "  "
+                            shown = text
+                        elif role in (
+                            "tool", "tool_result", "warning", "error", "thinking",
+                            "thinking_label", "plan", "plan_label",
+                        ):
+                            first_prefix = next_prefix = "  "
+                            shown = text
+                        else:
+                            first_prefix = next_prefix = ""
+                            shown = text
+                        cached = []
+                        for line_index, raw_line in enumerate(shown.split("\n")):
+                            lead = first_prefix if line_index == 0 else next_prefix
+                            available = max(4, body_width - _display_width(lead))
+                            for piece in _tui_wrap(raw_line, available):
+                                cached.append(lead + piece)
+                        render_cache[key] = cached
+                        if len(render_cache) > 400:
+                            render_cache.popitem(last=False)
+                    else:
+                        render_cache.move_to_end(key)
+                    target_index = (
+                        transcript_index if role in ("tool_result", "thinking") else -1
+                    )
+                    for line in cached:
+                        rows.append((role, line, target_index))
+                viewport = max(1, body_bottom - body_top + 1)
+                end = len(rows) - scroll_offset
+                start = max(0, end - viewport)
+                visible = rows[start:end]
+            click_targets = {}
+            y = body_top
+            for role, line, target_index in visible:
+                if y > body_bottom:
+                    break
+                if target_index >= 0:
+                    click_targets[y] = target_index
+                if line.startswith("you> "):
+                    screen.addnstr(y, 0, "you> ", body_width, palette["user"])
+                    screen.addnstr(
+                        y, 5, line[5:], max(1, body_width - 5),
+                        palette["body"],
+                    )
+                elif line.startswith("agent> "):
+                    screen.addnstr(y, 0, "agent> ", body_width, palette["agent"])
+                    screen.addnstr(
+                        y, 7, line[7:], max(1, body_width - 7),
+                        palette["body"],
+                    )
+                elif role == "tool":
+                    indent = len(line) - len(line.lstrip())
+                    rest = line[indent:]
+                    marker_end = indent
+                    if rest.startswith("\u2699 ["):
+                        close = rest.find("]")
+                        if close >= 0:
+                            marker_end = indent + close + 1
+                    if marker_end > indent:
+                        screen.addnstr(y, 0, line[:marker_end], body_width, palette["tool_name"])
+                        screen.addnstr(
+                            y, marker_end, line[marker_end:],
+                            max(1, body_width - marker_end), palette["tool"],
+                        )
+                    else:
+                        screen.addnstr(y, 0, line, body_width, palette["tool"])
+                else:
+                    token = _tui_row_token(role, line)
+                    if token == "code":
+                        draw_code_line(y, line, body_width)
+                    else:
+                        screen.addnstr(y, 0, line, body_width, palette[token])
+                y += 1
+            if scroll_offset:
+                screen.addnstr(
+                    body_bottom, 0,
+                    f"[scrolled {scroll_offset} line(s) back; End returns to live]",
+                    body_width, palette["status"],
+                )
+            if suggestion:
+                screen.addnstr(
+                    height - 3, 0, suggestion, width - 1, palette["status"],
+                )
+            # The body/footer/suggestion writes above leave the terminal cursor
+            # on whatever line was drawn last. Put it back in the input box, or
+            # it sits somewhere in the transcript and typing looks broken.
+            try:
+                screen.move(input_top + min(cursor_line, input_height - 1), cursor_x)
+            except curses.error:
+                pass
+            screen.refresh()
+
+            try:
+                key = screen.get_wch()
+            except curses.error:
+                if escape_buffer and time.monotonic() - escape_at > 0.2:
+                    escape_buffer = ""
+                continue
+            except KeyboardInterrupt:
+                key = "\x03"
+
+            if paste_mode:
+                if escape_buffer:
+                    if isinstance(key, str):
+                        escape_buffer += key
+                    if escape_buffer == "\x1b[201~":
+                        paste_mode = False
+                        escape_buffer = ""
+                        continue
+                    if "\x1b[201~".startswith(escape_buffer):
+                        continue
+                    insert_input(escape_buffer.replace("\r", "\n"))
+                    escape_buffer = ""
+                    continue
+                if key == "\x1b":
+                    escape_buffer = "\x1b"
+                    continue
+                if isinstance(key, str):
+                    insert_input(key.replace("\r", "\n"))
+                continue
+            if escape_buffer:
+                if isinstance(key, str):
+                    escape_buffer += key
+                else:
+                    escape_buffer = ""
+                if escape_buffer == "\x1b[200~":
+                    paste_mode = True
+                    escape_buffer = ""
+                    continue
+                if "\x1b[200~".startswith(escape_buffer):
+                    continue
+                if escape_buffer in escape_sequences:
+                    key = escape_sequences[escape_buffer]
+                    escape_buffer = ""
+                elif any(seq.startswith(escape_buffer) for seq in escape_sequences):
+                    continue
+                elif (
+                    escape_buffer.startswith("\x1b[")
+                    and len(escape_buffer) > 2
+                    and escape_buffer[2].isdigit()
+                ):
+                    if not escape_buffer.endswith("_"):
+                        continue
+                    try:
+                        fields = escape_buffer[2:-1].split(";")
+                        vk = int(fields[0] or 0)
+                        uc = int(fields[2] or 0) if len(fields) > 2 else 0
+                        kd = int(fields[3] or 0) if len(fields) > 3 else 0
+                        cs = int(fields[4] or 0) if len(fields) > 4 else 0
+                    except (ValueError, IndexError):
+                        vk = uc = kd = cs = 0
+                    escape_buffer = ""
+                    if kd != 1:
+                        key = None
+                    elif uc > 0:
+                        key = chr(uc)
+                    else:
+                        key = {
+                            0x0D: "\r", 0x08: "\x7f", 0x09: "\t", 0x1B: "\x1b",
+                            0x25: curses.KEY_LEFT, 0x27: curses.KEY_RIGHT,
+                            0x26: curses.KEY_UP, 0x28: curses.KEY_DOWN,
+                            0x21: curses.KEY_PPAGE, 0x22: curses.KEY_NPAGE,
+                            0x24: curses.KEY_HOME, 0x23: curses.KEY_END,
+                            0x2E: curses.KEY_DC, 0x2D: curses.KEY_IC,
+                        }.get(vk)
+                        if key is None and (cs & 0x000C) and 0x41 <= vk <= 0x5A:
+                            key = chr(vk - 0x40)
+                    if key is None:
+                        continue
+                elif escape_buffer.startswith("\x1b[<"):
+                    if key in ("M", "m"):
+                        try:
+                            body = escape_buffer[3:-1]
+                            parts = body.split(";")
+                            button = int(parts[0])
+                            mouse_x = int(parts[1]) - 1
+                            mouse_y = int(parts[2]) - 1
+                        except (ValueError, IndexError):
+                            button = -1
+                            mouse_x = mouse_y = -1
+                        if button & 64:
+                            key = WHEEL_UP_KEY if (button & 1) == 0 else WHEEL_DOWN_KEY
+                        elif key == "M" and (button & 3) == 0 and not (button & 32):
+                            mouse_click["row"] = mouse_y
+                            mouse_click["col"] = mouse_x
+                            key = MOUSE_CLICK_KEY
+                        else:
+                            key = None
+                        escape_buffer = ""
+                        if key is None:
+                            continue
+                    else:
+                        continue
+                else:
+                    escape_buffer = ""
+                    continue
+            elif key == "\x1b":
+                escape_buffer = "\x1b"
+                escape_at = time.monotonic()
+                continue
+
+            if key == MOUSE_CLICK_KEY:
+                click_row = mouse_click.get("row", -1)
+                if click_row < 0:
+                    click_row = getattr(screen, "last_mouse_row", -1)
+                target_index = click_targets.get(click_row)
+                if target_index is not None:
+                    with state_lock:
+                        target = transcript[target_index] if target_index < len(transcript) else None
+                    if target is not None:
+                        if target[0] == "tool_result":
+                            expanded = toggle_tool_index(target_index)
+                            status_note = "tool result expanded" if expanded else "tool result collapsed"
+                        elif target[0] == "thinking":
+                            expanded = toggle_thinking_index(target_index)
+                            status_note = "thinking expanded" if expanded else "thinking collapsed"
+                continue
+            if key == WHEEL_UP_KEY:
+                scroll_offset += 3
+                continue
+            if key == WHEEL_DOWN_KEY:
+                scroll_offset = max(0, scroll_offset - 3)
+                continue
+            if key in (curses.KEY_ENTER, 10, 13, "\n", "\r"):
+                line = "".join(input_chars).strip()
+                input_chars = []
+                input_cursor = 0
+                input_undo.clear()
+                suggestion = ""
+                tab_cycle = None
+                if not line:
+                    continue
+                if not input_history or input_history[-1] != line:
+                    input_history.append(line)
+                history_pos = -1
+                history_draft = ""
+                if line in ("/exit", "/quit"):
+                    return 0
+                if turn["running"] and line.startswith("/"):
+                    safe_while_running = {
+                        "/help", "/status", "/context", "/commands",
+                        "/notifications", "/trace",
+                    }
+                    if line.split()[0] not in safe_while_running:
+                        status_note = "turn is still running; Ctrl+C cancels it"
+                        continue
+                if line == "/help":
+                    add("system", "commands: " + "  ".join(_TUI_COMMANDS))
+                    continue
+                if line == "/clear":
+                    with state_lock:
+                        transcript[:] = []
+                        messages[:] = messages[:1]
+                    usage_text = ""
+                    continue
+                if line == "/status":
+                    info = runtime.model_registry.resolve(
+                        runtime.connection.provider, client.model,
+                        runtime.connection.api_format,
+                        runtime.connection.model_info,
+                    )
+                    usage = context_usage(messages, info, client)
+                    add("system", (
+                        f"model={client.model} workspace={workspace.root} "
+                        f"context={usage['percent']}% permissions="
+                        f"{workspace.permissions.mode if workspace.permissions else 'off'} "
+                        f"sandbox={workspace.sandbox.mode}"
+                    ))
+                    continue
+                if line == "/permissions" or line.startswith("/permissions "):
+                    parts = line.split()
+                    manager = workspace.permissions
+                    if manager is not None and len(parts) == 3 and parts[1] == "mode":
+                        if parts[2] in PERMISSION_MODES:
+                            manager.mode = parts[2]
+                            workspace.confirm = parts[2] == "ask"
+                            workspace.invalidate_tool_schemas()
+                    add("system", "permissions=" + (manager.mode if manager else "off"))
+                    continue
+                if line == "/sandbox" or line.startswith("/sandbox "):
+                    parts = line.split()
+                    if len(parts) == 3 and parts[1] == "mode" and parts[2] in SANDBOX_MODES:
+                        workspace.sandbox.mode = parts[2]
+                    status = workspace.sandbox.status()
+                    add("system", (
+                        f"sandbox={status['mode']} backend={status['backend']} "
+                        f"network={'on' if status['network'] else 'off'} "
+                        f"on-denial={status.get('on_denial', 'ask')}"
+                    ))
+                    continue
+                if line == "/trace":
+                    add("system", (
+                        f"trace={workspace.trace_sink.path if workspace.trace_sink else 'off'}"
+                    ))
+                    continue
+                if line == "/notifications":
+                    add("system", workspace.notifier.status_text())
+                    continue
+                if line == "/commands":
+                    store = workspace.command_store
+                    add("system", store.list_text() if store else "custom commands are disabled")
+                    continue
+                if line == "/model" or line.startswith("/model "):
+                    argument = line[len("/model"):].strip()
+                    profiles = runtime.config.get("connections") or {}
+                    if not argument:
+                        info = runtime.model_registry.resolve(
+                            runtime.connection.provider, client.model,
+                            runtime.connection.api_format,
+                            runtime.connection.model_info,
+                        )
+                        add("system", (
+                            f"current model: {client.model}\n"
+                            f"{model_info_summary(info)}\n"
+                            "use /model list, /model info [name], or /model <name|number>"
+                        ))
+                        continue
+                    words = argument.split(maxsplit=1)
+                    action = words[0].lower()
+                    rest = words[1].strip() if len(words) > 1 else ""
+                    if action in ("list", "all") or re.match(r"^list\s", argument.lower()):
+                        if action == "all" or argument.lower().startswith("list all"):
+                            try:
+                                models = client.list_models()
+                            except ChatError as exc:
+                                add("error", str(exc))
+                                continue
+                            runtime.model_registry.merge_remote(client.last_models_payload)
+                            if not models:
+                                add("system", "(no models returned)")
+                                continue
+                            lines = ["available models:"]
+                            for index, name in enumerate(models, 1):
+                                marker = "  *" if name == client.model else ""
+                                lines.append(f"{index:3d}. {name}{marker}")
+                            add("system", "\n".join(lines))
+                        else:
+                            if not profiles:
+                                add("system", "no saved connections; use /connect in the CLI")
+                            else:
+                                lines = ["saved connections:"]
+                                for name in sorted(profiles):
+                                    profile = profiles.get(name) or {}
+                                    marker = "  *" if runtime.connection.name == name else ""
+                                    active = " (active)" if runtime.config.get("active") == name else ""
+                                    lines.append(
+                                        f"- {name}{marker}{active}: "
+                                        f"{profile.get('model') or '?'}"
+                                    )
+                                add("system", "\n".join(lines))
+                        continue
+                    if action in ("info",):
+                        target = rest or client.model
+                        if target.isdigit():
+                            try:
+                                models = client.list_models()
+                            except ChatError as exc:
+                                add("error", str(exc))
+                                continue
+                            index = int(target)
+                            if not 1 <= index <= len(models):
+                                add("error", f"choose 1-{len(models)}")
+                                continue
+                            target = models[index - 1]
+                        override = runtime.connection.model_info if target == client.model else None
+                        info = runtime.model_registry.resolve(
+                            runtime.connection.provider, target,
+                            runtime.connection.api_format, override,
+                        )
+                        text = model_info_summary(info)
+                        if info.notes:
+                            text += "\nnotes: " + info.notes
+                        add("system", text)
+                        continue
+                    if action in ("config", "setup"):
+                        add("warning", "/model config needs the CLI (interactive wizard)")
+                        continue
+                    if action == "use":
+                        if not rest:
+                            add("warning", "usage: /model use <connection> [model]")
+                            continue
+                        tokens = rest.split(maxsplit=1)
+                        target_name = tokens[0]
+                        target_model = tokens[1].strip() if len(tokens) > 1 else ""
+                        raw = profiles.get(target_name)
+                        if not isinstance(raw, dict):
+                            known = ", ".join(sorted(profiles)) or "(none)"
+                            add("error", f"unknown connection {target_name!r}; saved: {known}")
+                            continue
+                        try:
+                            new_connection = connection_from_profile(
+                                target_name, raw,
+                                use_env_fallback=not bool(getattr(args, "no_env", False)),
+                            )
+                            new_client = runtime.make_client(new_connection)
+                        except (ConfigError, ChatError) as exc:
+                            add("error", str(exc))
+                            continue
+                        if target_model:
+                            new_client.model = target_model
+                        client = new_client
+                        runtime.client = new_client
+                        runtime.connection = new_connection
+                        if session["value"] is not None:
+                            try:
+                                session["value"].set_model(
+                                    new_connection.name or "", client.model
+                                )
+                            except SessionError:
+                                pass
+                        add("system", (
+                            f"current connection: {new_connection.name or 'custom'} | "
+                            f"model: {client.model} | api: {new_connection.api_format}"
+                        ))
+                        continue
+                    target = argument
+                    if target.isdigit():
+                        try:
+                            models = client.list_models()
+                        except ChatError as exc:
+                            add("error", str(exc))
+                            continue
+                        runtime.model_registry.merge_remote(client.last_models_payload)
+                        index = int(target)
+                        if not 1 <= index <= len(models):
+                            add("error", f"choose 1-{len(models)}; use /model list all")
+                            continue
+                        target = models[index - 1]
+                    client.model = target
+                    runtime.client.model = target
+                    if session["value"] is not None:
+                        try:
+                            session["value"].set_model(
+                                runtime.connection.name or "", client.model
+                            )
+                        except SessionError:
+                            pass
+                    info = runtime.model_registry.resolve(
+                        runtime.connection.provider, client.model,
+                        runtime.connection.api_format, runtime.connection.model_info,
+                    )
+                    add("system", f"model switched to: {client.model}\n{model_info_summary(info)}")
+                    continue
+                if line == "/new":
+                    with state_lock:
+                        set_session(None)
+                        messages[:] = messages[:1]
+                        transcript[:] = []
+                    usage_text = ""
+                    add("system", "new conversation")
+                    continue
+                if line == "/fork":
+                    with state_lock:
+                        if session["value"] is None:
+                            add("warning", "no active session to fork")
+                        else:
+                            try:
+                                source_uuid = session["value"].uuid
+                                forked = _fork_session(
+                                    source_uuid, messages, client.model, workspace.root
+                                )
+                                set_session(forked)
+                                add("system", f"forked to {forked.uuid}")
+                            except Exception as exc:  # noqa: BLE001
+                                add("error", f"fork: {exc}")
+                    continue
+                if line == "/context":
+                    info = runtime.model_registry.resolve(
+                        runtime.connection.provider, client.model,
+                        runtime.connection.api_format,
+                        runtime.connection.model_info,
+                    )
+                    usage = context_usage(messages, info, client)
+                    add("system", (
+                        f"context: ~{usage['tokens']} / {usage['window']} tokens "
+                        f"({usage['percent']}%) | remaining ~{usage['remaining']}\n"
+                        f"model: {model_info_summary(info)}"
+                    ))
+                    continue
+                if line.startswith("/session"):
+                    argument = line[len("/session"):].strip()
+                    action, _sep, rest = argument.partition(" ")
+                    action = action.lower()
+                    rest = rest.strip()
+                    if action in ("", "list"):
+                        rows = session_summaries()
+                        if not rows:
+                            add("system", "no saved sessions")
+                        else:
+                            current_uuid = session["value"].uuid if session["value"] is not None else None
+                            add("system", "\n".join(format_session_list(rows, current_uuid, 20)))
+                    elif action == "info":
+                        if rest:
+                            try:
+                                row = resolve_session_ref(rest, session_summaries())
+                            except SessionError as exc:
+                                add("error", str(exc))
+                                continue
+                            paths = _find_session_paths(row["uuid"])
+                            path = paths[0] if paths else "(not found)"
+                            add("system", "\n".join(format_session_info(row, path, int(row.get("count") or 0))))
+                        elif session["value"] is None:
+                            add("system", "no active session")
+                        else:
+                            row = next((item for item in session_summaries() if item.get("uuid") == session["value"].uuid), None)
+                            if row is None:
+                                add("system", f"session {session['value'].uuid}")
+                            else:
+                                add("system", "\n".join(format_session_info(row, session["value"].path, len(messages) - 1, current=True)))
+                    elif action == "new":
+                        with state_lock:
+                            set_session(None)
+                            messages[:] = messages[:1]
+                            transcript[:] = []
+                        add("system", "new conversation")
+                    elif action == "use":
+                        if not rest:
+                            add("warning", "usage: /session use <number|uuid>")
+                        else:
+                            try:
+                                row = resolve_session_ref(rest, session_summaries())
+                                new_messages = [messages[0]]
+                                loaded = load_session(row["uuid"], new_messages)
+                            except (SessionError, OSError) as exc:
+                                add("error", str(exc))
+                            else:
+                                with state_lock:
+                                    messages[:] = new_messages
+                                    set_session(loaded)
+                                    transcript[:] = [("system", f"── resumed {loaded.uuid} ──")]
+                                    transcript.extend(
+                                        _tui_history_entries(
+                                            messages, max(0, int(history_turns))
+                                        )
+                                    )
+                                    usage_text = ""
+                                add("system", f"resumed {loaded.uuid}")
+                    else:
+                        add("warning", "usage: /session [list|info [id]|new|use <id>]")
+                    continue
+                if line.startswith("/config"):
+                    if args is None:
+                        add("warning", "/config is unavailable here")
+                    else:
+                        argument = line[len("/config"):].strip()
+                        text = capture_output(
+                            run_config_command,
+                            runtime.config, runtime.config_path, argument, None,
+                        )
+                        add("system", text or "(no output)")
+                    continue
+                if line.startswith("/mcp"):
+                    argument = line[len("/mcp"):].strip()
+                    action = argument.split()[0].lower() if argument else ""
+                    if workspace.mcp is None:
+                        add("system", "MCP is disabled (use --mcp and configure mcpServers)")
+                    elif action in ("add", "edit", "remove", "delete", "auth"):
+                        add("warning", f"/mcp {action} needs the CLI; run it from the plain REPL")
+                    else:
+                        text = capture_output(
+                            run_mcp_command, workspace, argument,
+                            runtime.config, runtime.config_path, args,
+                        )
+                        add("system", text or "(no output)")
+                    continue
+                if line.startswith("/ssh"):
+                    argument = line[len("/ssh"):].strip()
+                    action = argument.split()[0].lower() if argument else "status"
+                    if action in ("add", "edit"):
+                        add("warning", f"/ssh {action} needs the CLI")
+                    else:
+                        text = capture_output(
+                            run_ssh_command, workspace, argument,
+                            runtime.config, runtime.config_path, args,
+                        )
+                        add("system", text or "(no output)")
+                    continue
+                if line.startswith("/skill") or line.startswith("/skills"):
+                    manager = workspace.skill_manager
+                    if manager is None:
+                        add("system", "skills are disabled (use --skill to enable)")
+                    else:
+                        argument = line.replace("/skills", "/skill", 1)[len("/skill"):].strip()
+                        parts = argument.split(maxsplit=1)
+                        action = parts[0].lower() if parts else "list"
+                        rest = parts[1].strip() if len(parts) > 1 else ""
+                        if action in ("create", "install", "remove", "delete"):
+                            add("warning", f"/skill {action} needs the CLI")
+                        else:
+                            text = capture_output(run_skill_command, workspace, action, rest)
+                            add("system", text or "(no output)")
+                            workspace.invalidate_tool_schemas()
+                    continue
+                if line.startswith("/memory"):
+                    if workspace.memory is None:
+                        add("system", "memory is disabled (use --memory to enable)")
+                    else:
+                        argument = line[len("/memory"):].strip()
+                        action = argument.split()[0].lower() if argument else "status"
+                        if action in ("compact", "dedupe"):
+                            add("warning", f"/memory {action} needs the CLI")
+                        else:
+                            text = capture_output(run_memory_command, workspace.memory, argument)
+                            add("system", text or "(no output)")
+                    continue
+                if line.startswith("/schedule"):
+                    argument = line[len("/schedule"):].strip()
+                    text = capture_output(run_schedule_command, workspace.scheduler, argument)
+                    add("system", text or "(no output)")
+                    continue
+                if line.startswith("/compress"):
+                    if args is None:
+                        add("warning", "/compress is unavailable here")
+                    else:
+                        text = capture_output(run_compress_command, args, line.split())
+                        add("system", text or "(no output)")
+                    continue
+                if line.startswith("/bot") or line.startswith("/bots"):
+                    store = workspace.bot_store
+                    if store is None:
+                        add("system", "bots are unavailable")
+                    else:
+                        argument = line.replace("/bots", "/bot", 1)[len("/bot"):].strip()
+                        parts = argument.split(maxsplit=1)
+                        action = parts[0].lower() if parts else "list"
+                        rest = parts[1].strip() if len(parts) > 1 else ""
+                        current_bot = (
+                            getattr(session["value"], "bot", DEFAULT_BOT_ID)
+                            if session["value"] is not None else DEFAULT_BOT_ID
+                        )
+                        text, _bot = run_bot_command(store, action, rest, current_bot)
+                        add("system", text)
+                    continue
+                if line == "/confirm" or line.startswith("/confirm "):
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].lower() in ("on", "off"):
+                        workspace.confirm = parts[1].lower() == "on"
+                    elif len(parts) > 1:
+                        add("warning", "usage: /confirm on|off")
+                        continue
+                    add("system", f"confirmation is {'on' if workspace.confirm else 'off'}")
+                    continue
+                if line == "/plan" or line.startswith("/plan "):
+                    parts = line.split()
+                    argument = parts[1].lower() if len(parts) > 1 else ""
+                    if argument == "guard":
+                        if len(parts) != 3 or parts[2].lower() not in PLAN_GUARD_MODES:
+                            add("warning", "usage: /plan guard off|approve|deny")
+                            continue
+                        workspace.plan_guard = parts[2].lower()
+                    elif argument in ("on", "off"):
+                        workspace.plan_mode = argument == "on"
+                    elif argument:
+                        add("warning", "usage: /plan on|off | /plan guard off|approve|deny")
+                        continue
+                    workspace.invalidate_tool_schemas()
+                    add("system", (
+                        f"plan mode: {'on' if workspace.plan_mode else 'off'} | "
+                        f"guard: {workspace.plan_guard}"
+                    ))
+                    continue
+                if line == "/stream":
+                    add("system", "TUI always streams model output; use the CLI for /stream on|off")
+                    continue
+                if line == "/rewind" or line.startswith("/rewind "):
+                    if turn["running"]:
+                        add("warning", "stop the running turn first")
+                        continue
+                    parts = line.split()
+                    discard = 1
+                    if len(parts) > 1:
+                        try:
+                            discard = int(parts[1])
+                        except ValueError:
+                            add("warning", "usage: /rewind [N]")
+                            continue
+                    if discard < 1:
+                        add("warning", "N must be >= 1")
+                        continue
+                    user_count = sum(
+                        1 for message in messages
+                        if isinstance(message, dict) and message.get("role") == "user"
+                    )
+                    if user_count == 0:
+                        add("system", "nothing to rewind")
+                        continue
+                    keep_turns = user_count - discard
+                    tail = _rewind_tail(messages, keep_turns) if keep_turns > 0 else []
+                    if not approval_modal(
+                        "rewind",
+                        f"discard the last {min(discard, user_count)} user turn(s)?",
+                    ):
+                        add("system", "rewind cancelled")
+                        continue
+                    with state_lock:
+                        messages[:] = messages[:1] + tail
+                        transcript.append((
+                            "system",
+                            f"rewound {discard} user turn(s); {keep_turns} remain"
+                            " (workspace files unchanged)",
+                        ))
+                        streaming["active"] = False
+                        streaming["index"] = -1
+                        usage_text = ""
+                    if session["value"] is not None:
+                        try:
+                            session["value"].append_rewind(
+                                tail, turn=keep_turns,
+                                note=f"discarded {discard} user turn(s)",
+                            )
+                        except SessionError as exc:
+                            add("error", f"rewind marker: {exc}")
+                    continue
+                if line == "/expand" or line.startswith("/expand "):
+                    indices = tool_indices()
+                    if not indices:
+                        add("system", "no tool results in this conversation")
+                        continue
+                    argument = line[len("/expand"):].strip()
+                    if not argument:
+                        lines = []
+                        with state_lock:
+                            for number, index in enumerate(indices[-10:], start=max(1, len(indices) - 9)):
+                                _role, item = transcript[index]
+                                preview = str(item).splitlines()[0][:100] if str(item) else ""
+                                marker = "\u25be" if effective_tool_expanded(index) else "\u25b8"
+                                lines.append(f"{number}. {marker} {preview}")
+                        add("system", "\n".join(lines) + "\nuse /expand <n> or /expand all")
+                    elif argument.lower() == "all":
+                        expand_all_tools = not expand_all_tools
+                        tool_overrides.clear()
+                        add("system", "all tool results expanded" if expand_all_tools else "all tool results collapsed")
+                    elif argument.isdigit():
+                        number = int(argument)
+                        if not 1 <= number <= len(indices):
+                            add("warning", f"choose 1-{len(indices)}")
+                        else:
+                            expanded = toggle_tool_index(indices[number - 1])
+                            add("system", "tool result expanded" if expanded else "tool result collapsed")
+                    else:
+                        add("warning", "usage: /expand [n|all]")
+                    continue
+                if line == "/copy":
+                    copied = ""
+                    with state_lock:
+                        for role, item in reversed(transcript):
+                            if role == "assistant" and item.strip():
+                                copied = item
+                                break
+                    if copy_to_clipboard(copied):
+                        add("system", "last assistant message copied via OSC52")
+                    else:
+                        add("warning", "nothing to copy" if not copied else "clipboard copy failed")
+                    continue
+                if line == "/save":
+                    filename = time.strftime("chat-%Y%m%d-%H%M%S.md")
+                    try:
+                        saved = workspace.save_text(
+                            filename,
+                            render_history(messages, client.model, workspace.root),
+                        )
+                    except ToolError as exc:
+                        add("error", str(exc))
+                    else:
+                        add("system", f"saved conversation to {saved}")
+                    continue
+                if line.startswith("/"):
+                    command = line.split()[0]
+                    if command not in _TUI_COMMANDS:
+                        store = workspace.command_store
+                        rendered = (
+                            store.render(
+                                command[1:],
+                                line[len(command):].strip(),
+                                session["value"].uuid if session["value"] is not None else "",
+                            )
+                            if store is not None else None
+                        )
+                        if rendered is None:
+                            add("warning", f"unknown TUI command: {command}")
+                            continue
+                        add("system", f"[command] /{rendered['name']}")
+                        line = str(rendered["prompt"])
+                start_turn(line)
+                continue
+
+            if key == NEWLINE_KEY or key in ("\x0f", 15):
+                insert_input("\n")
+                tab_cycle = None
+                continue
+            if key in (curses.KEY_LEFT,):
+                if input_cursor > 0:
+                    input_cursor -= 1
+                continue
+            if key in (curses.KEY_RIGHT,):
+                if input_cursor < len(input_chars):
+                    input_cursor += 1
+                continue
+            if key in (curses.KEY_HOME,):
+                input_cursor = 0
+                continue
+            if key in (curses.KEY_END,):
+                input_cursor = len(input_chars)
+                continue
+            if key in (curses.KEY_DC,):
+                if input_cursor < len(input_chars):
+                    delete_range(input_cursor, input_cursor + 1)
+                continue
+            if key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+                if input_cursor > 0:
+                    delete_range(input_cursor - 1, input_cursor)
+                suggestion = ""
+                tab_cycle = None
+                continue
+            if key == curses.KEY_RESIZE:
+                continue
+            if key in (curses.KEY_UP,):
+                tab_cycle = None
+                text_now = input_text()
+                if "\n" in text_now:
+                    before = text_now[:input_cursor]
+                    line_no = before.count("\n")
+                    col = len(before.rsplit("\n", 1)[-1])
+                    if line_no > 0:
+                        lines_now = text_now.split("\n")
+                        target_line = line_no - 1
+                        start = sum(len(item) + 1 for item in lines_now[:target_line])
+                        input_cursor = start + min(col, len(lines_now[target_line]))
+                        continue
+                if input_history:
+                    if history_pos == -1:
+                        history_draft = "".join(input_chars)
+                        history_pos = len(input_history) - 1
+                    elif history_pos > 0:
+                        history_pos -= 1
+                    set_input_text(input_history[history_pos])
+                    current = input_text()
+                    if current.startswith("/") and " " not in current:
+                        matches = [c for c in _TUI_COMMANDS if c.startswith(current)]
+                        suggestion = "  ".join(matches[:8])
+                    else:
+                        suggestion = ""
+                continue
+            if key in (curses.KEY_DOWN,):
+                tab_cycle = None
+                text_now = input_text()
+                if "\n" in text_now:
+                    before = text_now[:input_cursor]
+                    line_no = before.count("\n")
+                    col = len(before.rsplit("\n", 1)[-1])
+                    lines_now = text_now.split("\n")
+                    if line_no < len(lines_now) - 1:
+                        target_line = line_no + 1
+                        start = sum(len(item) + 1 for item in lines_now[:target_line])
+                        input_cursor = start + min(col, len(lines_now[target_line]))
+                        continue
+                if history_pos != -1:
+                    if history_pos < len(input_history) - 1:
+                        history_pos += 1
+                        set_input_text(input_history[history_pos])
+                    else:
+                        history_pos = -1
+                        set_input_text(history_draft)
+                suggestion = ""
+                continue
+            if key in (curses.KEY_PPAGE,):
+                scroll_offset += max(1, height - 4)
+                continue
+            if key in (curses.KEY_NPAGE,):
+                scroll_offset = max(0, scroll_offset - max(1, height - 4))
+                continue
+            if key == curses.KEY_END:
+                scroll_offset = 0
+                continue
+            if key in ("\x03", 3):
+                cancel = turn.get("cancel")
+                if turn["running"] and cancel is not None:
+                    cancel.set()
+                    status_note = "cancelling..."
+                elif input_chars:
+                    input_chars = []
+                    status_note = "input cleared"
+                else:
+                    status_note = "press Ctrl+D to exit"
+                continue
+            if key in ("\x04", 4):
+                return 0
+            if key in ("\x01", 1):
+                input_cursor = 0
+                continue
+            if key in ("\x05", 5):
+                input_cursor = len(input_chars)
+                continue
+            if key in ("\x15", 21):
+                delete_range(0, input_cursor)
+                continue
+            if key in ("\x0b", 11):
+                delete_range(input_cursor, len(input_chars))
+                continue
+            if key in ("\x17", 23):
+                start = input_cursor
+                while start > 0 and input_chars[start - 1].isspace():
+                    start -= 1
+                while start > 0 and not input_chars[start - 1].isspace():
+                    start -= 1
+                delete_range(start, input_cursor)
+                continue
+            if key in ("\x1a", 26):
+                undo_input()
+                continue
+            if key in ("\x14", 20):
+                expand_all_tools = not expand_all_tools
+                tool_overrides.clear()
+                status_note = "all tool results expanded" if expand_all_tools else "all tool results collapsed"
+                continue
+            if key in ("\x07", 7):
+                indices = tool_indices()
+                if indices:
+                    expanded = toggle_tool_index(indices[-1])
+                    status_note = "last tool result expanded" if expanded else "last tool result collapsed"
+                else:
+                    status_note = "no tool results"
+                continue
+            if key in ("\x19", 25):
+                copied = ""
+                with state_lock:
+                    for role, item in reversed(transcript):
+                        if role == "assistant" and item.strip():
+                            copied = item
+                            break
+                status_note = "copied last reply" if copy_to_clipboard(copied) else "nothing to copy"
+                continue
+            if key in ("\t", 9):
+                current = "".join(input_chars)
+                if tab_cycle is not None and current == tab_cycle["last"]:
+                    items = tab_cycle["items"]
+                    index = (tab_cycle["index"] + 1) % len(items)
+                    completed = items[index]
+                    tab_cycle["index"] = index
+                    tab_cycle["last"] = completed
+                    set_input_text(completed)
+                    suggestion = "  ".join(items[:8])
+                    continue
+                items = tab_items(current)
+                if items:
+                    completed = items[0]
+                    set_input_text(completed)
+                    tab_cycle = {
+                        "items": items,
+                        "index": 0,
+                        "last": completed,
+                        "base": current,
+                    }
+                    suggestion = "  ".join(items[:8])
+                else:
+                    tab_cycle = None
+                    suggestion = ""
+                continue
+            if isinstance(key, str):
+                if key.isprintable():
+                    tab_cycle = None
+                    history_pos = -1
+                    history_draft = ""
+                    insert_input(key)
+                    current = input_text()
+                    if current.startswith("/") and " " not in current:
+                        matches = [c for c in _TUI_COMMANDS if c.startswith(current)]
+                        suggestion = "  ".join(matches[:8])
+                    else:
+                        suggestion = ""
+
+    try:
+        _tui_set_mouse(True)
+        return curses.wrapper(run_curses)
+    finally:
+        _tui_set_mouse(False)
+        if old_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, old_sigint)
+            except (ValueError, OSError):
+                pass
+        turn["running"] = True
+        cancel = turn.get("cancel")
+        if cancel is not None:
+            cancel.set()
+        thread = turn.get("thread")
+        if isinstance(thread, threading.Thread) and thread.is_alive():
+            thread.join(timeout=2)
+
+
+def _acp_prompt_text(prompt: Any) -> str:
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        parts = []
+        for block in prompt:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                if block.get("type") in ("text", "input_text") and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+        return "\n".join(parts)
+    if isinstance(prompt, dict) and isinstance(prompt.get("text"), str):
+        return prompt["text"]
+    return ""
+
+
+def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
+    """Serve the Agent Client Protocol over stdin/stdout JSON-RPC."""
+    workspace = runtime.workspace
+    client = runtime.client
+    workspace.prompt_mode = "acp"
+    write_lock = threading.RLock()
+    sessions: dict[str, dict[str, Any]] = {}
+    default_session: dict[str, Any] | None = None
+    shutdown = threading.Event()
+
+    def send(payload: dict[str, Any]) -> None:
+        with write_lock:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def reply(request_id: Any, result: Any = None, error: Any = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+        if error is not None:
+            payload["error"] = error
+        else:
+            payload["result"] = result if result is not None else {}
+        send(payload)
+
+    def notify(method: str, params: dict[str, Any]) -> None:
+        send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def system_message() -> dict[str, Any]:
+        return {
+            "role": "system",
+            "content": build_system_prompt(
+                workspace.root,
+                workspace.skills,
+                workspace.shell_state,
+                "acp",
+                confirm=bool(workspace.confirm),
+                shell_enabled=bool(workspace.allow_shell),
+                write_enabled=not workspace.read_only,
+                read_only=bool(workspace.read_only),
+                plan_mode=workspace.plan_mode,
+                plan_guard=workspace.plan_guard,
+                skills_enabled=workspace.skills_enabled,
+                gui_enabled=bool(workspace.allow_gui),
+                ssh_enabled=bool(workspace.ssh_enabled),
+            ),
+        }
+
+    def new_session(params: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal default_session
+        requested = params.get("cwd") or workspace.root
+        if isinstance(requested, str) and requested.strip():
+            try:
+                root = normalize_workspace(requested, workspace.root)
+            except WorkspaceError:
+                root = workspace.root
+        else:
+            root = workspace.root
+        session = create_session(client.model, root)
+        messages: list[dict[str, Any]] = [system_message()]
+        cancel = threading.Event()
+        state = {
+            "session": session,
+            "messages": messages,
+            "cancel": cancel,
+            "workspace": root,
+        }
+        sessions[session.uuid] = state
+        default_session = state
+        return {
+            "sessionId": session.uuid,
+            "workspace": root,
+        }
+
+    for raw in sys.stdin:
+        if shutdown.is_set():
+            break
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            send({
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": "parse error"},
+            })
+            continue
+        if not isinstance(message, dict):
+            continue
+        request_id = message.get("id")
+        method = str(message.get("method") or "")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method == "initialize":
+            reply(request_id, {
+                "protocolVersion": 1,
+                "serverInfo": {"name": "benben-agent", "version": AGENT_VERSION},
+                "capabilities": {
+                    "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False},
+                    "sessionCapabilities": {"new": True, "load": True, "cancel": True},
+                },
+            })
+            continue
+        if method in ("shutdown", "exit"):
+            reply(request_id, {})
+            shutdown.set()
+            break
+        if method == "session/new":
+            result = new_session(params)
+            if result is None:
+                reply(request_id, error={"code": -32000, "message": "cannot create session"})
+            else:
+                reply(request_id, result)
+            continue
+        if method == "session/load":
+            session_id = str(params.get("sessionId") or "")
+            if session_id not in sessions:
+                # Try to load from disk for a fresh process.
+                try:
+                    load_session(session_id, [])
+                except (SessionError, OSError):
+                    reply(request_id, error={"code": -32002, "message": "unknown session"})
+                    continue
+            state = sessions.get(session_id)
+            if state is None:
+                reply(request_id, error={"code": -32002, "message": "unknown session"})
+                continue
+            reply(request_id, {
+                "sessionId": session_id,
+                "messages": [m for m in state["messages"] if isinstance(m, dict)],
+            })
+            continue
+        if method == "session/cancel":
+            state = sessions.get(str(params.get("sessionId") or ""))
+            if state is not None:
+                state["cancel"].set()
+            reply(request_id, {})
+            continue
+        if method in ("session/prompt", "session/request"):
+            session_id = str(params.get("sessionId") or "")
+            state = sessions.get(session_id)
+            if state is None:
+                state = default_session
+            if state is None:
+                new_session({})
+                state = default_session
+            if state is None:
+                reply(request_id, error={"code": -32000, "message": "cannot create session"})
+                continue
+            prompt = _acp_prompt_text(params.get("prompt") or params.get("message") or "")
+            if not prompt.strip():
+                reply(request_id, error={"code": -32602, "message": "empty prompt"})
+                continue
+            state["messages"].append(build_user_message(prompt))
+            cancel = state["cancel"]
+            cancel.clear()
+
+            def emit(kind: str, text: str) -> None:
+                if kind in (
+                    "content", "thinking", "tool", "tool_result", "warning",
+                    "plan", "usage", "error",
+                ):
+                    notify("session/update", {
+                        "sessionId": state["session"].uuid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "kind": kind,
+                            "content": {"type": "text", "text": text},
+                        },
+                    })
+
+            def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
+                notify("session/update", {
+                    "sessionId": state["session"].uuid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "kind": kind,
+                        "content": {"type": "text", "text": text},
+                        "data": data,
+                    },
+                })
+
+            ok = run_turn(
+                runtime.client,
+                runtime.workspace,
+                state["messages"],
+                runtime.max_steps,
+                show_thinking,
+                state["session"],
+                emit=emit,
+                emit_data=emit_data,
+                tools=tool_schemas(workspace),
+                cancel_event=cancel,
+                context_window=None,
+                stream=False,
+            )
+            stop_reason = "cancelled" if cancel.is_set() else ("end_turn" if ok else "max_turn_requests")
+            reply(request_id, {"stopReason": stop_reason, "sessionId": state["session"].uuid})
+            continue
+        if method == "authenticate":
+            reply(request_id, {})
+            continue
+        if request_id is not None:
+            reply(request_id, error={"code": -32601, "message": f"method not found: {method}"})
+    return 0
+
+
 def run_web(
     runtime: "AgentRuntime",
     host: str,
@@ -51077,6 +56673,41 @@ def run_self_check(
     else:
         ok("memory: disabled")
 
+    manager = getattr(workspace, "permissions", None)
+    if manager is not None:
+        ok(
+            f"permissions: {manager.mode} | rules: {len(manager.rules)} | "
+            f"audit: {manager.audit_path}"
+        )
+        if manager.mode == "bypass" and workspace.confirm:
+            warn("permissions mode is bypass but --confirm is on; bypass wins")
+    runner = getattr(workspace, "sandbox", None)
+    if runner is not None:
+        status = runner.status()
+        if status["mode"] == "off":
+            ok("sandbox: off")
+        elif status["available"]:
+            ok(
+                f"sandbox: {status['mode']} via {status['backend']} | "
+                f"network: {'on' if status['network'] else 'off'} | "
+                f"on-denial: {status.get('on_denial', 'ask')}"
+            )
+        elif status["allow_unsandboxed"]:
+            warn("sandbox backend is unavailable; commands will run unsandboxed")
+        else:
+            fail("sandbox backend is unavailable and fail-closed is active")
+    notifier = getattr(workspace, "notifier", None)
+    if notifier is not None:
+        ok(
+            f"notifications: {'on' if notifier.enabled else 'off'}"
+            f" ({'desktop+log' if notifier.desktop else 'log-only'})\n"
+            f"          min {notifier.min_seconds:g}s | {notifier.path}"
+        )
+    if workspace.trace_sink is not None:
+        ok(f"trace: {workspace.trace_sink.path}")
+    else:
+        ok("trace: off")
+
     if model_info.source in ("fallback", "remote"):
         warn(
             f"model capability source is {model_info.source}; "
@@ -51217,6 +56848,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         default=None,
         help="never ask; auto-approve writes and commands (alias: --yes)",
+    )
+    parser.add_argument(
+        "--permissions",
+        dest="permissions_mode",
+        choices=PERMISSION_MODES,
+        default=None,
+        help=(
+            "authorization mode: ask, auto, read-only, plan or bypass "
+            "(default: config or auto; --confirm maps to ask)"
+        ),
+    )
+    parser.add_argument(
+        "--sandbox",
+        dest="sandbox_mode",
+        choices=SANDBOX_MODES,
+        default=None,
+        help=(
+            "OS sandbox for run_command: off, auto, bwrap or seatbelt "
+            "(default: config or off; auto picks an available backend)"
+        ),
     )
     parser.add_argument(
         "--no-shell",
@@ -51428,6 +57079,16 @@ def main(argv: list[str] | None = None) -> int:
         help="run self-checks plus a model API probe and exit",
     )
     parser.add_argument("--web", action="store_true", help="serve a minimal browser UI")
+    parser.add_argument(
+        "--acp",
+        action="store_true",
+        help="serve Agent Client Protocol JSON-RPC on stdin/stdout",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="start the full-screen terminal UI (falls back to the REPL)",
+    )
     parser.add_argument(
         "--host",
         default=None,
@@ -51834,6 +57495,43 @@ def main(argv: list[str] | None = None) -> int:
         allow_gui=bool(args.gui),
     )
     workspace.confirm_skip_paths = tuple(args.confirm_skip_paths or ())
+    if args.permissions_mode == "ask":
+        workspace.confirm = True
+    workspace.permissions = PermissionManager(
+        args.permissions_mode,
+        args.permission_rules,
+        confirm=bool(args.confirm),
+        workspace_root=workspace.root,
+    )
+    workspace.sandbox = SandboxRunner(
+        args.sandbox_mode,
+        network=bool(args.sandbox_network),
+        workspace_root=workspace.root,
+        writable_roots=args.sandbox_writable_roots,
+        allow_unsandboxed=bool(args.sandbox_allow_unsandboxed),
+        on_denial=str(args.sandbox_on_denial),
+    )
+    workspace.budget_config = {
+        "max_seconds": float(args.budget_max_seconds),
+        "max_tool_calls": int(args.budget_max_tool_calls),
+        "max_model_calls": int(args.budget_max_model_calls),
+    }
+    workspace.hook_manager = HookManager(
+        args.hooks_config,
+        root=workspace.root,
+        enabled=bool(args.hooks_enabled),
+    )
+    workspace.notifier = Notifier(
+        enabled=bool(args.notifications_enabled),
+        desktop=bool(args.notifications_desktop),
+        min_seconds=float(args.notifications_min_seconds),
+    )
+    if args.commands_enabled:
+        workspace.command_store = CommandStore(workspace.root)
+    if args.trace_enabled:
+        trace_sink = TraceSink(session_uuid="")
+        workspace.trace_sink = trace_sink
+        workspace.events.subscribe(trace_sink.record)
     if not args.web and sys.stdin.isatty():
         workspace.approval_handler = _console_approval
     # 图片工具：键存在即能力。CLI 也走 config_loader，这样 /connect 改完连接
@@ -51847,6 +57545,25 @@ def main(argv: list[str] | None = None) -> int:
             return config
 
     workspace.config_loader = _load_current_config
+    # Age-based cleanup runs once per process start. It only touches our own
+    # runtime data directories, never sessions or the user's workspace.
+    try:
+        retention = (
+            config.get("defaults")
+            if isinstance(config.get("defaults"), dict)
+            else default_settings()
+        ).get("retention")
+        pruned = prune_data_retention(retention)
+        if any(pruned.values()):
+            print(
+                "[retention] removed "
+                + ", ".join(
+                    f"{count} {name}" for name, count in pruned.items() if count
+                ),
+                file=sys.stderr,
+            )
+    except Exception:  # noqa: BLE001 - cleanup must never block startup
+        pass
     atexit.register(workspace.close)
     # 第一次用（还没有任何工作区记录）时，把启动工作区登记进去，
     # 否则侧栏一个工作区分组都没有、新建会话无处落脚。
@@ -52104,6 +57821,23 @@ def main(argv: list[str] | None = None) -> int:
             "idle": idle_compact_raw(args),
         },
     )
+    if args.acp:
+        if args.prompt or args.image:
+            print("[acp] prompt/image arguments are ignored in ACP mode", file=sys.stderr)
+        return run_acp(runtime, show_thinking=args.thinking)
+    if args.tui:
+        if args.prompt or args.image:
+            print("[tui] prompt/image arguments are ignored in TUI mode", file=sys.stderr)
+        tui_result = run_tui(
+            runtime,
+            show_thinking=args.thinking,
+            resume=args.resume,
+            history_turns=args.resume_history_turns,
+            args=args,
+        )
+        if tui_result is not None:
+            return tui_result
+        print("[tui] not available; falling back to the plain REPL", file=sys.stderr)
     if args.web:
         if args.prompt or args.image:
             print("[web] prompt/image arguments are ignored in web mode", file=sys.stderr)
@@ -52179,6 +57913,12 @@ def main(argv: list[str] | None = None) -> int:
         never be removed along with the session.
         """
         workspace.session_uuid = getattr(current, "uuid", "") or ""
+        sink = workspace.trace_sink
+        if sink is not None and workspace.session_uuid:
+            sink.session_uuid = workspace.session_uuid
+            sink.path = os.path.join(
+                sink.directory, f"{workspace.session_uuid}.jsonl"
+            )
 
     if resume_uuid is not None:
         try:
@@ -52423,6 +58163,56 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if user_input == "/help":
                 print_help()
+                continue
+            if user_input in ("/commands", "/custom"):
+                store = workspace.command_store
+                print(store.list_text() if store is not None else "custom commands are disabled")
+                continue
+            if user_input == "/trace" or user_input.startswith("/trace "):
+                argument = user_input[len("/trace"):].strip().lower()
+                sink = workspace.trace_sink
+                if argument in ("on", "off"):
+                    if argument == "on" and sink is None:
+                        sink = TraceSink(workspace.session_uuid or "")
+                        workspace.trace_sink = sink
+                        workspace._trace_token = workspace.events.subscribe(sink.record)
+                    elif argument == "off" and sink is not None:
+                        workspace.events.unsubscribe(getattr(workspace, "_trace_token", 0))
+                        workspace.trace_sink = None
+                    print(f"trace: {'on' if workspace.trace_sink else 'off'}")
+                    continue
+                if sink is None:
+                    print("trace is off (use /trace on or set trace.enabled=true)")
+                    continue
+                if argument.startswith("replay"):
+                    limit = 100
+                    parts = argument.split()
+                    if len(parts) > 1 and parts[1].isdigit():
+                        limit = int(parts[1])
+                    rows = sink.recent(limit)
+                    if not rows:
+                        print("(no trace events)")
+                        continue
+                    for row in rows:
+                        data = row.get("data") if isinstance(row.get("data"), dict) else {}
+                        text = str(data.get("text") or data.get("name") or "")
+                        print(
+                            f"{row.get('time', '?')} [{row.get('turn', '')}] "
+                            f"{row.get('event', '?')} {text[:300]}".rstrip()
+                        )
+                    continue
+                print(f"trace: {sink.path} ({len(sink.recent(10000))} events)")
+                continue
+            if user_input == "/notifications" or user_input.startswith("/notifications "):
+                argument = user_input[len("/notifications"):].strip().lower()
+                if argument in ("on", "off"):
+                    workspace.notifier.enabled = argument == "on"
+                elif argument in ("desktop on", "desktop off"):
+                    workspace.notifier.desktop = argument.endswith("on")
+                elif argument:
+                    print("usage: /notifications [on|off|desktop on|desktop off]")
+                    continue
+                print(workspace.notifier.status_text())
                 continue
             if user_input == "/connect" or user_input.startswith("/connect "):
                 argument = user_input[len("/connect"):].strip()
@@ -53107,6 +58897,74 @@ def main(argv: list[str] | None = None) -> int:
                     restore_session_plan(None)
                     print("history cleared; the next message starts a new session")
                 continue
+            if user_input == "/rewind" or user_input.startswith("/rewind "):
+                parts = user_input.split()
+                discard = 1
+                if len(parts) > 1:
+                    try:
+                        discard = int(parts[1])
+                    except ValueError:
+                        print("usage: /rewind [N]   (N = user turns to discard, default 1)")
+                        continue
+                if discard < 1:
+                    print("usage: /rewind [N]   (N must be >= 1)")
+                    continue
+                user_count = sum(
+                    1 for message in messages
+                    if isinstance(message, dict) and message.get("role") == "user"
+                )
+                if user_count == 0:
+                    print("nothing to rewind")
+                    continue
+                keep_turns = user_count - discard
+                tail = _rewind_tail(messages, keep_turns) if keep_turns > 0 else []
+                try:
+                    answer = input(
+                        f"discard the last {min(discard, user_count)} user turn(s)? [y/N]: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print("\ncancelled")
+                    continue
+                if answer not in ("y", "yes"):
+                    print("cancelled")
+                    continue
+                messages = messages[:1] + tail
+                pending_images = []
+                if session is not None:
+                    try:
+                        session.append_rewind(
+                            tail, turn=keep_turns,
+                            note=f"discarded {discard} user turn(s)",
+                        )
+                    except SessionError as exc:
+                        print(f"warning: rewind marker not saved: {exc}", file=sys.stderr)
+                print(
+                    f"rewound {discard} user turn(s); "
+                    f"{keep_turns} turn(s) remain (workspace files are unchanged)"
+                )
+                continue
+            if user_input == "/fork" or user_input.startswith("/fork "):
+                if session is None:
+                    print("no active session; send a message first")
+                    continue
+                title = user_input[len("/fork"):].strip()
+                source_uuid = session.uuid
+                try:
+                    forked = _fork_session(
+                        source_uuid, messages, client.model, workspace.root
+                    )
+                    if title:
+                        _append_session_title(forked.path, title[:MAX_SESSION_TITLE])
+                except (SessionError, OSError) as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    continue
+                session = forked
+                bind_session(session)
+                print(
+                    f"forked session: {os.path.basename(session.path)} "
+                    f"(continue with -c {session.uuid}); original {source_uuid} is unchanged"
+                )
+                continue
             if user_input == "/reset":
                 save_current_plan_state()
                 messages = messages[:1]
@@ -53293,6 +59151,71 @@ def main(argv: list[str] | None = None) -> int:
                     print("usage: /confirm on|off")
                     continue
                 print(f"confirmation is {'on' if workspace.confirm else 'off'}")
+                continue
+            if user_input == "/permissions" or user_input.startswith("/permissions "):
+                parts = user_input.split()
+                manager = workspace.permissions
+                if manager is None:
+                    print("permission manager is disabled")
+                    continue
+                if len(parts) == 1:
+                    print(f"permissions mode: {manager.mode}")
+                    if manager.rules:
+                        for rule in manager.rules:
+                            print(
+                                f"- {rule['decision']}: {rule['action']} "
+                                f"{rule.get('path') or rule.get('pattern') or '*'}"
+                            )
+                    else:
+                        print("(no rules)")
+                    continue
+                action = parts[1].lower()
+                if action in ("mode", "on") and len(parts) == 3:
+                    mode = parts[2].lower()
+                    if mode not in PERMISSION_MODES:
+                        print("usage: /permissions mode <" + "|".join(PERMISSION_MODES) + ">")
+                        continue
+                    manager.mode = mode
+                    workspace.confirm = mode == "ask"
+                elif action in ("allow", "deny") and len(parts) >= 3:
+                    manager.rules.append({
+                        "decision": action,
+                        "action": parts[2],
+                        "pattern": parts[3] if len(parts) > 3 else "",
+                        "path": "",
+                    })
+                elif action == "clear":
+                    manager.rules = []
+                else:
+                    print(
+                        "usage: /permissions [mode <mode>|allow <action> [pattern]|"
+                        "deny <action> [pattern]|clear]"
+                    )
+                    continue
+                print(f"permissions mode: {manager.mode} | rules: {len(manager.rules)}")
+                continue
+            if user_input == "/sandbox" or user_input.startswith("/sandbox "):
+                parts = user_input.split()
+                runner = workspace.sandbox
+                if len(parts) >= 3 and parts[1].lower() == "mode":
+                    mode = parts[2].lower()
+                    if mode not in SANDBOX_MODES:
+                        print("usage: /sandbox mode <" + "|".join(SANDBOX_MODES) + ">")
+                        continue
+                    runner.mode = mode
+                elif len(parts) >= 3 and parts[1].lower() == "network":
+                    runner.network = parts[2].lower() == "on"
+                elif len(parts) > 1:
+                    print("usage: /sandbox [mode <mode>|network on|off]")
+                    continue
+                status = runner.status()
+                print(
+                    f"sandbox: {status['mode']} (backend {status['backend']}, "
+                    f"available={status['available']}) | network: "
+                    f"{'on' if status['network'] else 'off'} | workspace: "
+                    f"{'writable' if not status['read_only'] else 'read-only'} | "
+                    f"on-denial: {status.get('on_denial', 'ask')}"
+                )
                 continue
             if user_input == "/thinking" or user_input.startswith("/thinking "):
                 parts = user_input.split()
@@ -53602,6 +59525,20 @@ def main(argv: list[str] | None = None) -> int:
                 if warning:
                     print(f"warning: {warning}", file=sys.stderr)
                 continue
+
+            if user_input.startswith("/") and workspace.command_store is not None:
+                token, _sep, command_args = user_input.partition(" ")
+                rendered = workspace.command_store.render(
+                    token[1:], command_args.strip(),
+                    session.uuid if session is not None else "",
+                )
+                if rendered is not None:
+                    print(
+                        f"[command] /{rendered['name']}"
+                        + (f"  {rendered['description']}" if rendered["description"] else ""),
+                        file=sys.stderr,
+                    )
+                    user_input = str(rendered["prompt"])
 
             compacted_this_turn = False
             idle_cfg = idle_compact_config(args)

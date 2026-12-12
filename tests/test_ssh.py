@@ -159,7 +159,7 @@ agent.save_config(config, config_path)
 loaded = agent.load_config(config_path)
 check("sshHosts round trip", "prod" in loaded["sshHosts"], loaded)
 check("ssh default round trip", loaded["ssh_default_host"] == "prod", loaded)
-check("config version bumped", loaded["version"] == 3, loaded)
+check("config version bumped", loaded["version"] == 4, loaded)
 
 # ---------- manager ----------
 mgr = agent.SshManager(

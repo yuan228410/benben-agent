@@ -158,6 +158,15 @@ try:
     check("settings html open", 'id="settings-open"' in html)
     check("settings html save", "saveSettings" in html and "collectSettings" in html)
     check("settings html reset", "resetSettings" in html)
+    for element_id in (
+        "set-permissions-mode", "set-permission-rules",
+        "set-sandbox-mode", "set-sandbox-network",
+        "set-sandbox-on-denial", "set-budget-seconds",
+        "set-trace-enabled", "set-notifications-enabled",
+        "set-trace-days", "set-checkpoint-days",
+        "set-notification-days", "set-audit-days",
+    ):
+        check("settings html has " + element_id, f'id="{element_id}"' in html)
 
     data = api("/api/settings")
     check("settings max steps", data["defaults"]["max_steps"] == 20, data)
@@ -191,6 +200,52 @@ try:
     check("settings runtime stream false", saved["runtime"]["stream"] is False, saved["runtime"])
     check("settings runtime thinking true", saved["runtime"]["show_thinking"] is True, saved["runtime"])
 
+    hardened = api("/api/settings", {
+        "defaults": {
+            "permissions": {
+                "mode": "ask",
+                "rules": [{"decision": "deny", "action": "run_command", "pattern": "rm*"}],
+            },
+            "sandbox": {
+                "mode": "auto",
+                "network": False,
+                "on_denial": "deny",
+                "allow_unsandboxed": True,
+                "writable_roots": ["/tmp/cache"],
+            },
+            "budget": {
+                "max_seconds": 60,
+                "max_tool_calls": 20,
+                "max_model_calls": 10,
+            },
+            "trace": {"enabled": True},
+            "commands": {"enabled": False},
+            "notifications": {
+                "enabled": True,
+                "desktop": True,
+                "min_seconds": 5,
+            },
+            "retention": {
+                "trace_days": 7,
+                "checkpoint_days": 14,
+                "notification_days": 21,
+                "audit_days": 60,
+            },
+        },
+    })
+    check("settings saved permission mode", hardened["defaults"]["permissions"]["mode"] == "ask", hardened["defaults"])
+    check("settings saved permission rule", hardened["defaults"]["permissions"]["rules"][0]["action"] == "run_command", hardened["defaults"])
+    check("settings saved sandbox mode", hardened["defaults"]["sandbox"]["mode"] == "auto", hardened["defaults"])
+    check("settings saved sandbox on_denial", hardened["defaults"]["sandbox"]["on_denial"] == "deny", hardened["defaults"])
+    check("settings saved sandbox network", hardened["defaults"]["sandbox"]["network"] is False, hardened["defaults"])
+    check("settings saved budget", hardened["defaults"]["budget"]["max_tool_calls"] == 20, hardened["defaults"])
+    check("settings saved trace", hardened["defaults"]["trace"]["enabled"] is True, hardened["defaults"])
+    check("settings saved commands", hardened["defaults"]["commands"]["enabled"] is False, hardened["defaults"])
+    check("settings saved notifications", hardened["defaults"]["notifications"]["min_seconds"] == 5.0, hardened["defaults"])
+    check("settings saved retention", hardened["defaults"]["retention"]["checkpoint_days"] == 14, hardened["defaults"])
+    for key in ("permissions", "sandbox", "budget", "trace", "commands", "notifications", "retention"):
+        check("settings applied " + key, key in hardened["applied"], hardened["applied"])
+
     runtime = api("/api/runtime")
     check("runtime stream false", runtime["stream"] is False, runtime)
     check("runtime thinking true", runtime["show_thinking"] is True, runtime)
@@ -211,6 +266,18 @@ try:
     )
     check("config keeps mcp", "fake" in saved_config["mcpServers"], saved_config)
 
+    code, _text = request(
+        "/api/settings",
+        {"defaults": {"permissions": {"mode": "bogus"}}},
+        expect_error=True,
+    )
+    check("settings invalid permission mode", code == 400, code)
+    code, _text = request(
+        "/api/settings",
+        {"defaults": {"sandbox": {"mode": "bogus"}}},
+        expect_error=True,
+    )
+    check("settings invalid sandbox mode", code == 400, code)
     code, _text = request(
         "/api/settings",
         {"defaults": {"max_steps": 0}},

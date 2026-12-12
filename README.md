@@ -320,6 +320,10 @@ Windows 乱码处理：
 | `--reasoning` | 不发送 | 思考控制，格式 `provider:level`；provider 支持 `deepseek`/`kimi`/`minimax`，level 支持 `off/minimal/low/medium/high/max`；详见下文 |
 | `--plan` / `--no-plan` | 关 | 计划模式：先调查出计划，批准后再动手；详见下文 |
 | `--plan-guard` | `off` | 计划模式守卫：`off`（只靠提示词）/ `approve`（改状态要确认）/ `deny`（直接拒绝） |
+| `--permissions` | `auto` | 授权模式：`ask` / `auto` / `read-only` / `plan` / `bypass` |
+| `--sandbox` | `off` | 命令沙箱：`off` / `auto` / `bwrap` / `seatbelt`；后端缺失默认 fail-closed |
+| `--tui` | 关 | 启动全屏终端界面；不可用时回落普通 REPL |
+| `--acp` | 关 | 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC |
 | `-c, --continue` | 无 | 恢复会话；省略 UUID 时取最新会话，没有会话则新建 |
 | `--list` | 关 | 列出已保存的会话并退出，不联网、不需要 API key |
 | `--version` |  | 显示版本并退出 |
@@ -339,7 +343,7 @@ Windows 乱码处理：
 
 ### 只放配置文件的参数
 
-下面这些参数**没有命令行开关**，只能在 `config.json` 的 `defaults` 段里设置。它们是装一次就不动、或者只在个别机器上要改的细节值；放在命令行里只是噪音。
+下面这些参数主要是 `config.json` 的 `defaults` 段设置；0.63 起其中一部分也提供 CLI 开关（见各行说明）。它们是装一次就不动、或者只在个别机器上要改的细节值。
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -373,6 +377,14 @@ Windows 乱码处理：
 | `auto_compact` | `{enabled:false, level:"normal"}` | 上下文达到阈值时自动压缩；可带 `threshold` / `target_ratio` / `keep` |
 | `idle_compact` | `{enabled:false, minutes:10}` | 空闲后下一次对话前自动压缩；可带 `level` / `min_context_percent` / `min_messages` |
 | `compress` | `{enabled:true, limit:20000}` | 工具输出压缩开关和字符上限 |
+| `permissions` | `{mode:"auto", rules:[]}` | 授权模式与 allow/deny 规则；CLI 有 `--permissions` |
+| `sandbox` | `{mode:"off", network:true, writable_roots:[], allow_unsandboxed:false, on_denial:"ask"}` | OS 沙箱；后端缺失询问是否无沙箱执行，沙箱拦截时按 `on_denial` 处理 |
+| `budget` | `{max_seconds:900, max_tool_calls:500, max_model_calls:0}` | 单回合墙钟、工具调用、模型调用预算；仅配置文件/Web |
+| `trace` | `{enabled:false}` | 写 JSONL 事件追踪；仅配置文件/Web |
+| `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
+| `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
+| `notifications` | `{enabled:true, desktop:false, min_seconds:30}` | 长任务完成通知；仅配置文件/Web |
+| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, audit_days:90}` | trace/checkpoint/通知/审计保留天数，`0` 不自动清理；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
@@ -384,7 +396,7 @@ Windows 乱码处理：
 
 ```json
 {
-  "version": 2,
+  "version": 4,
   "active": "deepseek",
   "connections": {},
   "mcpServers": {},
@@ -1054,6 +1066,61 @@ CLI 命令：
 /mcp logs <服务>              查看 stderr / 通知
 /mcp restart <服务>           重启服务
 ```
+
+## 权限、沙箱、预算与可观测性
+
+授权和 OS 强制约束是两层，互不替代：
+
+- `permissions.mode`（CLI `--permissions`）：
+  - `ask`：写操作和会改状态的命令询问；只读操作放行；
+  - `auto`：默认自动放行，`--confirm` 时变成询问；
+  - `read-only`：拒绝一切写操作；
+  - `plan`：只读放行，写操作按计划审批；
+  - `bypass`：跳过审批（规则里的 `deny` 仍然生效）。
+- `permissions.rules` 支持按 action/路径 glob 的 `allow`/`deny`，拒绝规则优先。CLI 里可用 `/permissions` 查看、切换模式和临时增删规则；决策写入 `~/.benben-agent/audit/decisions.jsonl`。
+- `sandbox.mode`（CLI `--sandbox`）：`off`、`auto`、`bwrap`、`seatbelt`。`auto` 在 Linux 选 bubblewrap、macOS 选 Seatbelt；后端不可用时先询问是否无沙箱执行，没有审批通道则 fail-closed；`sandbox.allow_unsandboxed` 直接退化为无沙箱。`sandbox.network=false` 在沙箱内断网，工作区默认可写，额外可写目录用 `sandbox.writable_roots`。沙箱拦截命令时默认 `sandbox.on_denial=ask`，询问后只做一次显式无沙箱重试并写入审计；设为 `deny` 则直接返回错误。
+- `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。
+- `trace.enabled` 把每个会话的事件写成 `~/.benben-agent/traces/<session>.jsonl`；密钥、Cookie、Authorization 等字段自动打码。
+- `notifications.enabled`（默认开）把长任务完成记录写入 `~/.benben-agent/notifications.jsonl`；`notifications.desktop` 额外调用系统通知，`notifications.min_seconds` 控制最短时长（默认 30 秒）。
+- 自定义命令放在工作区 `.benben-agent/commands/` 或 `~/.benben-agent/commands/`，每个 Markdown 文件对应一个 `/名字`，支持 `$ARGUMENTS`、`$WORKSPACE`、`$SESSION`。`/commands` 列出。
+- `hooks.hooks` 是用户配置的 shell 钩子，事件包括 `turn_start`、`pre_tool`、`post_tool`、`turn_end`；`pre_tool` 非零退出且 `block: true` 时拒绝该工具调用。
+- `/rewind [N]` 丢弃最近 N 个用户回合（默认 1），只改对话不碰工作区；会话文件用 append-only rewind 标记记录，旧内容仍在审计记录里。`/fork [标题]` 从当前上下文复制出一个新会话，原会话不变。
+- Web 的「设置 → 默认设置」新增「授权与沙箱」和「预算、追踪与通知」：可改权限模式/规则、沙箱模式/网络/`on_denial`/额外可写目录、回合预算、trace、自定义命令、通知和数据保留天数。Hooks 仍只建议在配置文件里维护。
+
+终端与协议：
+
+- `--tui` 启动全屏终端界面：Linux/macOS 用 curses；Windows 优先走 ConPTY/VT 输入并启用 win32-input-mode，中文 IME 提交按 Unicode 字符进入，启动时自动把控制台输入/输出代码页切到 UTF-8（退出恢复），老控制台再回退到 ReadConsoleInputW/msvcrt。无法启用 VT 时回落到普通 REPL。和 CLI 一样，默认新建会话；只有 `-c` 才恢复最近保存的会话。每次模型调用后在输入框上方显示 usage、模型名和上下文占用，回合结束后保留最后一次数据；CLI 使用同一格式。
+- TUI 使用语义色：顶栏青色反色、`you>` 青色、`agent>` 洋红、工具灰暗且工具名加粗、思考暗淡斜体、计划框青色、警告黄色、错误红色、成功绿色；`NO_COLOR=1` 时只保留加粗/暗色/反色。
+- TUI 输入支持多行（Alt+Enter / Ctrl+O）、左右/Home/End、Ctrl+A/E/U/K/W/Z、多行内上下移动、bracketed paste、审批 diff 滚动；历史消息支持鼠标滚轮/PgUp/PgDn。用 `-c` 恢复历史时会显示工具调用和工具结果行，结果默认折叠，可点击行、Ctrl+T 全部、Ctrl+G 最后一个，或 `/expand [n|all]` 展开。思考过程也会显示：短内容默认展开，超过 600 字符默认折叠，点击可展开/收起。代码块做轻量关键字/字符串/注释着色，`/copy` 用 OSC52 复制最近回复。
+- `--acp` 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/load`。每个 prompt 仍走 `run_turn`，工具、审批、预算与 CLI/Web 共用。
+- MCP HTTP 服务可用 `oauth` 配置启用 OAuth 2.1：优先发现 protected-resource / authorization-server 元数据，支持 RFC 7591 动态客户端注册、PKCE + localhost 回调、refresh token 和 device code 兜底；`/mcp auth <服务>` 手动触发。Token 存在 `~/.benben-agent/mcp_tokens.json`（0600，不进日志/trace）。
+
+## 架构与事件协议
+
+`benben-agent.py` 保持单文件，但内部按层次组织：
+
+- **协议/服务层**：OpenAI Chat、Responses、Anthropic；MCP、SSH、OAuth、ACP、Web。
+- **运行核心**：`Workspace`、工具 dispatch、`run_turn`、会话/压缩、权限/沙箱/预算、EventBus。
+- **适配层**：CLI、TUI、Web、ACP 只负责输入输出、审批呈现和事件转换。
+- **持久化**：JSONL 会话、图片、checkpoint、trace、通知、审计和配置。
+
+关键边界：
+
+- `run_turn` 不调用 `input()`、不直接写 stdout；审批通过回调进入适配层。
+- 工具结果通过 `ToolOutcome`/事件返回，不直接打印到终端。
+- Web 的每会话状态在 `WebSession`，不写共享 `Workspace` 实例字段。
+- TUI 的 curses/ANSI 细节不进入核心。
+
+事件协议版本为 `AGENT_EVENT_VERSION = 1`，`AgentEvent` 字段为 `version/seq/name/timestamp/turn_id/data`。核心事件包括：
+
+- 回合：`turn_start`、`turn_end`、`model_start`、`model_end`
+- 流式：`content_start`、`content_delta`、`content`
+- 思考：`thinking_delta`、`thinking`、`thinking_end`
+- 工具：`tool_start`、`tool`、`tool_end`、`tool_result`
+- 计划/命令/用量：`plan`、`command_output`、`command_tick`、`usage_live`、`usage`
+- 诊断/审批：`warning`、`error`、`permission`、`hook`、`approval`
+
+CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
 
 ## 会话持久化
 
@@ -2167,9 +2234,11 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
 | `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式守卫 |
 | `spawn_task` | 派生独立上下文的子任务执行探索/审查/总结，主会话只收最终结论 | 无（只读子代理不询问） |
+| `spawn_tasks` | 并行派生 2-8 个独立子任务，统一收集结果；单个失败不影响其余，父回合取消会级联取消 | 无（只读子代理不询问） |
+| `search_tools` | 按名称/描述搜索当前工具列表，可选返回完整 JSON schema；工具很多时用于定位正确的工具 | 无 |
 | `manage_task_profile` | 在对话里创建/列出/删除 `spawn_task` 的预设（内置预设不可改不可删；只读会话与定时任务不提供） | 无 |
 
-全部功能开启时共 57 个工具（不含 MCP 动态注入的工具）。
+全部功能开启时共 59 个工具（不含 MCP 动态注入的工具）。
 
 审批列的含义：
 

@@ -87,6 +87,11 @@ python3 tests/test_tool_error_containment.py
 python3 tests/test_message_model.py
 python3 tests/test_concurrency_isolation.py
 python3 tests/test_docs_consistency.py
+python3 tests/test_core_features.py
+python3 tests/test_tui_palette.py
+python3 tests/test_fuzz_inputs.py
+python3 tests/test_retention.py
+python3 tests/test_architecture_guard.py
 python3 tests/test_plan_controller.py
 python3 tests/test_parallel_sessions.py
 python3 tests/test_spawn_task.py
@@ -187,6 +192,11 @@ python3 tests/test_bots.py
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
+| `test_retention.py` | trace/checkpoint/notification/audit 按天数清理、0 禁用、配置校验；删除会话时 trace/checkpoint 同步清理。 |
+| `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
+| `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量 |
+| `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |
+| `test_core_features.py` | 0.63 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
 | `test_session_workspace.py` | 会话级工作区（`SessionWorkspace`）：`Workspace.root`/`shell_state`/`skills` 按上下文变量解析、无绑定时回落进程默认、两个工作区交替绑定互不污染、`read_file` 的相对路径基准随会话、`ShellState` 不共享（一个会话切 shell 不影响另一个）、会话的目录一旦定下不可重绑、记忆条目标注的工作区随会话、系统提示描述的是本会话目录、后台任务按会话归属（看不到/停不掉别人的，报错不泄露别人的 job id）、归属标识不随 uuid 重编而变 |
