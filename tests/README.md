@@ -85,6 +85,7 @@ python3 tests/test_web_router.py
 python3 tests/test_tool_registry.py
 python3 tests/test_tool_error_containment.py
 python3 tests/test_message_model.py
+python3 tests/test_concurrency_isolation.py
 python3 tests/test_docs_consistency.py
 python3 tests/test_plan_controller.py
 python3 tests/test_parallel_sessions.py
@@ -216,3 +217,4 @@ python3 tests/test_bots.py
 | `test_tool_registry.py` | 工具元数据单一事实源：schema 与 `TOOL_METADATA` 双向覆盖、只读/并行/写/GUI/计划守卫/SSH/记忆集合均由元数据派生、dispatch 从元数据生成、条件工具与 MCP 资源单独处理 |
 | `test_tool_error_containment.py` | 单个工具的意外异常被限制在该次调用：串行路径也捕获 `Exception`、回填 error tool 结果、traceback 到 stderr、回合继续并产出最终回答 |
 | `test_message_model.py` | 规范化 `Message`：wire 往返保留 tool_calls/name/私有字段、空可选字段不落 wire、`build_user_message`/`clean_assistant_message` 走同一模型 |
+| `test_concurrency_isolation.py` | 多会话并发隔离：并行读取保留会话工作区、`run_turn` 每次绑定独立 `TurnContext`、SSE 锁按连接、SkillManager reload 通知、history 缓存、session 摘要缓存上限、Ssh/Mcp 并发、`_has_command` 缓存、工具签名不解析预设文件 |

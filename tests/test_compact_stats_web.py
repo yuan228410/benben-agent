@@ -136,6 +136,7 @@ session._messages = build_messages()
 session._disk_session = agent.create_session("m", workspace.root)
 session._disk_session.log(session._messages)
 session._token_counter = StubCounter()
+session._messages_revision = 0
 
 returned = session.compact(fake_client, 2, 128000)
 check("返回是二元组", isinstance(returned, tuple) and len(returned) == 2, type(returned))

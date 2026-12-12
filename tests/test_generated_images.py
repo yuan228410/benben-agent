@@ -671,14 +671,14 @@ check(
 )
 check(
     "流式 content 收尾带 final 标记",
-    '"final": True' in inspect.getsource(agent.run_turn)
+    '"final": True' in inspect.getsource(getattr(agent, "_run_turn_impl", agent.run_turn))
     if hasattr(agent, "run_turn") else True,
 )
 
 # 流式正文只发一次：content 事件在 delta 之后只做"覆盖用全文"
 run_turn_src = ""
 try:
-    run_turn_src = inspect.getsource(agent.run_turn)
+    run_turn_src = inspect.getsource(getattr(agent, "_run_turn_impl", agent.run_turn))
 except (OSError, TypeError):
     pass
 check(

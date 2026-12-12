@@ -286,11 +286,11 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Protocol
 from urllib.parse import parse_qs, quote, urlparse
 
 try:
@@ -7711,8 +7711,21 @@ def configure_gui_settings(source: Any) -> None:
         GUI_SETTINGS["sensitive_patterns"] = [str(item) for item in patterns]
 
 
+_HAS_COMMAND_CACHE: dict[tuple[Any, str], tuple[float, bool]] = {}
+_HAS_COMMAND_CACHE_TTL = 2.0
+
+
 def _has_command(name: str) -> bool:
-    return shutil.which(name) is not None
+    key = (shutil.which, name)
+    now = time.monotonic()
+    cached = _HAS_COMMAND_CACHE.get(key)
+    if cached is not None and now - cached[0] < _HAS_COMMAND_CACHE_TTL:
+        return cached[1]
+    value = shutil.which(name) is not None
+    if len(_HAS_COMMAND_CACHE) > 256:
+        _HAS_COMMAND_CACHE.clear()
+    _HAS_COMMAND_CACHE[key] = (now, value)
+    return value
 
 
 def detect_gui_backend_name() -> str | None:
@@ -11569,6 +11582,7 @@ def set_session_flags(
     return flags
 
 
+_SESSION_SUMMARY_CACHE_MAX = 1024
 _SESSION_SUMMARY_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 _SESSION_SUMMARY_LOCK = threading.Lock()
 
@@ -11733,6 +11747,8 @@ def session_summaries() -> list[dict[str, Any]]:
         }
         with _SESSION_SUMMARY_LOCK:
             _SESSION_SUMMARY_CACHE[path] = (cache_key, dict(row))
+            while len(_SESSION_SUMMARY_CACHE) > _SESSION_SUMMARY_CACHE_MAX:
+                _SESSION_SUMMARY_CACHE.pop(next(iter(_SESSION_SUMMARY_CACHE)))
         rows.append(row)
     rows.sort(
         key=lambda row: (
@@ -13387,14 +13403,24 @@ def _force_rmtree(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _locked_skill(method):
+    """Serialize SkillManager cache and file mutations."""
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class SkillManager:
     """CRUD, installation and approval queue for workspace and user skills."""
 
     def __init__(self, workspace: "Workspace") -> None:
         self.workspace = workspace
+        self._lock = threading.RLock()
         self._inventory_cache: list[dict[str, Any]] | None = None
         self._inventory_cached_at = 0.0
         self._inventory_roots: tuple[tuple[str, int], ...] = ()
+        self.on_change = None
         self.cleanup()
 
     @property
@@ -13469,6 +13495,7 @@ class SkillManager:
             signature.append((real_root, mtime))
         return tuple(signature)
 
+    @_locked_skill
     def inventory(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         roots = self._root_signature()
@@ -13619,6 +13646,7 @@ class SkillManager:
             )
         return candidates[0]
 
+    @_locked_skill
     def find(self, name: str, scope: str | None = "") -> dict[str, Any]:
         row = self._find_row(name, scope, require_editable=False)
         if not row["editable"]:
@@ -13739,6 +13767,7 @@ class SkillManager:
             raise ToolError(str(exc)) from exc
         return skill_md
 
+    @_locked_skill
     def create(
         self,
         name: str,
@@ -13768,6 +13797,7 @@ class SkillManager:
             result["note"] = note
         return result
 
+    @_locked_skill
     def update(
         self,
         name: str,
@@ -13816,6 +13846,7 @@ class SkillManager:
 
     # -- remove ----------------------------------------------------------- #
 
+    @_locked_skill
     def delete_confirmed(
         self, name: str, scope: str | None = ""
     ) -> dict[str, Any]:
@@ -13831,6 +13862,7 @@ class SkillManager:
             "backup": backup,
         }
 
+    @_locked_skill
     def request_remove(
         self, name: str, scope: str | None = ""
     ) -> dict[str, Any]:
@@ -13850,6 +13882,7 @@ class SkillManager:
 
     # -- install ---------------------------------------------------------- #
 
+    @_locked_skill
     def install(
         self,
         source: str,
@@ -14244,6 +14277,7 @@ class SkillManager:
             })
         return result
 
+    @_locked_skill
     def list_pending(self) -> list[dict[str, Any]]:
         self.cleanup()
         rows: list[dict[str, Any]] = []
@@ -14273,6 +14307,7 @@ class SkillManager:
         rows.sort(key=lambda item: item.get("created", 0), reverse=True)
         return rows
 
+    @_locked_skill
     def approve(self, approval_id: str) -> dict[str, Any]:
         record = self._load_pending(approval_id)
         if int(record.get("expires") or 0) < int(time.time()):
@@ -14287,6 +14322,7 @@ class SkillManager:
         self._delete_pending(record)
         return result
 
+    @_locked_skill
     def reject(self, approval_id: str) -> dict[str, Any]:
         record = self._load_pending(approval_id)
         self._discard_record(record)
@@ -14369,6 +14405,7 @@ class SkillManager:
             if inside:
                 shutil.rmtree(real_parent, ignore_errors=True)
 
+    @_locked_skill
     def cleanup(self) -> None:
         now = int(time.time())
         if os.path.isdir(SKILL_PENDING_DIR):
@@ -14411,6 +14448,7 @@ class SkillManager:
 
     # -- reload / detail -------------------------------------------------- #
 
+    @_locked_skill
     def reload(self) -> int:
         self._inventory_cache = None
         self._inventory_cached_at = 0.0
@@ -14419,8 +14457,14 @@ class SkillManager:
             self.root, only_own=self.workspace.only_own_skills
         )
         self.workspace.skills_enabled = True
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:  # noqa: BLE001 - a UI refresh must not fail a skill edit
+                traceback.print_exc()
         return len(self.workspace.skills)
 
+    @_locked_skill
     def detail(self, name: str, scope: str | None = "") -> dict[str, Any]:
         row = self._find_row(name, scope, require_editable=False)
         try:
@@ -14952,6 +14996,16 @@ class TaskProfileStore:
     def __init__(self, root: str | None = None) -> None:
         self.root = root or TASK_PROFILES_DIR
         self._lock = threading.RLock()
+        self._revision = 0
+
+    def revision(self) -> tuple[int, int]:
+        """Cheap change marker for caches: writes plus directory mtime."""
+        with self._lock:
+            try:
+                mtime = os.stat(self.root).st_mtime_ns
+            except OSError:
+                mtime = 0
+            return self._revision, mtime
 
     def _entries(self) -> list[str]:
         try:
@@ -15052,6 +15106,7 @@ class TaskProfileStore:
             _ensure_private_dir(self.root)
             path = os.path.join(self.root, f"{name}.md")
             self._write(path, render_task_profile_md(clean))
+            self._revision += 1
             stored = self.get(name)
             if stored is None:
                 raise TaskProfileError("写入后读不回来，检查磁盘权限")
@@ -15086,6 +15141,7 @@ class TaskProfileStore:
                 os.unlink(path)
             except OSError as exc:
                 raise TaskProfileError(str(exc)) from exc
+            self._revision += 1
             return True
 
 
@@ -20247,18 +20303,25 @@ class McpManager:
             state["notifications"] = state["notifications"][-20:]
 
     def refresh(self, server: str) -> None:
-        state = self.states.get(server)
-        if state is None or state.get("status") != "connected":
+        with self._lock:
+            state = self.states.get(server)
+            transport = state.get("transport") if state else None
+            status = state.get("status") if state else None
+        if state is None or status != "connected" or transport is None:
             return
-        transport = state.get("transport")
         try:
-            state["tools"] = self._list_tools(transport)
+            tools = self._list_tools(transport)
         except Exception as exc:
-            state["error"] = str(exc)
+            with self._lock:
+                state["error"] = str(exc)
             print(
                 f"warning: mcp server {server!r} tools refresh failed: {exc}",
                 file=sys.stderr,
             )
+            tools = None
+        if tools is not None:
+            with self._lock:
+                state["tools"] = tools
         self._rebuild_tools()
 
     def _connected_states(self, capability: str = "", server: str = "") -> list[dict[str, Any]]:
@@ -20317,7 +20380,8 @@ class McpManager:
                     transport, "resources/templates/list", "resourceTemplates"
                 )
             except McpError as exc:
-                state["error"] = str(exc)
+                with self._lock:
+                    state["error"] = str(exc)
                 continue
             for item in items:
                 rows.append({**item, "server": state["name"], "template": False})
@@ -20386,7 +20450,8 @@ class McpManager:
                     transport, "prompts/list", "prompts"
                 )
             except McpError as exc:
-                state["error"] = str(exc)
+                with self._lock:
+                    state["error"] = str(exc)
                 continue
             rows.extend({**item, "server": state["name"]} for item in items)
         return rows
@@ -20514,11 +20579,14 @@ class McpManager:
             raise ToolError(
                 f"MCP tool {exposed} is not marked read-only; disabled for this task"
             )
-        state = self.states.get(info["server"])
-        if state is None or state.get("status") != "connected":
+        with self._lock:
+            state = self.states.get(info["server"])
+            transport = state.get("transport") if state else None
+            status = state.get("status") if state else None
+        if transport is None or status != "connected":
             raise ToolError(f"MCP server unavailable: {info['server']}")
         try:
-            result = state["transport"].request(
+            result = transport.request(
                 "tools/call",
                 {"name": info["tool"], "arguments": arguments},
             )
@@ -20610,10 +20678,11 @@ class McpManager:
         return text
 
     def restart(self, server: str) -> str:
-        state = self.states.get(server)
+        with self._lock:
+            state = self.states.get(server)
+            transport = state.get("transport") if state else None
         if state is None:
             return f"unknown MCP server: {server}"
-        transport = state.get("transport")
         if transport is not None:
             try:
                 transport.close()
@@ -20654,6 +20723,7 @@ class SshManager:
         control_persist: int = SSH_CONTROL_PERSIST_DEFAULT,
         control_dir: str | None = None,
     ) -> None:
+        self._lock = threading.RLock()
         self.hosts = hosts or {}
         self.default_host = default_host if default_host in self.hosts else None
         self.timeout = max(1, min(int(timeout), 3600))
@@ -20671,10 +20741,36 @@ class SshManager:
             except OSError:
                 self.multiplex = False
 
+    def snapshot_hosts(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {name: dict(host) for name, host in self.hosts.items()}
+
+    def replace_hosts(self, hosts: dict[str, dict[str, Any]]) -> None:
+        with self._lock:
+            self.hosts = dict(hosts)
+
+    def set_host(self, name: str, host: dict[str, Any]) -> None:
+        with self._lock:
+            self.hosts[name] = dict(host)
+
+    def remove_host(self, name: str) -> None:
+        with self._lock:
+            self.hosts.pop(name, None)
+            if self.default_host == name:
+                self.default_host = None
+
+    def set_default_host(self, name: str | None) -> None:
+        with self._lock:
+            self.default_host = name if name in self.hosts else None
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.enabled = bool(enabled)
+
     def public_hosts(self) -> list[dict[str, Any]]:
         return [
             public_ssh_host(name, config)
-            for name, config in sorted(self.hosts.items())
+            for name, config in sorted(self.snapshot_hosts().items())
         ]
 
     def _target_label(self, host: dict[str, Any]) -> str:
@@ -20731,10 +20827,11 @@ class SshManager:
             wanted = self.default_host or ""
             if not wanted:
                 raise ToolError("host is required; set ssh_default_host or pass host")
-        if wanted in self.hosts:
-            entry = dict(self.hosts[wanted])
-            entry["alias"] = wanted
-            return entry
+        with self._lock:
+            if wanted in self.hosts:
+                entry = dict(self.hosts[wanted])
+                entry["alias"] = wanted
+                return entry
         return self._adhoc_host(wanted)
 
     def _password(self, host: dict[str, Any]) -> str:
@@ -20813,7 +20910,8 @@ class SshManager:
             options.extend(["-J", proxy])
         if self.multiplex and self.control_persist >= 0:
             path = self._control_path(host)
-            self._control_targets[path] = self._target(host)
+            with self._lock:
+                self._control_targets[path] = self._target(host)
             options.extend([
                 "-o", "ControlMaster=auto",
                 "-o", "ControlPath=" + path,
@@ -21159,11 +21257,13 @@ class SshManager:
                 pass
 
     def close(self) -> None:
-        if not self._control_targets:
+        with self._lock:
+            targets = dict(self._control_targets)
+        if not targets:
             return
         ssh = shutil.which("ssh")
         if ssh:
-            for path, target in list(self._control_targets.items()):
+            for path, target in targets.items():
                 try:
                     subprocess.run(
                         [ssh, "-o", "ControlPath=" + path, "-O", "exit", target],
@@ -21176,17 +21276,19 @@ class SshManager:
                     os.unlink(path)
                 except OSError:
                     pass
-        self._control_targets.clear()
+        with self._lock:
+            self._control_targets.clear()
         try:
             os.rmdir(self.control_dir)
         except OSError:
             pass
 
     def status_text(self) -> str:
-        if not self.hosts:
+        hosts = self.snapshot_hosts()
+        if not hosts:
             return "SSH is enabled but no sshHosts are configured"
         lines = [f"SSH: {'enabled' if self.enabled else 'disabled'}"]
-        for name, host in sorted(self.hosts.items()):
+        for name, host in sorted(hosts.items()):
             auth = "password" if (host.get("password_env") or host.get("password")) else "key"
             marker = " *" if name == self.default_host else ""
             lines.append(
@@ -24325,7 +24427,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         self.live_flush_ms = max(0, int(live_flush_ms))
         self.live_max_lines = max(1, int(live_max_lines))
         self.live_tick_seconds = max(1.0, float(live_tick_seconds))
-        self.approval_handler: Callable[[str, str], bool] | None = None
+        self.approval_handler: "ApprovalService | None" = None
         self.prompt_mode = "interactive"
         self.interactive = sys.stdin.isatty()
         self.read_only = False
@@ -24503,9 +24605,9 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             # 图片工具只按"配了哪些"决定工具在不在，所以签名里放种类名即可；
             # 设置界面改完会 invalidate，这里也跟着变。
             tuple(sorted(self.image_tools)),
-            # 预设的名字会写进 spawn_task 的 profile 参数描述，所以签名要跟着变，
-            # 否则新建一个 md 文件后模型看到的描述还是旧的。
-            tuple(sorted(self.task_profile_store.all_merged())),
+            # 预设改名/增删会改变 spawn_task 的参数描述；只读 revision，
+            # 不在每次工具列表签名时解析所有预设文件。
+            self.task_profile_store.revision(),
         )
 
     def invalidate_tool_schemas(self) -> None:
@@ -24565,6 +24667,9 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
     @skills.setter
     def skills(self, value: dict[str, dict[str, Any]]) -> None:
         self._skills_default = value
+        bound = _turn_context().workspace
+        if bound is not None:
+            bound.skills = dict(value)
 
     @property
     def shell(self) -> ShellInfo:
@@ -24833,6 +24938,20 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             )
 
 
+class ApprovalService(Protocol):
+    """A callable that answers one approval request."""
+
+    def __call__(self, action: str, detail: str) -> bool:
+        ...
+
+
+class EventSink(Protocol):
+    """A callable that receives one structured turn event."""
+
+    def __call__(self, kind: str, text: str, data: dict[str, Any] | None = None) -> None:
+        ...
+
+
 class TurnContext:
     """All per-turn state, bound once so nothing leaks between turns."""
 
@@ -24850,7 +24969,7 @@ class TurnContext:
         self,
         session: Any = None,
         workspace: Any = None,
-        approval: Any = None,
+        approval: "ApprovalService | None" = None,
         cancel: Any = None,
         command_output: Any = None,
         command_tick: Any = None,
@@ -26030,7 +26149,6 @@ class SchedulerService:
                 scheduled,
                 messages,
                 max_steps,
-                render=False,
                 show_thinking=False,
                 session=session,
                 emit=emit,
@@ -26943,12 +27061,84 @@ class MemoryService:
         return rows
 
 
+class TurnLoopDetector:
+    """Stop a model that keeps repeating read-only calls without new evidence."""
+
+    READ_REPEAT_LIMIT = 3
+    REPEAT_WARN_LIMIT = 2
+    BARREN_ROUND_LIMIT = 3
+
+    def __init__(self) -> None:
+        self.repeat_tracker: dict[tuple[str, str], int] = {}
+        self.repeat_warned = 0
+        self.seen_outputs: set[str] = set()
+        self.barren_rounds = 0
+
+    def observe(self, calls, results) -> "tuple[str, str] | None":
+        for name, _call_id, raw_args in calls:
+            if name not in PARALLEL_SAFE_TOOL_NAMES:
+                continue
+            key = (name, raw_args)
+            self.repeat_tracker[key] = self.repeat_tracker.get(key, 0) + 1
+        active_keys = {
+            (name, raw_args)
+            for name, _cid, raw_args in calls
+            if name in PARALLEL_SAFE_TOOL_NAMES
+        }
+        for stale in [key for key in self.repeat_tracker if key not in active_keys]:
+            del self.repeat_tracker[stale]
+        repeated = [
+            (name, args, count)
+            for (name, args), count in self.repeat_tracker.items()
+            if count >= self.READ_REPEAT_LIMIT
+        ]
+        has_write = any(
+            name not in PARALLEL_SAFE_TOOL_NAMES for name, _cid, _args in calls
+        )
+        if not has_write and results:
+            fresh = False
+            for _name, _cid, result_text, _image in results:
+                digest = hashlib.sha256(str(result_text).encode()).hexdigest()[:16]
+                if digest not in self.seen_outputs:
+                    self.seen_outputs.add(digest)
+                    fresh = True
+            self.barren_rounds = 0 if fresh else self.barren_rounds + 1
+        else:
+            self.barren_rounds = 0
+        if not repeated and self.barren_rounds < self.BARREN_ROUND_LIMIT:
+            return None
+        if self.repeat_warned >= self.REPEAT_WARN_LIMIT:
+            return (
+                "stop",
+                f"[循环检测] 已经提示过 {self.repeat_warned} 次仍在重复调用，本轮停止。"
+                "基于现有信息给出结论，或换一个方向重来。",
+            )
+        self.repeat_warned += 1
+        if repeated:
+            names = ", ".join(
+                f"{name}({args[:40]})" for name, args, _ in repeated[:3]
+            )
+            message = (
+                f"[循环检测] 你连续 {self.READ_REPEAT_LIMIT} 轮用相同参数调用了 "
+                f"{names}，结果没有变化。请换一种方式：换个工具、换个参数、"
+                "或者直接给出结论。再重复一次本轮就会被停止。"
+            )
+        else:
+            message = (
+                f"[循环检测] 连续 {self.BARREN_ROUND_LIMIT} 轮工具调用都没有拿到"
+                "新信息。你已经掌握的信息够回答了：基于现有信息给出结论，"
+                "并说明还缺什么。再重复一次本轮就会被停止。"
+            )
+        self.repeat_tracker.clear()
+        self.barren_rounds = 0
+        return "warn", message
+
+
 def run_turn(
     client: BaseChatClient,
     workspace: Workspace,
     messages: "list[dict[str, Any]] | list[Message]",
     max_steps: int,
-    render: bool = False,
     show_thinking: bool = False,
     session: "Session | None" = None,
     emit: "Callable[[str, str], None] | None" = None,
@@ -26958,7 +27148,51 @@ def run_turn(
     verbose_tools: bool = False,
     context_window: int | None = None,
     stream: bool = False,
-    stream_flush_ms: int = 40,
+) -> bool:
+    # CLI/scheduled callers have no request scope; give each turn its own
+    # context instead of sharing the process-wide fallback.
+    if _turn.get() is not None:
+        return _run_turn_impl(
+            client, workspace, messages, max_steps, show_thinking,
+            session, emit, emit_data, tools, cancel_event, verbose_tools,
+            context_window, stream,
+        )
+    scope = SessionWorkspace(
+        workspace.root,
+        shell_state=workspace.shell_state,
+        skills=workspace.skills,
+    )
+    token = _turn.set(
+        TurnContext(
+            workspace=scope,
+            cancel=cancel_event,
+            pending_images=[],
+        )
+    )
+    try:
+        return _run_turn_impl(
+            client, workspace, messages, max_steps, show_thinking,
+            session, emit, emit_data, tools, cancel_event, verbose_tools,
+            context_window, stream,
+        )
+    finally:
+        _turn.reset(token)
+
+
+def _run_turn_impl(
+    client: BaseChatClient,
+    workspace: Workspace,
+    messages: "list[dict[str, Any]] | list[Message]",
+    max_steps: int,
+    show_thinking: bool = False,
+    session: "Session | None" = None,
+    emit: "Callable[[str, str], None] | None" = None,
+    emit_data: "Callable[[str, str, dict[str, Any]], None] | None" = None,
+    tools: list[dict[str, Any]] | None = None,
+    cancel_event: "threading.Event | None" = None,
+    verbose_tools: bool = False,
+    context_window: int | None = None,
+    stream: bool = False,
 ) -> bool:
     """Let the model call tools until it produces a final answer. Returns True if it did."""
 
@@ -27183,30 +27417,7 @@ def run_turn(
             parts.append("total: " + " ".join(total_parts))
         return "[usage] " + " | ".join(parts)
 
-    # 跨轮重复检测：同一回合内的去重由 seen_calls 管，但模型跨轮重复
-    # （第 1 轮读 a.txt，第 2 轮又读 a.txt，结果一样）没有任何拦截。
-    # 这里按 (工具名, 参数) 计数，连续 READ_REPEAT_LIMIT 轮出现相同调用
-    # 且结果没变时注入提示。
-    #
-    # 只提示一次，第二次就停：模型可能有正当理由重复（轮询后台任务、等文件
-    # 生成），所以先给一次改过的机会；但提示完还重复说明它没打算改，此时再
-    # 继续跑只是把 max_steps 的额度耗在这个死循环上。中断是必要的——系统
-    # 提示词里写了「否则会被中断」，只说不做的话模型很快会学会无视这句话。
-    #
-    # 只读工具才计：write_file 连续写同一文件是合理的（迭代修改），
-    # read_file 连续读同一文件拿同样结果才是不合理的。
-    repeat_tracker: dict[tuple[str, str], int] = {}
-    repeat_warned = 0
-    READ_REPEAT_LIMIT = 3
-    REPEAT_WARN_LIMIT = 2
-    # 新信息检测：不管这一轮调了什么工具、参数怎么变，只要它拿到的输出
-    # 全都在前面几轮见过，就说明这一轮没有获得任何新证据。模型很擅长
-    # 「换个文件名再读一次」「换个写法再搜一次」——调用各不相同、结果也
-    # 各不相同，只看「结果是否完全相同」永远拦不住，而这类空转正是把
-    # 轮次耗光的典型。所以按「见过的输出」累计，而不是要求连续相同。
-    seen_outputs: set[str] = set()
-    barren_rounds = 0
-    BARREN_ROUND_LIMIT = 3
+    loop_detector = TurnLoopDetector()
 
     try:
         for _ in range(max_steps):
@@ -27474,10 +27685,12 @@ def run_turn(
                     unique.setdefault(key, call_id)
                     report_call(name, raw_arguments)
                 with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
-                    future_map = {
-                        pool.submit(execute_tool, key[0], key[1]): key
-                        for key in unique
-                    }
+                    future_map = {}
+                    for key in unique:
+                        ctx = copy_context()
+                        future_map[
+                            pool.submit(ctx.run, execute_tool, key[0], key[1])
+                        ] = key
                     executed: dict[tuple[str, str], tuple[Any, ToolImage | None]] = {}
                     for future, key in future_map.items():
                         try:
@@ -27567,75 +27780,17 @@ def run_turn(
                 report("plan", workspace.plan_result.get("plan", ""))
                 return True
 
-            # 跨轮重复检测：只读工具连续多轮相同调用且结果没变时干预。
-            # 写操作不计（迭代修改是合理的），结果变了也不计（模型在推进）。
-            for name, _call_id, raw_args in calls:
-                if name not in PARALLEL_SAFE_TOOL_NAMES:
-                    continue
-                key = (name, raw_args)
-                repeat_tracker[key] = repeat_tracker.get(key, 0) + 1
-            # 清掉这轮没出现的 key：模型换了调用就不算重复。
-            active_keys = {
-                (name, raw_args)
-                for name, _cid, raw_args in calls
-                if name in PARALLEL_SAFE_TOOL_NAMES
-            }
-            for stale in [k for k in repeat_tracker if k not in active_keys]:
-                del repeat_tracker[stale]
-            repeated = [
-                (name, args, count)
-                for (name, args), count in repeat_tracker.items()
-                if count >= READ_REPEAT_LIMIT
-            ]
-
-            # 新信息检测：本轮所有输出如果都见过，就是空转。
-            # 含写操作的回合不计——写操作会改变后续能读到什么，不能当重复。
-            has_write = any(
-                name not in PARALLEL_SAFE_TOOL_NAMES for name, _cid, _args in calls
-            )
-            if not has_write and results:
-                fresh = False
-                for _name, _cid, result_text, _image in results:
-                    digest = hashlib.sha256(str(result_text).encode()).hexdigest()[:16]
-                    if digest not in seen_outputs:
-                        seen_outputs.add(digest)
-                        fresh = True
-                barren_rounds = 0 if fresh else barren_rounds + 1
-            else:
-                barren_rounds = 0
-
-            stall = repeated or barren_rounds >= BARREN_ROUND_LIMIT
-            if stall:
-                # 提示一次就够：给模型一次改过的机会，它没改就停。
-                # 只说不停的话，系统提示词里那句「否则会被中断」就是空话，
-                # 模型踩过一次就学会无视它；而真正拖住轮次的就是这个循环。
-                if repeat_warned >= REPEAT_WARN_LIMIT:
-                    report(
-                        "warning",
-                        f"[循环检测] 已经提示过 {repeat_warned} 次仍在重复调用，本轮停止。"
-                        f"基于现有信息给出结论，或换一个方向重来。",
-                    )
+            outcome = loop_detector.observe(calls, results)
+            if outcome is not None:
+                action, message = outcome
+                report("warning", message)
+                if action == "stop":
                     print(
                         "[stopped] the model kept repeating the same tool calls; "
                         "stopping the turn",
                         file=sys.stderr,
                     )
                     return False
-                repeat_warned += 1
-                if repeated:
-                    names = ", ".join(f"{name}({args[:40]})" for name, args, _ in repeated[:3])
-                    report("warning",
-                           f"[循环检测] 你连续 {READ_REPEAT_LIMIT} 轮用相同参数调用了 "
-                           f"{names}，结果没有变化。请换一种方式：换个工具、换个参数、"
-                           f"或者直接给出结论。再重复一次本轮就会被停止。")
-                else:
-                    report("warning",
-                           f"[循环检测] 连续 {BARREN_ROUND_LIMIT} 轮工具调用都没有拿到"
-                           f"新信息。你已经掌握的信息够回答了：基于现有信息给出结论，"
-                           f"并说明还缺什么。再重复一次本轮就会被停止。")
-                # 注入提示后重置计数，给模型一次改过的机会。
-                repeat_tracker.clear()
-                barren_rounds = 0
 
         report(
             "warning",
@@ -29676,7 +29831,7 @@ def run_ssh_command(
     hosts = config.setdefault("sshHosts", {})
 
     def save() -> None:
-        config["sshHosts"] = manager.hosts
+        config["sshHosts"] = manager.snapshot_hosts()
         config["ssh_default_host"] = manager.default_host
         try:
             save_config(config, config_path)
@@ -29692,7 +29847,7 @@ def run_ssh_command(
         return
     if action in ("on", "off"):
         enabled = action == "on"
-        manager.enabled = enabled
+        manager.set_enabled(enabled)
         workspace.ssh_enabled = enabled
         args.ssh = enabled
         config.setdefault("defaults", {})["ssh"] = enabled
@@ -29713,10 +29868,10 @@ def run_ssh_command(
             print("usage: /ssh default <alias>")
             return
         alias = parts[1]
-        if alias not in manager.hosts:
+        if alias not in manager.snapshot_hosts():
             print(f"error: unknown SSH host: {alias}", file=sys.stderr)
             return
-        manager.default_host = alias
+        manager.set_default_host(alias)
         config["ssh_default_host"] = alias
         save()
         print(f"default SSH host: {alias}")
@@ -29726,13 +29881,11 @@ def run_ssh_command(
             print("usage: /ssh remove <alias>")
             return
         alias = parts[1]
-        if alias not in manager.hosts:
+        if alias not in manager.snapshot_hosts():
             print(f"error: unknown SSH host: {alias}", file=sys.stderr)
             return
-        del manager.hosts[alias]
-        if manager.default_host == alias:
-            manager.default_host = None
-            config["ssh_default_host"] = None
+        manager.remove_host(alias)
+        config["ssh_default_host"] = manager.default_host
         save()
         print(f"removed SSH host: {alias}")
         return
@@ -29743,7 +29896,7 @@ def run_ssh_command(
         if not _SSH_NAME_RE.fullmatch(alias):
             print("error: alias must be 1-48 letters, digits, dot, dash or underscore", file=sys.stderr)
             return
-        old = dict(manager.hosts.get(alias) or {})
+        old = dict(manager.snapshot_hosts().get(alias) or {})
         data = {
             "host": prompt("host", str(old.get("host") or "")),
             "user": prompt("user", str(old.get("user") or "")),
@@ -29778,9 +29931,9 @@ def run_ssh_command(
         if alias not in normalized:
             print("error: SSH host configuration is invalid", file=sys.stderr)
             return
-        manager.hosts[alias] = normalized[alias]
+        manager.set_host(alias, normalized[alias])
         if not manager.default_host:
-            manager.default_host = alias
+            manager.set_default_host(alias)
             config["ssh_default_host"] = alias
         save()
         print(f"saved SSH host: {alias}")
@@ -45147,6 +45300,10 @@ class WebSession:
         "_tools_cache_value",
         # 重开页面后挂到正在跑的回合上用的订阅者。
         "_subscribers",
+        # history_view 的缓存键/值：轮询时不要每次重算整段历史。
+        "_history_cache_key",
+        "_history_cache_value",
+        "_messages_revision",
     )
 
     def __init__(
@@ -45189,6 +45346,9 @@ class WebSession:
         # 额外的事件接收端：页面刷新/重开之后新挂上的那条 SSE。
         # 回合本身不依赖它们（它们随时可能断开），所以写失败时只丢弃。
         self._subscribers: list[Any] = []
+        self._history_cache_key: Any = None
+        self._history_cache_value: list[dict[str, Any]] | None = None
+        self._messages_revision = 0
         # Empty connection name means "follow the global default", which is
         # what a brand new session does.
         self._connection_name = ""
@@ -45356,6 +45516,20 @@ class WebSession:
     def loaded(self) -> bool:
         return self._loaded
 
+    def idle_seconds(self) -> float:
+        with self._lock:
+            return time.monotonic() - self._last_activity
+
+    def evictable(self) -> bool:
+        """Safe to drop from memory: idle, saved, and not serving anyone."""
+        with self._lock:
+            return (
+                not self._active
+                and self._approval is None
+                and self._disk_session is not None
+                and not self._subscribers
+            )
+
     def snapshot(self) -> dict[str, Any]:
         """Plain values the UI needs, taken under the lock."""
         with self._lock:
@@ -45382,14 +45556,30 @@ class WebSession:
 
     def history(self) -> list[dict[str, Any]]:
         with self._lock:
-            return history_view(self._messages, lazy_images=True, include_tools=True)
+            key = (
+                len(self._messages),
+                id(self._messages[0]) if self._messages else None,
+                id(self._messages[-1]) if self._messages else None,
+                self._messages_revision,
+            )
+            if self._history_cache_key == key and self._history_cache_value is not None:
+                return self._history_cache_value
+            messages = list(self._messages)
+        view = history_view(messages, lazy_images=True, include_tools=True)
+        with self._lock:
+            if (
+                len(self._messages) == key[0]
+                and self._messages_revision == key[3]
+            ):
+                self._history_cache_key = key
+                self._history_cache_value = view
+        return view
 
 
     def context_state(self, info: "ModelInfo", client: "BaseChatClient") -> dict[str, Any]:
         with self._lock:
-            return context_usage(
-                self._messages, info, client, counter=self._token_counter
-            )
+            messages = list(self._messages)
+        return context_usage(messages, info, client, counter=self._token_counter)
 
     # ---- loading ---------------------------------------------------------
 
@@ -45413,11 +45603,13 @@ class WebSession:
             if not on_disk:
                 self._messages = messages
                 self._loaded = True
+                self._messages_revision += 1
                 return
             disk = load_session(self.uuid, messages)
             self._messages = messages
             self._disk_session = disk
             self._last_activity = time.monotonic()
+            self._messages_revision += 1
             # 这一格对话当初是在哪个目录里建的，就以 meta 为准。不读回来的话，
             # 重新打开一个旧会话会让它跑到进程默认目录里去——正是串台的一半。
             saved_root = session_workspace(self.uuid)
@@ -45499,6 +45691,8 @@ class WebSession:
                     f"(kept {idle_stats['kept_messages']} messages)"
                 )
         messages.append(user_message)
+        with self._lock:
+            self._messages_revision += 1
         if idle_stats is None:
             auto_stats = maybe_auto_compact(
                 client,
@@ -45548,6 +45742,7 @@ class WebSession:
         )
         self._token_counter.invalidate()
         with self._lock:
+            self._messages_revision += 1
             self._last_activity = time.monotonic()
             return stats, history_view(messages, lazy_images=True, include_tools=True)
 
@@ -45558,12 +45753,14 @@ class WebSession:
             self._disk_session = None
             self._loaded = True
             self._last_activity = time.monotonic()
+            self._messages_revision += 1
 
     def replace_system_message(self, message: dict[str, Any]) -> None:
         self._system_message = message
         with self._lock:
             if self._messages:
                 self._messages[0] = message
+            self._messages_revision += 1
 
     # ---- model / connection ---------------------------------------------
 
@@ -46029,6 +46226,21 @@ class SessionRegistry:
             self._aliases[old] = new
             return True
 
+    def evict_idle(self, max_idle: float = 1800.0) -> int:
+        """Drop idle, saved sessions from memory; reopening reloads from disk."""
+        with self._lock:
+            victims = [
+                uuid
+                for uuid, session in self._sessions.items()
+                if session.evictable() and session.idle_seconds() > max_idle
+            ]
+            for uuid in victims:
+                self._sessions.pop(uuid, None)
+                for alias, value in list(self._aliases.items()):
+                    if value == uuid:
+                        self._aliases.pop(alias, None)
+            return len(victims)
+
     def all(self) -> list[WebSession]:
         with self._lock:
             return list(self._sessions.values())
@@ -46185,6 +46397,4377 @@ class AgentRuntime:
         self.scheduler = scheduler
         self.compact_settings = compact_settings or {}
 
+    def run_turn(self, messages, *, client=None, workspace=None,
+                 max_steps=None, **kwargs):
+        """Run one turn through the shared core with this runtime's defaults."""
+        return run_turn(
+            client or self.client,
+            workspace or self.workspace,
+            messages,
+            max_steps if max_steps is not None else self.max_steps,
+            **kwargs,
+        )
+
+
+class WebApp:
+    """Per-server state shared by the module-level route handlers."""
+
+    @classmethod
+    def create(
+        cls,
+        runtime: "AgentRuntime",
+        *,
+        show_thinking: bool = True,
+        reasoning_state: dict[str, Any] | None = None,
+        require_token: bool = False,
+    ) -> "WebApp":
+        app = cls()
+        workspace = runtime.workspace
+        client = runtime.client
+        connection = runtime.connection
+        config_path = runtime.config_path
+        config = runtime.config
+        client_factory = runtime.make_client
+        max_steps = runtime.max_steps
+        model_registry = runtime.model_registry
+        scheduler = runtime.scheduler
+        compact_settings = runtime.compact_settings
+
+        workspace.prompt_mode = "web"
+        started_at = time.time()
+        reasoning_state = reasoning_state if reasoning_state is not None else {"config": None}
+        compact_raw = {
+            "auto": dict(compact_settings.get("auto") or {}),
+            "idle": dict(compact_settings.get("idle") or {}),
+        }
+
+        def resolved_compact() -> dict[str, Any]:
+            raw_auto = compact_raw["auto"]
+            raw_idle = compact_raw["idle"]
+            return {
+                "auto": resolve_auto_compact(raw_auto),
+                "idle": resolve_idle_compact(raw_auto, raw_idle),
+            }
+        # Token 是可选的：默认不生成，这样本机打开 web UI 不用带一长串随机串。
+        # 一旦开启（--web-token），行为与以前一致：页面要 ?token=，API 要 X-Token。
+        token = secrets.token_urlsafe(16) if require_token else ""
+        token_bytes = token.encode("utf-8")
+        lock = threading.Lock()
+        config_lock = threading.Lock()
+        default_workspace = workspace.root
+        # Global defaults: what a new session inherits. A session that picked its
+        # own connection/model keeps it, which is why this is separate from the
+        # per-session values below.
+        defaults: dict[str, Any] = {
+            "connection": connection,
+            "client": client,
+            "show_thinking": show_thinking,
+            "stream_enabled": True,
+        }
+        # Stream timeouts live on the client, and every session builds its own
+        # client, so these values get re-applied whenever one is created.
+        stream_timeouts: dict[str, int] = {
+            "idle": int(getattr(client, "stream_idle_timeout", 60)),
+            "connect": int(getattr(client, "stream_connect_timeout", 30)),
+        }
+        config_state: dict[str, Any] = {"config": config}
+        # Bots live in ~/.benben-agent/bots/ as Markdown files. One store for the
+        # whole server so every request shares the same lock.
+        bot_store = BotStore()
+        # 图片工具能力按配置走，改完设置立刻生效：config_loader 每次调用重新读
+        # config_state，所以不在启动时把 image_tools 拷成一份死的快照。
+        workspace.image_tools = _normalize_image_tools(config.get("image_tools"))
+        workspace.config_loader = lambda: config_state["config"]
+        # create_bot 工具要写机器人文件，走同一个 store（共享那把锁）。
+        workspace.bot_store = bot_store
+
+        def apply_stream_timeouts(target: Any) -> None:
+            """套用已保存的流式超时到（可能刚建好的）client 上。"""
+            if target is None:
+                return
+            target.stream_idle_timeout = float(stream_timeouts["idle"])
+            target.stream_connect_timeout = float(stream_timeouts["connect"])
+
+        def build_system_message(
+            session: "WebSession | None" = None,
+            preview_bot: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            """The system message for one session.
+
+            Plan mode is per session, so passing the session is what keeps this
+            prompt in step with the tool list: ``tool_schemas`` takes plan mode
+            from the bound session, and reading ``workspace.plan_mode`` here (no
+            session bound, so it falls back to the startup default) used to give
+            the two opposite answers. That let a session without ``submit_plan``
+            in its tool list still be told to call it, and vice versa.
+
+            The working directory, its skills and its shell are per session for
+            the same reason: two conversations can sit in two directories at once,
+            and the prompt has to describe the one this conversation actually uses.
+            Without a session (the CLI, or a preview before any conversation
+            exists) they fall back to the process defaults.
+
+            ``preview_bot`` renders the prompt a given bot *would* get. It has to
+            go through this same function rather than calling build_system_prompt
+            directly: the preview endpoint promised "the prompt actually sent to
+            the model", and a hand-rolled call silently dropped the read-only,
+            GUI, approval and memory sections.
+            """
+            plan_on = (
+                session.plan_state()["plan_mode"]
+                if session is not None
+                else bool(workspace._plan_mode_default)
+            )
+            if preview_bot is not None:
+                bot_id = str(preview_bot.get("id") or DEFAULT_BOT_ID)
+                read_only = bool(workspace.read_only or preview_bot.get("read_only"))
+            else:
+                bot_id = session.bot_id if session is not None else DEFAULT_BOT_ID
+                read_only = (
+                    session.read_only if session is not None else bool(workspace.read_only)
+                )
+            scope = session.workspace if session is not None else None
+            return {
+                "role": "system",
+                "content": build_system_prompt(
+                    scope.root if scope is not None else workspace.root,
+                    scope.skills if scope is not None else workspace.skills,
+                    scope.shell_state if scope is not None else workspace.shell_state,
+                    workspace.prompt_mode,
+                    scheduler_enabled=scheduler is not None,
+                    memory_enabled=workspace.memory is not None,
+                    memory_digest=(
+                        workspace.memory.prompt_digest()
+                        if workspace.memory is not None
+                        else ""
+                    ),
+                    plan_mode=plan_on,
+                    skills_enabled=workspace.skills_enabled,
+                    gui_enabled=bool(workspace.allow_gui),
+                    ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
+                    confirm=bool(workspace.confirm),
+                    shell_enabled=bool(workspace.allow_shell),
+                    network_enabled=not workspace.memory_only,
+                    write_enabled=not read_only,
+                    read_only=read_only,
+                    plan_guard=(
+                        session.plan_state()["plan_guard"]
+                        if session is not None
+                        else str(workspace._plan_guard_default)
+                    ),
+                    bot=preview_bot if preview_bot is not None else bot_store.get(bot_id),
+                ),
+            }
+
+        def resolve_connection(name: str) -> Connection:
+            """Connection by name; empty means the global default."""
+            target = (name or "").strip()
+            if not target or target == defaults["connection"].name:
+                return defaults["connection"]
+            with config_lock:
+                profile = (config_state["config"].get("connections") or {}).get(target)
+            if not isinstance(profile, dict):
+                raise ConfigError(f"unknown connection: {target}")
+            return connection_from_profile(target, profile)
+
+        # 每个会话一个 WebSession 实例，互不干扰，内部字段不向处理函数暴露。
+        # 以前 messages / session / cancel / 审批槽位全是进程级单例，所以第二个
+        # 标签页发消息必然 409，两个页面还会看到同一段对话。
+        # 会话只在第一次被访问时创建并读盘，没打开过的会话零开销。
+        registry = SessionRegistry(lambda uuid: WebSession(
+            uuid,
+            build_system_message(),
+            conn_resolver=resolve_connection,
+            client_factory=client_factory,
+            timeout_applier=apply_stream_timeouts,
+            show_thinking=bool(defaults["show_thinking"]),
+            stream_enabled=bool(defaults["stream_enabled"]),
+            plan_mode=bool(workspace._plan_mode_default),
+            plan_guard=str(workspace._plan_guard_default),
+            bot_resolver=lambda bot_id: bot_store.get(bot_id),
+            system_builder=build_system_message,
+            # 会话还没定下自己的目录时（以及复制默认 shell 时）要读进程默认，
+            # 这里显式传进去，不去模块里找全局变量。
+            default_workspace=workspace,
+        ))
+
+        def refresh_web_system_message() -> None:
+            """Rebuild the system prompt for every live session.
+
+            Each session gets its own copy: the prompt embeds per-session plan
+            mode, so one shared string would tell a planning session and an
+            executing one the same thing. Per-session copies also keep a rewrite
+            from racing with another session's turn.
+            """
+            # 工具列表的签名里含 plan_mode 等会话级状态，每个会话各有一份缓存。
+            # 这里只需让所有缓存失效，下次各自按自己的状态重建。
+            workspace.invalidate_tool_schemas()
+            for entry in registry.all():
+                entry.invalidate_tool_cache()
+                entry.replace_system_message(build_system_message(entry))
+
+        def refresh_live_skills() -> None:
+            """Push a skill change into sessions that are already open."""
+            for entry in registry.all():
+                scope = entry.workspace
+                if scope is None:
+                    continue
+                try:
+                    scope.skills = discover_skills(
+                        scope.root, only_own=workspace.only_own_skills
+                    )
+                except OSError:
+                    traceback.print_exc()
+                entry.invalidate_tool_cache()
+            refresh_web_system_message()
+
+        if workspace.skill_manager is not None:
+            workspace.skill_manager.on_change = refresh_live_skills
+
+        def current_session_id() -> str | None:
+            """Session id for the request being handled.
+
+            The plan-mode controller needs one, so the current request's session
+            is tracked per thread: two concurrent requests on different sessions
+            must not see each other's id.
+            """
+            current = _turn_context().session
+            return current.uuid if current is not None else None
+
+        def session_target() -> WebSession | None:
+            """The session handling this request, for plan-mode state."""
+            return _turn_context().session
+
+        plan = PlanModeController(
+            workspace,
+            current_session_id,
+            refresh_web_system_message,
+            target=session_target,
+        )
+
+        def apply_plan_mode(enabled: bool, guard: str | None = None) -> None:
+            """Switch plan mode and refresh the system prompt and the tool list."""
+            plan.apply(enabled, guard)
+
+        def save_current_plan_state() -> None:
+            plan.save_current()
+
+        def settings_snapshot() -> dict[str, Any]:
+            with config_lock:
+                saved = copy.deepcopy(
+                    config_state["config"].get("defaults") or {}
+                )
+                image_tools = _normalize_image_tools(
+                    config_state["config"].get("image_tools")
+                )
+                # 预设不在 config.json 里，读磁盘上的 Markdown。内置的部分不需要
+                # 文件存在，所以这里拿到的是合并后的全量（带 source/path）。
+                task_profiles = workspace.task_profile_store.all_merged()
+                connections = {
+                    name: str(profile.get("provider") or "custom")
+                    for name, profile in (
+                        config_state["config"].get("connections") or {}
+                    ).items()
+                    if isinstance(profile, dict)
+                }
+                active_connection = str(config_state["config"].get("active") or "")
+                session_owner = _turn_context().session
+                if session_owner is not None:
+                    active_connection = (
+                        str(getattr(session_owner, "connection_name", "") or "")
+                        or active_connection
+                    )
+            normalized = _normalize_defaults(saved)
+            return {
+                "ok": True,
+                "defaults": normalized,
+                "builtin": default_settings(),
+                # 键存在即能力：界面只负责把"配了/没配"如实显示出来。
+                "image_tools": image_tools,
+                "image_tool_kinds": list(IMAGE_TOOL_KINDS),
+                "task_profiles": task_profiles,
+                "connections": connections,
+                "active_connection": active_connection,
+                "runtime": {
+                    "confirm": bool(workspace.confirm),
+                    "plan_mode": bool(plan.defaults["mode"]),
+                    "plan_guard": str(plan.defaults["guard"]),
+                    "stream": bool(defaults["stream_enabled"]),
+                    "show_thinking": bool(defaults["show_thinking"]),
+                    "workspace": workspace.root,
+                    "shell": workspace.shell_state.current.path,
+                },
+                "live_keys": sorted(LIVE_DEFAULT_KEYS),
+                "restart_keys": sorted(set(normalized) - LIVE_DEFAULT_KEYS),
+            }
+
+        def apply_live_settings(values: dict[str, Any]) -> list[str]:
+            applied: list[str] = []
+            # Several of these keys are embedded in the system prompt (the mode
+            # note quotes `confirm`, GUI/SSH sections are conditional), so remember
+            # whether anything that shapes it changed and refresh once at the end.
+            prompt_inputs_changed = False
+            if "confirm" in values:
+                workspace.confirm = bool(values["confirm"])
+                applied.append("confirm")
+                prompt_inputs_changed = True
+            if "confirm_skip_paths" in values:
+                raw_paths = values["confirm_skip_paths"]
+                if isinstance(raw_paths, list):
+                    workspace.confirm_skip_paths = tuple(
+                        str(item).strip()
+                        for item in raw_paths
+                        if isinstance(item, str) and str(item).strip()
+                    )
+                    applied.append("confirm_skip_paths")
+            if "thinking" in values:
+                # Settings only carry defaults now; a session keeps whatever it
+                # already chose, so flipping this cannot retarget a running turn.
+                defaults["show_thinking"] = bool(values["thinking"])
+                applied.append("thinking")
+            if "stream" in values:
+                defaults["stream_enabled"] = bool(values["stream"])
+                applied.append("stream")
+            if "plan_mode" in values or "plan_guard" in values:
+                # Plan mode is per session; settings only move the default that
+                # new conversations start from.
+                plan.update_defaults(
+                    bool(values.get("plan_mode", plan.defaults["mode"])),
+                    str(values.get("plan_guard", plan.defaults["guard"])),
+                )
+            if "plan_mode" in values:
+                applied.append("plan_mode")
+            if "plan_guard" in values:
+                applied.append("plan_guard")
+            if "command_timeout" in values:
+                workspace.command_timeout = max(
+                    1, int(values["command_timeout"])
+                )
+                applied.append("command_timeout")
+            if "max_command_timeout" in values:
+                workspace.max_command_timeout = max(
+                    workspace.command_timeout,
+                    int(values["max_command_timeout"]),
+                )
+                applied.append("max_command_timeout")
+            if "live_flush_ms" in values:
+                workspace.live_flush_ms = max(0, int(values["live_flush_ms"]))
+                applied.append("live_flush_ms")
+            if "live_max_lines" in values:
+                workspace.live_max_lines = max(1, int(values["live_max_lines"]))
+                applied.append("live_max_lines")
+            if "live_tick_seconds" in values:
+                workspace.live_tick_seconds = max(
+                    1.0, float(values["live_tick_seconds"])
+                )
+                applied.append("live_tick_seconds")
+            if "stream_idle_timeout" in values or "stream_connect_timeout" in values:
+                # The two stream timeouts live on the client, which a model switch
+                # replaces, so update whichever client is current and remember the
+                # values for the next one.
+                # Every session owns a client, so re-apply to the default one and
+                # to whatever clients already exist.
+                if "stream_idle_timeout" in values:
+                    stream_timeouts["idle"] = max(10, int(values["stream_idle_timeout"]))
+                    applied.append("stream_idle_timeout")
+                if "stream_connect_timeout" in values:
+                    stream_timeouts["connect"] = max(5, int(values["stream_connect_timeout"]))
+                    applied.append("stream_connect_timeout")
+                apply_stream_timeouts(defaults["client"])
+                for entry in registry.all():
+                    entry.refresh_timeouts()
+            if "shell_enabled" in values:
+                workspace.allow_shell = bool(values["shell_enabled"])
+                applied.append("shell_enabled")
+                prompt_inputs_changed = True
+            if "shell_fallback" in values:
+                workspace.shell_fallback = bool(values["shell_fallback"])
+                applied.append("shell_fallback")
+            if "gui" in values:
+                workspace.allow_gui = bool(values["gui"])
+                applied.append("gui")
+                prompt_inputs_changed = True
+            if "create_bot" in values:
+                workspace.create_bot_enabled = bool(values["create_bot"])
+                applied.append("create_bot")
+                # 工具列表按 signature 缓存，改了开关必须让缓存失效，否则
+                # 模型还会看到（或看不到）这个工具，直到下一次刷新提示词。
+                prompt_inputs_changed = True
+            if "ssh" in values:
+                workspace.ssh_enabled = bool(values["ssh"])
+                if workspace.ssh is not None:
+                    workspace.ssh.set_enabled(workspace.ssh_enabled)
+                applied.append("ssh")
+                prompt_inputs_changed = True
+            if "ssh_timeout" in values:
+                workspace.ssh_timeout = max(1, min(int(values["ssh_timeout"]), 3600))
+                if workspace.ssh is not None:
+                    workspace.ssh.timeout = workspace.ssh_timeout
+                applied.append("ssh_timeout")
+            if "ssh_max_bytes" in values:
+                workspace.ssh_max_bytes = max(1, int(values["ssh_max_bytes"]))
+                if workspace.ssh is not None:
+                    workspace.ssh.max_bytes = workspace.ssh_max_bytes
+                applied.append("ssh_max_bytes")
+            if "ssh_allow_insecure" in values:
+                workspace.ssh_allow_insecure = bool(values["ssh_allow_insecure"])
+                if workspace.ssh is not None:
+                    workspace.ssh.allow_insecure = workspace.ssh_allow_insecure
+                applied.append("ssh_allow_insecure")
+            if "ssh_multiplex" in values:
+                workspace.ssh_multiplex = bool(values["ssh_multiplex"])
+                if workspace.ssh is not None:
+                    workspace.ssh.multiplex = workspace.ssh_multiplex and os.name != "nt"
+                applied.append("ssh_multiplex")
+            if "ssh_control_persist" in values:
+                workspace.ssh_control_persist = max(
+                    0, min(int(values["ssh_control_persist"]), 3600)
+                )
+                if workspace.ssh is not None:
+                    workspace.ssh.control_persist = workspace.ssh_control_persist
+                applied.append("ssh_control_persist")
+            gui_keys = {
+                "gui_max_edge": "max_edge",
+                "gui_image_format": "image_format",
+                "gui_jpeg_quality": "jpeg_quality",
+                "gui_screenshot_days": "screenshot_days",
+                "gui_screenshot_max": "screenshot_max",
+                "gui_allow_sensitive": "allow_sensitive",
+                "gui_mask_sensitive": "mask_sensitive",
+                "gui_ocr_lang": "ocr_lang",
+                "gui_sensitive_patterns": "sensitive_patterns",
+            }
+            for source_key, target_key in gui_keys.items():
+                if source_key in values:
+                    GUI_SETTINGS[target_key] = values[source_key]
+                    applied.append(source_key)
+            if prompt_inputs_changed:
+                refresh_web_system_message()
+            return applied
+
+        app.workspace = workspace
+        app.client = client
+        app.connection = connection
+        app.config_path = config_path
+        app.config = config
+        app.client_factory = client_factory
+        app.max_steps = max_steps
+        app.show_thinking = show_thinking
+        app.reasoning_state = reasoning_state
+        app.scheduler = scheduler
+        app.model_registry = model_registry
+        app.compact_settings = compact_settings
+        app.require_token = require_token
+        app.started_at = started_at
+        app.token = token
+        app.token_bytes = token_bytes
+        app.lock = lock
+        app.config_lock = config_lock
+        app.default_workspace = default_workspace
+        app.defaults = defaults
+        app.stream_timeouts = stream_timeouts
+        app.config_state = config_state
+        app.bot_store = bot_store
+        app.compact_raw = compact_raw
+        app.plan = plan
+        app.registry = registry
+        app.resolved_compact = resolved_compact
+        app.apply_stream_timeouts = apply_stream_timeouts
+        app.build_system_message = build_system_message
+        app.resolve_connection = resolve_connection
+        app.refresh_web_system_message = refresh_web_system_message
+        app.refresh_live_skills = refresh_live_skills
+        app.current_session_id = current_session_id
+        app.session_target = session_target
+        app.apply_plan_mode = apply_plan_mode
+        app.save_current_plan_state = save_current_plan_state
+        app.settings_snapshot = settings_snapshot
+        app.apply_live_settings = apply_live_settings
+        return app
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "benben-agent"
+
+    app: "WebApp | None" = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Per connection: the two writers are this request's command
+        # stdout/stderr threads, not every session in the process.
+        # Set before super().__init__: the base class handles the request
+        # inside that call.
+        self.app = self.__class__.app
+        self._sse_lock = threading.Lock()
+        self._client_gone = False
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def handle_one_request(self) -> None:
+        """Catch-all for unexpected errors in any HTTP method handler.
+
+        do_GET/do_POST validate their inputs carefully and handle known
+        business exceptions, but an unforeseen bug (a KeyError deep inside
+        a route, say) would otherwise kill the connection with no response:
+        the browser sees a reset instead of an error message, and nothing
+        useful reaches the log. Normalise that into a 500 so failures stay
+        visible and the client can react.
+        """
+        app = self.app
+        client = app.client
+        connection = app.connection
+        # A client that declares a large Content-Length and then sends
+        # nothing would block rfile.read() forever and pin this thread.
+        # The socket timeout is the only thing that can interrupt a
+        # blocking read, so set it before delegating.
+        try:
+            self.connection.settimeout(WEB_BODY_TIMEOUT)
+        except OSError:
+            pass
+        try:
+            super().handle_one_request()
+        except (ConnectionError, BrokenPipeError, socket.timeout):
+            # Browser navigated away or stalled mid-request.
+            self._client_gone = True
+            self.close_connection = True
+            try:
+                self._error(408, "timed out reading request")
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as exc:  # noqa: BLE001 - last line of defence
+            import traceback
+
+            traceback.print_exc()
+            self._client_gone = True
+            self.close_connection = True
+            # Headers may already be out (SSE streams), in which case a
+            # second write is impossible and _send swallows the error.
+            try:
+                self._error(500, f"internal error: {type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _send(
+        self,
+        code: int,
+        body: str,
+        content_type: str,
+        extra_headers: "dict[str, str] | None" = None,
+    ) -> None:
+        app = self.app
+        client = app.client
+        data = body.encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            for extra_name, extra_value in (extra_headers or {}).items():
+                self.send_header(extra_name, extra_value)
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionError, OSError):
+            # The client hung up. Windows reports ConnectionAbortedError
+            # (WinError 10053) where POSIX raises BrokenPipeError or
+            # ConnectionResetError; the ConnectionError base covers all.
+            # OSError also covers socket.timeout, which is what a write
+            # raises when the peer stops reading and the socket timeout
+            # (WEB_BODY_TIMEOUT, 30s by default) fires. socket.timeout is
+            # a plain OSError, NOT a ConnectionError, so catching only the
+            # latter let it escape and abort the whole request thread.
+            self._client_gone = True
+
+    def _json(self, code: int, payload: Any) -> None:
+        self._send(code, json.dumps(payload, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _send_bytes(self, code: int, data: bytes, content_type: str, cache_control: str = "") -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionError, OSError):
+            self._client_gone = True
+
+    def _error(
+        self,
+        code: int,
+        message: str,
+        extra_headers: "dict[str, str] | None" = None,
+    ) -> None:
+        self._send(
+            code,
+            json.dumps({"error": message}, ensure_ascii=False),
+            "application/json; charset=utf-8",
+            extra_headers=extra_headers,
+        )
+
+    def _sse_start(self) -> bool:
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.close_connection = True
+            return True
+        except (ConnectionError, OSError):
+            self._client_gone = True
+            return False
+
+    def _sse(self, payload: dict[str, Any]) -> None:
+        # Once the browser has gone, stop writing. The turn keeps running
+        # and the transcript is still saved, but every further emit would
+        # otherwise raise and print a traceback for each remaining step.
+        if self._client_gone:
+            return
+        data = "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+        encoded = data.encode("utf-8")
+        # 命令的 stdout/stderr 两个线程会同时往这个流里写，所以要串行。
+        # 但写是可能阻塞的（浏览器不读时最长等到 socket 超时），因此
+        # 只有"进度类"事件允许在抢不到锁时放弃；done/error 这类事件
+        # 必须发出去，宁可等。
+        kind = payload.get("type")
+        droppable = kind in ("command_output", "command_tick")
+        if droppable:
+            if not self._sse_lock.acquire(timeout=1.0):
+                return
+        else:
+            self._sse_lock.acquire()
+        try:
+            self.wfile.write(encoded)
+            self.wfile.flush()
+        except (ConnectionError, OSError):
+            # socket.timeout (raised when the peer stops reading and the
+            # 30s socket timeout fires) is an OSError but not a
+            # ConnectionError. Missing it here let the exception escape
+            # into the chat worker, which is what left the web UI stuck on
+            # "stopped" with the send button greyed out until a restart.
+            self._client_gone = True
+        finally:
+            self._sse_lock.release()
+
+    def _authorized(self, value: str | None) -> bool:
+        # 不开 token 时一切放行；开了就照旧只认完全一致的值。
+        app = self.app
+        token_bytes = app.token_bytes
+        if not token_bytes:
+            return True
+        if not value:
+            return False
+        return secrets.compare_digest(value.encode("utf-8"), token_bytes)
+
+    def _check_token(self) -> bool:
+        app = self.app
+        token = app.token
+        if not self._authorized(self.headers.get("X-Token")):
+            self._error(403, "invalid or missing token")
+            return False
+        return True
+
+    def _read_body(self) -> bytes | None:
+        """Read exactly Content-Length bytes, rejecting impossible values.
+
+        The socket timeout set in handle_one_request bounds the blocking
+        read, so a client that declares a large length and sends nothing
+        cannot pin this thread indefinitely.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._error(400, "invalid content length")
+            return None
+        if length < 0:
+            self._error(400, "invalid content length")
+            return None
+        if length > WEB_MAX_BODY:
+            self._error(413, "request body too large")
+            return None
+        if length == 0:
+            return b""
+        try:
+            raw = self.rfile.read(length)
+        except socket.timeout:
+            self._error(408, "timed out reading request body")
+            return None
+        if raw is None or len(raw) < length:
+            # Client closed early: the declared length was a lie.
+            self._error(400, "incomplete request body")
+            return None
+        return raw
+
+    def require_idle(self, session: WebSession, action: str) -> bool:
+        """Refuse when *this* session has a turn running.
+
+        Other sessions running no longer blocks anything: that check used
+        to be global, which is why a second tab could not even open a
+        different conversation while the first one was busy.
+        """
+        if session.active:
+            self._error(
+                409,
+                f"cannot {action} while this session is running; stop it first",
+            )
+            return False
+        return True
+
+    def _handle_chat(self, payload: dict[str, Any], stream: bool) -> None:
+        app = self.app
+        registry = app.registry
+        uuid = payload.get("session")
+        if not isinstance(uuid, str) or not uuid.strip():
+            self._error(400, "session is required")
+            return
+        try:
+            session = registry.open(uuid.strip())
+        except SessionError as exc:
+            self._error(404, str(exc))
+            return
+        # Claim the run slot. Two tabs on the same conversation would
+        # otherwise interleave their writes into one transcript.
+        if not session.begin_turn():
+            self._error(409, "this session already has a running turn")
+            return
+        try:
+            with _SessionScope(session):
+                self._handle_chat_inner(payload, stream, session)
+        finally:
+            session.cancel_approval()
+            session.end_turn()
+
+    def _handle_chat_inner(
+        self,
+        payload: dict[str, Any],
+        stream: bool,
+        session: WebSession,
+    ) -> None:
+        app = self.app
+        client = app.client
+        config = app.config
+        config_lock = app.config_lock
+        config_state = app.config_state
+        connection = app.connection
+        lock = app.lock
+        max_steps = app.max_steps
+        model_registry = app.model_registry
+        registry = app.registry
+        resolved_compact = app.resolved_compact
+        show_thinking = app.show_thinking
+        workspace = app.workspace
+        def release_turn() -> None:
+            session.cancel_approval()
+            session.end_turn()
+
+        message = payload.get("message")
+        images = payload.get("images") or []
+        if not isinstance(message, str):
+            self._error(400, "message must be a string")
+            return
+        if not isinstance(images, list) or len(images) > MAX_IMAGES:
+            self._error(400, f"images must be a list of at most {MAX_IMAGES}")
+            return
+        loaded = []
+        # 主模型不能读图、图片已转成文字时为真。提示要等 SSE 开始后再发。
+        image_degraded = False
+        try:
+            for item in images:
+                if not isinstance(item, dict):
+                    raise ImageError("invalid image item")
+                loaded.append(check_data_url(item.get("data_url"), str(item.get("name") or "upload")))
+        except ImageError as exc:
+            self._error(400, str(exc))
+            return
+        # This turn's client: the session's own connection+model, not the
+        # global one. Two sessions on different models no longer collide.
+        try:
+            request_model_info, active_connection, active_client = session.model_info(model_registry)
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        if loaded and model_supports_images(request_model_info) is False:
+            # 主模型不能读图：如果有视觉子 agent，就把图片转成文字再继续，
+            # 而不是把用户的上传直接拒掉。转不了才报错。
+            with config_lock:
+                image_tool_config = copy.deepcopy(config_state["config"])
+            try:
+                message = transcribe_images_for_text_model(
+                    image_tool_config,
+                    loaded,
+                    message,
+                    cancel_event=session.cancel,
+                )
+            except ImageToolError as exc:
+                self._error(
+                    400,
+                    f"model {request_model_info.name} is configured as text-only, "
+                    f"and the vision image tool could not be used: {exc}",
+                )
+                return
+            # 图片已经变成文字，不能再把 data URL 发出去。
+            loaded = []
+            image_degraded = True
+        if not stream and (workspace.confirm or session.plan_blocks_writes()):
+            self._error(
+                409,
+                "approval requires streaming; use /api/chat/stream",
+            )
+            return
+
+        events: list[dict[str, Any]] = []
+        if not message.strip() and not loaded:
+            self._error(400, "empty message")
+            return
+        # 上传的图片先落盘，这样消息里能带上它们的本地路径：
+        # 图片是以内联 base64 发给模型的，base64 里没有路径，模型想用
+        # describe_image 再看一遍就只能编一个，然后报 "not a file"。
+        image_paths: list[str] = []
+        image_refs: list[str] = []
+        if loaded and not image_degraded:
+            stored = store_uploaded_images(session.uuid, loaded)
+            loaded = [(url, name) for url, name, _path, _ref in stored]
+            image_paths = [path for _url, _name, path, _ref in stored if path]
+            image_refs = [ref for _url, _name, _path, ref in stored if ref]
+        try:
+            user_message = build_user_message(
+                message, loaded, image_paths, image_refs
+            )
+        except ImageError as exc:
+            self._error(400, str(exc))
+            return
+        # Compaction and the user-message append happen inside the session,
+        # so no other request can see a half-prepared transcript.
+        try:
+            turn_messages, turn_session, auto_notes = session.prepare_turn(
+                user_message,
+                active_client,
+                workspace,
+                request_model_info,
+                resolved_compact(),
+            )
+        except SessionError as exc:
+            self._error(500, str(exc))
+            return
+        # 兜底：正常情况下不会进来。会话从 /api/new 起就用最终 id，
+        # 落盘时 create_session 沿用它，两边一致。留着是防旧数据——
+        # 磁盘上早先写下的会话若带别的 uuid，这里把内存和 registry
+        # 一起对齐，免得按 id 查不到、又新建一个空壳。
+        if session.uuid != turn_session.uuid:
+            old_uuid = session.uuid
+            session.uuid = turn_session.uuid
+            registry.rekey(old_uuid, turn_session.uuid)
+        turn_show_thinking, turn_stream_enabled = session.turn_flags()
+        # Nothing below holds the session lock until the final bookkeeping.
+        if stream and not self._sse_start():
+            return
+
+        def emit(kind: str, text: str) -> None:
+            payload_out = {"type": kind, "text": text}
+            if stream:
+                self._sse(payload_out)
+            else:
+                events.append(payload_out)
+            # 刷新/重开后新挂上的页面也要看到同一串事件。
+            session.publish(payload_out)
+
+        if image_degraded:
+            # 放在 _sse_start() 之后：之前发会在 SSE 头还没写出去时就
+            # 往连接里塞裸事件，浏览器收到的不是合法的事件流。
+            # 用 tool 类型显示成普通提示行：这是正常降级，不是错误。
+            emit("tool", "🖼 主模型不支持读图，已交给视觉子 agent 转成文字")
+
+        def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
+            """带结构化负载的事件。
+
+            网页端靠事件里的字段渲染状态条，不用再从 text 里反解数字；
+            非流式（同步）路径也带上，重放事件时行为一致。
+            """
+            payload_out = {"type": kind, "text": text, "data": data}
+            if stream:
+                self._sse(payload_out)
+            else:
+                events.append(payload_out)
+            session.publish(payload_out)
+
+        for note in auto_notes:
+            emit("warning", note)
+        request_context = context_usage(
+            turn_messages, request_model_info, active_client
+        )
+        if request_context["percent"] >= 80:
+            emit(
+                "warning",
+                f"上下文估算约 {request_context['tokens']} / "
+                f"{request_context['window']} tokens "
+                f"({request_context['percent']}%); 建议 /compact",
+            )
+
+        # 审批回调绑在上下文变量上，不写 workspace：并行会话写同一个
+        # workspace 字段会互相覆盖，A 的审批请求会跑到 B 的流里。
+        scoped_handler = (
+            (lambda action, detail: session.request_approval(action, detail, emit))
+            if stream
+            else None
+        )
+        context = _turn_context()
+        previous_approval = context.approval
+        context.approval = scoped_handler
+        try:
+            try:
+                ok = run_turn(
+                    active_client,
+                    workspace,
+                    turn_messages,
+                    max_steps,
+                    show_thinking=turn_show_thinking,
+                    session=turn_session,
+                    emit=emit,
+                    emit_data=emit_data,
+                    tools=tool_schemas(workspace),
+                    cancel_event=session.cancel,
+                    verbose_tools=True,
+                    context_window=request_model_info.context_window,
+                    stream=(stream and turn_stream_enabled),
+                )
+            except ChatCancelled:
+                emit("warning", "已停止")
+                ok = False
+            except ChatError as exc:
+                detail = f"model request failed: {exc}"
+                if stream:
+                    self._sse({"type": "error", "text": detail})
+                    release_turn()
+                    self._sse({
+                        "type": "done",
+                        "session": turn_session.uuid,
+                        "ok": False,
+                        "usage": active_client.last_turn_usage,
+                        "truncated": active_client.last_turn_truncated,
+                    })
+                else:
+                    release_turn()
+                    self._error(502, detail)
+                return
+        finally:
+            context.approval = previous_approval
+            session.cancel_approval()
+
+        result = {
+            "session": turn_session.uuid,
+            "ok": ok,
+            "stopped": session.cancel.is_set(),
+            "usage": active_client.last_turn_usage,
+            "truncated": active_client.last_turn_truncated,
+        }
+        session.touch()
+        release_turn()
+        done_payload = {"type": "done", **result}
+        # 订阅端（刷新/重开后的新页面）靠这条知道回合结束了；
+        # 少了它，那条 attach 流会一直挂着等一个不会再来的事件。
+        session.publish(done_payload)
+        if stream:
+            self._sse(done_payload)
+        else:
+            self._json(200, {
+                **result,
+                "reply": "\n".join(
+                    event["text"] for event in events if event["type"] == "content"
+                ),
+                "events": events,
+            })
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def _dispatch(self, method: str) -> None:
+        """Single entry point: match a route, run shared middleware, call it."""
+        app = self.app
+        registry = app.registry
+        router = app.router
+        registry.evict_idle()
+        parsed = urlparse(self.path)
+        try:
+            matched = router.match(method, parsed.path)
+        except ApiError as exc:
+            headers = {"Allow": ", ".join(exc.allowed)} if exc.allowed else None
+            self._error(exc.status, exc.message, extra_headers=headers)
+            return
+        if matched is None:
+            self._error(404, "not found")
+            return
+        route, params = matched
+        if route.auth == "header" and not self._check_token():
+            return
+        body: dict = {}
+        if route.body:
+            raw = self._read_body()
+            if raw is None:
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error(400, "invalid JSON body")
+                return
+            if not isinstance(body, dict):
+                self._error(400, "body must be a JSON object")
+                return
+        request = WebRequest(parsed=parsed, params=params, body=body)
+        try:
+            route.handler(self, request)
+        except ApiError as exc:
+            headers = {"Allow": ", ".join(exc.allowed)} if exc.allowed else None
+            self._error(exc.status, exc.message, extra_headers=headers)
+        except (ConnectionError, BrokenPipeError, socket.timeout):
+            self._client_gone = True
+            self.close_connection = True
+        except Exception as exc:  # noqa: BLE001 - last line of defence
+            traceback.print_exc()
+            self._client_gone = True
+            self.close_connection = True
+            try:
+                self._error(
+                    500,
+                    "internal error: %s: %s" % (type(exc).__name__, exc),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+
+def route_get_healthz(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    self._send(200, "ok\n", "text/plain; charset=utf-8")
+    return
+
+def route_get_favicon_ico(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    self._send(204, "", "image/x-icon")
+    return
+
+def route_get_root(self, request):
+    app = self.app
+    token = app.token
+    parsed = request.parsed
+    payload = request.body
+    supplied = (parse_qs(parsed.query).get("token") or [""])[0]
+    if not self._authorized(supplied):
+        self._send(403, "invalid or missing token\n", "text/plain; charset=utf-8")
+        return
+    self._send(200, WEB_HTML, "text/html; charset=utf-8")
+    return
+
+def route_get_api_health(self, request):
+    app = self.app
+    defaults = app.defaults
+    registry = app.registry
+    scheduler = app.scheduler
+    started_at = app.started_at
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    self._json(200, {
+        "ok": True,
+        "version": AGENT_VERSION,
+        "uptime": int(max(0, time.time() - started_at)),
+        "workspace": workspace.root,
+        "scheduler": scheduler is not None,
+        "stream": bool(defaults["stream_enabled"]),
+        "sessions": registry.count(),
+    })
+    return
+
+def route_get_api_skills(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = (
+        workspace.skill_manager
+        if workspace.skills_enabled
+        else None
+    )
+    if manager is None:
+        self._json(200, {
+            "ok": True,
+            "enabled": False,
+            "skills": [],
+            "pending": [],
+        })
+        return
+    params = parse_qs(parsed.query)
+    query = (params.get("q") or [""])[0].strip().lower()
+    scope = (params.get("scope") or [""])[0].strip()
+    rows = manager.inventory()
+    if scope:
+        rows = [
+            row for row in rows if row["scope"] == scope
+        ]
+    if query:
+        rows = [
+            row for row in rows
+            if query in row["name"].lower()
+            or query in row["description"].lower()
+            or query in row["scope_label"].lower()
+            or query in row["directory"].lower()
+        ]
+    self._json(200, {
+        "ok": True,
+        "enabled": True,
+        "skills": rows,
+        "pending": manager.list_pending(),
+    })
+    return
+
+def route_get_api_skills_pending(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = (
+        workspace.skill_manager
+        if workspace.skills_enabled
+        else None
+    )
+    if manager is None:
+        self._error(400, "skills are disabled")
+        return
+    self._json(200, {
+        "ok": True,
+        "pending": manager.list_pending(),
+    })
+    return
+
+def route_get_api_skills_detail(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = (
+        workspace.skill_manager
+        if workspace.skills_enabled
+        else None
+    )
+    if manager is None:
+        self._error(400, "skills are disabled")
+        return
+    params = parse_qs(parsed.query)
+    name = (params.get("name") or [""])[0]
+    scope = (params.get("scope") or [""])[0]
+    try:
+        detail = manager.detail(name, scope)
+    except (ToolError, OSError) as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "skill": detail})
+    return
+
+def route_get_api_mcp_resources(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None or not manager.enabled:
+        self._error(400, "MCP is disabled")
+        return
+    server = (parse_qs(parsed.query).get("server") or [""])[0]
+    self._json(200, {
+        "ok": True,
+        "resources": manager.list_resources(server),
+        "text": manager.resources_text(server),
+    })
+    return
+
+def route_get_api_mcp_prompts(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None or not manager.enabled:
+        self._error(400, "MCP is disabled")
+        return
+    server = (parse_qs(parsed.query).get("server") or [""])[0]
+    self._json(200, {
+        "ok": True,
+        "prompts": manager.list_prompts(server),
+        "text": manager.prompts_text(server),
+    })
+    return
+
+def route_get_api_mcp_logs(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None:
+        self._error(400, "MCP is disabled")
+        return
+    name = (parse_qs(parsed.query).get("name") or [""])[0]
+    if not name:
+        self._error(400, "name is required")
+        return
+    self._json(200, {"ok": True, "text": manager.logs_text(name)})
+    return
+
+def route_get_api_ssh(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.ssh
+    self._json(200, {
+        "enabled": bool(workspace.ssh_enabled),
+        "default": manager.default_host if manager is not None else None,
+        "hosts": manager.public_hosts() if manager is not None else [],
+        "available": bool(shutil.which("ssh") and shutil.which("sftp")),
+        "password_auth": bool(shutil.which("sshpass")),
+    })
+    return
+
+def route_get_api_mcp(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None:
+        self._json(200, {
+            "enabled": False,
+            "servers": [],
+            "configs": [],
+            "tools": [],
+        })
+        return
+    with manager._lock:
+        states = {
+            item.get("name"): item
+            for item in manager.states.values()
+        }
+        tools = [
+            {
+                "name": name,
+                "server": info.get("server"),
+                "read_only": bool(info.get("read_only")),
+                "description": info.get("description") or "",
+            }
+            for name, info in manager.tools.items()
+        ]
+    configs = []
+    for name, item in sorted(manager.configs.items()):
+        public = public_mcp_server(name, item)
+        server_state = states.get(name) or {}
+        public["status"] = server_state.get("status", "disabled")
+        public["tool_count"] = len(server_state.get("tools") or [])
+        public["error"] = server_state.get("error") or ""
+        caps = server_state.get("capabilities") or {}
+        public["capabilities"] = {
+            "resources": bool(caps.get("resources")),
+            "prompts": bool(caps.get("prompts")),
+        }
+        configs.append(public)
+    self._json(200, {
+        "enabled": bool(manager.enabled),
+        "servers": [
+            {
+                "name": item.get("name"),
+                "status": item.get("status"),
+                "tools": len(item.get("tools") or []),
+                "error": item.get("error") or "",
+            }
+            for item in sorted(
+                states.values(), key=lambda value: value.get("name") or ""
+            )
+        ],
+        "configs": configs,
+        "tools": sorted(tools, key=lambda item: item["name"]),
+    })
+    return
+
+def route_get_api_image(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    raw_id = (parse_qs(parsed.query).get("id") or [""])[0]
+    match = re.fullmatch(r"(\d+):(\d+)", raw_id)
+    if not match:
+        self._error(400, "invalid image id")
+        return
+    message_index, image_index = int(match.group(1)), int(match.group(2))
+    data_url = None
+    image_ref = ""
+    image_session = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    image_state = registry.ensure(image_session)
+    if image_state is None:
+        self._error(404, "session is not open")
+        return
+    messages = image_state.message_list()
+    if message_index < len(messages):
+        message = messages[message_index]
+        content = message.get("content")
+        urls: list[Any] = []
+        refs: list[str] = []
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "image_url":
+                    url = (part.get("image_url") or {}).get("url")
+                    urls.append(url if isinstance(url, str) else None)
+                elif part.get("type") == "image_ref":
+                    # 重新加载后的形状：字节在文件里。
+                    ref = part.get("ref")
+                    refs.append(ref if isinstance(ref, str) else None)
+            if image_index < len(urls) and isinstance(urls[image_index], str):
+                data_url = urls[image_index]
+            if data_url is None and image_index < len(refs) and refs[image_index]:
+                image_ref = str(refs[image_index])
+        if data_url is None and not image_ref:
+            # 生成的图存在 _generated_images，索引排在用户上传的
+            # 图之后，顺序必须和 history_view 完全一致。
+            generated = message.get("_generated_images")
+            if isinstance(generated, list):
+                offset = image_index - len(urls)
+                if 0 <= offset < len(generated):
+                    part = generated[offset]
+                    if isinstance(part, dict):
+                        ref = part.get("ref")
+                        if isinstance(ref, str) and ref:
+                            image_ref = ref
+                        else:
+                            candidate = (part.get("image_url") or {}).get("url")
+                            if isinstance(candidate, str):
+                                data_url = candidate
+    if image_ref:
+        # 引用形式：字节在 IMAGES_DIR 下，不在会话文件里。
+        try:
+            data = read_image_ref(image_ref)
+        except ImageError:
+            self._error(404, f"image is missing: {image_ref}")
+            return
+        mime = _image_mime(data)
+        if mime is None:
+            self._error(400, "invalid image data")
+            return
+        self._send_bytes(200, data, mime, "private, max-age=3600")
+        return
+    if data_url is None:
+        self._error(404, "image not found")
+        return
+    prefix, separator, payload = data_url.partition(",")
+    if not separator or not prefix.startswith("data:image/") or not prefix.endswith(";base64"):
+        self._error(404, "image is not stored locally")
+        return
+    media_type = prefix[len("data:"):-len(";base64")]
+    if not re.fullmatch(r"image/[A-Za-z0-9.+-]+", media_type):
+        self._error(400, "invalid image type")
+        return
+    try:
+        data = base64.b64decode(payload, validate=False)
+    except (binascii.Error, ValueError, TypeError):
+        self._error(400, "invalid image data")
+        return
+    self._send_bytes(200, data, media_type, "private, max-age=3600")
+    return
+
+def route_get_api_sessions(self, request):
+    app = self.app
+    client = app.client
+    connection = app.connection
+    defaults = app.defaults
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    rows = session_summaries()
+    # 刚建的会话还在内存里（第一条消息之前不落盘），磁盘上找不到。
+    # 但它正是用户此刻在用的那一格，侧栏得能看见它、看见它的状态。
+    # 放在最前面，等它落盘后自然被磁盘那条取代。
+    # 插在置顶项之后：置顶排序不该被一个刚建的空会话打乱。
+    insert_at = sum(1 for row in rows if row.get("pinned"))
+    for uuid in registry.unsaved_ids():
+        live = registry.get(uuid)
+        rows.insert(insert_at, {
+            "uuid": uuid,
+            "sequence": 0,
+            "date": time.strftime("%Y%m%d"),
+            "count": 0,
+            "model": (live.snapshot()["model"] if live else "") or defaults["client"].model,
+            "connection": (live.snapshot()["connection"] if live else "")
+            or defaults["connection"].name,
+            "bot": (live.bot_id if live else DEFAULT_BOT_ID),
+            # 每个会话各报自己的目录。这里写全局的话，新建在别的
+            # 目录里的那格会显示成启动目录，用户就分不清它在哪。
+            "workspace": live.workspace_root() if live else workspace.root,
+            "workspace_name": _workspace_display_name(
+                live.workspace_root() if live else workspace.root
+            ),
+            "workspace_pinned": _workspace_pinned(
+                live.workspace_root() if live else workspace.root
+            ),
+            "title": "新会话",
+            "size": 0,
+            "pinned": False,
+            "archived": False,
+            "unsaved": True,
+        })
+    include_archived = (
+        (params.get("archived") or ["0"])[0].lower()
+        in ("1", "true", "yes", "all")
+    )
+    # 按工作区统计归档了多少个：侧栏把归档会话过滤掉了，工作区组的
+    # 右键菜单需要知道能不能提供"取消归档"，否则整组归档后就没入口了。
+    archived_by_workspace: dict[str, int] = {}
+    # 每个工作区一共有多少会话（含归档）：删工作区会连带删掉它们，
+    # 确认框要把这个数字说清楚，否则用户不知道自己在删什么。
+    sessions_by_workspace: dict[str, int] = {}
+    for row in rows:
+        ws = str(row.get("workspace") or "")
+        sessions_by_workspace[ws] = sessions_by_workspace.get(ws, 0) + 1
+        if not row.get("archived"):
+            continue
+        archived_by_workspace[ws] = archived_by_workspace.get(ws, 0) + 1
+    if not include_archived:
+        rows = [row for row in rows if not row.get("archived")]
+    query = (params.get("q") or [""])[0].strip().lower()
+    if query:
+        rows = [
+            row
+            for row in rows
+            if query
+            in (
+                str(row.get("title", ""))
+                + " "
+                + str(row.get("uuid", ""))
+                + " "
+                + str(row.get("model", ""))
+                + " "
+                + str(row.get("workspace", ""))
+            ).lower()
+        ]
+    total = len(rows)
+    try:
+        limit = int((params.get("limit") or ["0"])[0])
+    except ValueError:
+        limit = 0
+    try:
+        offset = max(0, int((params.get("offset") or ["0"])[0]))
+    except ValueError:
+        offset = 0
+    page = rows[offset:] if limit <= 0 else rows[offset:offset + limit]
+    # 标记会话状态，侧栏据此显示带颜色的小圆点：
+    #   running  - 正在跑
+    #   waiting  - 停下来等用户确认（审批弹窗）
+    #   idle     - 没在动
+    for row in page:
+        live = registry.get(row["uuid"])
+        if live is None or not live.active:
+            row["running"] = "idle"
+        elif live.snapshot()["waiting"]:
+            row["running"] = "waiting"
+        else:
+            row["running"] = "running"
+    self._json(200, {
+        "sessions": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "archived_by_workspace": archived_by_workspace,
+        "sessions_by_workspace": sessions_by_workspace,
+        # 工作区列表独立于会话：会话删光，工作区还在。
+        # 侧栏只按会话分组的话，最后一个会话一删，工作区就跟着没了。
+        "workspaces": workspace_listings(),
+    })
+    return
+
+def route_get_api_workspaces(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    # 工作区是独立于会话的东西：会话全删光，这里照样有它。
+    self._json(200, {"workspaces": workspace_listings()})
+    return
+
+def route_get_api_trash(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    rows = trashed_session_rows()
+    self._json(200, {
+        "sessions": [
+            {key: value for key, value in row.items() if key != "path"}
+            for row in rows
+        ],
+        "total_size": sum(row["size"] for row in rows),
+    })
+    return
+
+def route_get_api_schedules(self, request):
+    app = self.app
+    scheduler = app.scheduler
+    parsed = request.parsed
+    payload = request.body
+    if scheduler is None:
+        self._json(200, {
+            "enabled": False,
+            "tasks": [],
+            "notifications": [],
+        })
+        return
+    want_notifications = (
+        parse_qs(parsed.query).get("notifications") or ["1"]
+    )[0] != "0"
+    self._json(200, {
+        "enabled": True,
+        "tasks": [
+            public_schedule_task(task) for task in scheduler.list_tasks()
+        ],
+        "notifications": (
+            scheduler.drain_notifications()
+            if want_notifications
+            else []
+        ),
+    })
+    return
+
+def route_get_api_models(self, request):
+    app = self.app
+    client = app.client
+    config = app.config
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    model_registry = app.model_registry
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    # Model discovery is a connection-level question, so it uses
+    # whichever session was asked for (or the global default).
+    # 子 agent 配置界面会带 connection 参数，直接探那条连接。
+    wanted_connection = (parse_qs(parsed.query).get("connection") or [""])[0].strip()
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    if wanted_connection:
+        raw_profile = (config_state["config"].get("connections") or {}).get(
+            wanted_connection
+        )
+        if not isinstance(raw_profile, dict):
+            self._error(404, f"unknown connection: {wanted_connection}")
+            return
+        try:
+            active_connection = connection_from_profile(
+                wanted_connection, raw_profile
+            )
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        active_client = build_client(active_connection)
+        probe_info = model_registry.resolve(
+            active_connection.provider,
+            active_client.model,
+            active_connection.api_format,
+            None,
+        )
+    else:
+        probe_state = registry.ensure(uuid)
+        if probe_state is not None:
+            probe_info, active_connection, active_client = probe_state.model_info(model_registry)
+        else:
+            active_client = defaults["client"]
+            active_connection = defaults["connection"]
+            probe_info = model_registry.resolve(
+                active_connection.provider,
+                active_client.model,
+                active_connection.api_format,
+                active_connection.model_info,
+            )
+    try:
+        models = active_client.list_models()
+    except ChatError as exc:
+        self._error(502, str(exc))
+        return
+    model_registry.merge_remote(active_client.last_models_payload)
+    self._json(200, {
+        "models": models,
+        "current": active_client.model,
+        "connection": active_connection.name,
+        "info": probe_info.to_dict(),
+    })
+    return
+
+def route_get_api_model_info(self, request):
+    app = self.app
+    client = app.client
+    config = app.config
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    model_registry = app.model_registry
+    registry = app.registry
+    resolve_connection = app.resolve_connection
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    requested = (params.get("model") or [""])[0]
+    # 子 agent 配置界面要知道"这个连接下的某个模型能不能看图/出图"，
+    # 所以要能指定连接；不指定就仍用当前会话/全局默认，保持旧行为。
+    wanted_connection = (params.get("connection") or [""])[0].strip()
+    uuid = (params.get("session") or [""])[0].strip()
+    if wanted_connection:
+        raw_profile = (config_state["config"].get("connections") or {}).get(
+            wanted_connection
+        )
+        if not isinstance(raw_profile, dict):
+            self._error(404, f"unknown connection: {wanted_connection}")
+            return
+        try:
+            active_connection = connection_from_profile(
+                wanted_connection, raw_profile
+            )
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        active_client = defaults["client"]
+        # 这条连接自己配的模型才是默认值，别拿全局默认连接的模型
+        # 来凑——否则"这个连接的模型能力"问出来的是另一家的。
+        default_model = active_connection.model
+    else:
+        info_state = registry.ensure(uuid)
+        if info_state is not None:
+            active_connection = resolve_connection(info_state.connection_name)
+            active_client = info_state.client()
+        else:
+            active_client = defaults["client"]
+            active_connection = defaults["connection"]
+        default_model = active_client.model
+    target = requested.strip() or default_model
+    override = (
+        active_connection.model_info
+        if target == default_model
+        and active_connection.name == defaults["connection"].name
+        else None
+    )
+    info = model_registry.resolve(
+        active_connection.provider,
+        target,
+        active_connection.api_format,
+        override,
+    )
+    payload = {
+        "provider": active_connection.provider,
+        "connection": active_connection.name,
+        "model": target,
+        "info": info.to_dict(),
+        # 只认 models.json 里明确写过能力的条目。remote 只是从
+        # /models 探测到的名字，不够格当"已配置"。
+        "needs_model_info": info.source in ("fallback", "remote"),
+        # 两个能力都按 models.json 的字面含义给：
+        #   input  含 image -> 能识别图片
+        #   output 含 image -> 能生成图片
+        "input_image": "image" in info.input if info.input_known else None,
+        "output_image": "image" in info.output if info.output_known else None,
+    }
+    self._json(200, payload)
+    return
+
+def route_get_api_connections(self, request):
+    app = self.app
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    parsed = request.parsed
+    payload = request.body
+    with config_lock:
+        self._json(
+            200,
+            public_connections(
+                config_state["config"],
+                config_path,
+                defaults["connection"].name,
+            ),
+        )
+    return
+
+def route_get_api_shells(self, request):
+    app = self.app
+    lock = app.lock
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    with lock:
+        self._json(200, workspace.shell_state.to_dict())
+    return
+
+def route_get_api_task_profiles(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 合并后的全量：内置的 + 磁盘上覆盖的，每个带 source 和 path。
+    self._json(200, {
+        "task_profiles": workspace.task_profile_store.all_merged(),
+        "limits": {
+            "name_max": TASK_PROFILE_NAME_MAX,
+            "description_max": TASK_PROFILE_DESC_MAX,
+            "instructions_max": TASK_PROFILE_INSTRUCTIONS_MAX,
+            "steps_min": TASK_PROFILE_STEPS_MIN,
+            "steps_max": TASK_PROFILE_STEPS_MAX,
+        },
+    })
+    return
+
+def route_get_api_bots(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    parsed = request.parsed
+    payload = request.body
+    self._json(200, {
+        "bots": [_public_bot(bot) for bot in bot_store.list()],
+    })
+    return
+
+def route_get_api_bots_detail(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    bot_id = (params.get("id") or [""])[0].strip()
+    bot = bot_store.get(bot_id)
+    if bot is None:
+        self._error(404, "bot not found")
+        return
+    self._json(200, {
+        "bot": _public_bot(bot),
+        "markdown": render_bot_markdown(bot),
+    })
+    return
+
+def route_get_api_bots_preview(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    build_system_message = app.build_system_message
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    bot_id = (params.get("id") or [""])[0].strip()
+    bot = bot_store.get(bot_id)
+    if bot is None:
+        self._error(404, "bot not found")
+        return
+    # The real prompt, built by the same function the turn uses, so
+    # what the user previews is exactly what the model receives.
+    self._json(200, {
+        "prompt": build_system_message(None, preview_bot=bot)["content"],
+    })
+    return
+
+def route_get_api_slash_spec(self, request):
+    app = self.app
+    default_workspace = app.default_workspace
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 斜杠命令表的单一来源；前端读一次就够，动态候选值另外按需取。
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    target_workspace = (
+        session.workspace
+        if session is not None and session.workspace is not None
+        else default_workspace
+    )
+    self._json(200, {
+        "commands": [cmd.to_dict() for cmd in slash_commands_for("web")],
+        "help": slash_help_lines("web"),
+        "has_session": session is not None,
+        "workspace": getattr(target_workspace, "root", ""),
+    })
+    return
+
+def route_get_api_settings(self, request):
+    app = self.app
+    settings_snapshot = app.settings_snapshot
+    parsed = request.parsed
+    payload = request.body
+    self._json(200, settings_snapshot())
+    return
+
+def route_get_api_state(self, request):
+    app = self.app
+    compact_raw = app.compact_raw
+    config_path = app.config_path
+    connection = app.connection
+    default_workspace = app.default_workspace
+    model_registry = app.model_registry
+    registry = app.registry
+    resolved_compact = app.resolved_compact
+    show_thinking = app.show_thinking
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    current_info, active_connection, active_client = session.model_info(model_registry)
+    active_reasoning = active_client.reasoning
+    if True:
+        snapshot = session.snapshot()
+        context_state = session.context_state(current_info, active_client)
+        self._json(200, {
+            "session": snapshot["session"],
+            "model": active_client.model,
+            "connection": active_connection.name,
+            "base_url": active_connection.base_url,
+            "api_format": active_connection.api_format,
+            "config_path": config_path,
+            "workspace": session.workspace_root(),
+            "workspace_missing": session.workspace_missing(),
+            "default_workspace": default_workspace,
+            # 每格对话各报自己的 shell：A 切成 zsh 不该让 B 也变成 zsh。
+            "shell": (
+                session.workspace.shell_state.to_dict()
+                if session.workspace is not None
+                else workspace.shell_state.to_dict()
+            ),
+            "busy": snapshot["active"],
+            "waiting": snapshot["waiting"],
+            "confirm": bool(workspace.confirm),
+            "plan_pending": snapshot["plan_pending"],
+            "show_thinking": snapshot["show_thinking"],
+            "stream": snapshot["stream"],
+            "reasoning": {
+                "label": active_reasoning.label if active_reasoning else "",
+                "provider": active_reasoning.provider if active_reasoning else "",
+                "level": active_reasoning.level if active_reasoning else "",
+                "supported": bool(active_client.supports_reasoning_config),
+            },
+            "model_info": current_info.to_dict(),
+            "context": context_state,
+            "auto_compact": resolved_compact()["auto"],
+            "idle_compact": resolved_compact()["idle"],
+            "compact_raw": {
+                "auto": dict(compact_raw["auto"]),
+                "idle": dict(compact_raw["idle"]),
+            },
+            "messages": session.history(),
+        })
+    return
+
+def route_get_api_stream(self, request):
+    app = self.app
+    defaults = app.defaults
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is None:
+        self._json(200, {
+            "stream": bool(defaults["stream_enabled"]),
+            "default": True,
+        })
+        return
+    self._json(200, {
+        "stream": session.snapshot()["stream"],
+        "default": True,
+    })
+    return
+
+def route_get_api_chat_attach(self, request):
+    app = self.app
+    lock = app.lock
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    # 挂到正在跑的那个回合上，把后续事件转给这个页面。
+    # 用于刷新/重开浏览器之后：那个回合不是本页发起的，原先的
+    # SSE 已经随旧页面消失，不挂上来就只能看到一份冻住的历史。
+    if not self._check_token():
+        return
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is None:
+        self._error(404, "session not found")
+        return
+    if not session.active:
+        # 已经跑完了：不需要挂，告诉前端直接重读一次历史就行。
+        self._json(200, {"attached": False, "running": "idle"})
+        return
+    if not self._sse_start():
+        return
+    finished = threading.Event()
+    # 不能叫 lock：do_GET 里还有个模块级的 lock，在这个函数里
+    # 一赋值就会把整个函数的 lock 变成局部变量，前面那些
+    # `with lock:` 全部变成 UnboundLocalError。
+    write_lock = threading.Lock()
+
+    def sink(payload: dict[str, Any]) -> None:
+        # 本页已经走掉了就停：继续写只会每步撞一次 broken pipe。
+        if finished.is_set():
+            raise ConnectionError("detached")
+        with write_lock:
+            self._sse(payload)
+        if payload.get("type") == "done":
+            finished.set()
+
+    # 订阅和 active 检查在同一个锁里做：回合可能刚好在这中间跑完，
+    # 那样 done 已经发过了，再等就永远等不到。
+    subscriber = session.subscribe(sink)
+    if subscriber is None:
+        self._sse({"type": "done", "attached": False})
+        return
+    try:
+        # 回合结束时 publish(done) 会置位 finished。这里只等它，
+        # 不自己造超时：一轮可能跑很久，截断反而丢掉后续事件。
+        while not finished.wait(1.0):
+            if self._client_gone:
+                break
+    finally:
+        finished.set()
+        session.unsubscribe(subscriber)
+    return
+
+def route_get_api_runtime(self, request):
+    app = self.app
+    client = app.client
+    connection = app.connection
+    default_workspace = app.default_workspace
+    defaults = app.defaults
+    model_registry = app.model_registry
+    registry = app.registry
+    show_thinking = app.show_thinking
+    stream_timeouts = app.stream_timeouts
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is None:
+        # Polled before a session exists (fresh page): answer from
+        # the global defaults rather than 404, so the UI can render.
+        current_info = model_registry.resolve(
+            defaults["connection"].provider,
+            defaults["client"].model,
+            defaults["connection"].api_format,
+            defaults["connection"].model_info,
+        )
+        self._json(200, {
+            "busy": False,
+            "api_format": defaults["connection"].api_format,
+            "show_thinking": bool(defaults["show_thinking"]),
+            "stream": bool(defaults["stream_enabled"]),
+            "stream_timeouts": dict(stream_timeouts),
+            "workspace": workspace.root,
+            "default_workspace": default_workspace,
+            "session": None,
+            "model": defaults["client"].model,
+            "connection": defaults["connection"].name,
+            "reasoning": {
+                "label": defaults["client"].reasoning.label if defaults["client"].reasoning else "",
+                "provider": defaults["client"].reasoning.provider if defaults["client"].reasoning else "",
+                "level": defaults["client"].reasoning.level if defaults["client"].reasoning else "",
+                "supported": bool(defaults["client"].supports_reasoning_config),
+            },
+            "model_info": current_info.to_dict(),
+            "context": {"tokens": 0, "window": current_info.context_window, "percent": 0},
+            "plan_mode": bool(workspace._plan_mode_default),
+            "plan_guard": str(workspace._plan_guard_default),
+            "plan_pending": False,
+            "bot": DEFAULT_BOT_ID,
+            "read_only": bool(workspace.read_only),
+            "confirm": bool(workspace.confirm),
+            "live_max_lines": int(workspace.live_max_lines),
+        })
+        return
+    current_info, active_connection, active_client = session.model_info(model_registry)
+    active_reasoning = active_client.reasoning
+    if True:
+        snapshot = session.snapshot()
+        context_state = session.context_state(current_info, active_client)
+        self._json(200, {
+            "busy": snapshot["active"],
+            "waiting": snapshot["waiting"],
+            "api_format": active_connection.api_format,
+            "show_thinking": snapshot["show_thinking"],
+            "stream": snapshot["stream"],
+            "stream_timeouts": dict(stream_timeouts),
+            "workspace": session.workspace_root(),
+            "default_workspace": default_workspace,
+            "session": snapshot["session"],
+            "model": active_client.model,
+            "connection": active_connection.name,
+            "reasoning": {
+                "label": active_reasoning.label if active_reasoning else "",
+                "provider": active_reasoning.provider if active_reasoning else "",
+                "level": active_reasoning.level if active_reasoning else "",
+                "supported": bool(active_client.supports_reasoning_config),
+            },
+            "model_info": current_info.to_dict(),
+            "context": context_state,
+            "plan_mode": snapshot["plan_mode"],
+            "plan_guard": snapshot["plan_guard"],
+            "plan_pending": snapshot["plan_pending"],
+            "bot": session.bot_id,
+            "read_only": session.read_only,
+            "confirm": bool(workspace.confirm),
+            "live_max_lines": int(workspace.live_max_lines),
+        })
+    return
+
+def route_get_api_compact_config(self, request):
+    app = self.app
+    compact_raw = app.compact_raw
+    resolved_compact = app.resolved_compact
+    parsed = request.parsed
+    payload = request.body
+    resolved = resolved_compact()
+    self._json(200, {
+        "presets": AUTO_COMPACT_PRESETS,
+        "auto_compact": resolved["auto"],
+        "idle_compact": resolved["idle"],
+        "compress": {
+            "enabled": compression_enabled(),
+            "limit": COMPRESS_SETTINGS.get("limit"),
+            "resolved_limit": compression_limit(),
+            "min_limit": COMPRESS_MIN_LIMIT,
+            "max_limit": COMPRESS_MAX_LIMIT,
+        },
+        "compact_raw": {
+            "auto": dict(compact_raw["auto"]),
+            "idle": dict(compact_raw["idle"]),
+        },
+    })
+    return
+
+def route_post_api_approvals_respond(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    approval_id = payload.get("id")
+    allow = payload.get("allow")
+    uuid = payload.get("session")
+    if not isinstance(approval_id, str) or not approval_id:
+        self._error(400, "id must be a non-empty string")
+        return
+    if not isinstance(allow, bool):
+        self._error(400, "allow must be a boolean")
+        return
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.get(uuid.strip())
+    if session is None or not session.resolve_approval(approval_id, allow):
+        self._error(404, "approval request not found or expired")
+        return
+    self._json(200, {
+        "ok": True,
+        "id": approval_id,
+        "allow": allow,
+    })
+    return
+
+def route_post_api_slash_complete(self, request):
+    app = self.app
+    default_workspace = app.default_workspace
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 补全候选。用 POST 是因为要带整行文本，GET 的 URL 会被输入
+    # 撑爆；候选值全部来自本地数据，不联网。
+    uuid = str(payload.get("session") or "").strip()
+    session = registry.ensure(uuid)
+    target_workspace = (
+        session.workspace
+        if session is not None and session.workspace is not None
+        else default_workspace
+    )
+    line = str(payload.get("line") or "")
+    raw_cursor = payload.get("cursor")
+    cursor = raw_cursor if isinstance(raw_cursor, int) and not isinstance(raw_cursor, bool) else None
+    candidates = slash_candidates(
+        line, cursor, scope="web", workspace=target_workspace
+    )[:60]
+    self._json(200, {
+        "candidates": [cand.to_dict() for cand in candidates],
+        # 前端据此决定 Enter 是「选中候选」还是「直接发送」：
+        # 一级命令本身就能用，不该被浮层抢走回车。
+        "level": slash_level(line, cursor),
+        "complete": slash_is_complete(line, cursor),
+    })
+    return
+
+def route_post_api_settings(self, request):
+    app = self.app
+    apply_live_settings = app.apply_live_settings
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    settings_snapshot = app.settings_snapshot
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # These are defaults for new sessions only; changing them while
+    # a turn runs no longer has to be blocked, because no running
+    # session reads them once its turn has started.
+    patch = payload.get("image_tools")
+    if patch is not None:
+        # 图片工具是独立的一块：配了就有能力，没配就没有工具。
+        # 不传这个键就是"别动它"，传 {} 才是"全部关掉"。
+        if not isinstance(patch, dict):
+            self._error(400, "image_tools must be an object")
+            return
+        with config_lock:
+            connections = set(
+                (config_state["config"].get("connections") or {}).keys()
+            )
+        problems: list[str] = []
+        for kind, entry in patch.items():
+            if kind not in IMAGE_TOOL_KINDS:
+                problems.append(
+                    f"unknown image tool {kind!r}; "
+                    f"expected one of {', '.join(IMAGE_TOOL_KINDS)}"
+                )
+                continue
+            if not isinstance(entry, dict):
+                problems.append(f"image_tools.{kind} must be an object")
+                continue
+            connection = entry.get("connection")
+            model = entry.get("model")
+            if not isinstance(connection, str) or not connection.strip():
+                problems.append(f"image_tools.{kind}.connection is required")
+            elif connection.strip() not in connections:
+                known = ", ".join(sorted(connections)) or "(none)"
+                problems.append(
+                    f"image_tools.{kind}.connection {connection.strip()!r} "
+                    f"is not a saved connection; saved: {known}"
+                )
+            if not isinstance(model, str) or not model.strip():
+                problems.append(f"image_tools.{kind}.model is required")
+        if problems:
+            self._error(400, "; ".join(problems))
+            return
+        normalized_image_tools = _normalize_image_tools(patch)
+        with config_lock:
+            config_state["config"]["image_tools"] = normalized_image_tools
+            try:
+                save_config(config_state["config"], config_path)
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return
+        # 立刻生效：工具列表按 signature 缓存，改了就要让缓存失效。
+        workspace.image_tools = normalized_image_tools
+        workspace.invalidate_tool_schemas()
+        self._json(200, {
+            **settings_snapshot(),
+            "applied": sorted(normalized_image_tools),
+            "restart_required": [],
+        })
+        return
+    # 预设不再是 /api/settings 的一个字段：它们存在 Markdown 文件里，
+    # 走 /api/task-profiles 单独读写，不碰 config.json，也不进这把锁。
+    if not isinstance(payload.get("defaults"), dict):
+        self._error(400, "defaults must be an object")
+        return
+    patch = payload.get("defaults")
+    with config_lock:
+        current = copy.deepcopy(
+            config_state["config"].get("defaults") or {}
+        )
+    merged = merge_defaults_patch(current, patch)
+    errors: list[str] = []
+    normalized = _normalize_defaults(merged, errors)
+    cwd = normalized.get("cwd")
+    if cwd:
+        expanded = _expand_user(str(cwd))
+        if not os.path.isdir(expanded):
+            errors.append(
+                "cwd must be an existing directory"
+            )
+        else:
+            normalized["cwd"] = expanded
+    try:
+        detect_shell_state(str(normalized.get("shell") or "auto"))
+    except ShellError as exc:
+        errors.append(f"shell: {exc}")
+    if errors:
+        self._error(400, "; ".join(errors))
+        return
+    with config_lock:
+        config_state["config"]["defaults"] = normalized
+        try:
+            save_config(config_state["config"], config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+    changed = [
+        key
+        for key in patch
+        if key in normalized and normalized[key] != current.get(key)
+    ]
+    live_patch = {
+        key: normalized[key]
+        for key in changed
+        if key in LIVE_DEFAULT_KEYS
+    }
+    applied = apply_live_settings(live_patch)
+    restart_required = sorted(
+        set(changed) - LIVE_DEFAULT_KEYS
+    )
+    self._json(200, {
+        **settings_snapshot(),
+        "applied": applied,
+        "restart_required": restart_required,
+    })
+    return
+
+def route_post_api_new(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    build_system_message = app.build_system_message
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    requested = payload.get("workspace")
+    if requested is not None:
+        if not isinstance(requested, str) or not requested.strip():
+            self._error(400, "workspace must be a non-empty string")
+            return
+        try:
+            new_root = normalize_workspace(requested, workspace.root)
+        except WorkspaceError as exc:
+            self._error(400, str(exc))
+            return
+    else:
+        new_root = workspace.root
+    # A new conversation is just a fresh entry in the session
+    # table. Nothing global is touched: the directory lives on the
+    # new session, so the conversation that was already running
+    # keeps answering about its own workspace instead of silently
+    # inheriting this one's.
+    fresh_uuid = os.urandom(4).hex()
+    fresh = registry.create(fresh_uuid)
+    fresh.bind_workspace(new_root)
+    fresh.set_plan(
+        bool(workspace._plan_mode_default),
+        str(workspace._plan_guard_default),
+    )
+    requested_bot = payload.get("bot")
+    if requested_bot is not None:
+        if not isinstance(requested_bot, str):
+            self._error(400, "bot must be a string")
+            return
+        bot = bot_store.get(requested_bot.strip())
+        if bot is None:
+            self._error(400, "unknown bot: " + requested_bot.strip())
+            return
+        fresh.set_bot(bot["id"])
+    # 提示词里带着工作目录，所以必须在本会话的目录定下来之后
+    # 才建：否则它描述的是进程默认目录。
+    fresh.replace_system_message(build_system_message(fresh))
+    # session 就是这一格的 id，和落盘后完全一致（create_session
+    # 会沿用它）。以前这里返回 null、另给一个 pending 字段，前端
+    # 得维护"占位 id"这套额外状态，还得在首轮结束时换一次身份。
+    self._json(200, {
+        "session": fresh_uuid,
+        "messages": [],
+        "workspace": fresh.workspace_root(),
+    })
+    return
+
+def route_post_api_skills_action(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = (
+        workspace.skill_manager
+        if workspace.skills_enabled
+        else None
+    )
+    if manager is None:
+        self._error(400, "skills are disabled")
+        return
+    action = parsed.path[len("/api/skills/"):]
+    try:
+        if action == "create":
+            name = payload.get("name")
+            description = payload.get("description")
+            instructions = payload.get("instructions")
+            if not isinstance(name, str):
+                self._error(400, "name must be a string")
+                return
+            if not isinstance(description, str):
+                self._error(400, "description must be a string")
+                return
+            if not isinstance(instructions, str):
+                self._error(400, "instructions must be a string")
+                return
+            result = manager.create(
+                name,
+                description,
+                instructions,
+                str(payload.get("scope") or "user"),
+            )
+        elif action == "update":
+            name = payload.get("name")
+            if not isinstance(name, str):
+                self._error(400, "name must be a string")
+                return
+            description = payload.get("description")
+            instructions = payload.get("instructions")
+            if description is not None and not isinstance(
+                description, str
+            ):
+                self._error(400, "description must be a string")
+                return
+            if instructions is not None and not isinstance(
+                instructions, str
+            ):
+                self._error(400, "instructions must be a string")
+                return
+            if description is None and instructions is None:
+                self._error(
+                    400,
+                    "description or instructions is required",
+                )
+                return
+            result = manager.update(
+                name,
+                description,
+                instructions,
+                str(payload.get("scope") or ""),
+            )
+        elif action == "install":
+            source = payload.get("source")
+            if not isinstance(source, str) or not source:
+                self._error(400, "source must be a non-empty string")
+                return
+            name = payload.get("name")
+            if name is not None and not isinstance(name, str):
+                self._error(400, "name must be a string")
+                return
+            result = manager.install(
+                source,
+                str(name or ""),
+                str(payload.get("scope") or "user"),
+            )
+        elif action == "upload":
+            # 浏览器拿不到 <input type=file> 的真实路径，只能把内容传上来。
+            # 落成临时 zip 再交给 manager.install，后面解压、风险扫描、
+            # 审批、安装全部走同一条已验证的路径。
+            data_b64 = payload.get("content")
+            filename = payload.get("filename")
+            if not isinstance(data_b64, str) or not data_b64:
+                self._error(400, "content must be a non-empty base64 string")
+                return
+            if not isinstance(filename, str):
+                self._error(400, "filename must be a string")
+                return
+            name = payload.get("name")
+            if name is not None and not isinstance(name, str):
+                self._error(400, "name must be a string")
+                return
+            try:
+                blob = base64.b64decode(data_b64, validate=True)
+            except (binascii.Error, ValueError):
+                self._error(400, "content is not valid base64")
+                return
+            if not blob:
+                self._error(400, "uploaded file is empty")
+                return
+            if len(blob) > SKILL_MAX_UPLOAD_BYTES:
+                self._error(413, "uploaded file too large")
+                return
+            # 只认 zip：目录和 git 源本来就不需要上传。
+            head = blob[:4]
+            if head[:2] != b"PK":
+                self._error(400, "only .zip uploads are supported")
+                return
+            tmpdir = tempfile.mkdtemp(prefix="skill-upload-")
+            try:
+                safe = os.path.basename(filename or "skill.zip")
+                if not safe.lower().endswith(".zip"):
+                    safe += ".zip"
+                tmp_path = os.path.join(tmpdir, safe)
+                with open(tmp_path, "wb") as handle:
+                    handle.write(blob)
+                result = manager.install(
+                    tmp_path,
+                    str(name or ""),
+                    str(payload.get("scope") or "user"),
+                )
+            finally:
+                _force_rmtree(tmpdir)
+        elif action == "remove":
+            name = payload.get("name")
+            if not isinstance(name, str) or not name:
+                self._error(400, "name must be a non-empty string")
+                return
+            if payload.get("confirm") is not True:
+                self._error(
+                    400,
+                    "confirm=true is required to remove a skill",
+                )
+                return
+            result = manager.delete_confirmed(
+                name, str(payload.get("scope") or "")
+            )
+        elif action == "reload":
+            result = {
+                "status": "reloaded",
+                "count": manager.reload(),
+            }
+        elif action == "approve":
+            approval_id = payload.get("id")
+            if not isinstance(approval_id, str) or not approval_id:
+                self._error(
+                    400, "id must be a non-empty string"
+                )
+                return
+            result = manager.approve(approval_id)
+        elif action == "reject":
+            approval_id = payload.get("id")
+            if not isinstance(approval_id, str) or not approval_id:
+                self._error(
+                    400, "id must be a non-empty string"
+                )
+                return
+            result = manager.reject(approval_id)
+        else:
+            self._error(404, "unknown skills endpoint")
+            return
+    except (ToolError, OSError) as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_mcp_resource_read(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None or not manager.enabled:
+        self._error(400, "MCP is disabled")
+        return
+    server = payload.get("server")
+    if not isinstance(server, str) or not server:
+        self._error(400, "server must be a non-empty string")
+        return
+    uri = payload.get("uri")
+    if not isinstance(uri, str) or not uri:
+        self._error(400, "uri must be a non-empty string")
+        return
+    try:
+        text = manager.read_resource_text(server, uri)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "text": text})
+
+def route_post_api_mcp_prompt_get(self, request):
+    app = self.app
+    workspace = app.workspace
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None or not manager.enabled:
+        self._error(400, "MCP is disabled")
+        return
+    server = payload.get("server")
+    if not isinstance(server, str) or not server:
+        self._error(400, "server must be a non-empty string")
+        return
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        self._error(400, "name must be a non-empty string")
+        return
+    arguments = payload.get("arguments") or {}
+    if not isinstance(arguments, dict):
+        self._error(400, "arguments must be an object")
+        return
+    try:
+        text = manager.get_prompt_text(server, name, arguments)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "text": text})
+
+def route_post_api_ssh(self, request):
+    app = self.app
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    defaults = app.defaults
+    refresh_web_system_message = app.refresh_web_system_message
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.ssh
+    if manager is None:
+        manager = SshManager({}, enabled=False)
+        workspace.ssh = manager
+    action = parsed.path[len("/api/ssh/"):] if parsed.path != "/api/ssh" else ""
+    if action in ("on", "off"):
+        enabled = action == "on"
+        manager.set_enabled(enabled)
+        workspace.ssh_enabled = enabled
+        with config_lock:
+            config_state["config"].setdefault("defaults", {})["ssh"] = enabled
+            try:
+                save_config(config_state["config"], config_path)
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return
+        refresh_web_system_message()
+        self._json(200, {"ok": True, "enabled": enabled})
+        return
+    if action == "default":
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        if name not in manager.snapshot_hosts():
+            self._error(404, f"unknown SSH host: {name}")
+            return
+        manager.set_default_host(name)
+        with config_lock:
+            config_state["config"]["ssh_default_host"] = name
+            try:
+                save_config(config_state["config"], config_path)
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return
+        self._json(200, {"ok": True, "default": name})
+        return
+    if action in ("add", "update", "remove"):
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        if action == "remove":
+            if name not in manager.snapshot_hosts():
+                self._error(404, f"unknown SSH host: {name}")
+                return
+            manager.remove_host(name)
+            with config_lock:
+                config_state["config"]["ssh_default_host"] = manager.default_host
+        else:
+            raw_config = payload.get("config")
+            if not isinstance(raw_config, dict):
+                self._error(400, "config must be an object")
+                return
+            if action == "update" and name in manager.snapshot_hosts():
+                merged = dict(manager.snapshot_hosts()[name])
+                merged.update(raw_config)
+                raw_config = merged
+            normalized = _normalize_ssh_hosts({name: raw_config})
+            if name not in normalized:
+                self._error(400, "invalid SSH host configuration")
+                return
+            manager.set_host(name, normalized[name])
+            if action == "add" and not manager.default_host:
+                manager.set_default_host(name)
+        with config_lock:
+            config_state["config"]["sshHosts"] = manager.snapshot_hosts()
+            config_state["config"]["ssh_default_host"] = manager.default_host
+            try:
+                save_config(config_state["config"], config_path)
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return
+        refresh_web_system_message()
+        self._json(200, {"ok": True, "hosts": manager.public_hosts(), "default": manager.default_host})
+        return
+    if action == "test":
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        try:
+            result = manager.test(name)
+        except ToolError as exc:
+            self._error(400, str(exc))
+            return
+        self._json(200, {"ok": True, "result": result})
+        return
+    self._error(404, "not found")
+    return
+
+def route_post_api_mcp_add(self, request):
+    app = self.app
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    defaults = app.defaults
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None:
+        self._error(400, "MCP is disabled")
+        return
+
+    def persist() -> bool:
+        with config_lock:
+            config_state["config"]["mcpServers"] = manager.configs
+            try:
+                save_config(
+                    config_state["config"],
+                    config_path,
+                )
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return False
+        return True
+
+    if parsed.path in ("/api/mcp/on", "/api/mcp/off"):
+        enabled = parsed.path.endswith("/on")
+        manager.set_enabled(enabled)
+        with config_lock:
+            cfg_defaults = config_state["config"].setdefault(
+                "defaults", default_settings()
+            )
+            cfg_defaults["mcp"] = enabled
+        if not persist():
+            return
+        self._json(200, {"ok": True, "enabled": enabled})
+        return
+
+    if parsed.path in ("/api/mcp/enable", "/api/mcp/disable"):
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        try:
+            server_status = manager.set_server_enabled(
+                name, parsed.path.endswith("/enable")
+            )
+        except McpError as exc:
+            self._error(404, str(exc))
+            return
+        if not persist():
+            return
+        self._json(200, {"ok": True, "server": server_status})
+        return
+
+    if parsed.path == "/api/mcp/remove":
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        if not manager.remove_server(name):
+            self._error(404, f"unknown MCP server: {name}")
+            return
+        if not persist():
+            return
+        self._json(200, {"ok": True, "removed": name})
+        return
+
+    if parsed.path == "/api/mcp/test":
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            self._error(400, "name must be a non-empty string")
+            return
+        raw_config = payload.get("config")
+        probe = None
+        if raw_config is not None:
+            if not isinstance(raw_config, dict):
+                self._error(400, "config must be an object")
+                return
+            try:
+                probe = validate_mcp_server(name, raw_config)
+            except ConfigError as exc:
+                self._error(400, str(exc))
+                return
+        result = manager.test_server(name, probe)
+        self._json(200, {"ok": True, **result})
+        return
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        self._error(400, "name must be a non-empty string")
+        return
+    raw_config = payload.get("config")
+    if not isinstance(raw_config, dict):
+        self._error(400, "config must be an object")
+        return
+    try:
+        if parsed.path == "/api/mcp/add":
+            if name in manager.configs:
+                self._error(400, f"MCP server already exists: {name}")
+                return
+            server_config = validate_mcp_server(name, raw_config)
+            manager.add_server(name, server_config)
+        else:
+            if name not in manager.configs:
+                self._error(404, f"unknown MCP server: {name}")
+                return
+            merged = dict(manager.configs[name])
+            merged.update(raw_config)
+            if merged.get("type") == "http":
+                for key in ("command", "args", "cwd", "env"):
+                    merged.pop(key, None)
+            else:
+                for key in ("url", "headers"):
+                    merged.pop(key, None)
+            server_config = validate_mcp_server(name, merged)
+            manager.update_server(name, server_config)
+    except (ConfigError, McpError) as exc:
+        self._error(400, str(exc))
+        return
+    if not persist():
+        return
+    self._json(200, {
+        "ok": True,
+        "name": name,
+        "server": manager.states.get(name, {}).get("status", "disabled"),
+    })
+    return
+
+def route_post_api_mcp_restart(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    manager = workspace.mcp
+    if manager is None:
+        self._error(400, "MCP is disabled")
+        return
+    server = payload.get("server")
+    if not isinstance(server, str) or not server:
+        self._error(400, "server must be a non-empty string")
+        return
+    self._json(200, {"ok": True, "message": manager.restart(server)})
+    return
+
+def route_post_api_task_profiles_save(self, request):
+    app = self.app
+    max_steps = app.max_steps
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        self._error(400, "name must be a non-empty string")
+        return
+    for key in ("description", "instructions", "model"):
+        value = payload.get(key)
+        if value is not None and not isinstance(value, str):
+            self._error(400, f"{key} must be a string")
+            return
+    for key in ("read_only", "enabled"):
+        value = payload.get(key)
+        if value is not None and not isinstance(value, bool):
+            self._error(400, f"{key} must be a boolean")
+            return
+    steps = payload.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
+    if isinstance(steps, bool) or not isinstance(steps, int):
+        self._error(400, "max_steps must be an integer")
+        return
+    try:
+        saved = workspace.task_profile_store.save({
+            "name": name.strip(),
+            "description": payload.get("description"),
+            "instructions": payload.get("instructions"),
+            "model": payload.get("model"),
+            "read_only": bool(payload.get("read_only", True)),
+            "max_steps": steps,
+            "enabled": bool(payload.get("enabled", True)),
+        })
+    except TaskProfileError as exc:
+        self._error(400, str(exc))
+        return
+    # 工具列表按签名缓存，改了预设要让下一次调用看到新列表。
+    workspace.invalidate_tool_schemas()
+    self._json(200, {
+        "task_profiles": workspace.task_profile_store.all_merged(),
+        "saved": saved,
+    })
+    return
+
+def route_post_api_task_profiles_delete(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        self._error(400, "name must be a non-empty string")
+        return
+    try:
+        removed = workspace.task_profile_store.delete(name.strip())
+    except TaskProfileError as exc:
+        self._error(400, str(exc))
+        return
+    workspace.invalidate_tool_schemas()
+    self._json(200, {
+        "removed": removed,
+        "task_profiles": workspace.task_profile_store.all_merged(),
+    })
+    return
+
+def route_post_api_bots_save(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    connection = app.connection
+    refresh_web_system_message = app.refresh_web_system_message
+    parsed = request.parsed
+    payload = request.body
+    raw_id = payload.get("id")
+    if raw_id is not None and not isinstance(raw_id, str):
+        self._error(400, "id must be a string")
+        return
+    guidelines = payload.get("guidelines")
+    if guidelines is None:
+        guidelines = []
+    if not isinstance(guidelines, list) or any(
+        not isinstance(item, str) for item in guidelines
+    ):
+        self._error(400, "guidelines must be a list of strings")
+        return
+    for key in ("name", "avatar", "model", "connection", "greeting", "persona"):
+        value = payload.get(key)
+        if value is not None and not isinstance(value, str):
+            self._error(400, f"{key} must be a string")
+            return
+    try:
+        saved = bot_store.save({
+            "id": (raw_id or "").strip(),
+            "name": payload.get("name"),
+            "avatar": payload.get("avatar"),
+            "model": payload.get("model"),
+            "connection": payload.get("connection"),
+            "read_only": bool(payload.get("read_only")),
+            "greeting": payload.get("greeting"),
+            "persona": payload.get("persona"),
+            "guidelines": guidelines,
+        })
+    except BotError as exc:
+        self._error(400, str(exc))
+        return
+    # A live session may be talking as this bot: rebuild the prompt
+    # so the new rules take effect without reopening the tab.
+    refresh_web_system_message()
+    self._json(200, {
+        "bot": _public_bot(saved),
+        "markdown": render_bot_markdown(saved),
+    })
+    return
+
+def route_post_api_bots_delete(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    refresh_web_system_message = app.refresh_web_system_message
+    parsed = request.parsed
+    payload = request.body
+    bot_id = payload.get("id")
+    if not isinstance(bot_id, str) or not bot_id.strip():
+        self._error(400, "id must be a non-empty string")
+        return
+    try:
+        removed = bot_store.delete(bot_id.strip())
+    except BotError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    self._json(200, {"deleted": removed})
+    return
+
+def route_post_api_bots_duplicate(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    parsed = request.parsed
+    payload = request.body
+    bot_id = payload.get("id")
+    name = payload.get("name")
+    if not isinstance(bot_id, str) or not bot_id.strip():
+        self._error(400, "id must be a non-empty string")
+        return
+    if name is not None and not isinstance(name, str):
+        self._error(400, "name must be a string")
+        return
+    try:
+        created = bot_store.duplicate(bot_id.strip(), (name or "").strip())
+    except BotError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {
+        "bot": _public_bot(created),
+        "markdown": render_bot_markdown(created),
+    })
+    return
+
+def route_post_api_bots_reset(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    refresh_web_system_message = app.refresh_web_system_message
+    parsed = request.parsed
+    payload = request.body
+    try:
+        bot = bot_store.reset_default()
+    except BotError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    self._json(200, {
+        "bot": _public_bot(bot),
+        "markdown": render_bot_markdown(bot),
+    })
+    return
+
+def route_post_api_session_bot(self, request):
+    app = self.app
+    bot_store = app.bot_store
+    build_system_message = app.build_system_message
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    session_id = payload.get("session")
+    bot_id = payload.get("bot")
+    if not isinstance(session_id, str) or not session_id.strip():
+        self._error(400, "session must be a non-empty string")
+        return
+    if not isinstance(bot_id, str) or not bot_id.strip():
+        self._error(400, "bot must be a non-empty string")
+        return
+    bot = bot_store.get(bot_id.strip())
+    if bot is None:
+        self._error(400, "unknown bot: " + bot_id.strip())
+        return
+    try:
+        target = registry.open(session_id.strip())
+    except SessionError as exc:
+        self._error(404, str(exc))
+        return
+    # A turn in flight holds messages[0]; swapping the bot under it
+    # would change the system prompt mid-turn and interleave two
+    # writes on the transcript. Same rule as /api/delete.
+    if not self.require_idle(target, "switch the bot"):
+        return
+    target.set_bot(bot["id"])
+    target.replace_system_message(build_system_message(target))
+    self._json(200, {"session": target.uuid, "bot": _public_bot(bot)})
+    return
+
+def route_post_api_session_flags(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    session_id = payload.get("session")
+    if not isinstance(session_id, str) or not session_id:
+        self._error(400, "session must be a non-empty string")
+        return
+    pinned = payload.get("pinned")
+    archived = payload.get("archived")
+    if pinned is not None and not isinstance(pinned, bool):
+        self._error(400, "pinned must be a boolean")
+        return
+    if archived is not None and not isinstance(archived, bool):
+        self._error(400, "archived must be a boolean")
+        return
+    if archived is True:
+        # Hide a conversation only when nothing is writing to it.
+        live_state = registry.get(session_id)
+        if live_state is not None and live_state.active:
+            self._error(400, "cannot archive a session that is running")
+            return
+    try:
+        flags = set_session_flags(
+            session_id, pinned=pinned, archived=archived
+        )
+    except SessionError as exc:
+        self._error(404, str(exc))
+        return
+    self._json(200, {"session": session_id, **flags})
+    return
+
+def route_post_api_workspace_rename(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    new_name = payload.get("name")
+    if not isinstance(new_name, str):
+        self._error(400, "name must be a string")
+        return
+    try:
+        result = _rename_workspace(raw_workspace.strip(), new_name)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_workspace_bulk(self, request):
+    app = self.app
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 对整组会话批量操作：归档 / 取消归档 / 移到回收站 / 彻底删除。
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    action = payload.get("action")
+    if not isinstance(action, str) or action not in (
+        "archive", "unarchive", "trash", "purge"
+    ):
+        self._error(400, "action must be archive/unarchive/trash/purge")
+        return
+    try:
+        result = bulk_workspace_sessions(
+            raw_workspace.strip(), action, registry
+        )
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_workspace_browse(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    # 给「添加工作区」的目录选择器用。只读，只列子目录。
+    # 路径留空就当用户目录：选择器第一次打开应该落在那里。
+    raw_path = payload.get("path")
+    if raw_path is None:
+        raw_path = ""
+    if not isinstance(raw_path, str):
+        self._error(400, "path must be a string")
+        return
+    show_hidden = payload.get("show_hidden")
+    try:
+        result = _browse_directories(
+            raw_path.strip(), bool(show_hidden)
+        )
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_workspace_register(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 用户点名了一个工作区：立刻登记，别等会话落盘才出现。
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    # 名称是可选的：不传就沿用目录名。传了就复用重命名的全部校验
+    # （非空、长度、重名），避免这里和 rename 各写一套规则。
+    raw_name = payload.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        self._error(400, "name must be a string")
+        return
+    try:
+        # 名称在同一次表写入里生效，不再“先登记再重命名”：
+        # 那样重名失败会留下一个已经加进侧栏的工作区。
+        result = _register_workspace(raw_workspace.strip(), raw_name)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_workspace_delete(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 删工作区只能从这里来。删会话不会连带删工作区。
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    try:
+        result = _delete_workspace(raw_workspace.strip())
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_workspace_pin(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 工作区组的置顶只是排序偏好，和会话自己的 pinned 是两回事。
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    pinned = payload.get("pinned")
+    if not isinstance(pinned, bool):
+        self._error(400, "pinned must be a boolean")
+        return
+    try:
+        result = _set_workspace_pinned(raw_workspace.strip(), pinned)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+def route_post_api_session_title(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    title = payload.get("title")
+    if not isinstance(title, str):
+        self._error(400, "title must be a string")
+        return
+    session_id = payload.get("session")
+    if session_id is not None and not isinstance(session_id, str):
+        self._error(400, "session must be a string")
+        return
+    target = session_id.strip() if isinstance(session_id, str) else ""
+    if not target:
+        self._error(400, "session is required")
+        return
+    live_state = registry.get(target)
+    try:
+        if live_state is not None and live_state.loaded:
+            normalized = live_state.set_title(title)
+        else:
+            normalized = set_session_title(target, title)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"session": target, "title": normalized})
+    return
+
+def route_post_api_session_export(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    session_id = payload.get("session")
+    if not isinstance(session_id, str) or not session_id:
+        self._error(400, "session must be a non-empty string")
+        return
+    include_thinking = payload.get("include_thinking", True)
+    include_tools = payload.get("include_tools", True)
+    if not isinstance(include_thinking, bool) or not isinstance(include_tools, bool):
+        self._error(400, "include_thinking/include_tools must be booleans")
+        return
+    rows = session_summaries()
+    row = next(
+        (item for item in rows if item.get("uuid") == session_id),
+        None,
+    )
+    if row is None:
+        self._error(404, f"session not found: {session_id}")
+        return
+    messages: list[dict[str, Any]] = []
+    try:
+        # full=True: exporting is about the user's transcript, not
+        # the model's context. Without it everything before the
+        # last compaction is dropped from the exported Markdown.
+        load_session(session_id, messages, full=True)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    markdown = render_history(
+        messages,
+        str(row.get("model") or "?"),
+        str(row.get("workspace") or "?"),
+        include_tools=include_tools,
+        include_thinking=include_thinking,
+    )
+    self._json(200, {
+        "filename": session_export_filename(
+            session_id, str(row.get("title") or "")
+        ),
+        "markdown": markdown,
+    })
+    return
+
+def route_post_api_schedules_history(self, request):
+    app = self.app
+    scheduler = app.scheduler
+    parsed = request.parsed
+    payload = request.body
+    if scheduler is None:
+        self._error(404, "scheduled tasks are disabled")
+        return
+    task_id = payload.get("id")
+    if not isinstance(task_id, str) or not task_id:
+        self._error(400, "id must be a non-empty string")
+        return
+    limit = payload.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        self._error(400, "limit must be an integer")
+        return
+    try:
+        self._json(200, {
+            "history": scheduler.history_text(task_id, limit),
+            "runs": read_schedule_runs(
+                scheduler._find_task(task_id)["id"],
+                max(1, min(limit, 50)),
+                scheduler.base_dir,
+            ),
+        })
+    except ToolError as exc:
+        self._error(404, str(exc))
+    return
+
+def route_post_api_schedules_run(self, request):
+    app = self.app
+    scheduler = app.scheduler
+    parsed = request.parsed
+    payload = request.body
+    if scheduler is None:
+        self._error(404, "scheduled tasks are disabled")
+        return
+    task_id = payload.get("id")
+    if not isinstance(task_id, str) or not task_id:
+        self._error(400, "id must be a non-empty string")
+        return
+    try:
+        if parsed.path == "/api/schedules/run":
+            text = scheduler.trigger(task_id)
+        elif parsed.path == "/api/schedules/delete":
+            text = scheduler.delete_task(task_id)
+        else:
+            enabled = payload.get("enabled")
+            if not isinstance(enabled, bool):
+                self._error(400, "enabled must be a boolean")
+                return
+            text = scheduler.set_enabled(task_id, enabled)
+    except ToolError as exc:
+        self._error(404, str(exc))
+        return
+    self._json(200, {"ok": True, "message": text})
+    return
+
+def route_post_api_delete(self, request):
+    app = self.app
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str):
+        self._error(400, "session must be a string")
+        return
+    # purge=True 直接从磁盘删掉，不进回收站（侧栏右键的"删除会话"）。
+    purge = payload.get("purge") is True
+    target_state = registry.get(uuid)
+    if target_state is not None:
+        if not self.require_idle(target_state, "delete a session"):
+            return
+    # 新建后一条消息都没发的会话只有内存槽，没有 transcript 文件。
+    # 拿会话文件去删会报 "session not found"，但用户看到的确实是
+    # 侧栏上一行，删它是合理操作，所以这种情况只丢内存槽。
+    unsaved = target_state is not None and target_state.session_uuid is None
+    if not unsaved:
+        try:
+            if purge:
+                destroy_session(uuid)
+            else:
+                delete_session(uuid)
+        except SessionError as exc:
+            self._error(404, str(exc))
+            return
+    # Drop the in-memory copy too, otherwise a later request would
+    # keep the deleted transcript alive in that session slot.
+    dropped = registry.drop(uuid)
+    workspace.drop_plan_state(uuid)
+    remaining = registry.count()
+    self._json(200, {
+        "deleted": uuid,
+        "trashed": not purge,
+        "purged": purge,
+        "dropped": dropped is not None,
+        "open_sessions": remaining,
+        # 空会话本来就没有文件，说“已移到回收站”会误导。
+        "unsaved": unsaved,
+    })
+    return
+
+def route_post_api_session_restore(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid:
+        self._error(400, "session must be a non-empty string")
+        return
+    try:
+        restored = restore_session(uuid)
+    except SessionError as exc:
+        self._error(404, str(exc))
+        return
+    self._json(200, {
+        "ok": True,
+        "restored": uuid,
+        "session": os.path.basename(restored),
+    })
+    return
+
+def route_post_api_session_trash_delete(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid:
+        self._error(400, "session must be a non-empty string")
+        return
+    try:
+        removed = delete_trashed_session(uuid)
+    except SessionError as exc:
+        self._error(404, str(exc))
+        return
+    workspace.drop_plan_state(uuid)
+    self._json(200, {
+        "ok": True,
+        "deleted": uuid,
+        "path": os.path.basename(removed),
+    })
+    return
+
+def route_post_api_session_trash_empty(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    days = payload.get("days")
+    if days is not None and (
+        not isinstance(days, int)
+        or isinstance(days, bool)
+        or days < 0
+    ):
+        self._error(400, "days must be a non-negative integer")
+        return
+    removed = purge_trash(days)
+    self._json(200, {"ok": True, "removed": len(removed)})
+    return
+
+def route_post_api_session_prune(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    keep_count = payload.get("keep_count")
+    keep_days = payload.get("keep_days")
+    max_bytes = payload.get("max_bytes")
+    confirm = payload.get("confirm", False)
+    if not isinstance(confirm, bool):
+        self._error(400, "confirm must be a boolean")
+        return
+    for name, value in (
+        ("keep_count", keep_count),
+        ("keep_days", keep_days),
+        ("max_bytes", max_bytes),
+    ):
+        if value is not None and (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+        ):
+            self._error(400, f"{name} must be a non-negative integer")
+            return
+    if keep_count is None and keep_days is None and max_bytes is None:
+        self._error(400, "provide keep_count, keep_days or max_bytes")
+        return
+    # Never prune a conversation some tab currently has open.
+    protect = registry.ids_in_use()
+    try:
+        rows = prune_sessions(
+            keep_count=keep_count,
+            keep_days=keep_days,
+            max_bytes=max_bytes,
+            protect=protect,
+            dry_run=not confirm,
+        )
+    except (ValueError, SessionError) as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {
+        "ok": True,
+        "dry_run": not confirm,
+        "total_size": sum(row["size"] for row in rows),
+        "sessions": [
+            {key: value for key, value in row.items() if key != "path"}
+            for row in rows
+        ],
+    })
+    return
+
+def route_post_api_open(self, request):
+    app = self.app
+    client = app.client
+    connection = app.connection
+    defaults = app.defaults
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session must be a non-empty string")
+        return
+    uuid = uuid.strip()
+    # Opening is a per-session operation: it loads this
+    # conversation into memory on first touch and returns its
+    # messages, without touching any other session.
+    #
+    # The directory comes back with it: ensure_loaded reads the
+    # workspace recorded in the transcript's meta, so reopening a
+    # conversation puts it back in its own directory instead of
+    # leaving it in whatever directory the server started with.
+    try:
+        session = registry.open(uuid)
+    except SessionError as exc:
+        self._error(404, str(exc))
+        return
+    session.touch()
+    snapshot = session.snapshot()
+    # 返回请求里的 id，而不是磁盘上的 uuid：新建但还没发过消息的
+    # 会话没有磁盘 uuid，前端只有一个占位 id，必须能对得上。
+    self._json(200, {
+        "session": snapshot["session"] or uuid,
+        "uuid": uuid,
+        "messages": session.history(),
+        "workspace": session.workspace_root(),
+        # 目录被移走/删掉时，工具会全部失败。把这件事告诉前端，
+        # 否则用户只看到一连串"not a file"，不知道是路径没了。
+        "workspace_missing": session.workspace_missing(),
+        "model": snapshot["model"] or defaults["client"].model,
+        "connection": snapshot["connection"] or defaults["connection"].name,
+        # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
+        # 前端两处写法就得分叉，容易一处漏改。
+        "running": (
+            "waiting" if snapshot["waiting"]
+            else ("running" if snapshot["active"] else "idle")
+        ),
+    })
+    return
+
+def route_post_api_model_info(self, request):
+    app = self.app
+    config = app.config
+    config_lock = app.config_lock
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    model_registry = app.model_registry
+    parsed = request.parsed
+    payload = request.body
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        self._error(400, "model must be a non-empty string")
+        return
+    wanted_connection = (payload.get("connection") or "").strip()
+    fields: dict[str, Any] = {}
+    for key, limit in (
+        ("context_window", 100_000_000),
+        ("max_output_tokens", 10_000_000),
+    ):
+        if key in payload:
+            value = payload[key]
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and 1 <= value <= limit
+            ):
+                fields[key] = value
+            else:
+                self._error(400, f"{key} must be a positive integer")
+                return
+    for key in ("input", "output", "reasoning_providers"):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) and item.strip()
+                for item in value
+            ):
+                self._error(400, f"{key} must be a list of strings")
+                return
+            fields[key] = [item.strip() for item in value]
+    for key in ("supports_tools", "supports_reasoning"):
+        if key in payload:
+            value = payload[key]
+            if value is not None and not isinstance(value, bool):
+                self._error(400, f"{key} must be true, false or null")
+                return
+            fields[key] = value
+    if "notes" in payload:
+        value = payload["notes"]
+        if not isinstance(value, str):
+            self._error(400, "notes must be a string")
+            return
+        fields["notes"] = value
+    with config_lock:
+        # 能力写在哪条 provider 名下，取决于这个模型属于哪个连接。
+        # 以前这里硬用默认连接，于是给 minimax 的模型配能力会写进
+        # deepseek 的条目里——看着像配好了，实际永远不生效。
+        if wanted_connection:
+            raw_profile = (
+                config_state["config"].get("connections") or {}
+            ).get(wanted_connection)
+            if not isinstance(raw_profile, dict):
+                self._error(404, f"unknown connection: {wanted_connection}")
+                return
+            try:
+                active_connection = connection_from_profile(
+                    wanted_connection, raw_profile
+                )
+            except ConfigError as exc:
+                self._error(400, str(exc))
+                return
+        else:
+            active_connection = defaults["connection"]
+        if active_connection.model_info:
+            self._error(
+                400,
+                "connection-level model_info overrides models.json; "
+                "edit the connection profile instead",
+            )
+            return
+        try:
+            info = upsert_model_info(
+                active_connection.provider,
+                model.strip(),
+                fields,
+                model_registry.path,
+                active_connection.api_format,
+            )
+        except OSError as exc:
+            self._error(500, f"cannot save model info: {exc}")
+            return
+        model_registry.set_info(info)
+    self._json(200, {
+        "provider": active_connection.provider,
+        "model": model.strip(),
+        "info": info.to_dict(),
+        "needs_model_info": info.source in ("fallback", "remote"),
+    })
+    return
+
+def route_post_api_model(self, request):
+    app = self.app
+    client = app.client
+    connection = app.connection
+    model_registry = app.model_registry
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        self._error(400, "model must be a non-empty string")
+        return
+    connection = payload.get("connection")
+    if connection is not None and not isinstance(connection, str):
+        self._error(400, "connection must be a string")
+        return
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    requested_connection = (connection or "").strip()
+    requested_model = model.strip()
+    # Switching mid-turn would leave run_turn holding the old
+    # client while the session hands out a new one, so refuse it.
+    if not self.require_idle(session, "change the model"):
+        return
+    # Validate before committing, then let the session own the
+    # switch: it rebuilds its client and records the pair on its
+    # own transcript. The global default is left untouched, which
+    # is what keeps two sessions on different models.
+    try:
+        probe, active_client = session.use_model(
+            requested_connection, requested_model
+        )
+    except ConfigError as exc:
+        self._error(400, str(exc))
+        return
+    except SessionError as exc:
+        self._error(500, str(exc))
+        return
+    warning = reasoning_model_warning(
+        active_client.reasoning, active_client.model
+    )
+    info = model_registry.resolve(
+        probe.provider,
+        active_client.model,
+        probe.api_format,
+        probe.model_info,
+    )
+    self._json(200, {
+        "model": active_client.model,
+        "connection": probe.name,
+        "reasoning_warning": warning,
+        "info": info.to_dict(),
+        "needs_model_info": info.source in ("fallback", "remote"),
+    })
+    return
+
+def route_post_api_stream(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        self._error(400, "enabled must be a boolean")
+        return
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    session.set_stream(enabled)
+    self._json(200, {"stream": enabled})
+    return
+
+def route_post_api_thinking(self, request):
+    app = self.app
+    registry = app.registry
+    show_thinking = app.show_thinking
+    parsed = request.parsed
+    payload = request.body
+    show = payload.get("show")
+    if not isinstance(show, bool):
+        self._error(400, "show must be a boolean")
+        return
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    session.set_show_thinking(show)
+    self._json(200, {"show_thinking": show})
+    return
+
+def route_post_api_plan(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        self._error(400, "enabled must be a boolean")
+        return
+    guard = payload.get("guard")
+    if guard is not None and guard not in PLAN_GUARD_MODES:
+        self._error(
+            400,
+            "guard must be one of: " + ", ".join(PLAN_GUARD_MODES),
+        )
+        return
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    # Plan mode belongs to this conversation only; another session
+    # can stay in execute mode.
+    state_now = session.set_plan(enabled, guard)
+    refresh_web_system_message()
+    self._json(200, {
+        "plan_mode": state_now["plan_mode"],
+        "plan_guard": state_now["plan_guard"],
+    })
+    return
+
+def route_post_api_reasoning(self, request):
+    app = self.app
+    client = app.client
+    config = app.config
+    config_lock = app.config_lock
+    connection = app.connection
+    defaults = app.defaults
+    reasoning_state = app.reasoning_state
+    parsed = request.parsed
+    payload = request.body
+    value = payload.get("value")
+    if not isinstance(value, str):
+        self._error(400, "value must be a string")
+        return
+    with config_lock:
+        active_client = defaults["client"]
+        active_connection = defaults["connection"]
+        if not active_client.supports_reasoning_config:
+            self._error(
+                400,
+                "current protocol does not support reasoning settings",
+            )
+            return
+        if value.strip():
+            try:
+                reasoning = _parse_reasoning(value)
+            except ReasoningError as exc:
+                self._error(400, str(exc))
+                return
+            allowed = reasoning_providers_for_format(
+                active_connection.api_format
+            )
+            if reasoning.provider not in allowed:
+                self._error(
+                    400,
+                    f"reasoning provider {reasoning.provider} is not "
+                    f"supported with {active_connection.api_format}; "
+                    f"use one of: {', '.join(allowed)}",
+                )
+                return
+        else:
+            reasoning = None
+        active_client.reasoning = reasoning
+        reasoning_state["config"] = reasoning
+        warning = reasoning_model_warning(reasoning, active_client.model)
+        self._json(200, {
+            "reasoning": {
+                "label": reasoning.label if reasoning else "",
+                "provider": reasoning.provider if reasoning else "",
+                "level": reasoning.level if reasoning else "",
+                "supported": True,
+            },
+            "reasoning_warning": warning,
+        })
+    return
+
+def route_post_api_shell(self, request):
+    app = self.app
+    lock = app.lock
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        self._error(400, "name must be a non-empty string")
+        return
+    uuid = (payload.get("session") or "").strip()
+    with lock:
+        try:
+            # 有会话就切这一格的 shell：两个会话可以各用一种，
+            # 互相不影响。没有会话（页面还没建对话）才落到进程默认。
+            scope = None
+            if uuid:
+                bound = registry.ensure(uuid)
+                scope = bound.workspace if bound is not None else None
+            if scope is not None:
+                current = scope.shell_state.switch(name.strip())
+            else:
+                current = workspace.shell_state.switch(name.strip())
+        except (ToolError, ShellError) as exc:
+            self._error(400, str(exc))
+            return
+        state = (
+            scope.shell_state if scope is not None else workspace.shell_state
+        )
+        self._json(200, state.to_dict())
+    return
+
+def route_post_api_connections_models(self, request):
+    app = self.app
+    config = app.config
+    config_state = app.config_state
+    parsed = request.parsed
+    payload = request.body
+    connections = config_state["config"].get("connections") or {}
+    raw_name = payload.get("name")
+    existing = connections.get(raw_name) if isinstance(raw_name, str) else {}
+    if not isinstance(existing, dict):
+        existing = {}
+    base_url = payload.get("base_url") or existing.get("base_url")
+    api_format = payload.get("api_format") or existing.get("api_format") or DEFAULT_API_FORMAT
+    provider = payload.get("provider") or existing.get("provider") or "custom"
+    model = payload.get("model") or existing.get("model") or DEFAULT_MODEL
+    api_key = payload.get("api_key", existing.get("api_key", ""))
+    if api_key is None:
+        api_key = existing.get("api_key", "")
+    if not isinstance(api_key, str):
+        self._error(400, "api_key must be a string")
+        return
+    if not isinstance(provider, str) or not provider.strip():
+        provider = "custom"
+    if not isinstance(model, str) or not model.strip():
+        model = DEFAULT_MODEL
+    auth = (
+        payload.get("anthropic_auth")
+        or existing.get("anthropic_auth")
+        or PROVIDER_PRESETS.get(provider, {}).get(
+            "anthropic_auth", DEFAULT_ANTHROPIC_AUTH
+        )
+    )
+    version = (
+        payload.get("anthropic_version")
+        or existing.get("anthropic_version")
+        or DEFAULT_ANTHROPIC_VERSION
+    )
+    try:
+        if api_format not in API_FORMATS:
+            raise ConfigError(
+                f"api_format must be one of: {', '.join(API_FORMATS)}"
+            )
+        base_url = _validate_base_url(base_url)
+        if not api_key:
+            api_key = os.environ.get("OPENAI_API_KEY", "")
+            if (
+                not api_key
+                and base_url.rstrip("/") == DEFAULT_BASE_URL.rstrip("/")
+            ):
+                api_key = DEFAULT_API_KEY
+        probe_connection = Connection(
+            base_url=base_url,
+            model=model,
+            api_format=api_format,
+            api_key=api_key,
+            provider=provider,
+            anthropic_auth=auth,
+            anthropic_version=version,
+        )
+        models = fetch_model_ids(probe_connection)
+    except ConfigError as exc:
+        self._error(400, str(exc))
+        return
+    except ChatError as exc:
+        self._error(502, str(exc))
+        return
+    self._json(200, {"models": models})
+    return
+
+def route_post_api_connections_save(self, request):
+    app = self.app
+    apply_stream_timeouts = app.apply_stream_timeouts
+    client = app.client
+    client_factory = app.client_factory
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    model_registry = app.model_registry
+    reasoning_state = app.reasoning_state
+    registry = app.registry
+    scheduler = app.scheduler
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    try:
+        name = _validate_connection_name(payload.get("name"))
+    except ConfigError as exc:
+        self._error(400, str(exc))
+        return
+    with config_lock:
+        cfg = config_state["config"]
+        connections = cfg.get("connections") or {}
+        existing = connections.get(name) or {}
+        if not isinstance(existing, dict):
+            existing = {}
+        raw = {
+            "provider": payload.get("provider") or existing.get("provider") or "custom",
+            "base_url": payload.get("base_url") or existing.get("base_url"),
+            "api_format": payload.get("api_format")
+            or existing.get("api_format")
+            or DEFAULT_API_FORMAT,
+            "model": payload.get("model") or existing.get("model"),
+            "api_key": payload.get("api_key", existing.get("api_key", "")),
+            "anthropic_auth": payload.get("anthropic_auth")
+            or existing.get("anthropic_auth"),
+            "anthropic_version": payload.get("anthropic_version")
+            or existing.get("anthropic_version"),
+            "model_info": payload.get("model_info", existing.get("model_info")),
+        }
+        if raw["api_key"] is None:
+            raw["api_key"] = existing.get("api_key", "")
+        try:
+            normalized = _normalize_profile(name, raw)
+            saved_connection = connection_from_profile(name, normalized)
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        make_active = payload.get("make_active", True)
+        if not isinstance(make_active, bool):
+            self._error(400, "make_active must be a boolean")
+            return
+        draft = copy.deepcopy(cfg)
+        draft.setdefault("connections", {})
+        draft["connections"][name] = normalized
+        if make_active:
+            draft["active"] = name
+        try:
+            save_config(draft, config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+        config_state["config"] = draft
+        warning = None
+        saved_info = model_registry.resolve(
+            saved_connection.provider,
+            saved_connection.model,
+            saved_connection.api_format,
+            saved_connection.model_info,
+        )
+        if make_active:
+            # "Make active" sets the global default only. Sessions
+            # that already picked a connection keep it.
+            defaults["client"] = client_factory(saved_connection)
+            defaults["connection"] = saved_connection
+            apply_stream_timeouts(defaults["client"])
+            # 跟着全局默认走的会话要重新跟着走。默认连接换了，它们
+            # 不能还捧着旧连接的 client——不然 /api/state 会报出
+            # "连接是新的、模型是旧的"这种错配。
+            for entry in registry.following_default():
+                if not entry.snapshot()["active"]:
+                    entry.follow_default()
+            if scheduler is not None:
+                scheduler.update_context(
+                    saved_connection, defaults["client"].model
+                )
+            if workspace.memory is not None:
+                workspace.memory.update_context(
+                    saved_connection, defaults["client"].model
+                )
+            if (
+                saved_connection.api_format != "openai-chat-completions"
+                and reasoning_state.get("config") is not None
+            ):
+                warning = (
+                    "--reasoning is only supported by openai-chat-completions; "
+                    "it will not be sent with this connection"
+                )
+        self._json(200, {
+            "connection": {
+                "name": name,
+                "provider": normalized["provider"],
+                "base_url": normalized["base_url"],
+                "api_format": normalized["api_format"],
+                "model": normalized["model"],
+                "key_hint": mask_api_key(normalized["api_key"]),
+                "has_key": bool(normalized["api_key"]),
+                "active": draft.get("active") == name,
+            },
+            "active": draft.get("active"),
+            "reasoning_warning": warning,
+            "model_info": saved_info.to_dict(),
+            "needs_model_info": (
+                make_active
+                and saved_info.source in ("fallback", "remote")
+            ),
+        })
+    return
+
+def route_post_api_connections_use(self, request):
+    app = self.app
+    apply_stream_timeouts = app.apply_stream_timeouts
+    client = app.client
+    client_factory = app.client_factory
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    model_registry = app.model_registry
+    reasoning_state = app.reasoning_state
+    registry = app.registry
+    scheduler = app.scheduler
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        self._error(400, "name must be a non-empty string")
+        return
+    with config_lock:
+        cfg = config_state["config"]
+        connections = cfg.get("connections") or {}
+        if name not in connections:
+            self._error(404, f"unknown connection: {name}")
+            return
+        try:
+            selected = connection_from_profile(name, connections[name])
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        draft = copy.deepcopy(cfg)
+        draft["active"] = name
+        try:
+            save_config(draft, config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+        config_state["config"] = draft
+        defaults["client"] = client_factory(selected)
+        defaults["connection"] = selected
+        apply_stream_timeouts(defaults["client"])
+        # 同上：跟着全局默认走的会话重新跟着走。
+        for entry in registry.following_default():
+            if not entry.snapshot()["active"]:
+                entry.follow_default()
+        if scheduler is not None:
+            scheduler.update_context(selected, defaults["client"].model)
+        if workspace.memory is not None:
+            workspace.memory.update_context(
+                selected, defaults["client"].model
+            )
+        warning = None
+        if (
+            selected.api_format != "openai-chat-completions"
+            and reasoning_state.get("config") is not None
+        ):
+            warning = (
+                "--reasoning is only supported by openai-chat-completions; "
+                "it will not be sent with this connection"
+            )
+        selected_info = model_registry.resolve(
+            selected.provider,
+            selected.model,
+            selected.api_format,
+            selected.model_info,
+        )
+        self._json(200, {
+            "active": name,
+            "model": selected.model,
+            "api_format": selected.api_format,
+            "reasoning_warning": warning,
+            "model_info": selected_info.to_dict(),
+            "needs_model_info": selected_info.source in ("fallback", "remote"),
+        })
+    return
+
+def route_post_api_connections_update_model(self, request):
+    app = self.app
+    apply_stream_timeouts = app.apply_stream_timeouts
+    client = app.client
+    client_factory = app.client_factory
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    registry = app.registry
+    scheduler = app.scheduler
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # Update the default model for a connection. This changes the
+    # connection's config, not the current session's model.
+    name = payload.get("name")
+    model = payload.get("model")
+    if not isinstance(name, str) or not name:
+        self._error(400, "name must be a non-empty string")
+        return
+    if not isinstance(model, str) or not model:
+        self._error(400, "model must be a non-empty string")
+        return
+    with config_lock:
+        cfg = config_state["config"]
+        connections = cfg.get("connections") or {}
+        if name not in connections:
+            self._error(404, f"unknown connection: {name}")
+            return
+        profile = connections[name]
+        if not isinstance(profile, dict):
+            self._error(500, f"connection {name} is malformed")
+            return
+        # Update the model field
+        profile["model"] = model
+        draft = copy.deepcopy(cfg)
+        try:
+            save_config(draft, config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+        config_state["config"] = draft
+        # If this is the active connection, update the default client
+        if cfg.get("active") == name:
+            try:
+                selected = connection_from_profile(name, profile)
+            except ConfigError as exc:
+                self._error(400, str(exc))
+                return
+            defaults["client"] = client_factory(selected)
+            defaults["connection"] = selected
+            apply_stream_timeouts(defaults["client"])
+            # 默认模型也变了，跟着全局默认走的会话要重新跟一次。
+            for entry in registry.following_default():
+                if not entry.snapshot()["active"]:
+                    entry.follow_default()
+            if scheduler is not None:
+                scheduler.update_context(selected, defaults["client"].model)
+            if workspace.memory is not None:
+                workspace.memory.update_context(
+                    selected, defaults["client"].model
+                )
+        self._json(200, {
+            "ok": True,
+            "connection": name,
+            "model": model,
+        })
+    return
+
+def route_post_api_connections_delete(self, request):
+    app = self.app
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    connection = app.connection
+    defaults = app.defaults
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        self._error(400, "name must be a non-empty string")
+        return
+    with config_lock:
+        cfg = config_state["config"]
+        connections = cfg.get("connections") or {}
+        if name not in connections:
+            self._error(404, f"unknown connection: {name}")
+            return
+        if cfg.get("active") == name or defaults["connection"].name == name:
+            self._error(400, "cannot delete the active connection")
+            return
+        if registry.any_using_connection(name):
+            self._error(
+                400,
+                "a live session is using this connection; switch it first",
+            )
+            return
+        draft = copy.deepcopy(cfg)
+        del draft["connections"][name]
+        try:
+            save_config(draft, config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+        config_state["config"] = draft
+        self._json(200, {"deleted": name, "active": draft.get("active")})
+    return
+
+def route_post_api_compact(self, request):
+    app = self.app
+    model_registry = app.model_registry
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    keep = payload.get("keep", COMPACT_DEFAULT_KEEP)
+    if isinstance(keep, bool) or not isinstance(keep, int) or not 0 <= keep <= 100:
+        self._error(400, "keep must be an integer between 0 and 100")
+        return
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    # Compaction rewrites the message list of exactly this session.
+    if not self.require_idle(session, "compact"):
+        return
+    current_info, _conn, active_client = session.model_info(model_registry)
+    try:
+        stats, messages = session.compact(
+            active_client, keep, int(current_info.context_window)
+        )
+    except CompactError as exc:
+        self._error(400, str(exc))
+        return
+    except ChatError as exc:
+        self._error(502, f"summarization failed: {exc}")
+        return
+    except SessionError as exc:
+        self._error(500, str(exc))
+        return
+    # 前端要拿这几个数才算得出「已压缩：N 条 → M 条，约 X → Y tokens」。
+    # 只回 messages 的话每个字段都是 undefined。
+    self._json(200, {
+        "session": session.snapshot()["session"],
+        "messages": messages,
+        "before_total": stats.get("before_total", 0),
+        "after_messages": stats.get("after_messages", 0),
+        "before_messages": stats.get("before_messages", 0),
+        "kept_messages": stats.get("kept_messages", 0),
+        "before_tokens": stats.get("before_tokens", 0),
+        "after_tokens": stats.get("after_tokens", 0),
+        "summary": stats.get("summary", ""),
+        "dropped": stats.get("dropped", 0),
+    })
+    return
+
+def route_post_api_compact_config(self, request):
+    app = self.app
+    compact_raw = app.compact_raw
+    config = app.config
+    config_lock = app.config_lock
+    config_path = app.config_path
+    config_state = app.config_state
+    defaults = app.defaults
+    resolved_compact = app.resolved_compact
+    parsed = request.parsed
+    payload = request.body
+    try:
+        new_auto, new_idle = apply_compact_overrides(
+            compact_raw["auto"],
+            compact_raw["idle"],
+            payload,
+        )
+    except ValueError as exc:
+        self._error(400, str(exc))
+        return
+    try:
+        new_compress = apply_compression_overrides(
+            payload.get("compress"),
+            {
+                "enabled": compression_enabled(),
+                "limit": COMPRESS_SETTINGS.get("limit"),
+            },
+        )
+    except ValueError as exc:
+        self._error(400, str(exc))
+        return
+    compact_raw["auto"] = new_auto
+    compact_raw["idle"] = new_idle
+    if new_compress is not None:
+        configure_compression(
+            new_compress["enabled"], new_compress["limit"]
+        )
+    persist = bool(payload.get("persist"))
+    if persist:
+        with config_lock:
+            draft = copy.deepcopy(config_state["config"])
+            cfg_defaults = draft.setdefault("defaults", {})
+            cfg_defaults["auto_compact"] = {
+                "enabled": bool(new_auto.get("enabled", False)),
+                "level": new_auto.get("level") or AUTO_COMPACT_DEFAULT_LEVEL,
+                "threshold": new_auto.get("threshold"),
+                "target_ratio": new_auto.get("target_ratio"),
+                "keep": new_auto.get("keep"),
+            }
+            cfg_defaults["idle_compact"] = {
+                "enabled": bool(new_idle.get("enabled", False)),
+                "minutes": int(new_idle.get("minutes", 10)),
+                "level": new_idle.get("level"),
+                "min_context_percent": int(
+                    new_idle.get("min_context_percent", 20)
+                ),
+                "min_messages": int(new_idle.get("min_messages", 6)),
+            }
+            if new_compress is not None:
+                cfg_defaults["compress"] = {
+                    "enabled": bool(new_compress["enabled"]),
+                    "limit": new_compress["limit"],
+                }
+            try:
+                save_config(draft, config_path)
+            except ConfigError as exc:
+                self._error(500, str(exc))
+                return
+            config_state["config"] = draft
+    resolved = resolved_compact()
+    self._json(200, {
+        "auto_compact": resolved["auto"],
+        "idle_compact": resolved["idle"],
+        "compress": {
+            "enabled": compression_enabled(),
+            "limit": COMPRESS_SETTINGS.get("limit"),
+            "resolved_limit": compression_limit(),
+        },
+        "compact_raw": {
+            "auto": dict(compact_raw["auto"]),
+            "idle": dict(compact_raw["idle"]),
+        },
+        "saved": persist,
+    })
+    return
+
+def route_post_api_chat_stop(self, request):
+    app = self.app
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._json(200, {"stopping": False})
+        return
+    # Stop only this session's turn. This used to set one global
+    # event, so stopping in one tab killed whatever was running
+    # in the other as well.
+    stopping = session.request_stop()
+    self._json(200, {"stopping": stopping})
+    return
+
+def route_post_api_chat(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    self._handle_chat(payload, parsed.path.endswith("/stream"))
+    return
 
 def run_web(
     runtime: "AgentRuntime",
@@ -46195,3889 +50778,29 @@ def run_web(
     reasoning_state: dict[str, Any] | None = None,
     require_token: bool = False,
 ) -> int:
-    workspace = runtime.workspace
-    client = runtime.client
-    connection = runtime.connection
-    config_path = runtime.config_path
-    config = runtime.config
-    client_factory = runtime.make_client
-    max_steps = runtime.max_steps
-    model_registry = runtime.model_registry
-    scheduler = runtime.scheduler
-    compact_settings = runtime.compact_settings
-
-    workspace.prompt_mode = "web"
-    started_at = time.time()
-    reasoning_state = reasoning_state if reasoning_state is not None else {"config": None}
-    compact_raw = {
-        "auto": dict(compact_settings.get("auto") or {}),
-        "idle": dict(compact_settings.get("idle") or {}),
-    }
-
-    def resolved_compact() -> dict[str, Any]:
-        raw_auto = compact_raw["auto"]
-        raw_idle = compact_raw["idle"]
-        return {
-            "auto": resolve_auto_compact(raw_auto),
-            "idle": resolve_idle_compact(raw_auto, raw_idle),
-        }
-    # Token 是可选的：默认不生成，这样本机打开 web UI 不用带一长串随机串。
-    # 一旦开启（--web-token），行为与以前一致：页面要 ?token=，API 要 X-Token。
-    token = secrets.token_urlsafe(16) if require_token else ""
-    token_bytes = token.encode("utf-8")
-    lock = threading.Lock()
-    config_lock = threading.Lock()
-    default_workspace = workspace.root
-    # Global defaults: what a new session inherits. A session that picked its
-    # own connection/model keeps it, which is why this is separate from the
-    # per-session values below.
-    defaults: dict[str, Any] = {
-        "connection": connection,
-        "client": client,
-        "show_thinking": show_thinking,
-        "stream_enabled": True,
-    }
-    # Stream timeouts live on the client, and every session builds its own
-    # client, so these values get re-applied whenever one is created.
-    stream_timeouts: dict[str, int] = {
-        "idle": int(getattr(client, "stream_idle_timeout", 60)),
-        "connect": int(getattr(client, "stream_connect_timeout", 30)),
-    }
-    config_state: dict[str, Any] = {"config": config}
-    # Bots live in ~/.benben-agent/bots/ as Markdown files. One store for the
-    # whole server so every request shares the same lock.
-    bot_store = BotStore()
-    # 图片工具能力按配置走，改完设置立刻生效：config_loader 每次调用重新读
-    # config_state，所以不在启动时把 image_tools 拷成一份死的快照。
-    workspace.image_tools = _normalize_image_tools(config.get("image_tools"))
-    workspace.config_loader = lambda: config_state["config"]
-    # create_bot 工具要写机器人文件，走同一个 store（共享那把锁）。
-    workspace.bot_store = bot_store
-
-    def apply_stream_timeouts(target: Any) -> None:
-        """套用已保存的流式超时到（可能刚建好的）client 上。"""
-        if target is None:
-            return
-        target.stream_idle_timeout = float(stream_timeouts["idle"])
-        target.stream_connect_timeout = float(stream_timeouts["connect"])
-
-    def build_system_message(
-        session: "WebSession | None" = None,
-        preview_bot: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """The system message for one session.
-
-        Plan mode is per session, so passing the session is what keeps this
-        prompt in step with the tool list: ``tool_schemas`` takes plan mode
-        from the bound session, and reading ``workspace.plan_mode`` here (no
-        session bound, so it falls back to the startup default) used to give
-        the two opposite answers. That let a session without ``submit_plan``
-        in its tool list still be told to call it, and vice versa.
-
-        The working directory, its skills and its shell are per session for
-        the same reason: two conversations can sit in two directories at once,
-        and the prompt has to describe the one this conversation actually uses.
-        Without a session (the CLI, or a preview before any conversation
-        exists) they fall back to the process defaults.
-
-        ``preview_bot`` renders the prompt a given bot *would* get. It has to
-        go through this same function rather than calling build_system_prompt
-        directly: the preview endpoint promised "the prompt actually sent to
-        the model", and a hand-rolled call silently dropped the read-only,
-        GUI, approval and memory sections.
-        """
-        plan_on = (
-            session.plan_state()["plan_mode"]
-            if session is not None
-            else bool(workspace._plan_mode_default)
-        )
-        if preview_bot is not None:
-            bot_id = str(preview_bot.get("id") or DEFAULT_BOT_ID)
-            read_only = bool(workspace.read_only or preview_bot.get("read_only"))
-        else:
-            bot_id = session.bot_id if session is not None else DEFAULT_BOT_ID
-            read_only = (
-                session.read_only if session is not None else bool(workspace.read_only)
-            )
-        scope = session.workspace if session is not None else None
-        return {
-            "role": "system",
-            "content": build_system_prompt(
-                scope.root if scope is not None else workspace.root,
-                scope.skills if scope is not None else workspace.skills,
-                scope.shell_state if scope is not None else workspace.shell_state,
-                workspace.prompt_mode,
-                scheduler_enabled=scheduler is not None,
-                memory_enabled=workspace.memory is not None,
-                memory_digest=(
-                    workspace.memory.prompt_digest()
-                    if workspace.memory is not None
-                    else ""
-                ),
-                plan_mode=plan_on,
-                skills_enabled=workspace.skills_enabled,
-                gui_enabled=bool(workspace.allow_gui),
-                ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
-                confirm=bool(workspace.confirm),
-                shell_enabled=bool(workspace.allow_shell),
-                network_enabled=not workspace.memory_only,
-                write_enabled=not read_only,
-                read_only=read_only,
-                plan_guard=(
-                    session.plan_state()["plan_guard"]
-                    if session is not None
-                    else str(workspace._plan_guard_default)
-                ),
-                bot=preview_bot if preview_bot is not None else bot_store.get(bot_id),
-            ),
-        }
-
-    def resolve_connection(name: str) -> Connection:
-        """Connection by name; empty means the global default."""
-        target = (name or "").strip()
-        if not target or target == defaults["connection"].name:
-            return defaults["connection"]
-        with config_lock:
-            profile = (config_state["config"].get("connections") or {}).get(target)
-        if not isinstance(profile, dict):
-            raise ConfigError(f"unknown connection: {target}")
-        return connection_from_profile(target, profile)
-
-    # 每个会话一个 WebSession 实例，互不干扰，内部字段不向处理函数暴露。
-    # 以前 messages / session / cancel / 审批槽位全是进程级单例，所以第二个
-    # 标签页发消息必然 409，两个页面还会看到同一段对话。
-    # 会话只在第一次被访问时创建并读盘，没打开过的会话零开销。
-    registry = SessionRegistry(lambda uuid: WebSession(
-        uuid,
-        build_system_message(),
-        conn_resolver=resolve_connection,
-        client_factory=client_factory,
-        timeout_applier=apply_stream_timeouts,
-        show_thinking=bool(defaults["show_thinking"]),
-        stream_enabled=bool(defaults["stream_enabled"]),
-        plan_mode=bool(workspace._plan_mode_default),
-        plan_guard=str(workspace._plan_guard_default),
-        bot_resolver=lambda bot_id: bot_store.get(bot_id),
-        system_builder=build_system_message,
-        # 会话还没定下自己的目录时（以及复制默认 shell 时）要读进程默认，
-        # 这里显式传进去，不去模块里找全局变量。
-        default_workspace=workspace,
-    ))
-
-    def refresh_web_system_message() -> None:
-        """Rebuild the system prompt for every live session.
-
-        Each session gets its own copy: the prompt embeds per-session plan
-        mode, so one shared string would tell a planning session and an
-        executing one the same thing. Per-session copies also keep a rewrite
-        from racing with another session's turn.
-        """
-        # 工具列表的签名里含 plan_mode 等会话级状态，每个会话各有一份缓存。
-        # 这里只需让所有缓存失效，下次各自按自己的状态重建。
-        workspace.invalidate_tool_schemas()
-        for entry in registry.all():
-            entry.invalidate_tool_cache()
-            entry.replace_system_message(build_system_message(entry))
-
-    def current_session_id() -> str | None:
-        """Session id for the request being handled.
-
-        The plan-mode controller needs one, so the current request's session
-        is tracked per thread: two concurrent requests on different sessions
-        must not see each other's id.
-        """
-        current = _turn_context().session
-        return current.uuid if current is not None else None
-
-    def session_target() -> WebSession | None:
-        """The session handling this request, for plan-mode state."""
-        return _turn_context().session
-
-    plan = PlanModeController(
-        workspace,
-        current_session_id,
-        refresh_web_system_message,
-        target=session_target,
+    app = WebApp.create(
+        runtime,
+        show_thinking=show_thinking,
+        reasoning_state=reasoning_state,
+        require_token=require_token,
     )
-
-    def apply_plan_mode(enabled: bool, guard: str | None = None) -> None:
-        """Switch plan mode and refresh the system prompt and the tool list."""
-        plan.apply(enabled, guard)
-
-    def save_current_plan_state() -> None:
-        plan.save_current()
-
-    def settings_snapshot() -> dict[str, Any]:
-        with config_lock:
-            saved = copy.deepcopy(
-                config_state["config"].get("defaults") or {}
-            )
-            image_tools = _normalize_image_tools(
-                config_state["config"].get("image_tools")
-            )
-            # 预设不在 config.json 里，读磁盘上的 Markdown。内置的部分不需要
-            # 文件存在，所以这里拿到的是合并后的全量（带 source/path）。
-            task_profiles = workspace.task_profile_store.all_merged()
-            connections = {
-                name: str(profile.get("provider") or "custom")
-                for name, profile in (
-                    config_state["config"].get("connections") or {}
-                ).items()
-                if isinstance(profile, dict)
-            }
-            active_connection = str(config_state["config"].get("active") or "")
-            session_owner = _turn_context().session
-            if session_owner is not None:
-                active_connection = (
-                    str(getattr(session_owner, "connection_name", "") or "")
-                    or active_connection
-                )
-        normalized = _normalize_defaults(saved)
-        return {
-            "ok": True,
-            "defaults": normalized,
-            "builtin": default_settings(),
-            # 键存在即能力：界面只负责把"配了/没配"如实显示出来。
-            "image_tools": image_tools,
-            "image_tool_kinds": list(IMAGE_TOOL_KINDS),
-            "task_profiles": task_profiles,
-            "connections": connections,
-            "active_connection": active_connection,
-            "runtime": {
-                "confirm": bool(workspace.confirm),
-                "plan_mode": bool(plan.defaults["mode"]),
-                "plan_guard": str(plan.defaults["guard"]),
-                "stream": bool(defaults["stream_enabled"]),
-                "show_thinking": bool(defaults["show_thinking"]),
-                "workspace": workspace.root,
-                "shell": workspace.shell_state.current.path,
-            },
-            "live_keys": sorted(LIVE_DEFAULT_KEYS),
-            "restart_keys": sorted(set(normalized) - LIVE_DEFAULT_KEYS),
-        }
-
-    def apply_live_settings(values: dict[str, Any]) -> list[str]:
-        applied: list[str] = []
-        # Several of these keys are embedded in the system prompt (the mode
-        # note quotes `confirm`, GUI/SSH sections are conditional), so remember
-        # whether anything that shapes it changed and refresh once at the end.
-        prompt_inputs_changed = False
-        if "confirm" in values:
-            workspace.confirm = bool(values["confirm"])
-            applied.append("confirm")
-            prompt_inputs_changed = True
-        if "confirm_skip_paths" in values:
-            raw_paths = values["confirm_skip_paths"]
-            if isinstance(raw_paths, list):
-                workspace.confirm_skip_paths = tuple(
-                    str(item).strip()
-                    for item in raw_paths
-                    if isinstance(item, str) and str(item).strip()
-                )
-                applied.append("confirm_skip_paths")
-        if "thinking" in values:
-            # Settings only carry defaults now; a session keeps whatever it
-            # already chose, so flipping this cannot retarget a running turn.
-            defaults["show_thinking"] = bool(values["thinking"])
-            applied.append("thinking")
-        if "stream" in values:
-            defaults["stream_enabled"] = bool(values["stream"])
-            applied.append("stream")
-        if "plan_mode" in values or "plan_guard" in values:
-            # Plan mode is per session; settings only move the default that
-            # new conversations start from.
-            plan.update_defaults(
-                bool(values.get("plan_mode", plan.defaults["mode"])),
-                str(values.get("plan_guard", plan.defaults["guard"])),
-            )
-        if "plan_mode" in values:
-            applied.append("plan_mode")
-        if "plan_guard" in values:
-            applied.append("plan_guard")
-        if "command_timeout" in values:
-            workspace.command_timeout = max(
-                1, int(values["command_timeout"])
-            )
-            applied.append("command_timeout")
-        if "max_command_timeout" in values:
-            workspace.max_command_timeout = max(
-                workspace.command_timeout,
-                int(values["max_command_timeout"]),
-            )
-            applied.append("max_command_timeout")
-        if "live_flush_ms" in values:
-            workspace.live_flush_ms = max(0, int(values["live_flush_ms"]))
-            applied.append("live_flush_ms")
-        if "live_max_lines" in values:
-            workspace.live_max_lines = max(1, int(values["live_max_lines"]))
-            applied.append("live_max_lines")
-        if "live_tick_seconds" in values:
-            workspace.live_tick_seconds = max(
-                1.0, float(values["live_tick_seconds"])
-            )
-            applied.append("live_tick_seconds")
-        if "stream_idle_timeout" in values or "stream_connect_timeout" in values:
-            # The two stream timeouts live on the client, which a model switch
-            # replaces, so update whichever client is current and remember the
-            # values for the next one.
-            # Every session owns a client, so re-apply to the default one and
-            # to whatever clients already exist.
-            if "stream_idle_timeout" in values:
-                stream_timeouts["idle"] = max(10, int(values["stream_idle_timeout"]))
-                applied.append("stream_idle_timeout")
-            if "stream_connect_timeout" in values:
-                stream_timeouts["connect"] = max(5, int(values["stream_connect_timeout"]))
-                applied.append("stream_connect_timeout")
-            apply_stream_timeouts(defaults["client"])
-            for entry in registry.all():
-                entry.refresh_timeouts()
-        if "shell_enabled" in values:
-            workspace.allow_shell = bool(values["shell_enabled"])
-            applied.append("shell_enabled")
-            prompt_inputs_changed = True
-        if "shell_fallback" in values:
-            workspace.shell_fallback = bool(values["shell_fallback"])
-            applied.append("shell_fallback")
-        if "gui" in values:
-            workspace.allow_gui = bool(values["gui"])
-            applied.append("gui")
-            prompt_inputs_changed = True
-        if "create_bot" in values:
-            workspace.create_bot_enabled = bool(values["create_bot"])
-            applied.append("create_bot")
-            # 工具列表按 signature 缓存，改了开关必须让缓存失效，否则
-            # 模型还会看到（或看不到）这个工具，直到下一次刷新提示词。
-            prompt_inputs_changed = True
-        if "ssh" in values:
-            workspace.ssh_enabled = bool(values["ssh"])
-            if workspace.ssh is not None:
-                workspace.ssh.enabled = workspace.ssh_enabled
-            applied.append("ssh")
-            prompt_inputs_changed = True
-        if "ssh_timeout" in values:
-            workspace.ssh_timeout = max(1, min(int(values["ssh_timeout"]), 3600))
-            if workspace.ssh is not None:
-                workspace.ssh.timeout = workspace.ssh_timeout
-            applied.append("ssh_timeout")
-        if "ssh_max_bytes" in values:
-            workspace.ssh_max_bytes = max(1, int(values["ssh_max_bytes"]))
-            if workspace.ssh is not None:
-                workspace.ssh.max_bytes = workspace.ssh_max_bytes
-            applied.append("ssh_max_bytes")
-        if "ssh_allow_insecure" in values:
-            workspace.ssh_allow_insecure = bool(values["ssh_allow_insecure"])
-            if workspace.ssh is not None:
-                workspace.ssh.allow_insecure = workspace.ssh_allow_insecure
-            applied.append("ssh_allow_insecure")
-        if "ssh_multiplex" in values:
-            workspace.ssh_multiplex = bool(values["ssh_multiplex"])
-            if workspace.ssh is not None:
-                workspace.ssh.multiplex = workspace.ssh_multiplex and os.name != "nt"
-            applied.append("ssh_multiplex")
-        if "ssh_control_persist" in values:
-            workspace.ssh_control_persist = max(
-                0, min(int(values["ssh_control_persist"]), 3600)
-            )
-            if workspace.ssh is not None:
-                workspace.ssh.control_persist = workspace.ssh_control_persist
-            applied.append("ssh_control_persist")
-        gui_keys = {
-            "gui_max_edge": "max_edge",
-            "gui_image_format": "image_format",
-            "gui_jpeg_quality": "jpeg_quality",
-            "gui_screenshot_days": "screenshot_days",
-            "gui_screenshot_max": "screenshot_max",
-            "gui_allow_sensitive": "allow_sensitive",
-            "gui_mask_sensitive": "mask_sensitive",
-            "gui_ocr_lang": "ocr_lang",
-            "gui_sensitive_patterns": "sensitive_patterns",
-        }
-        for source_key, target_key in gui_keys.items():
-            if source_key in values:
-                GUI_SETTINGS[target_key] = values[source_key]
-                applied.append(source_key)
-        if prompt_inputs_changed:
-            refresh_web_system_message()
-        return applied
-
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "benben-agent"
-
-        # Set once a write fails because the browser hung up; _sse checks it so
-        # the rest of the turn does not keep trying to write to a dead socket.
-        _client_gone = False
-        # A running command feeds its stdout and stderr from two threads, and
-        # both reach _sse through the live-output callback. Without this lock a
-        # write and a flush from different threads can interleave and hand the
-        # browser half an event.
-        #
-        # It is acquired with a timeout on purpose: writing to a browser that
-        # has stopped reading blocks until the socket timeout (30s). A plain
-        # acquire would hold every other writer for that long, which turned a
-        # stalled reader into a stalled command thread. Command output is only
-        # a progress preview, so dropping a chunk under contention is fine.
-        _sse_lock = threading.Lock()
-
-        def log_message(self, *args: Any) -> None:
-            pass
-
-        def handle_one_request(self) -> None:
-            """Catch-all for unexpected errors in any HTTP method handler.
-
-            do_GET/do_POST validate their inputs carefully and handle known
-            business exceptions, but an unforeseen bug (a KeyError deep inside
-            a route, say) would otherwise kill the connection with no response:
-            the browser sees a reset instead of an error message, and nothing
-            useful reaches the log. Normalise that into a 500 so failures stay
-            visible and the client can react.
-            """
-            # A client that declares a large Content-Length and then sends
-            # nothing would block rfile.read() forever and pin this thread.
-            # The socket timeout is the only thing that can interrupt a
-            # blocking read, so set it before delegating.
-            try:
-                self.connection.settimeout(WEB_BODY_TIMEOUT)
-            except OSError:
-                pass
-            try:
-                super().handle_one_request()
-            except (ConnectionError, BrokenPipeError, socket.timeout):
-                # Browser navigated away or stalled mid-request.
-                self._client_gone = True
-                self.close_connection = True
-                try:
-                    self._error(408, "timed out reading request")
-                except Exception:  # noqa: BLE001
-                    pass
-            except Exception as exc:  # noqa: BLE001 - last line of defence
-                import traceback
-
-                traceback.print_exc()
-                self._client_gone = True
-                self.close_connection = True
-                # Headers may already be out (SSE streams), in which case a
-                # second write is impossible and _send swallows the error.
-                try:
-                    self._error(500, f"internal error: {type(exc).__name__}: {exc}")
-                except Exception:  # noqa: BLE001
-                    pass
-
-        def _send(
-            self,
-            code: int,
-            body: str,
-            content_type: str,
-            extra_headers: "dict[str, str] | None" = None,
-        ) -> None:
-            data = body.encode("utf-8")
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                for extra_name, extra_value in (extra_headers or {}).items():
-                    self.send_header(extra_name, extra_value)
-                self.end_headers()
-                self.wfile.write(data)
-            except (ConnectionError, OSError):
-                # The client hung up. Windows reports ConnectionAbortedError
-                # (WinError 10053) where POSIX raises BrokenPipeError or
-                # ConnectionResetError; the ConnectionError base covers all.
-                # OSError also covers socket.timeout, which is what a write
-                # raises when the peer stops reading and the socket timeout
-                # (WEB_BODY_TIMEOUT, 30s by default) fires. socket.timeout is
-                # a plain OSError, NOT a ConnectionError, so catching only the
-                # latter let it escape and abort the whole request thread.
-                self._client_gone = True
-
-        def _json(self, code: int, payload: Any) -> None:
-            self._send(code, json.dumps(payload, ensure_ascii=False), "application/json; charset=utf-8")
-
-        def _send_bytes(self, code: int, data: bytes, content_type: str, cache_control: str = "") -> None:
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(data)))
-                if cache_control:
-                    self.send_header("Cache-Control", cache_control)
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                self.end_headers()
-                self.wfile.write(data)
-            except (ConnectionError, OSError):
-                self._client_gone = True
-
-        def _error(
-            self,
-            code: int,
-            message: str,
-            extra_headers: "dict[str, str] | None" = None,
-        ) -> None:
-            self._send(
-                code,
-                json.dumps({"error": message}, ensure_ascii=False),
-                "application/json; charset=utf-8",
-                extra_headers=extra_headers,
-            )
-
-        def _sse_start(self) -> bool:
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                self.end_headers()
-                self.close_connection = True
-                return True
-            except (ConnectionError, OSError):
-                self._client_gone = True
-                return False
-
-        def _sse(self, payload: dict[str, Any]) -> None:
-            # Once the browser has gone, stop writing. The turn keeps running
-            # and the transcript is still saved, but every further emit would
-            # otherwise raise and print a traceback for each remaining step.
-            if self._client_gone:
-                return
-            data = "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
-            encoded = data.encode("utf-8")
-            # 命令的 stdout/stderr 两个线程会同时往这个流里写，所以要串行。
-            # 但写是可能阻塞的（浏览器不读时最长等到 socket 超时），因此
-            # 只有"进度类"事件允许在抢不到锁时放弃；done/error 这类事件
-            # 必须发出去，宁可等。
-            kind = payload.get("type")
-            droppable = kind in ("command_output", "command_tick")
-            if droppable:
-                if not self._sse_lock.acquire(timeout=1.0):
-                    return
-            else:
-                self._sse_lock.acquire()
-            try:
-                self.wfile.write(encoded)
-                self.wfile.flush()
-            except (ConnectionError, OSError):
-                # socket.timeout (raised when the peer stops reading and the
-                # 30s socket timeout fires) is an OSError but not a
-                # ConnectionError. Missing it here let the exception escape
-                # into the chat worker, which is what left the web UI stuck on
-                # "stopped" with the send button greyed out until a restart.
-                self._client_gone = True
-            finally:
-                self._sse_lock.release()
-
-        def _authorized(self, value: str | None) -> bool:
-            # 不开 token 时一切放行；开了就照旧只认完全一致的值。
-            if not token_bytes:
-                return True
-            if not value:
-                return False
-            return secrets.compare_digest(value.encode("utf-8"), token_bytes)
-
-        def _check_token(self) -> bool:
-            if not self._authorized(self.headers.get("X-Token")):
-                self._error(403, "invalid or missing token")
-                return False
-            return True
-
-        def _read_body(self) -> bytes | None:
-            """Read exactly Content-Length bytes, rejecting impossible values.
-
-            The socket timeout set in handle_one_request bounds the blocking
-            read, so a client that declares a large length and sends nothing
-            cannot pin this thread indefinitely.
-            """
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self._error(400, "invalid content length")
-                return None
-            if length < 0:
-                self._error(400, "invalid content length")
-                return None
-            if length > WEB_MAX_BODY:
-                self._error(413, "request body too large")
-                return None
-            if length == 0:
-                return b""
-            try:
-                raw = self.rfile.read(length)
-            except socket.timeout:
-                self._error(408, "timed out reading request body")
-                return None
-            if raw is None or len(raw) < length:
-                # Client closed early: the declared length was a lie.
-                self._error(400, "incomplete request body")
-                return None
-            return raw
-
-        def require_idle(self, session: WebSession, action: str) -> bool:
-            """Refuse when *this* session has a turn running.
-
-            Other sessions running no longer blocks anything: that check used
-            to be global, which is why a second tab could not even open a
-            different conversation while the first one was busy.
-            """
-            if session.active:
-                self._error(
-                    409,
-                    f"cannot {action} while this session is running; stop it first",
-                )
-                return False
-            return True
-
-        def _handle_chat(self, payload: dict[str, Any], stream: bool) -> None:
-            uuid = payload.get("session")
-            if not isinstance(uuid, str) or not uuid.strip():
-                self._error(400, "session is required")
-                return
-            try:
-                session = registry.open(uuid.strip())
-            except SessionError as exc:
-                self._error(404, str(exc))
-                return
-            # Claim the run slot. Two tabs on the same conversation would
-            # otherwise interleave their writes into one transcript.
-            if not session.begin_turn():
-                self._error(409, "this session already has a running turn")
-                return
-            try:
-                with _SessionScope(session):
-                    self._handle_chat_inner(payload, stream, session)
-            finally:
-                session.cancel_approval()
-                session.end_turn()
-
-        def _handle_chat_inner(
-            self,
-            payload: dict[str, Any],
-            stream: bool,
-            session: WebSession,
-        ) -> None:
-            def release_turn() -> None:
-                session.cancel_approval()
-                session.end_turn()
-
-            message = payload.get("message")
-            images = payload.get("images") or []
-            if not isinstance(message, str):
-                self._error(400, "message must be a string")
-                return
-            if not isinstance(images, list) or len(images) > MAX_IMAGES:
-                self._error(400, f"images must be a list of at most {MAX_IMAGES}")
-                return
-            loaded = []
-            # 主模型不能读图、图片已转成文字时为真。提示要等 SSE 开始后再发。
-            image_degraded = False
-            try:
-                for item in images:
-                    if not isinstance(item, dict):
-                        raise ImageError("invalid image item")
-                    loaded.append(check_data_url(item.get("data_url"), str(item.get("name") or "upload")))
-            except ImageError as exc:
-                self._error(400, str(exc))
-                return
-            # This turn's client: the session's own connection+model, not the
-            # global one. Two sessions on different models no longer collide.
-            try:
-                request_model_info, active_connection, active_client = session.model_info(model_registry)
-            except ConfigError as exc:
-                self._error(400, str(exc))
-                return
-            if loaded and model_supports_images(request_model_info) is False:
-                # 主模型不能读图：如果有视觉子 agent，就把图片转成文字再继续，
-                # 而不是把用户的上传直接拒掉。转不了才报错。
-                with config_lock:
-                    image_tool_config = copy.deepcopy(config_state["config"])
-                try:
-                    message = transcribe_images_for_text_model(
-                        image_tool_config,
-                        loaded,
-                        message,
-                        cancel_event=session.cancel,
-                    )
-                except ImageToolError as exc:
-                    self._error(
-                        400,
-                        f"model {request_model_info.name} is configured as text-only, "
-                        f"and the vision image tool could not be used: {exc}",
-                    )
-                    return
-                # 图片已经变成文字，不能再把 data URL 发出去。
-                loaded = []
-                image_degraded = True
-            if not stream and (workspace.confirm or session.plan_blocks_writes()):
-                self._error(
-                    409,
-                    "approval requires streaming; use /api/chat/stream",
-                )
-                return
-
-            events: list[dict[str, Any]] = []
-            if not message.strip() and not loaded:
-                self._error(400, "empty message")
-                return
-            # 上传的图片先落盘，这样消息里能带上它们的本地路径：
-            # 图片是以内联 base64 发给模型的，base64 里没有路径，模型想用
-            # describe_image 再看一遍就只能编一个，然后报 "not a file"。
-            image_paths: list[str] = []
-            image_refs: list[str] = []
-            if loaded and not image_degraded:
-                stored = store_uploaded_images(session.uuid, loaded)
-                loaded = [(url, name) for url, name, _path, _ref in stored]
-                image_paths = [path for _url, _name, path, _ref in stored if path]
-                image_refs = [ref for _url, _name, _path, ref in stored if ref]
-            try:
-                user_message = build_user_message(
-                    message, loaded, image_paths, image_refs
-                )
-            except ImageError as exc:
-                self._error(400, str(exc))
-                return
-            # Compaction and the user-message append happen inside the session,
-            # so no other request can see a half-prepared transcript.
-            try:
-                turn_messages, turn_session, auto_notes = session.prepare_turn(
-                    user_message,
-                    active_client,
-                    workspace,
-                    request_model_info,
-                    resolved_compact(),
-                )
-            except SessionError as exc:
-                self._error(500, str(exc))
-                return
-            # 兜底：正常情况下不会进来。会话从 /api/new 起就用最终 id，
-            # 落盘时 create_session 沿用它，两边一致。留着是防旧数据——
-            # 磁盘上早先写下的会话若带别的 uuid，这里把内存和 registry
-            # 一起对齐，免得按 id 查不到、又新建一个空壳。
-            if session.uuid != turn_session.uuid:
-                old_uuid = session.uuid
-                session.uuid = turn_session.uuid
-                registry.rekey(old_uuid, turn_session.uuid)
-            turn_show_thinking, turn_stream_enabled = session.turn_flags()
-            # Nothing below holds the session lock until the final bookkeeping.
-            if stream and not self._sse_start():
-                return
-
-            def emit(kind: str, text: str) -> None:
-                payload_out = {"type": kind, "text": text}
-                if stream:
-                    self._sse(payload_out)
-                else:
-                    events.append(payload_out)
-                # 刷新/重开后新挂上的页面也要看到同一串事件。
-                session.publish(payload_out)
-
-            if image_degraded:
-                # 放在 _sse_start() 之后：之前发会在 SSE 头还没写出去时就
-                # 往连接里塞裸事件，浏览器收到的不是合法的事件流。
-                # 用 tool 类型显示成普通提示行：这是正常降级，不是错误。
-                emit("tool", "🖼 主模型不支持读图，已交给视觉子 agent 转成文字")
-
-            def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
-                """带结构化负载的事件。
-
-                网页端靠事件里的字段渲染状态条，不用再从 text 里反解数字；
-                非流式（同步）路径也带上，重放事件时行为一致。
-                """
-                payload_out = {"type": kind, "text": text, "data": data}
-                if stream:
-                    self._sse(payload_out)
-                else:
-                    events.append(payload_out)
-                session.publish(payload_out)
-
-            for note in auto_notes:
-                emit("warning", note)
-            request_context = context_usage(
-                turn_messages, request_model_info, active_client
-            )
-            if request_context["percent"] >= 80:
-                emit(
-                    "warning",
-                    f"上下文估算约 {request_context['tokens']} / "
-                    f"{request_context['window']} tokens "
-                    f"({request_context['percent']}%); 建议 /compact",
-                )
-
-            # 审批回调绑在上下文变量上，不写 workspace：并行会话写同一个
-            # workspace 字段会互相覆盖，A 的审批请求会跑到 B 的流里。
-            scoped_handler = (
-                (lambda action, detail: session.request_approval(action, detail, emit))
-                if stream
-                else None
-            )
-            context = _turn_context()
-            previous_approval = context.approval
-            context.approval = scoped_handler
-            try:
-                try:
-                    ok = run_turn(
-                        active_client,
-                        workspace,
-                        turn_messages,
-                        max_steps,
-                        render=False,
-                        show_thinking=turn_show_thinking,
-                        session=turn_session,
-                        emit=emit,
-                        emit_data=emit_data,
-                        tools=tool_schemas(workspace),
-                        cancel_event=session.cancel,
-                        verbose_tools=True,
-                        context_window=request_model_info.context_window,
-                        stream=(stream and turn_stream_enabled),
-                        stream_flush_ms=0,
-                    )
-                except ChatCancelled:
-                    emit("warning", "已停止")
-                    ok = False
-                except ChatError as exc:
-                    detail = f"model request failed: {exc}"
-                    if stream:
-                        self._sse({"type": "error", "text": detail})
-                        release_turn()
-                        self._sse({
-                            "type": "done",
-                            "session": turn_session.uuid,
-                            "ok": False,
-                            "usage": active_client.last_turn_usage,
-                            "truncated": active_client.last_turn_truncated,
-                        })
-                    else:
-                        release_turn()
-                        self._error(502, detail)
-                    return
-            finally:
-                context.approval = previous_approval
-                session.cancel_approval()
-
-            result = {
-                "session": turn_session.uuid,
-                "ok": ok,
-                "stopped": session.cancel.is_set(),
-                "usage": active_client.last_turn_usage,
-                "truncated": active_client.last_turn_truncated,
-            }
-            session.touch()
-            release_turn()
-            done_payload = {"type": "done", **result}
-            # 订阅端（刷新/重开后的新页面）靠这条知道回合结束了；
-            # 少了它，那条 attach 流会一直挂着等一个不会再来的事件。
-            session.publish(done_payload)
-            if stream:
-                self._sse(done_payload)
-            else:
-                self._json(200, {
-                    **result,
-                    "reply": "\n".join(
-                        event["text"] for event in events if event["type"] == "content"
-                    ),
-                    "events": events,
-                })
-
-        def do_GET(self) -> None:
-            self._dispatch("GET")
-
-        def _dispatch(self, method: str) -> None:
-            """Single entry point: match a route, run shared middleware, call it."""
-            parsed = urlparse(self.path)
-            try:
-                matched = router.match(method, parsed.path)
-            except ApiError as exc:
-                headers = {"Allow": ", ".join(exc.allowed)} if exc.allowed else None
-                self._error(exc.status, exc.message, extra_headers=headers)
-                return
-            if matched is None:
-                self._error(404, "not found")
-                return
-            route, params = matched
-            if route.auth == "header" and not self._check_token():
-                return
-            body: dict = {}
-            if route.body:
-                raw = self._read_body()
-                if raw is None:
-                    return
-                try:
-                    body = json.loads(raw.decode("utf-8")) if raw else {}
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._error(400, "invalid JSON body")
-                    return
-                if not isinstance(body, dict):
-                    self._error(400, "body must be a JSON object")
-                    return
-            request = WebRequest(parsed=parsed, params=params, body=body)
-            try:
-                route.handler(self, request)
-            except ApiError as exc:
-                headers = {"Allow": ", ".join(exc.allowed)} if exc.allowed else None
-                self._error(exc.status, exc.message, extra_headers=headers)
-            except (ConnectionError, BrokenPipeError, socket.timeout):
-                self._client_gone = True
-                self.close_connection = True
-            except Exception as exc:  # noqa: BLE001 - last line of defence
-                traceback.print_exc()
-                self._client_gone = True
-                self.close_connection = True
-                try:
-                    self._error(
-                        500,
-                        "internal error: %s: %s" % (type(exc).__name__, exc),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-
-        def do_POST(self) -> None:
-            self._dispatch("POST")
+    Handler.app = app
+    token = app.token
+    workspace = app.workspace
+    defaults = app.defaults
+    scheduler = app.scheduler
 
     # 标准库的监听队列只有 5。每个 SSE 流占一个线程，页面空闲时还有 3 个
     # 定时轮询，多开几个标签页再刷新，突发的连接就会被内核直接拒掉。
     # 队列长度改成 128 是纯收益：不增加线程，只是让内核多缓冲几个待接入连接。
 
     # ---- route handlers (registered below) ----
-    def route_get_healthz(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._send(200, "ok\n", "text/plain; charset=utf-8")
-        return
-    def route_get_favicon_ico(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._send(204, "", "image/x-icon")
-        return
-    def route_get_root(self, request):
-        parsed = request.parsed
-        payload = request.body
-        supplied = (parse_qs(parsed.query).get("token") or [""])[0]
-        if not self._authorized(supplied):
-            self._send(403, "invalid or missing token\n", "text/plain; charset=utf-8")
-            return
-        self._send(200, WEB_HTML, "text/html; charset=utf-8")
-        return
-    def route_get_api_health(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._json(200, {
-            "ok": True,
-            "version": AGENT_VERSION,
-            "uptime": int(max(0, time.time() - started_at)),
-            "workspace": workspace.root,
-            "scheduler": scheduler is not None,
-            "stream": bool(defaults["stream_enabled"]),
-            "sessions": registry.count(),
-        })
-        return
-    def route_get_api_skills(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = (
-            workspace.skill_manager
-            if workspace.skills_enabled
-            else None
-        )
-        if manager is None:
-            self._json(200, {
-                "ok": True,
-                "enabled": False,
-                "skills": [],
-                "pending": [],
-            })
-            return
-        params = parse_qs(parsed.query)
-        query = (params.get("q") or [""])[0].strip().lower()
-        scope = (params.get("scope") or [""])[0].strip()
-        rows = manager.inventory()
-        if scope:
-            rows = [
-                row for row in rows if row["scope"] == scope
-            ]
-        if query:
-            rows = [
-                row for row in rows
-                if query in row["name"].lower()
-                or query in row["description"].lower()
-                or query in row["scope_label"].lower()
-                or query in row["directory"].lower()
-            ]
-        self._json(200, {
-            "ok": True,
-            "enabled": True,
-            "skills": rows,
-            "pending": manager.list_pending(),
-        })
-        return
-    def route_get_api_skills_pending(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = (
-            workspace.skill_manager
-            if workspace.skills_enabled
-            else None
-        )
-        if manager is None:
-            self._error(400, "skills are disabled")
-            return
-        self._json(200, {
-            "ok": True,
-            "pending": manager.list_pending(),
-        })
-        return
-    def route_get_api_skills_detail(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = (
-            workspace.skill_manager
-            if workspace.skills_enabled
-            else None
-        )
-        if manager is None:
-            self._error(400, "skills are disabled")
-            return
-        params = parse_qs(parsed.query)
-        name = (params.get("name") or [""])[0]
-        scope = (params.get("scope") or [""])[0]
-        try:
-            detail = manager.detail(name, scope)
-        except (ToolError, OSError) as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, "skill": detail})
-        return
-    def route_get_api_mcp_resources(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None or not manager.enabled:
-            self._error(400, "MCP is disabled")
-            return
-        server = (parse_qs(parsed.query).get("server") or [""])[0]
-        self._json(200, {
-            "ok": True,
-            "resources": manager.list_resources(server),
-            "text": manager.resources_text(server),
-        })
-        return
-    def route_get_api_mcp_prompts(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None or not manager.enabled:
-            self._error(400, "MCP is disabled")
-            return
-        server = (parse_qs(parsed.query).get("server") or [""])[0]
-        self._json(200, {
-            "ok": True,
-            "prompts": manager.list_prompts(server),
-            "text": manager.prompts_text(server),
-        })
-        return
-    def route_get_api_mcp_logs(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None:
-            self._error(400, "MCP is disabled")
-            return
-        name = (parse_qs(parsed.query).get("name") or [""])[0]
-        if not name:
-            self._error(400, "name is required")
-            return
-        self._json(200, {"ok": True, "text": manager.logs_text(name)})
-        return
-    def route_get_api_ssh(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.ssh
-        self._json(200, {
-            "enabled": bool(workspace.ssh_enabled),
-            "default": manager.default_host if manager is not None else None,
-            "hosts": manager.public_hosts() if manager is not None else [],
-            "available": bool(shutil.which("ssh") and shutil.which("sftp")),
-            "password_auth": bool(shutil.which("sshpass")),
-        })
-        return
-    def route_get_api_mcp(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None:
-            self._json(200, {
-                "enabled": False,
-                "servers": [],
-                "configs": [],
-                "tools": [],
-            })
-            return
-        with manager._lock:
-            states = {
-                item.get("name"): item
-                for item in manager.states.values()
-            }
-            tools = [
-                {
-                    "name": name,
-                    "server": info.get("server"),
-                    "read_only": bool(info.get("read_only")),
-                    "description": info.get("description") or "",
-                }
-                for name, info in manager.tools.items()
-            ]
-        configs = []
-        for name, item in sorted(manager.configs.items()):
-            public = public_mcp_server(name, item)
-            server_state = states.get(name) or {}
-            public["status"] = server_state.get("status", "disabled")
-            public["tool_count"] = len(server_state.get("tools") or [])
-            public["error"] = server_state.get("error") or ""
-            caps = server_state.get("capabilities") or {}
-            public["capabilities"] = {
-                "resources": bool(caps.get("resources")),
-                "prompts": bool(caps.get("prompts")),
-            }
-            configs.append(public)
-        self._json(200, {
-            "enabled": bool(manager.enabled),
-            "servers": [
-                {
-                    "name": item.get("name"),
-                    "status": item.get("status"),
-                    "tools": len(item.get("tools") or []),
-                    "error": item.get("error") or "",
-                }
-                for item in sorted(
-                    states.values(), key=lambda value: value.get("name") or ""
-                )
-            ],
-            "configs": configs,
-            "tools": sorted(tools, key=lambda item: item["name"]),
-        })
-        return
-    def route_get_api_image(self, request):
-        parsed = request.parsed
-        payload = request.body
-        raw_id = (parse_qs(parsed.query).get("id") or [""])[0]
-        match = re.fullmatch(r"(\d+):(\d+)", raw_id)
-        if not match:
-            self._error(400, "invalid image id")
-            return
-        message_index, image_index = int(match.group(1)), int(match.group(2))
-        data_url = None
-        image_ref = ""
-        image_session = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        image_state = registry.ensure(image_session)
-        if image_state is None:
-            self._error(404, "session is not open")
-            return
-        messages = image_state.message_list()
-        if message_index < len(messages):
-            message = messages[message_index]
-            content = message.get("content")
-            urls: list[Any] = []
-            refs: list[str] = []
-            if isinstance(content, list):
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    if part.get("type") == "image_url":
-                        url = (part.get("image_url") or {}).get("url")
-                        urls.append(url if isinstance(url, str) else None)
-                    elif part.get("type") == "image_ref":
-                        # 重新加载后的形状：字节在文件里。
-                        ref = part.get("ref")
-                        refs.append(ref if isinstance(ref, str) else None)
-                if image_index < len(urls) and isinstance(urls[image_index], str):
-                    data_url = urls[image_index]
-                if data_url is None and image_index < len(refs) and refs[image_index]:
-                    image_ref = str(refs[image_index])
-            if data_url is None and not image_ref:
-                # 生成的图存在 _generated_images，索引排在用户上传的
-                # 图之后，顺序必须和 history_view 完全一致。
-                generated = message.get("_generated_images")
-                if isinstance(generated, list):
-                    offset = image_index - len(urls)
-                    if 0 <= offset < len(generated):
-                        part = generated[offset]
-                        if isinstance(part, dict):
-                            ref = part.get("ref")
-                            if isinstance(ref, str) and ref:
-                                image_ref = ref
-                            else:
-                                candidate = (part.get("image_url") or {}).get("url")
-                                if isinstance(candidate, str):
-                                    data_url = candidate
-        if image_ref:
-            # 引用形式：字节在 IMAGES_DIR 下，不在会话文件里。
-            try:
-                data = read_image_ref(image_ref)
-            except ImageError:
-                self._error(404, f"image is missing: {image_ref}")
-                return
-            mime = _image_mime(data)
-            if mime is None:
-                self._error(400, "invalid image data")
-                return
-            self._send_bytes(200, data, mime, "private, max-age=3600")
-            return
-        if data_url is None:
-            self._error(404, "image not found")
-            return
-        prefix, separator, payload = data_url.partition(",")
-        if not separator or not prefix.startswith("data:image/") or not prefix.endswith(";base64"):
-            self._error(404, "image is not stored locally")
-            return
-        media_type = prefix[len("data:"):-len(";base64")]
-        if not re.fullmatch(r"image/[A-Za-z0-9.+-]+", media_type):
-            self._error(400, "invalid image type")
-            return
-        try:
-            data = base64.b64decode(payload, validate=False)
-        except (binascii.Error, ValueError, TypeError):
-            self._error(400, "invalid image data")
-            return
-        self._send_bytes(200, data, media_type, "private, max-age=3600")
-        return
-    def route_get_api_sessions(self, request):
-        parsed = request.parsed
-        payload = request.body
-        params = parse_qs(parsed.query)
-        rows = session_summaries()
-        # 刚建的会话还在内存里（第一条消息之前不落盘），磁盘上找不到。
-        # 但它正是用户此刻在用的那一格，侧栏得能看见它、看见它的状态。
-        # 放在最前面，等它落盘后自然被磁盘那条取代。
-        # 插在置顶项之后：置顶排序不该被一个刚建的空会话打乱。
-        insert_at = sum(1 for row in rows if row.get("pinned"))
-        for uuid in registry.unsaved_ids():
-            live = registry.get(uuid)
-            rows.insert(insert_at, {
-                "uuid": uuid,
-                "sequence": 0,
-                "date": time.strftime("%Y%m%d"),
-                "count": 0,
-                "model": (live.snapshot()["model"] if live else "") or defaults["client"].model,
-                "connection": (live.snapshot()["connection"] if live else "")
-                or defaults["connection"].name,
-                "bot": (live.bot_id if live else DEFAULT_BOT_ID),
-                # 每个会话各报自己的目录。这里写全局的话，新建在别的
-                # 目录里的那格会显示成启动目录，用户就分不清它在哪。
-                "workspace": live.workspace_root() if live else workspace.root,
-                "workspace_name": _workspace_display_name(
-                    live.workspace_root() if live else workspace.root
-                ),
-                "workspace_pinned": _workspace_pinned(
-                    live.workspace_root() if live else workspace.root
-                ),
-                "title": "新会话",
-                "size": 0,
-                "pinned": False,
-                "archived": False,
-                "unsaved": True,
-            })
-        include_archived = (
-            (params.get("archived") or ["0"])[0].lower()
-            in ("1", "true", "yes", "all")
-        )
-        # 按工作区统计归档了多少个：侧栏把归档会话过滤掉了，工作区组的
-        # 右键菜单需要知道能不能提供"取消归档"，否则整组归档后就没入口了。
-        archived_by_workspace: dict[str, int] = {}
-        # 每个工作区一共有多少会话（含归档）：删工作区会连带删掉它们，
-        # 确认框要把这个数字说清楚，否则用户不知道自己在删什么。
-        sessions_by_workspace: dict[str, int] = {}
-        for row in rows:
-            ws = str(row.get("workspace") or "")
-            sessions_by_workspace[ws] = sessions_by_workspace.get(ws, 0) + 1
-            if not row.get("archived"):
-                continue
-            archived_by_workspace[ws] = archived_by_workspace.get(ws, 0) + 1
-        if not include_archived:
-            rows = [row for row in rows if not row.get("archived")]
-        query = (params.get("q") or [""])[0].strip().lower()
-        if query:
-            rows = [
-                row
-                for row in rows
-                if query
-                in (
-                    str(row.get("title", ""))
-                    + " "
-                    + str(row.get("uuid", ""))
-                    + " "
-                    + str(row.get("model", ""))
-                    + " "
-                    + str(row.get("workspace", ""))
-                ).lower()
-            ]
-        total = len(rows)
-        try:
-            limit = int((params.get("limit") or ["0"])[0])
-        except ValueError:
-            limit = 0
-        try:
-            offset = max(0, int((params.get("offset") or ["0"])[0]))
-        except ValueError:
-            offset = 0
-        page = rows[offset:] if limit <= 0 else rows[offset:offset + limit]
-        # 标记会话状态，侧栏据此显示带颜色的小圆点：
-        #   running  - 正在跑
-        #   waiting  - 停下来等用户确认（审批弹窗）
-        #   idle     - 没在动
-        for row in page:
-            live = registry.get(row["uuid"])
-            if live is None or not live.active:
-                row["running"] = "idle"
-            elif live.snapshot()["waiting"]:
-                row["running"] = "waiting"
-            else:
-                row["running"] = "running"
-        self._json(200, {
-            "sessions": page,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "archived_by_workspace": archived_by_workspace,
-            "sessions_by_workspace": sessions_by_workspace,
-            # 工作区列表独立于会话：会话删光，工作区还在。
-            # 侧栏只按会话分组的话，最后一个会话一删，工作区就跟着没了。
-            "workspaces": workspace_listings(),
-        })
-        return
-    def route_get_api_workspaces(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 工作区是独立于会话的东西：会话全删光，这里照样有它。
-        self._json(200, {"workspaces": workspace_listings()})
-        return
-    def route_get_api_trash(self, request):
-        parsed = request.parsed
-        payload = request.body
-        rows = trashed_session_rows()
-        self._json(200, {
-            "sessions": [
-                {key: value for key, value in row.items() if key != "path"}
-                for row in rows
-            ],
-            "total_size": sum(row["size"] for row in rows),
-        })
-        return
-    def route_get_api_schedules(self, request):
-        parsed = request.parsed
-        payload = request.body
-        if scheduler is None:
-            self._json(200, {
-                "enabled": False,
-                "tasks": [],
-                "notifications": [],
-            })
-            return
-        want_notifications = (
-            parse_qs(parsed.query).get("notifications") or ["1"]
-        )[0] != "0"
-        self._json(200, {
-            "enabled": True,
-            "tasks": [
-                public_schedule_task(task) for task in scheduler.list_tasks()
-            ],
-            "notifications": (
-                scheduler.drain_notifications()
-                if want_notifications
-                else []
-            ),
-        })
-        return
-    def route_get_api_models(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # Model discovery is a connection-level question, so it uses
-        # whichever session was asked for (or the global default).
-        # 子 agent 配置界面会带 connection 参数，直接探那条连接。
-        wanted_connection = (parse_qs(parsed.query).get("connection") or [""])[0].strip()
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        if wanted_connection:
-            raw_profile = (config_state["config"].get("connections") or {}).get(
-                wanted_connection
-            )
-            if not isinstance(raw_profile, dict):
-                self._error(404, f"unknown connection: {wanted_connection}")
-                return
-            try:
-                active_connection = connection_from_profile(
-                    wanted_connection, raw_profile
-                )
-            except ConfigError as exc:
-                self._error(400, str(exc))
-                return
-            active_client = build_client(active_connection)
-            probe_info = model_registry.resolve(
-                active_connection.provider,
-                active_client.model,
-                active_connection.api_format,
-                None,
-            )
-        else:
-            probe_state = registry.ensure(uuid)
-            if probe_state is not None:
-                probe_info, active_connection, active_client = probe_state.model_info(model_registry)
-            else:
-                active_client = defaults["client"]
-                active_connection = defaults["connection"]
-                probe_info = model_registry.resolve(
-                    active_connection.provider,
-                    active_client.model,
-                    active_connection.api_format,
-                    active_connection.model_info,
-                )
-        try:
-            models = active_client.list_models()
-        except ChatError as exc:
-            self._error(502, str(exc))
-            return
-        model_registry.merge_remote(active_client.last_models_payload)
-        self._json(200, {
-            "models": models,
-            "current": active_client.model,
-            "connection": active_connection.name,
-            "info": probe_info.to_dict(),
-        })
-        return
-    def route_get_api_model_info(self, request):
-        parsed = request.parsed
-        payload = request.body
-        params = parse_qs(parsed.query)
-        requested = (params.get("model") or [""])[0]
-        # 子 agent 配置界面要知道"这个连接下的某个模型能不能看图/出图"，
-        # 所以要能指定连接；不指定就仍用当前会话/全局默认，保持旧行为。
-        wanted_connection = (params.get("connection") or [""])[0].strip()
-        uuid = (params.get("session") or [""])[0].strip()
-        if wanted_connection:
-            raw_profile = (config_state["config"].get("connections") or {}).get(
-                wanted_connection
-            )
-            if not isinstance(raw_profile, dict):
-                self._error(404, f"unknown connection: {wanted_connection}")
-                return
-            try:
-                active_connection = connection_from_profile(
-                    wanted_connection, raw_profile
-                )
-            except ConfigError as exc:
-                self._error(400, str(exc))
-                return
-            active_client = defaults["client"]
-            # 这条连接自己配的模型才是默认值，别拿全局默认连接的模型
-            # 来凑——否则"这个连接的模型能力"问出来的是另一家的。
-            default_model = active_connection.model
-        else:
-            info_state = registry.ensure(uuid)
-            if info_state is not None:
-                active_connection = resolve_connection(info_state.connection_name)
-                active_client = info_state.client()
-            else:
-                active_client = defaults["client"]
-                active_connection = defaults["connection"]
-            default_model = active_client.model
-        target = requested.strip() or default_model
-        override = (
-            active_connection.model_info
-            if target == default_model
-            and active_connection.name == defaults["connection"].name
-            else None
-        )
-        info = model_registry.resolve(
-            active_connection.provider,
-            target,
-            active_connection.api_format,
-            override,
-        )
-        payload = {
-            "provider": active_connection.provider,
-            "connection": active_connection.name,
-            "model": target,
-            "info": info.to_dict(),
-            # 只认 models.json 里明确写过能力的条目。remote 只是从
-            # /models 探测到的名字，不够格当"已配置"。
-            "needs_model_info": info.source in ("fallback", "remote"),
-            # 两个能力都按 models.json 的字面含义给：
-            #   input  含 image -> 能识别图片
-            #   output 含 image -> 能生成图片
-            "input_image": "image" in info.input if info.input_known else None,
-            "output_image": "image" in info.output if info.output_known else None,
-        }
-        self._json(200, payload)
-        return
-    def route_get_api_connections(self, request):
-        parsed = request.parsed
-        payload = request.body
-        with config_lock:
-            self._json(
-                200,
-                public_connections(
-                    config_state["config"],
-                    config_path,
-                    defaults["connection"].name,
-                ),
-            )
-        return
-    def route_get_api_shells(self, request):
-        parsed = request.parsed
-        payload = request.body
-        with lock:
-            self._json(200, workspace.shell_state.to_dict())
-        return
-    def route_get_api_task_profiles(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 合并后的全量：内置的 + 磁盘上覆盖的，每个带 source 和 path。
-        self._json(200, {
-            "task_profiles": workspace.task_profile_store.all_merged(),
-            "limits": {
-                "name_max": TASK_PROFILE_NAME_MAX,
-                "description_max": TASK_PROFILE_DESC_MAX,
-                "instructions_max": TASK_PROFILE_INSTRUCTIONS_MAX,
-                "steps_min": TASK_PROFILE_STEPS_MIN,
-                "steps_max": TASK_PROFILE_STEPS_MAX,
-            },
-        })
-        return
-    def route_get_api_bots(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._json(200, {
-            "bots": [_public_bot(bot) for bot in bot_store.list()],
-        })
-        return
-    def route_get_api_bots_detail(self, request):
-        parsed = request.parsed
-        payload = request.body
-        params = parse_qs(parsed.query)
-        bot_id = (params.get("id") or [""])[0].strip()
-        bot = bot_store.get(bot_id)
-        if bot is None:
-            self._error(404, "bot not found")
-            return
-        self._json(200, {
-            "bot": _public_bot(bot),
-            "markdown": render_bot_markdown(bot),
-        })
-        return
-    def route_get_api_bots_preview(self, request):
-        parsed = request.parsed
-        payload = request.body
-        params = parse_qs(parsed.query)
-        bot_id = (params.get("id") or [""])[0].strip()
-        bot = bot_store.get(bot_id)
-        if bot is None:
-            self._error(404, "bot not found")
-            return
-        # The real prompt, built by the same function the turn uses, so
-        # what the user previews is exactly what the model receives.
-        self._json(200, {
-            "prompt": build_system_message(None, preview_bot=bot)["content"],
-        })
-        return
-    def route_get_api_slash_spec(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 斜杠命令表的单一来源；前端读一次就够，动态候选值另外按需取。
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        session = registry.ensure(uuid)
-        target_workspace = (
-            session.workspace
-            if session is not None and session.workspace is not None
-            else default_workspace
-        )
-        self._json(200, {
-            "commands": [cmd.to_dict() for cmd in slash_commands_for("web")],
-            "help": slash_help_lines("web"),
-            "has_session": session is not None,
-            "workspace": getattr(target_workspace, "root", ""),
-        })
-        return
-    def route_get_api_settings(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._json(200, settings_snapshot())
-        return
-    def route_get_api_state(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        session = registry.ensure(uuid)
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        current_info, active_connection, active_client = session.model_info(model_registry)
-        active_reasoning = active_client.reasoning
-        if True:
-            snapshot = session.snapshot()
-            context_state = session.context_state(current_info, active_client)
-            self._json(200, {
-                "session": snapshot["session"],
-                "model": active_client.model,
-                "connection": active_connection.name,
-                "base_url": active_connection.base_url,
-                "api_format": active_connection.api_format,
-                "config_path": config_path,
-                "workspace": session.workspace_root(),
-                "workspace_missing": session.workspace_missing(),
-                "default_workspace": default_workspace,
-                # 每格对话各报自己的 shell：A 切成 zsh 不该让 B 也变成 zsh。
-                "shell": (
-                    session.workspace.shell_state.to_dict()
-                    if session.workspace is not None
-                    else workspace.shell_state.to_dict()
-                ),
-                "busy": snapshot["active"],
-                "waiting": snapshot["waiting"],
-                "confirm": bool(workspace.confirm),
-                "plan_pending": snapshot["plan_pending"],
-                "show_thinking": snapshot["show_thinking"],
-                "stream": snapshot["stream"],
-                "reasoning": {
-                    "label": active_reasoning.label if active_reasoning else "",
-                    "provider": active_reasoning.provider if active_reasoning else "",
-                    "level": active_reasoning.level if active_reasoning else "",
-                    "supported": bool(active_client.supports_reasoning_config),
-                },
-                "model_info": current_info.to_dict(),
-                "context": context_state,
-                "auto_compact": resolved_compact()["auto"],
-                "idle_compact": resolved_compact()["idle"],
-                "compact_raw": {
-                    "auto": dict(compact_raw["auto"]),
-                    "idle": dict(compact_raw["idle"]),
-                },
-                "messages": session.history(),
-            })
-        return
-    def route_get_api_stream(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        session = registry.ensure(uuid)
-        if session is None:
-            self._json(200, {
-                "stream": bool(defaults["stream_enabled"]),
-                "default": True,
-            })
-            return
-        self._json(200, {
-            "stream": session.snapshot()["stream"],
-            "default": True,
-        })
-        return
-    def route_get_api_chat_attach(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 挂到正在跑的那个回合上，把后续事件转给这个页面。
-        # 用于刷新/重开浏览器之后：那个回合不是本页发起的，原先的
-        # SSE 已经随旧页面消失，不挂上来就只能看到一份冻住的历史。
-        if not self._check_token():
-            return
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        session = registry.ensure(uuid)
-        if session is None:
-            self._error(404, "session not found")
-            return
-        if not session.active:
-            # 已经跑完了：不需要挂，告诉前端直接重读一次历史就行。
-            self._json(200, {"attached": False, "running": "idle"})
-            return
-        if not self._sse_start():
-            return
-        finished = threading.Event()
-        # 不能叫 lock：do_GET 里还有个模块级的 lock，在这个函数里
-        # 一赋值就会把整个函数的 lock 变成局部变量，前面那些
-        # `with lock:` 全部变成 UnboundLocalError。
-        write_lock = threading.Lock()
 
-        def sink(payload: dict[str, Any]) -> None:
-            # 本页已经走掉了就停：继续写只会每步撞一次 broken pipe。
-            if finished.is_set():
-                raise ConnectionError("detached")
-            with write_lock:
-                self._sse(payload)
-            if payload.get("type") == "done":
-                finished.set()
 
-        # 订阅和 active 检查在同一个锁里做：回合可能刚好在这中间跑完，
-        # 那样 done 已经发过了，再等就永远等不到。
-        subscriber = session.subscribe(sink)
-        if subscriber is None:
-            self._sse({"type": "done", "attached": False})
-            return
-        try:
-            # 回合结束时 publish(done) 会置位 finished。这里只等它，
-            # 不自己造超时：一轮可能跑很久，截断反而丢掉后续事件。
-            while not finished.wait(1.0):
-                if self._client_gone:
-                    break
-        finally:
-            finished.set()
-            session.unsubscribe(subscriber)
-        return
-    def route_get_api_runtime(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
-        session = registry.ensure(uuid)
-        if session is None:
-            # Polled before a session exists (fresh page): answer from
-            # the global defaults rather than 404, so the UI can render.
-            current_info = model_registry.resolve(
-                defaults["connection"].provider,
-                defaults["client"].model,
-                defaults["connection"].api_format,
-                defaults["connection"].model_info,
-            )
-            self._json(200, {
-                "busy": False,
-                "api_format": defaults["connection"].api_format,
-                "show_thinking": bool(defaults["show_thinking"]),
-                "stream": bool(defaults["stream_enabled"]),
-                "stream_timeouts": dict(stream_timeouts),
-                "workspace": workspace.root,
-                "default_workspace": default_workspace,
-                "session": None,
-                "model": defaults["client"].model,
-                "connection": defaults["connection"].name,
-                "reasoning": {
-                    "label": defaults["client"].reasoning.label if defaults["client"].reasoning else "",
-                    "provider": defaults["client"].reasoning.provider if defaults["client"].reasoning else "",
-                    "level": defaults["client"].reasoning.level if defaults["client"].reasoning else "",
-                    "supported": bool(defaults["client"].supports_reasoning_config),
-                },
-                "model_info": current_info.to_dict(),
-                "context": {"tokens": 0, "window": current_info.context_window, "percent": 0},
-                "plan_mode": bool(workspace._plan_mode_default),
-                "plan_guard": str(workspace._plan_guard_default),
-                "plan_pending": False,
-                "bot": DEFAULT_BOT_ID,
-                "read_only": bool(workspace.read_only),
-                "confirm": bool(workspace.confirm),
-                "live_max_lines": int(workspace.live_max_lines),
-            })
-            return
-        current_info, active_connection, active_client = session.model_info(model_registry)
-        active_reasoning = active_client.reasoning
-        if True:
-            snapshot = session.snapshot()
-            context_state = session.context_state(current_info, active_client)
-            self._json(200, {
-                "busy": snapshot["active"],
-                "waiting": snapshot["waiting"],
-                "api_format": active_connection.api_format,
-                "show_thinking": snapshot["show_thinking"],
-                "stream": snapshot["stream"],
-                "stream_timeouts": dict(stream_timeouts),
-                "workspace": session.workspace_root(),
-                "default_workspace": default_workspace,
-                "session": snapshot["session"],
-                "model": active_client.model,
-                "connection": active_connection.name,
-                "reasoning": {
-                    "label": active_reasoning.label if active_reasoning else "",
-                    "provider": active_reasoning.provider if active_reasoning else "",
-                    "level": active_reasoning.level if active_reasoning else "",
-                    "supported": bool(active_client.supports_reasoning_config),
-                },
-                "model_info": current_info.to_dict(),
-                "context": context_state,
-                "plan_mode": snapshot["plan_mode"],
-                "plan_guard": snapshot["plan_guard"],
-                "plan_pending": snapshot["plan_pending"],
-                "bot": session.bot_id,
-                "read_only": session.read_only,
-                "confirm": bool(workspace.confirm),
-                "live_max_lines": int(workspace.live_max_lines),
-            })
-        return
-    def route_get_api_compact_config(self, request):
-        parsed = request.parsed
-        payload = request.body
-        resolved = resolved_compact()
-        self._json(200, {
-            "presets": AUTO_COMPACT_PRESETS,
-            "auto_compact": resolved["auto"],
-            "idle_compact": resolved["idle"],
-            "compress": {
-                "enabled": compression_enabled(),
-                "limit": COMPRESS_SETTINGS.get("limit"),
-                "resolved_limit": compression_limit(),
-                "min_limit": COMPRESS_MIN_LIMIT,
-                "max_limit": COMPRESS_MAX_LIMIT,
-            },
-            "compact_raw": {
-                "auto": dict(compact_raw["auto"]),
-                "idle": dict(compact_raw["idle"]),
-            },
-        })
-        return
-    def route_post_api_approvals_respond(self, request):
-        parsed = request.parsed
-        payload = request.body
-        approval_id = payload.get("id")
-        allow = payload.get("allow")
-        uuid = payload.get("session")
-        if not isinstance(approval_id, str) or not approval_id:
-            self._error(400, "id must be a non-empty string")
-            return
-        if not isinstance(allow, bool):
-            self._error(400, "allow must be a boolean")
-            return
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.get(uuid.strip())
-        if session is None or not session.resolve_approval(approval_id, allow):
-            self._error(404, "approval request not found or expired")
-            return
-        self._json(200, {
-            "ok": True,
-            "id": approval_id,
-            "allow": allow,
-        })
-        return
-    def route_post_api_slash_complete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 补全候选。用 POST 是因为要带整行文本，GET 的 URL 会被输入
-        # 撑爆；候选值全部来自本地数据，不联网。
-        uuid = str(payload.get("session") or "").strip()
-        session = registry.ensure(uuid)
-        target_workspace = (
-            session.workspace
-            if session is not None and session.workspace is not None
-            else default_workspace
-        )
-        line = str(payload.get("line") or "")
-        raw_cursor = payload.get("cursor")
-        cursor = raw_cursor if isinstance(raw_cursor, int) and not isinstance(raw_cursor, bool) else None
-        candidates = slash_candidates(
-            line, cursor, scope="web", workspace=target_workspace
-        )[:60]
-        self._json(200, {
-            "candidates": [cand.to_dict() for cand in candidates],
-            # 前端据此决定 Enter 是「选中候选」还是「直接发送」：
-            # 一级命令本身就能用，不该被浮层抢走回车。
-            "level": slash_level(line, cursor),
-            "complete": slash_is_complete(line, cursor),
-        })
-        return
-    def route_post_api_settings(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # These are defaults for new sessions only; changing them while
-        # a turn runs no longer has to be blocked, because no running
-        # session reads them once its turn has started.
-        patch = payload.get("image_tools")
-        if patch is not None:
-            # 图片工具是独立的一块：配了就有能力，没配就没有工具。
-            # 不传这个键就是"别动它"，传 {} 才是"全部关掉"。
-            if not isinstance(patch, dict):
-                self._error(400, "image_tools must be an object")
-                return
-            with config_lock:
-                connections = set(
-                    (config_state["config"].get("connections") or {}).keys()
-                )
-            problems: list[str] = []
-            for kind, entry in patch.items():
-                if kind not in IMAGE_TOOL_KINDS:
-                    problems.append(
-                        f"unknown image tool {kind!r}; "
-                        f"expected one of {', '.join(IMAGE_TOOL_KINDS)}"
-                    )
-                    continue
-                if not isinstance(entry, dict):
-                    problems.append(f"image_tools.{kind} must be an object")
-                    continue
-                connection = entry.get("connection")
-                model = entry.get("model")
-                if not isinstance(connection, str) or not connection.strip():
-                    problems.append(f"image_tools.{kind}.connection is required")
-                elif connection.strip() not in connections:
-                    known = ", ".join(sorted(connections)) or "(none)"
-                    problems.append(
-                        f"image_tools.{kind}.connection {connection.strip()!r} "
-                        f"is not a saved connection; saved: {known}"
-                    )
-                if not isinstance(model, str) or not model.strip():
-                    problems.append(f"image_tools.{kind}.model is required")
-            if problems:
-                self._error(400, "; ".join(problems))
-                return
-            normalized_image_tools = _normalize_image_tools(patch)
-            with config_lock:
-                config_state["config"]["image_tools"] = normalized_image_tools
-                try:
-                    save_config(config_state["config"], config_path)
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return
-            # 立刻生效：工具列表按 signature 缓存，改了就要让缓存失效。
-            workspace.image_tools = normalized_image_tools
-            workspace.invalidate_tool_schemas()
-            self._json(200, {
-                **settings_snapshot(),
-                "applied": sorted(normalized_image_tools),
-                "restart_required": [],
-            })
-            return
-        # 预设不再是 /api/settings 的一个字段：它们存在 Markdown 文件里，
-        # 走 /api/task-profiles 单独读写，不碰 config.json，也不进这把锁。
-        if not isinstance(payload.get("defaults"), dict):
-            self._error(400, "defaults must be an object")
-            return
-        patch = payload.get("defaults")
-        with config_lock:
-            current = copy.deepcopy(
-                config_state["config"].get("defaults") or {}
-            )
-        merged = merge_defaults_patch(current, patch)
-        errors: list[str] = []
-        normalized = _normalize_defaults(merged, errors)
-        cwd = normalized.get("cwd")
-        if cwd:
-            expanded = _expand_user(str(cwd))
-            if not os.path.isdir(expanded):
-                errors.append(
-                    "cwd must be an existing directory"
-                )
-            else:
-                normalized["cwd"] = expanded
-        try:
-            detect_shell_state(str(normalized.get("shell") or "auto"))
-        except ShellError as exc:
-            errors.append(f"shell: {exc}")
-        if errors:
-            self._error(400, "; ".join(errors))
-            return
-        with config_lock:
-            config_state["config"]["defaults"] = normalized
-            try:
-                save_config(config_state["config"], config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-        changed = [
-            key
-            for key in patch
-            if key in normalized and normalized[key] != current.get(key)
-        ]
-        live_patch = {
-            key: normalized[key]
-            for key in changed
-            if key in LIVE_DEFAULT_KEYS
-        }
-        applied = apply_live_settings(live_patch)
-        restart_required = sorted(
-            set(changed) - LIVE_DEFAULT_KEYS
-        )
-        self._json(200, {
-            **settings_snapshot(),
-            "applied": applied,
-            "restart_required": restart_required,
-        })
-        return
-    def route_post_api_new(self, request):
-        parsed = request.parsed
-        payload = request.body
-        requested = payload.get("workspace")
-        if requested is not None:
-            if not isinstance(requested, str) or not requested.strip():
-                self._error(400, "workspace must be a non-empty string")
-                return
-            try:
-                new_root = normalize_workspace(requested, workspace.root)
-            except WorkspaceError as exc:
-                self._error(400, str(exc))
-                return
-        else:
-            new_root = workspace.root
-        # A new conversation is just a fresh entry in the session
-        # table. Nothing global is touched: the directory lives on the
-        # new session, so the conversation that was already running
-        # keeps answering about its own workspace instead of silently
-        # inheriting this one's.
-        fresh_uuid = os.urandom(4).hex()
-        fresh = registry.create(fresh_uuid)
-        fresh.bind_workspace(new_root)
-        fresh.set_plan(
-            bool(workspace._plan_mode_default),
-            str(workspace._plan_guard_default),
-        )
-        requested_bot = payload.get("bot")
-        if requested_bot is not None:
-            if not isinstance(requested_bot, str):
-                self._error(400, "bot must be a string")
-                return
-            bot = bot_store.get(requested_bot.strip())
-            if bot is None:
-                self._error(400, "unknown bot: " + requested_bot.strip())
-                return
-            fresh.set_bot(bot["id"])
-        # 提示词里带着工作目录，所以必须在本会话的目录定下来之后
-        # 才建：否则它描述的是进程默认目录。
-        fresh.replace_system_message(build_system_message(fresh))
-        # session 就是这一格的 id，和落盘后完全一致（create_session
-        # 会沿用它）。以前这里返回 null、另给一个 pending 字段，前端
-        # 得维护"占位 id"这套额外状态，还得在首轮结束时换一次身份。
-        self._json(200, {
-            "session": fresh_uuid,
-            "messages": [],
-            "workspace": fresh.workspace_root(),
-        })
-        return
-    def route_post_api_skills_action(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = (
-            workspace.skill_manager
-            if workspace.skills_enabled
-            else None
-        )
-        if manager is None:
-            self._error(400, "skills are disabled")
-            return
-        action = parsed.path[len("/api/skills/"):]
-        try:
-            if action == "create":
-                name = payload.get("name")
-                description = payload.get("description")
-                instructions = payload.get("instructions")
-                if not isinstance(name, str):
-                    self._error(400, "name must be a string")
-                    return
-                if not isinstance(description, str):
-                    self._error(400, "description must be a string")
-                    return
-                if not isinstance(instructions, str):
-                    self._error(400, "instructions must be a string")
-                    return
-                result = manager.create(
-                    name,
-                    description,
-                    instructions,
-                    str(payload.get("scope") or "user"),
-                )
-            elif action == "update":
-                name = payload.get("name")
-                if not isinstance(name, str):
-                    self._error(400, "name must be a string")
-                    return
-                description = payload.get("description")
-                instructions = payload.get("instructions")
-                if description is not None and not isinstance(
-                    description, str
-                ):
-                    self._error(400, "description must be a string")
-                    return
-                if instructions is not None and not isinstance(
-                    instructions, str
-                ):
-                    self._error(400, "instructions must be a string")
-                    return
-                if description is None and instructions is None:
-                    self._error(
-                        400,
-                        "description or instructions is required",
-                    )
-                    return
-                result = manager.update(
-                    name,
-                    description,
-                    instructions,
-                    str(payload.get("scope") or ""),
-                )
-            elif action == "install":
-                source = payload.get("source")
-                if not isinstance(source, str) or not source:
-                    self._error(400, "source must be a non-empty string")
-                    return
-                name = payload.get("name")
-                if name is not None and not isinstance(name, str):
-                    self._error(400, "name must be a string")
-                    return
-                result = manager.install(
-                    source,
-                    str(name or ""),
-                    str(payload.get("scope") or "user"),
-                )
-            elif action == "upload":
-                # 浏览器拿不到 <input type=file> 的真实路径，只能把内容传上来。
-                # 落成临时 zip 再交给 manager.install，后面解压、风险扫描、
-                # 审批、安装全部走同一条已验证的路径。
-                data_b64 = payload.get("content")
-                filename = payload.get("filename")
-                if not isinstance(data_b64, str) or not data_b64:
-                    self._error(400, "content must be a non-empty base64 string")
-                    return
-                if not isinstance(filename, str):
-                    self._error(400, "filename must be a string")
-                    return
-                name = payload.get("name")
-                if name is not None and not isinstance(name, str):
-                    self._error(400, "name must be a string")
-                    return
-                try:
-                    blob = base64.b64decode(data_b64, validate=True)
-                except (binascii.Error, ValueError):
-                    self._error(400, "content is not valid base64")
-                    return
-                if not blob:
-                    self._error(400, "uploaded file is empty")
-                    return
-                if len(blob) > SKILL_MAX_UPLOAD_BYTES:
-                    self._error(413, "uploaded file too large")
-                    return
-                # 只认 zip：目录和 git 源本来就不需要上传。
-                head = blob[:4]
-                if head[:2] != b"PK":
-                    self._error(400, "only .zip uploads are supported")
-                    return
-                tmpdir = tempfile.mkdtemp(prefix="skill-upload-")
-                try:
-                    safe = os.path.basename(filename or "skill.zip")
-                    if not safe.lower().endswith(".zip"):
-                        safe += ".zip"
-                    tmp_path = os.path.join(tmpdir, safe)
-                    with open(tmp_path, "wb") as handle:
-                        handle.write(blob)
-                    result = manager.install(
-                        tmp_path,
-                        str(name or ""),
-                        str(payload.get("scope") or "user"),
-                    )
-                finally:
-                    _force_rmtree(tmpdir)
-            elif action == "remove":
-                name = payload.get("name")
-                if not isinstance(name, str) or not name:
-                    self._error(400, "name must be a non-empty string")
-                    return
-                if payload.get("confirm") is not True:
-                    self._error(
-                        400,
-                        "confirm=true is required to remove a skill",
-                    )
-                    return
-                result = manager.delete_confirmed(
-                    name, str(payload.get("scope") or "")
-                )
-            elif action == "reload":
-                result = {
-                    "status": "reloaded",
-                    "count": manager.reload(),
-                }
-            elif action == "approve":
-                approval_id = payload.get("id")
-                if not isinstance(approval_id, str) or not approval_id:
-                    self._error(
-                        400, "id must be a non-empty string"
-                    )
-                    return
-                result = manager.approve(approval_id)
-            elif action == "reject":
-                approval_id = payload.get("id")
-                if not isinstance(approval_id, str) or not approval_id:
-                    self._error(
-                        400, "id must be a non-empty string"
-                    )
-                    return
-                result = manager.reject(approval_id)
-            else:
-                self._error(404, "unknown skills endpoint")
-                return
-        except (ToolError, OSError) as exc:
-            self._error(400, str(exc))
-            return
-        refresh_web_system_message()
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_mcp_resource_read(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None or not manager.enabled:
-            self._error(400, "MCP is disabled")
-            return
-        server = payload.get("server")
-        if not isinstance(server, str) or not server:
-            self._error(400, "server must be a non-empty string")
-            return
-        uri = payload.get("uri")
-        if not isinstance(uri, str) or not uri:
-            self._error(400, "uri must be a non-empty string")
-            return
-        try:
-            text = manager.read_resource_text(server, uri)
-        except ToolError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, "text": text})
-
-    def route_post_api_mcp_prompt_get(self, request):
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None or not manager.enabled:
-            self._error(400, "MCP is disabled")
-            return
-        server = payload.get("server")
-        if not isinstance(server, str) or not server:
-            self._error(400, "server must be a non-empty string")
-            return
-        name = payload.get("name")
-        if not isinstance(name, str) or not name:
-            self._error(400, "name must be a non-empty string")
-            return
-        arguments = payload.get("arguments") or {}
-        if not isinstance(arguments, dict):
-            self._error(400, "arguments must be an object")
-            return
-        try:
-            text = manager.get_prompt_text(server, name, arguments)
-        except ToolError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, "text": text})
-
-    def route_post_api_ssh(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.ssh
-        if manager is None:
-            manager = SshManager({}, enabled=False)
-            workspace.ssh = manager
-        action = parsed.path[len("/api/ssh/"):] if parsed.path != "/api/ssh" else ""
-        if action in ("on", "off"):
-            enabled = action == "on"
-            manager.enabled = enabled
-            workspace.ssh_enabled = enabled
-            with config_lock:
-                config_state["config"].setdefault("defaults", {})["ssh"] = enabled
-                try:
-                    save_config(config_state["config"], config_path)
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return
-            refresh_web_system_message()
-            self._json(200, {"ok": True, "enabled": enabled})
-            return
-        if action == "default":
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            if name not in manager.hosts:
-                self._error(404, f"unknown SSH host: {name}")
-                return
-            manager.default_host = name
-            with config_lock:
-                config_state["config"]["ssh_default_host"] = name
-                try:
-                    save_config(config_state["config"], config_path)
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return
-            self._json(200, {"ok": True, "default": name})
-            return
-        if action in ("add", "update", "remove"):
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            if action == "remove":
-                if name not in manager.hosts:
-                    self._error(404, f"unknown SSH host: {name}")
-                    return
-                del manager.hosts[name]
-                if manager.default_host == name:
-                    manager.default_host = None
-                    with config_lock:
-                        config_state["config"]["ssh_default_host"] = None
-            else:
-                raw_config = payload.get("config")
-                if not isinstance(raw_config, dict):
-                    self._error(400, "config must be an object")
-                    return
-                if action == "update" and name in manager.hosts:
-                    merged = dict(manager.hosts[name])
-                    merged.update(raw_config)
-                    raw_config = merged
-                normalized = _normalize_ssh_hosts({name: raw_config})
-                if name not in normalized:
-                    self._error(400, "invalid SSH host configuration")
-                    return
-                manager.hosts[name] = normalized[name]
-                if action == "add" and not manager.default_host:
-                    manager.default_host = name
-            with config_lock:
-                config_state["config"]["sshHosts"] = manager.hosts
-                config_state["config"]["ssh_default_host"] = manager.default_host
-                try:
-                    save_config(config_state["config"], config_path)
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return
-            refresh_web_system_message()
-            self._json(200, {"ok": True, "hosts": manager.public_hosts(), "default": manager.default_host})
-            return
-        if action == "test":
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            try:
-                result = manager.test(name)
-            except ToolError as exc:
-                self._error(400, str(exc))
-                return
-            self._json(200, {"ok": True, "result": result})
-            return
-        self._error(404, "not found")
-        return
-    def route_post_api_mcp_add(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None:
-            self._error(400, "MCP is disabled")
-            return
-
-        def persist() -> bool:
-            with config_lock:
-                config_state["config"]["mcpServers"] = manager.configs
-                try:
-                    save_config(
-                        config_state["config"],
-                        config_path,
-                    )
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return False
-            return True
-
-        if parsed.path in ("/api/mcp/on", "/api/mcp/off"):
-            enabled = parsed.path.endswith("/on")
-            manager.set_enabled(enabled)
-            with config_lock:
-                cfg_defaults = config_state["config"].setdefault(
-                    "defaults", default_settings()
-                )
-                cfg_defaults["mcp"] = enabled
-            if not persist():
-                return
-            self._json(200, {"ok": True, "enabled": enabled})
-            return
-
-        if parsed.path in ("/api/mcp/enable", "/api/mcp/disable"):
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            try:
-                server_status = manager.set_server_enabled(
-                    name, parsed.path.endswith("/enable")
-                )
-            except McpError as exc:
-                self._error(404, str(exc))
-                return
-            if not persist():
-                return
-            self._json(200, {"ok": True, "server": server_status})
-            return
-
-        if parsed.path == "/api/mcp/remove":
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            if not manager.remove_server(name):
-                self._error(404, f"unknown MCP server: {name}")
-                return
-            if not persist():
-                return
-            self._json(200, {"ok": True, "removed": name})
-            return
-
-        if parsed.path == "/api/mcp/test":
-            name = payload.get("name")
-            if not isinstance(name, str) or not name:
-                self._error(400, "name must be a non-empty string")
-                return
-            raw_config = payload.get("config")
-            probe = None
-            if raw_config is not None:
-                if not isinstance(raw_config, dict):
-                    self._error(400, "config must be an object")
-                    return
-                try:
-                    probe = validate_mcp_server(name, raw_config)
-                except ConfigError as exc:
-                    self._error(400, str(exc))
-                    return
-            result = manager.test_server(name, probe)
-            self._json(200, {"ok": True, **result})
-            return
-
-        name = payload.get("name")
-        if not isinstance(name, str) or not name:
-            self._error(400, "name must be a non-empty string")
-            return
-        raw_config = payload.get("config")
-        if not isinstance(raw_config, dict):
-            self._error(400, "config must be an object")
-            return
-        try:
-            if parsed.path == "/api/mcp/add":
-                if name in manager.configs:
-                    self._error(400, f"MCP server already exists: {name}")
-                    return
-                server_config = validate_mcp_server(name, raw_config)
-                manager.add_server(name, server_config)
-            else:
-                if name not in manager.configs:
-                    self._error(404, f"unknown MCP server: {name}")
-                    return
-                merged = dict(manager.configs[name])
-                merged.update(raw_config)
-                if merged.get("type") == "http":
-                    for key in ("command", "args", "cwd", "env"):
-                        merged.pop(key, None)
-                else:
-                    for key in ("url", "headers"):
-                        merged.pop(key, None)
-                server_config = validate_mcp_server(name, merged)
-                manager.update_server(name, server_config)
-        except (ConfigError, McpError) as exc:
-            self._error(400, str(exc))
-            return
-        if not persist():
-            return
-        self._json(200, {
-            "ok": True,
-            "name": name,
-            "server": manager.states.get(name, {}).get("status", "disabled"),
-        })
-        return
-    def route_post_api_mcp_restart(self, request):
-        parsed = request.parsed
-        payload = request.body
-        manager = workspace.mcp
-        if manager is None:
-            self._error(400, "MCP is disabled")
-            return
-        server = payload.get("server")
-        if not isinstance(server, str) or not server:
-            self._error(400, "server must be a non-empty string")
-            return
-        self._json(200, {"ok": True, "message": manager.restart(server)})
-        return
-    def route_post_api_task_profiles_save(self, request):
-        parsed = request.parsed
-        payload = request.body
-        name = payload.get("name")
-        if not isinstance(name, str) or not name.strip():
-            self._error(400, "name must be a non-empty string")
-            return
-        for key in ("description", "instructions", "model"):
-            value = payload.get(key)
-            if value is not None and not isinstance(value, str):
-                self._error(400, f"{key} must be a string")
-                return
-        for key in ("read_only", "enabled"):
-            value = payload.get(key)
-            if value is not None and not isinstance(value, bool):
-                self._error(400, f"{key} must be a boolean")
-                return
-        steps = payload.get("max_steps", TASK_PROFILE_STEPS_DEFAULT)
-        if isinstance(steps, bool) or not isinstance(steps, int):
-            self._error(400, "max_steps must be an integer")
-            return
-        try:
-            saved = workspace.task_profile_store.save({
-                "name": name.strip(),
-                "description": payload.get("description"),
-                "instructions": payload.get("instructions"),
-                "model": payload.get("model"),
-                "read_only": bool(payload.get("read_only", True)),
-                "max_steps": steps,
-                "enabled": bool(payload.get("enabled", True)),
-            })
-        except TaskProfileError as exc:
-            self._error(400, str(exc))
-            return
-        # 工具列表按签名缓存，改了预设要让下一次调用看到新列表。
-        workspace.invalidate_tool_schemas()
-        self._json(200, {
-            "task_profiles": workspace.task_profile_store.all_merged(),
-            "saved": saved,
-        })
-        return
-    def route_post_api_task_profiles_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        name = payload.get("name")
-        if not isinstance(name, str) or not name.strip():
-            self._error(400, "name must be a non-empty string")
-            return
-        try:
-            removed = workspace.task_profile_store.delete(name.strip())
-        except TaskProfileError as exc:
-            self._error(400, str(exc))
-            return
-        workspace.invalidate_tool_schemas()
-        self._json(200, {
-            "removed": removed,
-            "task_profiles": workspace.task_profile_store.all_merged(),
-        })
-        return
-    def route_post_api_bots_save(self, request):
-        parsed = request.parsed
-        payload = request.body
-        raw_id = payload.get("id")
-        if raw_id is not None and not isinstance(raw_id, str):
-            self._error(400, "id must be a string")
-            return
-        guidelines = payload.get("guidelines")
-        if guidelines is None:
-            guidelines = []
-        if not isinstance(guidelines, list) or any(
-            not isinstance(item, str) for item in guidelines
-        ):
-            self._error(400, "guidelines must be a list of strings")
-            return
-        for key in ("name", "avatar", "model", "connection", "greeting", "persona"):
-            value = payload.get(key)
-            if value is not None and not isinstance(value, str):
-                self._error(400, f"{key} must be a string")
-                return
-        try:
-            saved = bot_store.save({
-                "id": (raw_id or "").strip(),
-                "name": payload.get("name"),
-                "avatar": payload.get("avatar"),
-                "model": payload.get("model"),
-                "connection": payload.get("connection"),
-                "read_only": bool(payload.get("read_only")),
-                "greeting": payload.get("greeting"),
-                "persona": payload.get("persona"),
-                "guidelines": guidelines,
-            })
-        except BotError as exc:
-            self._error(400, str(exc))
-            return
-        # A live session may be talking as this bot: rebuild the prompt
-        # so the new rules take effect without reopening the tab.
-        refresh_web_system_message()
-        self._json(200, {
-            "bot": _public_bot(saved),
-            "markdown": render_bot_markdown(saved),
-        })
-        return
-    def route_post_api_bots_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        bot_id = payload.get("id")
-        if not isinstance(bot_id, str) or not bot_id.strip():
-            self._error(400, "id must be a non-empty string")
-            return
-        try:
-            removed = bot_store.delete(bot_id.strip())
-        except BotError as exc:
-            self._error(400, str(exc))
-            return
-        refresh_web_system_message()
-        self._json(200, {"deleted": removed})
-        return
-    def route_post_api_bots_duplicate(self, request):
-        parsed = request.parsed
-        payload = request.body
-        bot_id = payload.get("id")
-        name = payload.get("name")
-        if not isinstance(bot_id, str) or not bot_id.strip():
-            self._error(400, "id must be a non-empty string")
-            return
-        if name is not None and not isinstance(name, str):
-            self._error(400, "name must be a string")
-            return
-        try:
-            created = bot_store.duplicate(bot_id.strip(), (name or "").strip())
-        except BotError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {
-            "bot": _public_bot(created),
-            "markdown": render_bot_markdown(created),
-        })
-        return
-    def route_post_api_bots_reset(self, request):
-        parsed = request.parsed
-        payload = request.body
-        try:
-            bot = bot_store.reset_default()
-        except BotError as exc:
-            self._error(400, str(exc))
-            return
-        refresh_web_system_message()
-        self._json(200, {
-            "bot": _public_bot(bot),
-            "markdown": render_bot_markdown(bot),
-        })
-        return
-    def route_post_api_session_bot(self, request):
-        parsed = request.parsed
-        payload = request.body
-        session_id = payload.get("session")
-        bot_id = payload.get("bot")
-        if not isinstance(session_id, str) or not session_id.strip():
-            self._error(400, "session must be a non-empty string")
-            return
-        if not isinstance(bot_id, str) or not bot_id.strip():
-            self._error(400, "bot must be a non-empty string")
-            return
-        bot = bot_store.get(bot_id.strip())
-        if bot is None:
-            self._error(400, "unknown bot: " + bot_id.strip())
-            return
-        try:
-            target = registry.open(session_id.strip())
-        except SessionError as exc:
-            self._error(404, str(exc))
-            return
-        # A turn in flight holds messages[0]; swapping the bot under it
-        # would change the system prompt mid-turn and interleave two
-        # writes on the transcript. Same rule as /api/delete.
-        if not self.require_idle(target, "switch the bot"):
-            return
-        target.set_bot(bot["id"])
-        target.replace_system_message(build_system_message(target))
-        self._json(200, {"session": target.uuid, "bot": _public_bot(bot)})
-        return
-    def route_post_api_session_flags(self, request):
-        parsed = request.parsed
-        payload = request.body
-        session_id = payload.get("session")
-        if not isinstance(session_id, str) or not session_id:
-            self._error(400, "session must be a non-empty string")
-            return
-        pinned = payload.get("pinned")
-        archived = payload.get("archived")
-        if pinned is not None and not isinstance(pinned, bool):
-            self._error(400, "pinned must be a boolean")
-            return
-        if archived is not None and not isinstance(archived, bool):
-            self._error(400, "archived must be a boolean")
-            return
-        if archived is True:
-            # Hide a conversation only when nothing is writing to it.
-            live_state = registry.get(session_id)
-            if live_state is not None and live_state.active:
-                self._error(400, "cannot archive a session that is running")
-                return
-        try:
-            flags = set_session_flags(
-                session_id, pinned=pinned, archived=archived
-            )
-        except SessionError as exc:
-            self._error(404, str(exc))
-            return
-        self._json(200, {"session": session_id, **flags})
-        return
-    def route_post_api_workspace_rename(self, request):
-        parsed = request.parsed
-        payload = request.body
-        raw_workspace = payload.get("workspace")
-        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
-            self._error(400, "workspace must be a non-empty string")
-            return
-        new_name = payload.get("name")
-        if not isinstance(new_name, str):
-            self._error(400, "name must be a string")
-            return
-        try:
-            result = _rename_workspace(raw_workspace.strip(), new_name)
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_workspace_bulk(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 对整组会话批量操作：归档 / 取消归档 / 移到回收站 / 彻底删除。
-        raw_workspace = payload.get("workspace")
-        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
-            self._error(400, "workspace must be a non-empty string")
-            return
-        action = payload.get("action")
-        if not isinstance(action, str) or action not in (
-            "archive", "unarchive", "trash", "purge"
-        ):
-            self._error(400, "action must be archive/unarchive/trash/purge")
-            return
-        try:
-            result = bulk_workspace_sessions(
-                raw_workspace.strip(), action, registry
-            )
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_workspace_browse(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 给「添加工作区」的目录选择器用。只读，只列子目录。
-        # 路径留空就当用户目录：选择器第一次打开应该落在那里。
-        raw_path = payload.get("path")
-        if raw_path is None:
-            raw_path = ""
-        if not isinstance(raw_path, str):
-            self._error(400, "path must be a string")
-            return
-        show_hidden = payload.get("show_hidden")
-        try:
-            result = _browse_directories(
-                raw_path.strip(), bool(show_hidden)
-            )
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_workspace_register(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 用户点名了一个工作区：立刻登记，别等会话落盘才出现。
-        raw_workspace = payload.get("workspace")
-        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
-            self._error(400, "workspace must be a non-empty string")
-            return
-        # 名称是可选的：不传就沿用目录名。传了就复用重命名的全部校验
-        # （非空、长度、重名），避免这里和 rename 各写一套规则。
-        raw_name = payload.get("name")
-        if raw_name is not None and not isinstance(raw_name, str):
-            self._error(400, "name must be a string")
-            return
-        try:
-            # 名称在同一次表写入里生效，不再“先登记再重命名”：
-            # 那样重名失败会留下一个已经加进侧栏的工作区。
-            result = _register_workspace(raw_workspace.strip(), raw_name)
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_workspace_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 删工作区只能从这里来。删会话不会连带删工作区。
-        raw_workspace = payload.get("workspace")
-        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
-            self._error(400, "workspace must be a non-empty string")
-            return
-        try:
-            result = _delete_workspace(raw_workspace.strip())
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_workspace_pin(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # 工作区组的置顶只是排序偏好，和会话自己的 pinned 是两回事。
-        raw_workspace = payload.get("workspace")
-        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
-            self._error(400, "workspace must be a non-empty string")
-            return
-        pinned = payload.get("pinned")
-        if not isinstance(pinned, bool):
-            self._error(400, "pinned must be a boolean")
-            return
-        try:
-            result = _set_workspace_pinned(raw_workspace.strip(), pinned)
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"ok": True, **result})
-        return
-    def route_post_api_session_title(self, request):
-        parsed = request.parsed
-        payload = request.body
-        title = payload.get("title")
-        if not isinstance(title, str):
-            self._error(400, "title must be a string")
-            return
-        session_id = payload.get("session")
-        if session_id is not None and not isinstance(session_id, str):
-            self._error(400, "session must be a string")
-            return
-        target = session_id.strip() if isinstance(session_id, str) else ""
-        if not target:
-            self._error(400, "session is required")
-            return
-        live_state = registry.get(target)
-        try:
-            if live_state is not None and live_state.loaded:
-                normalized = live_state.set_title(title)
-            else:
-                normalized = set_session_title(target, title)
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {"session": target, "title": normalized})
-        return
-    def route_post_api_session_export(self, request):
-        parsed = request.parsed
-        payload = request.body
-        session_id = payload.get("session")
-        if not isinstance(session_id, str) or not session_id:
-            self._error(400, "session must be a non-empty string")
-            return
-        include_thinking = payload.get("include_thinking", True)
-        include_tools = payload.get("include_tools", True)
-        if not isinstance(include_thinking, bool) or not isinstance(include_tools, bool):
-            self._error(400, "include_thinking/include_tools must be booleans")
-            return
-        rows = session_summaries()
-        row = next(
-            (item for item in rows if item.get("uuid") == session_id),
-            None,
-        )
-        if row is None:
-            self._error(404, f"session not found: {session_id}")
-            return
-        messages: list[dict[str, Any]] = []
-        try:
-            # full=True: exporting is about the user's transcript, not
-            # the model's context. Without it everything before the
-            # last compaction is dropped from the exported Markdown.
-            load_session(session_id, messages, full=True)
-        except SessionError as exc:
-            self._error(400, str(exc))
-            return
-        markdown = render_history(
-            messages,
-            str(row.get("model") or "?"),
-            str(row.get("workspace") or "?"),
-            include_tools=include_tools,
-            include_thinking=include_thinking,
-        )
-        self._json(200, {
-            "filename": session_export_filename(
-                session_id, str(row.get("title") or "")
-            ),
-            "markdown": markdown,
-        })
-        return
-    def route_post_api_schedules_history(self, request):
-        parsed = request.parsed
-        payload = request.body
-        if scheduler is None:
-            self._error(404, "scheduled tasks are disabled")
-            return
-        task_id = payload.get("id")
-        if not isinstance(task_id, str) or not task_id:
-            self._error(400, "id must be a non-empty string")
-            return
-        limit = payload.get("limit", 10)
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            self._error(400, "limit must be an integer")
-            return
-        try:
-            self._json(200, {
-                "history": scheduler.history_text(task_id, limit),
-                "runs": read_schedule_runs(
-                    scheduler._find_task(task_id)["id"],
-                    max(1, min(limit, 50)),
-                    scheduler.base_dir,
-                ),
-            })
-        except ToolError as exc:
-            self._error(404, str(exc))
-        return
-    def route_post_api_schedules_run(self, request):
-        parsed = request.parsed
-        payload = request.body
-        if scheduler is None:
-            self._error(404, "scheduled tasks are disabled")
-            return
-        task_id = payload.get("id")
-        if not isinstance(task_id, str) or not task_id:
-            self._error(400, "id must be a non-empty string")
-            return
-        try:
-            if parsed.path == "/api/schedules/run":
-                text = scheduler.trigger(task_id)
-            elif parsed.path == "/api/schedules/delete":
-                text = scheduler.delete_task(task_id)
-            else:
-                enabled = payload.get("enabled")
-                if not isinstance(enabled, bool):
-                    self._error(400, "enabled must be a boolean")
-                    return
-                text = scheduler.set_enabled(task_id, enabled)
-        except ToolError as exc:
-            self._error(404, str(exc))
-            return
-        self._json(200, {"ok": True, "message": text})
-        return
-    def route_post_api_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = payload.get("session")
-        if not isinstance(uuid, str):
-            self._error(400, "session must be a string")
-            return
-        # purge=True 直接从磁盘删掉，不进回收站（侧栏右键的"删除会话"）。
-        purge = payload.get("purge") is True
-        target_state = registry.get(uuid)
-        if target_state is not None:
-            if not self.require_idle(target_state, "delete a session"):
-                return
-        # 新建后一条消息都没发的会话只有内存槽，没有 transcript 文件。
-        # 拿会话文件去删会报 "session not found"，但用户看到的确实是
-        # 侧栏上一行，删它是合理操作，所以这种情况只丢内存槽。
-        unsaved = target_state is not None and target_state.session_uuid is None
-        if not unsaved:
-            try:
-                if purge:
-                    destroy_session(uuid)
-                else:
-                    delete_session(uuid)
-            except SessionError as exc:
-                self._error(404, str(exc))
-                return
-        # Drop the in-memory copy too, otherwise a later request would
-        # keep the deleted transcript alive in that session slot.
-        dropped = registry.drop(uuid)
-        workspace.drop_plan_state(uuid)
-        remaining = registry.count()
-        self._json(200, {
-            "deleted": uuid,
-            "trashed": not purge,
-            "purged": purge,
-            "dropped": dropped is not None,
-            "open_sessions": remaining,
-            # 空会话本来就没有文件，说“已移到回收站”会误导。
-            "unsaved": unsaved,
-        })
-        return
-    def route_post_api_session_restore(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid:
-            self._error(400, "session must be a non-empty string")
-            return
-        try:
-            restored = restore_session(uuid)
-        except SessionError as exc:
-            self._error(404, str(exc))
-            return
-        self._json(200, {
-            "ok": True,
-            "restored": uuid,
-            "session": os.path.basename(restored),
-        })
-        return
-    def route_post_api_session_trash_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid:
-            self._error(400, "session must be a non-empty string")
-            return
-        try:
-            removed = delete_trashed_session(uuid)
-        except SessionError as exc:
-            self._error(404, str(exc))
-            return
-        workspace.drop_plan_state(uuid)
-        self._json(200, {
-            "ok": True,
-            "deleted": uuid,
-            "path": os.path.basename(removed),
-        })
-        return
-    def route_post_api_session_trash_empty(self, request):
-        parsed = request.parsed
-        payload = request.body
-        days = payload.get("days")
-        if days is not None and (
-            not isinstance(days, int)
-            or isinstance(days, bool)
-            or days < 0
-        ):
-            self._error(400, "days must be a non-negative integer")
-            return
-        removed = purge_trash(days)
-        self._json(200, {"ok": True, "removed": len(removed)})
-        return
-    def route_post_api_session_prune(self, request):
-        parsed = request.parsed
-        payload = request.body
-        keep_count = payload.get("keep_count")
-        keep_days = payload.get("keep_days")
-        max_bytes = payload.get("max_bytes")
-        confirm = payload.get("confirm", False)
-        if not isinstance(confirm, bool):
-            self._error(400, "confirm must be a boolean")
-            return
-        for name, value in (
-            ("keep_count", keep_count),
-            ("keep_days", keep_days),
-            ("max_bytes", max_bytes),
-        ):
-            if value is not None and (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-            ):
-                self._error(400, f"{name} must be a non-negative integer")
-                return
-        if keep_count is None and keep_days is None and max_bytes is None:
-            self._error(400, "provide keep_count, keep_days or max_bytes")
-            return
-        # Never prune a conversation some tab currently has open.
-        protect = registry.ids_in_use()
-        try:
-            rows = prune_sessions(
-                keep_count=keep_count,
-                keep_days=keep_days,
-                max_bytes=max_bytes,
-                protect=protect,
-                dry_run=not confirm,
-            )
-        except (ValueError, SessionError) as exc:
-            self._error(400, str(exc))
-            return
-        self._json(200, {
-            "ok": True,
-            "dry_run": not confirm,
-            "total_size": sum(row["size"] for row in rows),
-            "sessions": [
-                {key: value for key, value in row.items() if key != "path"}
-                for row in rows
-            ],
-        })
-        return
-    def route_post_api_open(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session must be a non-empty string")
-            return
-        uuid = uuid.strip()
-        # Opening is a per-session operation: it loads this
-        # conversation into memory on first touch and returns its
-        # messages, without touching any other session.
-        #
-        # The directory comes back with it: ensure_loaded reads the
-        # workspace recorded in the transcript's meta, so reopening a
-        # conversation puts it back in its own directory instead of
-        # leaving it in whatever directory the server started with.
-        try:
-            session = registry.open(uuid)
-        except SessionError as exc:
-            self._error(404, str(exc))
-            return
-        session.touch()
-        snapshot = session.snapshot()
-        # 返回请求里的 id，而不是磁盘上的 uuid：新建但还没发过消息的
-        # 会话没有磁盘 uuid，前端只有一个占位 id，必须能对得上。
-        self._json(200, {
-            "session": snapshot["session"] or uuid,
-            "uuid": uuid,
-            "messages": session.history(),
-            "workspace": session.workspace_root(),
-            # 目录被移走/删掉时，工具会全部失败。把这件事告诉前端，
-            # 否则用户只看到一连串"not a file"，不知道是路径没了。
-            "workspace_missing": session.workspace_missing(),
-            "model": snapshot["model"] or defaults["client"].model,
-            "connection": snapshot["connection"] or defaults["connection"].name,
-            # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
-            # 前端两处写法就得分叉，容易一处漏改。
-            "running": (
-                "waiting" if snapshot["waiting"]
-                else ("running" if snapshot["active"] else "idle")
-            ),
-        })
-        return
-    def route_post_api_model_info(self, request):
-        parsed = request.parsed
-        payload = request.body
-        model = payload.get("model")
-        if not isinstance(model, str) or not model.strip():
-            self._error(400, "model must be a non-empty string")
-            return
-        wanted_connection = (payload.get("connection") or "").strip()
-        fields: dict[str, Any] = {}
-        for key, limit in (
-            ("context_window", 100_000_000),
-            ("max_output_tokens", 10_000_000),
-        ):
-            if key in payload:
-                value = payload[key]
-                if (
-                    isinstance(value, int)
-                    and not isinstance(value, bool)
-                    and 1 <= value <= limit
-                ):
-                    fields[key] = value
-                else:
-                    self._error(400, f"{key} must be a positive integer")
-                    return
-        for key in ("input", "output", "reasoning_providers"):
-            if key in payload:
-                value = payload[key]
-                if not isinstance(value, list) or not all(
-                    isinstance(item, str) and item.strip()
-                    for item in value
-                ):
-                    self._error(400, f"{key} must be a list of strings")
-                    return
-                fields[key] = [item.strip() for item in value]
-        for key in ("supports_tools", "supports_reasoning"):
-            if key in payload:
-                value = payload[key]
-                if value is not None and not isinstance(value, bool):
-                    self._error(400, f"{key} must be true, false or null")
-                    return
-                fields[key] = value
-        if "notes" in payload:
-            value = payload["notes"]
-            if not isinstance(value, str):
-                self._error(400, "notes must be a string")
-                return
-            fields["notes"] = value
-        with config_lock:
-            # 能力写在哪条 provider 名下，取决于这个模型属于哪个连接。
-            # 以前这里硬用默认连接，于是给 minimax 的模型配能力会写进
-            # deepseek 的条目里——看着像配好了，实际永远不生效。
-            if wanted_connection:
-                raw_profile = (
-                    config_state["config"].get("connections") or {}
-                ).get(wanted_connection)
-                if not isinstance(raw_profile, dict):
-                    self._error(404, f"unknown connection: {wanted_connection}")
-                    return
-                try:
-                    active_connection = connection_from_profile(
-                        wanted_connection, raw_profile
-                    )
-                except ConfigError as exc:
-                    self._error(400, str(exc))
-                    return
-            else:
-                active_connection = defaults["connection"]
-            if active_connection.model_info:
-                self._error(
-                    400,
-                    "connection-level model_info overrides models.json; "
-                    "edit the connection profile instead",
-                )
-                return
-            try:
-                info = upsert_model_info(
-                    active_connection.provider,
-                    model.strip(),
-                    fields,
-                    model_registry.path,
-                    active_connection.api_format,
-                )
-            except OSError as exc:
-                self._error(500, f"cannot save model info: {exc}")
-                return
-            model_registry.set_info(info)
-        self._json(200, {
-            "provider": active_connection.provider,
-            "model": model.strip(),
-            "info": info.to_dict(),
-            "needs_model_info": info.source in ("fallback", "remote"),
-        })
-        return
-    def route_post_api_model(self, request):
-        parsed = request.parsed
-        payload = request.body
-        model = payload.get("model")
-        if not isinstance(model, str) or not model.strip():
-            self._error(400, "model must be a non-empty string")
-            return
-        connection = payload.get("connection")
-        if connection is not None and not isinstance(connection, str):
-            self._error(400, "connection must be a string")
-            return
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        requested_connection = (connection or "").strip()
-        requested_model = model.strip()
-        # Switching mid-turn would leave run_turn holding the old
-        # client while the session hands out a new one, so refuse it.
-        if not self.require_idle(session, "change the model"):
-            return
-        # Validate before committing, then let the session own the
-        # switch: it rebuilds its client and records the pair on its
-        # own transcript. The global default is left untouched, which
-        # is what keeps two sessions on different models.
-        try:
-            probe, active_client = session.use_model(
-                requested_connection, requested_model
-            )
-        except ConfigError as exc:
-            self._error(400, str(exc))
-            return
-        except SessionError as exc:
-            self._error(500, str(exc))
-            return
-        warning = reasoning_model_warning(
-            active_client.reasoning, active_client.model
-        )
-        info = model_registry.resolve(
-            probe.provider,
-            active_client.model,
-            probe.api_format,
-            probe.model_info,
-        )
-        self._json(200, {
-            "model": active_client.model,
-            "connection": probe.name,
-            "reasoning_warning": warning,
-            "info": info.to_dict(),
-            "needs_model_info": info.source in ("fallback", "remote"),
-        })
-        return
-    def route_post_api_stream(self, request):
-        parsed = request.parsed
-        payload = request.body
-        enabled = payload.get("enabled")
-        if not isinstance(enabled, bool):
-            self._error(400, "enabled must be a boolean")
-            return
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        session.set_stream(enabled)
-        self._json(200, {"stream": enabled})
-        return
-    def route_post_api_thinking(self, request):
-        parsed = request.parsed
-        payload = request.body
-        show = payload.get("show")
-        if not isinstance(show, bool):
-            self._error(400, "show must be a boolean")
-            return
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        session.set_show_thinking(show)
-        self._json(200, {"show_thinking": show})
-        return
-    def route_post_api_plan(self, request):
-        parsed = request.parsed
-        payload = request.body
-        enabled = payload.get("enabled")
-        if not isinstance(enabled, bool):
-            self._error(400, "enabled must be a boolean")
-            return
-        guard = payload.get("guard")
-        if guard is not None and guard not in PLAN_GUARD_MODES:
-            self._error(
-                400,
-                "guard must be one of: " + ", ".join(PLAN_GUARD_MODES),
-            )
-            return
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        # Plan mode belongs to this conversation only; another session
-        # can stay in execute mode.
-        state_now = session.set_plan(enabled, guard)
-        refresh_web_system_message()
-        self._json(200, {
-            "plan_mode": state_now["plan_mode"],
-            "plan_guard": state_now["plan_guard"],
-        })
-        return
-    def route_post_api_reasoning(self, request):
-        parsed = request.parsed
-        payload = request.body
-        value = payload.get("value")
-        if not isinstance(value, str):
-            self._error(400, "value must be a string")
-            return
-        with config_lock:
-            active_client = defaults["client"]
-            active_connection = defaults["connection"]
-            if not active_client.supports_reasoning_config:
-                self._error(
-                    400,
-                    "current protocol does not support reasoning settings",
-                )
-                return
-            if value.strip():
-                try:
-                    reasoning = _parse_reasoning(value)
-                except ReasoningError as exc:
-                    self._error(400, str(exc))
-                    return
-                allowed = reasoning_providers_for_format(
-                    active_connection.api_format
-                )
-                if reasoning.provider not in allowed:
-                    self._error(
-                        400,
-                        f"reasoning provider {reasoning.provider} is not "
-                        f"supported with {active_connection.api_format}; "
-                        f"use one of: {', '.join(allowed)}",
-                    )
-                    return
-            else:
-                reasoning = None
-            active_client.reasoning = reasoning
-            reasoning_state["config"] = reasoning
-            warning = reasoning_model_warning(reasoning, active_client.model)
-            self._json(200, {
-                "reasoning": {
-                    "label": reasoning.label if reasoning else "",
-                    "provider": reasoning.provider if reasoning else "",
-                    "level": reasoning.level if reasoning else "",
-                    "supported": True,
-                },
-                "reasoning_warning": warning,
-            })
-        return
-    def route_post_api_shell(self, request):
-        parsed = request.parsed
-        payload = request.body
-        name = payload.get("name")
-        if not isinstance(name, str) or not name.strip():
-            self._error(400, "name must be a non-empty string")
-            return
-        uuid = (payload.get("session") or "").strip()
-        with lock:
-            try:
-                # 有会话就切这一格的 shell：两个会话可以各用一种，
-                # 互相不影响。没有会话（页面还没建对话）才落到进程默认。
-                scope = None
-                if uuid:
-                    bound = registry.ensure(uuid)
-                    scope = bound.workspace if bound is not None else None
-                if scope is not None:
-                    current = scope.shell_state.switch(name.strip())
-                else:
-                    current = workspace.shell_state.switch(name.strip())
-            except (ToolError, ShellError) as exc:
-                self._error(400, str(exc))
-                return
-            state = (
-                scope.shell_state if scope is not None else workspace.shell_state
-            )
-            self._json(200, state.to_dict())
-        return
-    def route_post_api_connections_models(self, request):
-        parsed = request.parsed
-        payload = request.body
-        connections = config_state["config"].get("connections") or {}
-        raw_name = payload.get("name")
-        existing = connections.get(raw_name) if isinstance(raw_name, str) else {}
-        if not isinstance(existing, dict):
-            existing = {}
-        base_url = payload.get("base_url") or existing.get("base_url")
-        api_format = payload.get("api_format") or existing.get("api_format") or DEFAULT_API_FORMAT
-        provider = payload.get("provider") or existing.get("provider") or "custom"
-        model = payload.get("model") or existing.get("model") or DEFAULT_MODEL
-        api_key = payload.get("api_key", existing.get("api_key", ""))
-        if api_key is None:
-            api_key = existing.get("api_key", "")
-        if not isinstance(api_key, str):
-            self._error(400, "api_key must be a string")
-            return
-        if not isinstance(provider, str) or not provider.strip():
-            provider = "custom"
-        if not isinstance(model, str) or not model.strip():
-            model = DEFAULT_MODEL
-        auth = (
-            payload.get("anthropic_auth")
-            or existing.get("anthropic_auth")
-            or PROVIDER_PRESETS.get(provider, {}).get(
-                "anthropic_auth", DEFAULT_ANTHROPIC_AUTH
-            )
-        )
-        version = (
-            payload.get("anthropic_version")
-            or existing.get("anthropic_version")
-            or DEFAULT_ANTHROPIC_VERSION
-        )
-        try:
-            if api_format not in API_FORMATS:
-                raise ConfigError(
-                    f"api_format must be one of: {', '.join(API_FORMATS)}"
-                )
-            base_url = _validate_base_url(base_url)
-            if not api_key:
-                api_key = os.environ.get("OPENAI_API_KEY", "")
-                if (
-                    not api_key
-                    and base_url.rstrip("/") == DEFAULT_BASE_URL.rstrip("/")
-                ):
-                    api_key = DEFAULT_API_KEY
-            probe_connection = Connection(
-                base_url=base_url,
-                model=model,
-                api_format=api_format,
-                api_key=api_key,
-                provider=provider,
-                anthropic_auth=auth,
-                anthropic_version=version,
-            )
-            models = fetch_model_ids(probe_connection)
-        except ConfigError as exc:
-            self._error(400, str(exc))
-            return
-        except ChatError as exc:
-            self._error(502, str(exc))
-            return
-        self._json(200, {"models": models})
-        return
-    def route_post_api_connections_save(self, request):
-        parsed = request.parsed
-        payload = request.body
-        try:
-            name = _validate_connection_name(payload.get("name"))
-        except ConfigError as exc:
-            self._error(400, str(exc))
-            return
-        with config_lock:
-            cfg = config_state["config"]
-            connections = cfg.get("connections") or {}
-            existing = connections.get(name) or {}
-            if not isinstance(existing, dict):
-                existing = {}
-            raw = {
-                "provider": payload.get("provider") or existing.get("provider") or "custom",
-                "base_url": payload.get("base_url") or existing.get("base_url"),
-                "api_format": payload.get("api_format")
-                or existing.get("api_format")
-                or DEFAULT_API_FORMAT,
-                "model": payload.get("model") or existing.get("model"),
-                "api_key": payload.get("api_key", existing.get("api_key", "")),
-                "anthropic_auth": payload.get("anthropic_auth")
-                or existing.get("anthropic_auth"),
-                "anthropic_version": payload.get("anthropic_version")
-                or existing.get("anthropic_version"),
-                "model_info": payload.get("model_info", existing.get("model_info")),
-            }
-            if raw["api_key"] is None:
-                raw["api_key"] = existing.get("api_key", "")
-            try:
-                normalized = _normalize_profile(name, raw)
-                saved_connection = connection_from_profile(name, normalized)
-            except ConfigError as exc:
-                self._error(400, str(exc))
-                return
-            make_active = payload.get("make_active", True)
-            if not isinstance(make_active, bool):
-                self._error(400, "make_active must be a boolean")
-                return
-            draft = copy.deepcopy(cfg)
-            draft.setdefault("connections", {})
-            draft["connections"][name] = normalized
-            if make_active:
-                draft["active"] = name
-            try:
-                save_config(draft, config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-            config_state["config"] = draft
-            warning = None
-            saved_info = model_registry.resolve(
-                saved_connection.provider,
-                saved_connection.model,
-                saved_connection.api_format,
-                saved_connection.model_info,
-            )
-            if make_active:
-                # "Make active" sets the global default only. Sessions
-                # that already picked a connection keep it.
-                defaults["client"] = client_factory(saved_connection)
-                defaults["connection"] = saved_connection
-                apply_stream_timeouts(defaults["client"])
-                # 跟着全局默认走的会话要重新跟着走。默认连接换了，它们
-                # 不能还捧着旧连接的 client——不然 /api/state 会报出
-                # "连接是新的、模型是旧的"这种错配。
-                for entry in registry.following_default():
-                    if not entry.snapshot()["active"]:
-                        entry.follow_default()
-                if scheduler is not None:
-                    scheduler.update_context(
-                        saved_connection, defaults["client"].model
-                    )
-                if workspace.memory is not None:
-                    workspace.memory.update_context(
-                        saved_connection, defaults["client"].model
-                    )
-                if (
-                    saved_connection.api_format != "openai-chat-completions"
-                    and reasoning_state.get("config") is not None
-                ):
-                    warning = (
-                        "--reasoning is only supported by openai-chat-completions; "
-                        "it will not be sent with this connection"
-                    )
-            self._json(200, {
-                "connection": {
-                    "name": name,
-                    "provider": normalized["provider"],
-                    "base_url": normalized["base_url"],
-                    "api_format": normalized["api_format"],
-                    "model": normalized["model"],
-                    "key_hint": mask_api_key(normalized["api_key"]),
-                    "has_key": bool(normalized["api_key"]),
-                    "active": draft.get("active") == name,
-                },
-                "active": draft.get("active"),
-                "reasoning_warning": warning,
-                "model_info": saved_info.to_dict(),
-                "needs_model_info": (
-                    make_active
-                    and saved_info.source in ("fallback", "remote")
-                ),
-            })
-        return
-    def route_post_api_connections_use(self, request):
-        parsed = request.parsed
-        payload = request.body
-        name = payload.get("name")
-        if not isinstance(name, str) or not name:
-            self._error(400, "name must be a non-empty string")
-            return
-        with config_lock:
-            cfg = config_state["config"]
-            connections = cfg.get("connections") or {}
-            if name not in connections:
-                self._error(404, f"unknown connection: {name}")
-                return
-            try:
-                selected = connection_from_profile(name, connections[name])
-            except ConfigError as exc:
-                self._error(400, str(exc))
-                return
-            draft = copy.deepcopy(cfg)
-            draft["active"] = name
-            try:
-                save_config(draft, config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-            config_state["config"] = draft
-            defaults["client"] = client_factory(selected)
-            defaults["connection"] = selected
-            apply_stream_timeouts(defaults["client"])
-            # 同上：跟着全局默认走的会话重新跟着走。
-            for entry in registry.following_default():
-                if not entry.snapshot()["active"]:
-                    entry.follow_default()
-            if scheduler is not None:
-                scheduler.update_context(selected, defaults["client"].model)
-            if workspace.memory is not None:
-                workspace.memory.update_context(
-                    selected, defaults["client"].model
-                )
-            warning = None
-            if (
-                selected.api_format != "openai-chat-completions"
-                and reasoning_state.get("config") is not None
-            ):
-                warning = (
-                    "--reasoning is only supported by openai-chat-completions; "
-                    "it will not be sent with this connection"
-                )
-            selected_info = model_registry.resolve(
-                selected.provider,
-                selected.model,
-                selected.api_format,
-                selected.model_info,
-            )
-            self._json(200, {
-                "active": name,
-                "model": selected.model,
-                "api_format": selected.api_format,
-                "reasoning_warning": warning,
-                "model_info": selected_info.to_dict(),
-                "needs_model_info": selected_info.source in ("fallback", "remote"),
-            })
-        return
-    def route_post_api_connections_update_model(self, request):
-        parsed = request.parsed
-        payload = request.body
-        # Update the default model for a connection. This changes the
-        # connection's config, not the current session's model.
-        name = payload.get("name")
-        model = payload.get("model")
-        if not isinstance(name, str) or not name:
-            self._error(400, "name must be a non-empty string")
-            return
-        if not isinstance(model, str) or not model:
-            self._error(400, "model must be a non-empty string")
-            return
-        with config_lock:
-            cfg = config_state["config"]
-            connections = cfg.get("connections") or {}
-            if name not in connections:
-                self._error(404, f"unknown connection: {name}")
-                return
-            profile = connections[name]
-            if not isinstance(profile, dict):
-                self._error(500, f"connection {name} is malformed")
-                return
-            # Update the model field
-            profile["model"] = model
-            draft = copy.deepcopy(cfg)
-            try:
-                save_config(draft, config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-            config_state["config"] = draft
-            # If this is the active connection, update the default client
-            if cfg.get("active") == name:
-                try:
-                    selected = connection_from_profile(name, profile)
-                except ConfigError as exc:
-                    self._error(400, str(exc))
-                    return
-                defaults["client"] = client_factory(selected)
-                defaults["connection"] = selected
-                apply_stream_timeouts(defaults["client"])
-                # 默认模型也变了，跟着全局默认走的会话要重新跟一次。
-                for entry in registry.following_default():
-                    if not entry.snapshot()["active"]:
-                        entry.follow_default()
-                if scheduler is not None:
-                    scheduler.update_context(selected, defaults["client"].model)
-                if workspace.memory is not None:
-                    workspace.memory.update_context(
-                        selected, defaults["client"].model
-                    )
-            self._json(200, {
-                "ok": True,
-                "connection": name,
-                "model": model,
-            })
-        return
-    def route_post_api_connections_delete(self, request):
-        parsed = request.parsed
-        payload = request.body
-        name = payload.get("name")
-        if not isinstance(name, str) or not name:
-            self._error(400, "name must be a non-empty string")
-            return
-        with config_lock:
-            cfg = config_state["config"]
-            connections = cfg.get("connections") or {}
-            if name not in connections:
-                self._error(404, f"unknown connection: {name}")
-                return
-            if cfg.get("active") == name or defaults["connection"].name == name:
-                self._error(400, "cannot delete the active connection")
-                return
-            if registry.any_using_connection(name):
-                self._error(
-                    400,
-                    "a live session is using this connection; switch it first",
-                )
-                return
-            draft = copy.deepcopy(cfg)
-            del draft["connections"][name]
-            try:
-                save_config(draft, config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-            config_state["config"] = draft
-            self._json(200, {"deleted": name, "active": draft.get("active")})
-        return
-    def route_post_api_compact(self, request):
-        parsed = request.parsed
-        payload = request.body
-        keep = payload.get("keep", COMPACT_DEFAULT_KEEP)
-        if isinstance(keep, bool) or not isinstance(keep, int) or not 0 <= keep <= 100:
-            self._error(400, "keep must be an integer between 0 and 100")
-            return
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._error(404, "session is not open")
-            return
-        # Compaction rewrites the message list of exactly this session.
-        if not self.require_idle(session, "compact"):
-            return
-        current_info, _conn, active_client = session.model_info(model_registry)
-        try:
-            stats, messages = session.compact(
-                active_client, keep, int(current_info.context_window)
-            )
-        except CompactError as exc:
-            self._error(400, str(exc))
-            return
-        except ChatError as exc:
-            self._error(502, f"summarization failed: {exc}")
-            return
-        except SessionError as exc:
-            self._error(500, str(exc))
-            return
-        # 前端要拿这几个数才算得出「已压缩：N 条 → M 条，约 X → Y tokens」。
-        # 只回 messages 的话每个字段都是 undefined。
-        self._json(200, {
-            "session": session.snapshot()["session"],
-            "messages": messages,
-            "before_total": stats.get("before_total", 0),
-            "after_messages": stats.get("after_messages", 0),
-            "before_messages": stats.get("before_messages", 0),
-            "kept_messages": stats.get("kept_messages", 0),
-            "before_tokens": stats.get("before_tokens", 0),
-            "after_tokens": stats.get("after_tokens", 0),
-            "summary": stats.get("summary", ""),
-            "dropped": stats.get("dropped", 0),
-        })
-        return
-    def route_post_api_compact_config(self, request):
-        parsed = request.parsed
-        payload = request.body
-        try:
-            new_auto, new_idle = apply_compact_overrides(
-                compact_raw["auto"],
-                compact_raw["idle"],
-                payload,
-            )
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        try:
-            new_compress = apply_compression_overrides(
-                payload.get("compress"),
-                {
-                    "enabled": compression_enabled(),
-                    "limit": COMPRESS_SETTINGS.get("limit"),
-                },
-            )
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        compact_raw["auto"] = new_auto
-        compact_raw["idle"] = new_idle
-        if new_compress is not None:
-            configure_compression(
-                new_compress["enabled"], new_compress["limit"]
-            )
-        persist = bool(payload.get("persist"))
-        if persist:
-            with config_lock:
-                draft = copy.deepcopy(config_state["config"])
-                cfg_defaults = draft.setdefault("defaults", {})
-                cfg_defaults["auto_compact"] = {
-                    "enabled": bool(new_auto.get("enabled", False)),
-                    "level": new_auto.get("level") or AUTO_COMPACT_DEFAULT_LEVEL,
-                    "threshold": new_auto.get("threshold"),
-                    "target_ratio": new_auto.get("target_ratio"),
-                    "keep": new_auto.get("keep"),
-                }
-                cfg_defaults["idle_compact"] = {
-                    "enabled": bool(new_idle.get("enabled", False)),
-                    "minutes": int(new_idle.get("minutes", 10)),
-                    "level": new_idle.get("level"),
-                    "min_context_percent": int(
-                        new_idle.get("min_context_percent", 20)
-                    ),
-                    "min_messages": int(new_idle.get("min_messages", 6)),
-                }
-                if new_compress is not None:
-                    cfg_defaults["compress"] = {
-                        "enabled": bool(new_compress["enabled"]),
-                        "limit": new_compress["limit"],
-                    }
-                try:
-                    save_config(draft, config_path)
-                except ConfigError as exc:
-                    self._error(500, str(exc))
-                    return
-                config_state["config"] = draft
-        resolved = resolved_compact()
-        self._json(200, {
-            "auto_compact": resolved["auto"],
-            "idle_compact": resolved["idle"],
-            "compress": {
-                "enabled": compression_enabled(),
-                "limit": COMPRESS_SETTINGS.get("limit"),
-                "resolved_limit": compression_limit(),
-            },
-            "compact_raw": {
-                "auto": dict(compact_raw["auto"]),
-                "idle": dict(compact_raw["idle"]),
-            },
-            "saved": persist,
-        })
-        return
-    def route_post_api_chat_stop(self, request):
-        parsed = request.parsed
-        payload = request.body
-        uuid = payload.get("session")
-        if not isinstance(uuid, str) or not uuid.strip():
-            self._error(400, "session is required")
-            return
-        session = registry.ensure(uuid.strip())
-        if session is None:
-            self._json(200, {"stopping": False})
-            return
-        # Stop only this session's turn. This used to set one global
-        # event, so stopping in one tab killed whatever was running
-        # in the other as well.
-        stopping = session.request_stop()
-        self._json(200, {"stopping": stopping})
-        return
-    def route_post_api_chat(self, request):
-        parsed = request.parsed
-        payload = request.body
-        self._handle_chat(payload, parsed.path.endswith("/stream"))
-        return
 
     # ---- routing table ----
     router = Router()
+    app.router = router
     router.add("GET", "/healthz", route_get_healthz, auth="none", body=False)
     router.add("GET", "/favicon.ico", route_get_favicon_ico, auth="none", body=False)
     router.add("GET", "/", route_get_root, auth="none", body=False)
@@ -51339,7 +52062,7 @@ def main(argv: list[str] | None = None) -> int:
             hosts[alias] = entry
             save_config(current, config_path)
             normalised = _normalize_ssh_hosts(hosts)
-        ssh_manager.hosts = normalised
+        ssh_manager.replace_hosts(normalised)
         detail = (
             f"{entry.get('user', '')}{'@' if entry.get('user') else ''}"
             f"{entry.get('host', '')}"
@@ -51509,7 +52232,7 @@ def main(argv: list[str] | None = None) -> int:
         sink = make_turn_sink(show_thinking)
         try:
             run_turn(
-                runtime.client, runtime.workspace, messages, runtime.max_steps, render_output,
+                runtime.client, runtime.workspace, messages, runtime.max_steps,
                 show_thinking, session,
                 emit=sink.emit,
                 emit_data=sink.emit_data,
@@ -51517,7 +52240,6 @@ def main(argv: list[str] | None = None) -> int:
                 verbose_tools=args.verbose_tools,
                 context_window=model_info.context_window,
                 stream=stream_runtime["current"],
-                stream_flush_ms=args.stream_flush_ms,
             )
         finally:
             sink.finish()
@@ -51629,7 +52351,7 @@ def main(argv: list[str] | None = None) -> int:
             sink = make_turn_sink(args.thinking)
             try:
                 ok = run_turn(
-                    runtime.client, runtime.workspace, messages, runtime.max_steps, render_output,
+                    runtime.client, runtime.workspace, messages, runtime.max_steps,
                     args.thinking, session,
                     emit=sink.emit,
                     emit_data=sink.emit_data,
@@ -51637,7 +52359,6 @@ def main(argv: list[str] | None = None) -> int:
                     verbose_tools=args.verbose_tools,
                     context_window=model_info.context_window,
                     stream=stream_runtime["current"],
-                    stream_flush_ms=args.stream_flush_ms,
                 )
             finally:
                 sink.finish()

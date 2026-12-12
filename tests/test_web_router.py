@@ -9,6 +9,7 @@
 
 Run: python3 tests/test_web_router.py
 """
+import ast
 import importlib.util
 import os
 import re
@@ -98,13 +99,17 @@ samples = {
 check("key routes registered", samples <= set(keys), samples - set(keys))
 
 # 旧的 if/else 派发必须已经消失：do_GET / do_POST 只调用 _dispatch。
+tree = ast.parse(source)
+handler = next(
+    node for node in ast.walk(tree)
+    if isinstance(node, ast.ClassDef) and node.name == "Handler"
+)
 for method in ("GET", "POST"):
-    match = re.search(
-        r"def do_%s\(self\).*?(?=\n        def )" % method,
-        source,
-        re.S,
+    fn = next(
+        node for node in handler.body
+        if isinstance(node, ast.FunctionDef) and node.name == "do_" + method
     )
-    body = match.group(0) if match else ""
+    body = ast.get_source_segment(source, fn) or ""
     check("%s is a thin adapter" % method, 'self._dispatch("%s")' % method in body, body[:200])
     check("%s has no path dispatch" % method, "parsed.path ==" not in body, body[:200])
 
@@ -128,6 +133,26 @@ def route_matches(path):
 missing = sorted(path for path in frontend if not route_matches(path))
 check("frontend paths are all routed", not missing, missing)
 check("frontend paths found", len(frontend) >= 90, len(frontend))
+
+# 结构：路由 handler 和 HTTP Handler 都必须在模块级，run_web 只负责装配。
+top_functions = {
+    node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+}
+top_classes = {
+    node.name for node in tree.body if isinstance(node, ast.ClassDef)
+}
+check(
+    "route handlers are module-level",
+    "route_get_api_sessions" in top_functions and "route_post_api_chat" in top_functions,
+    sorted(name for name in top_functions if name.startswith("route_"))[:5],
+)
+check("Handler is module-level", "Handler" in top_classes, sorted(top_classes))
+run_web = next(
+    node for node in tree.body
+    if isinstance(node, ast.FunctionDef) and node.name == "run_web"
+)
+check("run_web is a thin assembly", run_web.end_lineno - run_web.lineno < 300,
+      run_web.end_lineno - run_web.lineno)
 
 
 # ---------------------------------------------------------------------------

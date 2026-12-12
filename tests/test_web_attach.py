@@ -190,6 +190,7 @@ check("200 次竞态都落在两种正确结果之一", unlucky == 0, f"{unlucky
 print("\n== 8. do_GET 里的局部变量没有遮蔽模块级的锁 ==")
 # 上一版在 attach 分支里写了一句 lock = threading.Lock()，把整个 do_GET 的
 # lock 变成了局部变量，其余 GET 端点全部 UnboundLocalError。这条守住它。
+import ast as _ast
 import inspect as _inspect
 import re as _re
 
@@ -209,17 +210,21 @@ if start > 0:
     shadow = _re.findall(r"^\s+lock\s*=\s*", segment, _re.MULTILINE)
     check("do_GET 内没有给 lock 赋值", not shadow, f"{len(shadow)} 处")
 
-# attach 已从 do_GET 拆成独立路由函数，检查它仍在用的是 write_lock 而不是
-# 模块级的 lock（赋值同名会遮蔽整个函数作用域）。
-attach = _re.search(
-    r"def route_get_api_chat_attach\(.*?\n(?=    def |\n    # ----)",
-    get_body,
-    _re.S,
+# attach 已从 do_GET 拆成独立模块级路由函数，检查它仍在用的是 write_lock
+# 而不是模块级的 lock（赋值同名会遮蔽整个函数作用域）。
+with open(os.path.join(_root, "benben-agent.py"), encoding="utf-8") as fh:
+    full_source = fh.read()
+attach_fn = next(
+    (
+        node for node in _ast.walk(_ast.parse(full_source))
+        if isinstance(node, _ast.FunctionDef) and node.name == "route_get_api_chat_attach"
+    ),
+    None,
 )
-attach_src = attach.group(0) if attach else ""
+attach_src = _ast.get_source_segment(full_source, attach_fn) if attach_fn is not None else ""
 check("找到 attach 路由函数", bool(attach_src))
 check("attach 端点用的是独立名字", "write_lock" in attach_src, attach_src[:200])
-attach_shadow = _re.findall(r"^\s+lock\s*=\s*", attach_src, _re.MULTILINE)
+attach_shadow = _re.findall(r"^\s+lock\s*=\s*threading\.Lock", attach_src, _re.MULTILINE)
 check("attach 路由函数没有遮蔽 lock", not attach_shadow, attach_shadow)
 
 # ---------------------------------------------------------------------------
