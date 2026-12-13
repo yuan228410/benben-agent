@@ -70,6 +70,7 @@ python3 tests/test_web_approval.py
 python3 tests/test_approval_diff.py
 python3 tests/test_settings_web.py
 python3 tests/test_plan_sessions_web.py
+python3 tests/test_plan_structured.py
 python3 tests/test_tool_cache_isolation.py
 python3 tests/test_context_meter.py
 python3 tests/test_outline_cache.py
@@ -132,10 +133,11 @@ python3 tests/test_bots.py
 | `test_skills_manage.py` | 技能创建/更新/删除、默认全局作用域、目录/zip/git 安装、风险扫描、待确认批准、备份、工具暴露、CLI |
 | `test_skills_web.py` | Web 技能列表/搜索/详情/创建/编辑/删除/安装/批准/拒绝、禁用模式 |
 | `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`）；另有几个专项回归：切会话时日志区不消失、侧栏圆点状态、发送按钮收尾、点开会话渲染历史（本地 busy 卡住时也照常渲染）、工作区分组（会话删光后工作区仍在）、新建会话对话框不把事件对象当路径、连接与模型两个下拉框保持同步（切连接后模型列表跟着换、无效模型名自动纠正、改模型写回配置、全局默认显示正确） |
-| `test_web_approval.py` | Web 审批：允许/拒绝/停止/超时、计划模式守卫弹窗、非流式 409、前端弹窗 HTML |
+| `test_web_approval.py` | Web 审批：允许/拒绝/停止/超时、计划模式严格只读、非流式 409、前端弹窗 HTML |
 | `test_approval_diff.py` | 审批框里看得到改了什么：`edit_file` 给带上下文行的 unified diff（`---`/`+++`/`@@`/被删行/新增行/相邻未改行）、`multi_edit` 每个文件各一份、`write_file` 覆盖已有文件时给 diff（能看到被覆盖的原文）、新建文件退回内容预览、内容未变时不显示空 diff 头、拒绝审批时 diff 只作展示而文件保持原样 |
 | `test_settings_web.py` | Web 默认设置：读取/保存、立即生效、重启项、校验、密钥隐藏、对话中 409 |
-| `test_plan_sessions_web.py` | 计划状态按会话隔离、切换后不串计划、删除后计划清理、恢复会话不还原已删计划 |
+| `test_plan_sessions_web.py` | 计划状态按会话隔离、切换后不串计划、删除后计划清理、恢复会话不还原已删计划；Web 批准/退回 API 记录选中步骤、退回原因并保留计划模式；问题回答、重新提交后的历史、回滚 API、未落盘会话不产生孤儿计划文件 |
+| `test_plan_structured.py` | 结构化计划数据模型：字段归一化/去重/兼容旧格式、严格只读工具列表（含只读 MCP）、`get_plan`、`update_plan_draft`、`request_side_effect` 审批、全部/选中步骤批准、退回原因、执行步骤状态、未回答问题阻止批准、未 running 步骤时写操作硬拦截、步骤/计划级自动验收、模型不更新步骤时强制失败、失败后 replan、历史回滚、问题回答、计划文件持久化/恢复/删除、错误 plan id 和空步骤选择 |
 | `test_compact.py` | 会话压缩、compact 标记、恢复 |
 | `test_compact_stats_web.py` | 压缩统计要送到浏览器：`compact_history` 的 stats 字段齐全且方向正确、`WebSession.compact` 返回 `(stats, view)` 而不是只回 view、`/api/compact` 回包里六个统计字段都是数字而非 null（走真实 HTTP 对话 + 本地假模型全链路）、前端格式化在字段缺失/为 null 时不输出 undefined |
 | `test_reasoning.py` | `--reasoning` 映射和请求字段 |
@@ -153,7 +155,7 @@ python3 tests/test_bots.py
 | `test_web_connections.py` | Web 连接设置、会话标题/导出、工具详情、思考/停止控件、会话回收站恢复/永久删除/清空 |
 | `test_shell.py` | shell 检测顺序、`$SHELL` 优先、Windows 编码、工具切换、自动回退、系统提示；只读判定的隐藏写入通道（换行绕过、`sed` 的 `e`/`w`/`s///w`/`s///e`/`-f`、`git -c` 的危险配置键）以及正常命令不被误伤 |
 | `test_shell_choice.py` | `run_command` 的 `shell` 参数：按指定 shell 执行、不改默认、不回退、只读判定、工具描述 |
-| `test_plan_mode.py` | 计划模式：工具不削减、`submit_plan`、守卫三档、提示词、CLI、Web API、配置持久化、会话级计划状态 |
+| `test_plan_mode.py` | 计划模式：严格只读工具裁剪、结构化 `submit_plan`、提示词、CLI、Web API、配置持久化、会话级计划状态 |
 | `test_prompt_sections.py` | 提示词条件注入：GUI/SSH 段只在对应开关打开时出现、默认不含、不重复 schema 已有内容、通用安全约束在任何组合下都在 |
 | `test_prompt_truth.py` | 提示词与工具列表必须一致：计划模式按会话取值、`confirm` 决定审批说明、one_shot/scheduled 不承诺弹窗、文件工具如实支持绝对路径、schema 里 `required` 都是已声明的属性 |
 | `test_py38_syntax.py` | Python 3.8 兼容性与编译期警告：整份源码能按 3.8 语法解析、`__future__.annotations` 是首个语句、`NamedTuple` 注解不被求值、编译不产生 `SyntaxWarning`、`sre_parse`/`re._parser` 垫片可用、BRE 转义与字面量预过滤行为不变 |
@@ -192,12 +194,12 @@ python3 tests/test_bots.py
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
-| `test_retention.py` | trace/checkpoint/notification/audit 按天数清理、0 禁用、配置校验；删除会话时 trace/checkpoint 同步清理。 |
+| `test_retention.py` | trace/checkpoint/notification/plan/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
 | `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
 | `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量 |
 | `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |
-| `test_core_features.py` | 0.63 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
-| `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰 |
+| `test_core_features.py` | 0.65 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
+| `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰；计划状态写入独立目录 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
 | `test_session_workspace.py` | 会话级工作区（`SessionWorkspace`）：`Workspace.root`/`shell_state`/`skills` 按上下文变量解析、无绑定时回落进程默认、两个工作区交替绑定互不污染、`read_file` 的相对路径基准随会话、`ShellState` 不共享（一个会话切 shell 不影响另一个）、会话的目录一旦定下不可重绑、记忆条目标注的工作区随会话、系统提示描述的是本会话目录、后台任务按会话归属（看不到/停不掉别人的，报错不泄露别人的 job id）、归属标识不随 uuid 重编而变 |
 | `test_workspace_isolation_e2e.py` | 多会话工作区端到端：真起 `--web`，两个会话各在一个工作区时各自回报自己的目录、`/api/new` 不再改进程默认（串台根因）、建完 B 后回头问 A 仍报 A 的目录、会话列表里每行各报自己的目录、`/api/shell` 按会话切换且不影响其他会话 |
@@ -224,7 +226,7 @@ python3 tests/test_bots.py
 | `test_uploaded_image_paths.py` | 上传图片的路径要告诉模型：上传即落盘、消息里带真实路径、落盘时复用已写好的文件不写第二遍、重复落盘幂等、`describe_image` 能吃会话图片引用、工具描述不再说「你不能看图」、CLI 用用户原路径、重新加载后路径仍在、没有图片时不加任何东西 |
 | `test_bots.py` | 机器人（bot）：内置默认 bot 不落盘也有出厂人设与准则、Markdown 渲染与解析往返一致、frontmatter 缺失也能解析、保存/删除/复制/恢复出厂、名称与长度校验、会话 meta 记录 bot、切换 bot 追加记录且后写的赢、升级前的旧会话回落到默认 bot、提示词按「身份→平台事实→行为准则→工具指引」分层、bot 的标题被降级因而伪造不了系统段落 |
 | `test_web_router.py` | Web 路由框架：精确/参数匹配、重复注册拒绝、405 + Allow、do_GET/do_POST 只调用 `_dispatch`、路由表无重复、WEB_HTML 的 `/api` 路径与注册表双向一致、端到端 405/404 |
-| `test_tool_registry.py` | 工具元数据单一事实源：schema 与 `TOOL_METADATA` 双向覆盖、只读/并行/写/GUI/计划守卫/SSH/记忆集合均由元数据派生、dispatch 从元数据生成、条件工具与 MCP 资源单独处理 |
+| `test_tool_registry.py` | 工具元数据单一事实源：schema 与 `TOOL_METADATA` 双向覆盖、只读/并行/写/GUI/计划状态工具/SSH/记忆集合均由元数据派生、dispatch 从元数据生成、条件工具与 MCP 资源单独处理 |
 | `test_tool_error_containment.py` | 单个工具的意外异常被限制在该次调用：串行路径也捕获 `Exception`、回填 error tool 结果、traceback 到 stderr、回合继续并产出最终回答 |
 | `test_message_model.py` | 规范化 `Message`：wire 往返保留 tool_calls/name/私有字段、空可选字段不落 wire、`build_user_message`/`clean_assistant_message` 走同一模型 |
 | `test_concurrency_isolation.py` | 多会话并发隔离：并行读取保留会话工作区、`run_turn` 每次绑定独立 `TurnContext`、SSE 锁按连接、SkillManager reload 通知、history 缓存、session 摘要缓存上限、Ssh/Mcp 并发、`_has_command` 缓存、工具签名不解析预设文件 |

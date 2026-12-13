@@ -117,10 +117,12 @@ out = approval_ws.run_command(
 )
 check("approval handler run_command", "exit code: 0" in out, out)
 approval_ws.plan_mode = True
-approval_ws.plan_guard = "approve"
 approval_ws.prompt_mode = "web"
-out = approval_ws.write_file("approval/plan.txt", "ok\n")
-check("plan guard uses approval handler", "wrote" in out, out)
+try:
+    approval_ws.write_file("approval/plan.txt", "ok\n")
+    check("plan mode blocks write", False, "no error raised")
+except agent.ToolError as exc:
+    check("plan mode blocks write", "read-only" in str(exc), str(exc))
 
 # ---------- search ----------
 write("src/app.py", "import os\nprint('needle')\n")

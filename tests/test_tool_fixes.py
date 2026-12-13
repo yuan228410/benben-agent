@@ -158,7 +158,7 @@ try:
         ws_plan.dispatch("read_command", {"command": "touch nope", "timeout_seconds": 5})
         check("read_command blocked by plan guard like run_command", False)
     except mod.ToolError as exc:
-        check("read_command blocked by plan guard like run_command", "plan guard" in str(exc), str(exc))
+        check("read_command blocked by plan guard like run_command", "read-only" in str(exc), str(exc))
     out = ws_plan.dispatch("read_command", {"command": "echo fine", "timeout_seconds": 5})
     check("read_command read-only command passes plan guard", "exit code: 0" in out, out[:60])
     # 未知工具仍然报错

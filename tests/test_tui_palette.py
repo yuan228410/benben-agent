@@ -55,6 +55,7 @@ for role, line, expected in [
     ("assistant", "    code", "code"),
     ("tool", "tool output", "tool"),
     ("plan", "plan body", "plan"),
+    ("plan_block", "plan block", "plan"),
     ("plan_label", "┌ plan", "plan_label"),
     ("thinking_label", "✦ thinking", "thinking_label"),
     ("warning", "warn", "warning"),

@@ -6,6 +6,7 @@
 """
 from pathlib import Path
 import importlib.util
+import os
 import shutil
 import sys
 import tempfile
@@ -27,6 +28,7 @@ sys.argv = ["benben-agent.py"]
 spec.loader.exec_module(mod)
 
 tmp = tempfile.mkdtemp(prefix="plan-ctl-")
+mod.PLANS_DIR = os.path.join(tmp, "plans")
 try:
     ws = mod.Workspace(tmp)
     ws.plan_mode = False
@@ -79,7 +81,7 @@ try:
     before = len(refreshed)
     ctl.restore("aaaa1111")
     check("restore brings back plan_mode", ws.plan_mode is True)
-    check("restore brings back guard", ws.plan_guard == "deny", ws.plan_guard)
+    check("restore does not persist legacy guard", ws.plan_guard == "off", ws.plan_guard)
     check("restore brings back plan result", ws.plan_result == "plan A", ws.plan_result)
     check("restore refreshes the prompt", len(refreshed) > before)
 

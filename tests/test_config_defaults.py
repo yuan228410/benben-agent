@@ -27,7 +27,7 @@ root = tempfile.mkdtemp(prefix="config-defaults-")
 
 # ---------- empty config and roundtrip ----------
 config = agent.empty_config()
-check("version 4", config["version"] == 4, config)
+check("version 6", config["version"] == 6, config)
 defaults = config["defaults"]
 check("defaults cwd", defaults["cwd"] is None, defaults)
 check("defaults shell", defaults["shell"] == "auto", defaults)
@@ -150,7 +150,6 @@ full_config["defaults"].update({
     "thinking": True,
     "reasoning": "deepseek:low",
     "plan_mode": True,
-    "plan_guard": "deny",
     "max_steps": 42,
     "timeout": 33.0,
     "temperature": 0.2,
@@ -198,7 +197,6 @@ check("all confirm", full.confirm is True, full.confirm)
 check("all thinking", full.thinking is True, full.thinking)
 check("all reasoning", full.reasoning == "deepseek:low", full.reasoning)
 check("all plan", full.plan_mode is True, full.plan_mode)
-check("all guard", full.plan_guard == "deny", full.plan_guard)
 check("all steps", full.max_steps == 42, full.max_steps)
 check("all timeout", full.timeout == 33.0, full.timeout)
 check("all temperature", full.temperature == 0.2, full.temperature)
@@ -298,7 +296,7 @@ result = run_agent(home1, workspace1, [], "/status\n/exit\n")
 config_path1 = os.path.join(home1, ".benben-agent", "config.json")
 check("cli default config created", os.path.isfile(config_path1), result.stderr[-500:])
 written = json.load(open(config_path1, encoding="utf-8"))
-check("cli default version", written["version"] == 4, written)
+check("cli default version", written["version"] == 6, written)
 check("cli default max steps", written["defaults"]["max_steps"] == 200, written["defaults"])
 check("cli default memory", written["defaults"]["memory"] is False, written["defaults"])
 check("cli status memory off", "memory: off" in result.stdout, result.stdout[-800:])

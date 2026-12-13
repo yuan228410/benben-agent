@@ -63,8 +63,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     --reasoning PROVIDER:LEVEL
                             思考控制：deepseek|kimi|minimax|openai|anthropic
                             加 off|minimal|low|medium|high|max，例如 deepseek:low
-    --plan / --no-plan       计划模式：先调查出计划，批准后再动手（默认关闭）
-    --plan-guard MODE       计划模式守卫：off（只靠提示词，默认）| approve | deny
+    --plan / --no-plan       计划模式：先调查出计划，批准后再动手（严格只读，默认关闭）
     -c, --continue [UUID]   恢复会话；省略 UUID 取最新，没有会话则新建
     --list                  列出已保存会话并退出，不联网
     --version               显示版本并退出
@@ -188,7 +187,13 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     /thinking on|off              切换思考内容显示
     /reasoning <provider>:<level> 设置模型思考参数；clear 清除
     /plan on|off                   切换计划模式（先调查出计划，批准后再动手）
-    /plan guard off|approve|deny   设置计划模式守卫档位
+    /plan show                     查看当前计划
+    /plan approve [all|步骤]       批准全部或选中步骤并执行
+    /plan reject [说明]            退回修改，保持计划模式
+    /plan answer <qid> <回答>      回答计划问题
+    /plan history                  查看历史修订
+    /plan rollback <修订号>        回滚到历史修订
+
     /model [name|number|list]     查看/切换模型
     /model list                   列出已保存的连接
     /model info [name|number]     查看模型能力信息
@@ -467,6 +472,8 @@ OUTPUT_OFFLOAD_DIR = os.path.join(SESSION_DIR, "tmp")
 # 只存 write_file / edit_file / multi_edit 动过的文本文件：run_command 改的
 # 东西不在这里，那条路没有「改之前」的内容可存。
 CHECKPOINTS_DIR = os.path.join(SESSION_DIR, "checkpoints")
+# 计划模式的最新计划。一个会话一份，审批后仍保留，重开会话还能看到。
+PLANS_DIR = os.path.join(SESSION_DIR, "plans")
 # 一个会话最多留多少个快照。超出就丢最旧的：undo 是「撤销刚才几步」，不是
 # 版本库，留着几百个只会让 undo 的语义变成考古。
 CHECKPOINTS_MAX = 50
@@ -536,8 +543,8 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.63.0"
-CONFIG_VERSION = 4
+AGENT_VERSION = "0.65.0"
+CONFIG_VERSION = 6
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
 COMMANDS_DIR = os.path.join(SESSION_DIR, "commands")
@@ -3803,7 +3810,6 @@ def default_settings() -> dict[str, Any]:
         "thinking": False,
         "reasoning": None,
         "plan_mode": False,
-        "plan_guard": "off",
         "max_steps": 200,
         "timeout": 120.0,
         "temperature": None,
@@ -3887,6 +3893,7 @@ def default_settings() -> dict[str, Any]:
             "trace_days": 30,
             "checkpoint_days": 30,
             "notification_days": 30,
+            "plan_days": 30,
             "audit_days": 90,
         },
     }
@@ -3898,7 +3905,6 @@ LIVE_DEFAULT_KEYS = frozenset({
     "thinking",
     "stream",
     "plan_mode",
-    "plan_guard",
     "command_timeout",
     "max_command_timeout",
     "live_flush_ms",
@@ -4494,15 +4500,6 @@ def _normalize_defaults(
         elif raw[key] is not None:
             warn(f"{key} must be true or false")
 
-    if "plan_guard" in raw:
-        value = raw["plan_guard"]
-        if isinstance(value, str) and value.strip() in PLAN_GUARD_MODES:
-            defaults["plan_guard"] = value.strip()
-        elif value is not None:
-            warn(
-                "plan_guard must be one of: " + ", ".join(PLAN_GUARD_MODES)
-            )
-
     if "confirm_skip_paths" in raw:
         value = raw["confirm_skip_paths"]
         if isinstance(value, list):
@@ -4848,7 +4845,8 @@ def _normalize_defaults(
     retention = raw.get("retention")
     if isinstance(retention, dict):
         for key in (
-            "trace_days", "checkpoint_days", "notification_days", "audit_days"
+            "trace_days", "checkpoint_days", "notification_days",
+            "plan_days", "audit_days"
         ):
             if key not in retention:
                 continue
@@ -5987,9 +5985,6 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.thinking = bool(pick("thinking", False))
     args.reasoning = pick("reasoning", None)
     args.plan_mode = bool(pick("plan_mode", False))
-    args.plan_guard = str(pick("plan_guard", "off") or "off")
-    if args.plan_guard not in PLAN_GUARD_MODES:
-        args.plan_guard = "off"
     permissions = defaults.get("permissions")
     if not isinstance(permissions, dict):
         permissions = {}
@@ -6208,7 +6203,6 @@ def settings_from_runtime(
         "thinking": bool(show_thinking),
         "reasoning": reasoning.label if reasoning is not None else None,
         "plan_mode": bool(workspace.plan_mode),
-        "plan_guard": str(workspace.plan_guard),
         "max_steps": int(args.max_steps),
         "timeout": float(args.timeout),
         "temperature": args.temperature,
@@ -8026,6 +8020,49 @@ def prune_checkpoint_files(
     return removed
 
 
+def prune_plan_files(
+    days: Any,
+    now: float | None = None,
+    directory: str | None = None,
+) -> int:
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or PLANS_DIR
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(root, name)
+        try:
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        result = payload.get("plan_result")
+        if not isinstance(result, dict):
+            continue
+        status = plan_status(result)
+        execution = plan_execution_status(result)
+        if status in ("rejected", "completed", "failed") or execution in (
+            "completed", "failed"
+        ):
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
 def prune_data_retention(
     retention: Any,
     *,
@@ -8034,8 +8071,9 @@ def prune_data_retention(
     checkpoint_dir: str | None = None,
     notifications_path: str | None = None,
     audit_path: str | None = None,
+    plans_dir: str | None = None,
 ) -> dict[str, int]:
-    """Apply the configured age limits to traces, checkpoints and audit logs."""
+    """Apply the configured age limits to traces, checkpoints, plans and logs."""
     if not isinstance(retention, dict):
         retention = default_settings()["retention"]
     return {
@@ -8049,6 +8087,9 @@ def prune_data_retention(
             notifications_path or NOTIFICATIONS_FILE,
             retention.get("notification_days", 30),
             now,
+        ),
+        "plans": prune_plan_files(
+            retention.get("plan_days", 30), now, plans_dir
         ),
         "audit": _prune_jsonl_by_age(
             audit_path or os.path.join(AUDIT_DIR, "decisions.jsonl"),
@@ -10563,6 +10604,7 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
         remove_session_offloads(uuid)
         remove_session_checkpoints(uuid)
         remove_session_traces(uuid)
+        remove_session_plan(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -10947,6 +10989,7 @@ def delete_trashed_session(uuid: str) -> str:
     remove_session_offloads(uuid)
     remove_session_checkpoints(uuid)
     remove_session_traces(uuid)
+    remove_session_plan(uuid)
     return path
 
 
@@ -10971,6 +11014,7 @@ def purge_trash(days: int | None = None) -> list[str]:
             remove_session_offloads(match.group(3))
             remove_session_checkpoints(match.group(3))
             remove_session_traces(match.group(3))
+            remove_session_plan(match.group(3))
         removed.append(path)
     return removed
 
@@ -11701,6 +11745,7 @@ def _fork_session(
         )
     except OSError:
         pass
+    _copy_plan_file(source_uuid, session.uuid)
     return session
 
 def create_session(
@@ -12048,6 +12093,7 @@ def destroy_session(uuid: str) -> str:
     remove_session_offloads(uuid)
     remove_session_checkpoints(uuid)
     remove_session_traces(uuid)
+    remove_session_plan(uuid)
     return path
 
 
@@ -15866,7 +15912,8 @@ AGENT_EVENT_KINDS = frozenset({
     "thinking_delta", "thinking_end", "thinking",
     # tools, plans, commands
     "tool_start", "tool_end", "tool", "tool_result",
-    "plan", "command_output", "command_tick",
+    "plan", "plan_approved", "plan_rejected", "plan_step", "plan_answer",
+    "command_output", "command_tick",
     # diagnostics, approvals and usage
     "warning", "error", "usage_live", "usage",
     "permission", "hook", "approval", "done",
@@ -16253,11 +16300,12 @@ class PermissionManager:
                 else ("ask", "permission mode is ask")
             )
         else:  # auto
-            decision, reason = (
-                ("allow", "automatic mode")
-                if not require_confirm
-                else ("ask", "confirmation is enabled")
-            )
+            if read_only:
+                decision, reason = "allow", "read-only action"
+            elif not require_confirm:
+                decision, reason = "allow", "automatic mode"
+            else:
+                decision, reason = "ask", "confirmation is enabled"
         self._audit(action, detail, path, decision, reason)
         return decision, reason
 
@@ -16891,7 +16939,6 @@ def build_system_prompt(
     network_enabled: bool = True,
     write_enabled: bool = True,
     read_only: bool = False,
-    plan_guard: str = "off",
     bot: dict[str, Any] | None = None,
 ) -> str:
     """Build the system prompt.
@@ -16949,7 +16996,7 @@ def build_system_prompt(
     sections.append(
         "## 工作模式：\n"
         "- 默认是执行模式：直接完成任务，不额外出计划。\n"
-        "- 计划模式下只做调查和规划，不实现；工具能力不受限。\n"
+        "- 计划模式下只做调查和规划，不实现；deny 档只提供只读工具。\n"
         "- 当前模式由一条指令说明，按它行事；用户说“直接做”时退出计划讨论。"
     )
     sections.append(
@@ -16974,20 +17021,12 @@ def build_system_prompt(
     if plan_mode:
         # The guard level is enforced in code, so the model needs to know it
         # up front. Without this it only learned from a rejected tool call.
-        guard_note = {
-            "deny": (
-                "当前守卫档位：deny。改状态的操作会被直接拒绝并返回错误，"
-                "不要尝试绕过，也不要反复重试。\n"
-            ),
-            "approve": (
-                "当前守卫档位：approve。改状态的操作会停下来向用户请求批准，"
-                "被拒绝时不要重试，把要做什么和为什么写进计划里。\n"
-            ),
-            "off": (
-                "当前守卫档位：off。限制只靠这段提示词，没有任何硬性拦截，"
-                "所以更要严格遵守下面的“不要做的”。\n"
-            ),
-        }.get(plan_guard, "")
+        guard_note = (
+            "计划模式是严格只读：写文件、改状态工具不会出现在工具列表里；"
+            "run_command 只允许只读命令，非只读命令会被直接拒绝。"
+            "build/test/install 这类会产生临时文件或改状态的命令不在只读范围内，"
+            "确实需要时写进计划，让用户批准后再执行。\n"
+        )
         sections.append(
             "## 当前处于计划模式\n"
             "本轮目标是调查清楚并给出可执行计划，不要动手实现。\n"
@@ -16995,8 +17034,9 @@ def build_system_prompt(
             + "\n"
             "可以做的：\n"
             "- 读文件、搜内容、列目录（read_file / search / glob / list_dir）。\n"
-            "- 运行命令了解现状：看文件内容、查日志、看 git 状态和差异、跑构建或测试看报错、"
-            "查依赖版本、探测接口行为。这些命令即使会生成临时产物或构建缓存也可以跑。\n"
+            "- 运行只读命令了解现状：看文件内容、查日志、看 git 状态和差异、"
+            "查依赖版本、探测接口行为。deny 档下不要跑 build/test/install，"
+            "除非用户已经批准计划或切到 approve。\n"
             "- 读技能说明和参考文档。\n"
             "\n"
             "不要做的：\n"
@@ -17014,9 +17054,17 @@ def build_system_prompt(
             "为什么需要它、会改什么，在批准环节一并确认。\n"
             "\n"
             "结束方式：\n"
-            "- 调查充分后调用 submit_plan 提交计划，然后停下等用户批准，不要继续实现。\n"
-            "- 计划必须包含：目标；步骤（每步做什么、改哪个文件、跑什么命令）；"
-            "风险与影响范围；验证方式（跑什么测试或命令算通过）。\n"
+            "- 调查充分后调用 submit_plan 提交结构化计划，然后停下等用户批准，不要继续实现。\n"
+            "- submit_plan 必须提供 plan（Markdown 摘要）和 steps（至少一个可执行步骤）。"
+            "- 每个步骤写清 title、details、files、commands、verification；"
+            "顶层 verification 写整体验收方式。需要用户拍板的问题放进 questions。\n"
+            "- 可选 acceptance_commands：所有批准步骤完成后由控制器自动执行的机器验收命令"
+            "（测试/构建/lint）。失败不会标记完成，会进入失败状态并可调用 replan_plan。\n"
+            "- 需要查看当前计划/历史时调用 get_plan；局部修改待批准计划用 "
+            "update_plan_draft，不要重写整份计划。\n"
+            "- 如果调查必须产生副作用（构建、安装、生成缓存），调用 "
+            "request_side_effect 说明 action、reason、command 和预期影响，等待用户批准。"
+            "不要用普通命令绕过只读限制。\n"
             "- 提交后不要再调用任何写操作或会改状态的命令。"
         )
     if skills:
@@ -17426,6 +17474,7 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'find_text': ('readonly', 'gui'),
     'focus_window': ('gui',),
     'generate_daily_episode': ('plan_guarded', 'memory_write'),
+    'get_plan': ('readonly', 'parallel'),
     'generate_image': (),
     'get_screen_info': ('readonly', 'gui'),
     'get_ui_tree': ('readonly', 'gui'),
@@ -17456,10 +17505,14 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'recall': ('memory_read',),
     'remember': ('plan_guarded', 'memory_write'),
     'remove_skill': ('plan_guarded', 'skill_manage'),
+    'request_side_effect': (),
     'run_command': (),
     'run_schedule_now': ('schedule', 'plan_guarded'),
     'run_skill_script': ('write',),
     'save_episode': ('plan_guarded', 'memory_write'),
+    'replan_plan': (),
+    'update_plan_step': (),
+    'update_plan_draft': (),
     'schedule_history': ('schedule',),
     'scroll': ('gui',),
     'search': ('readonly', 'parallel'),
@@ -17517,9 +17570,6 @@ MEMORY_WRITE_TOOL_NAMES = _tool_names_with("memory_write")
 MEMORY_TOOL_NAMES = MEMORY_READ_TOOL_NAMES | MEMORY_WRITE_TOOL_NAMES
 SSH_TOOL_NAMES = _tool_names_with("ssh")
 
-# Plan mode guard levels: off (prompt only), approve, deny.
-PLAN_GUARD_MODES = ("off", "approve", "deny")
-
 # Tools that always change state and never go through Workspace._approve.
 # run_command is not listed here: whether it mutates depends on the command,
 # so it is judged inside run_command with is_read_only_command().
@@ -17530,10 +17580,10 @@ SUBMIT_PLAN_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "submit_plan",
         "description": (
-            "Submit an implementation plan for the user's approval. Call this "
-            "once, after the investigation is complete and BEFORE making any "
-            "change. The agent then stops and waits for the user to approve. "
-            "Only available in plan mode."
+            "Submit a structured implementation plan for the user's approval. "
+            "Call this once, after the investigation is complete and BEFORE "
+            "making any change. The agent then stops and waits for the user to "
+            "approve all steps or only selected steps. Only available in plan mode."
         ),
         "parameters": {
             "type": "object",
@@ -17541,16 +17591,227 @@ SUBMIT_PLAN_SCHEMA: dict[str, Any] = {
                 "plan": {
                     "type": "string",
                     "description": (
-                        "Markdown plan: 目标 / 步骤（每步做什么、改哪个文件、跑什么命令）/ "
-                        "风险与影响范围 / 验证方式"
+                        "Markdown plan shown to the user: 目标 / 风险与影响范围 / "
+                        "验证方式. Keep it concise; the steps below carry the detail."
                     ),
                 },
-                "questions": {
+                "objective": {
                     "type": "string",
-                    "description": "需要用户拍板的问题（可选）",
+                    "description": "One-sentence goal of this plan.",
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Executable steps. Keep each step small enough to verify.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Stable short id, e.g. s1. Optional.",
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Short action title.",
+                            },
+                            "details": {
+                                "type": "string",
+                                "description": "What to change and why.",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Files expected to change.",
+                            },
+                            "commands": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Commands to run for this step.",
+                            },
+                            "verification": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "How to verify this step succeeded.",
+                            },
+                            "verification_commands": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Automatically run these commands when this step "
+                                    "is marked done."
+                                ),
+                            },
+                        },
+                        "required": ["title"],
+                    },
+                },
+                "questions": {
+                    "type": "array",
+                    "description": "Optional questions that need the user's decision.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["text"],
+                    },
+                },
+                "verification": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Overall human-readable acceptance checks for the plan.",
+                },
+                "acceptance_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Machine-verifiable commands to run automatically after all "
+                        "approved steps are done, e.g. pytest, npm test, make. "
+                        "Failure keeps the plan incomplete."
+                    ),
+                },
+                "acceptance_timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Timeout for each acceptance/step check command. Default 180.",
                 },
             },
-            "required": ["plan"],
+            "required": ["plan", "steps"],
+        },
+    },
+}
+
+UPDATE_PLAN_STEP_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "update_plan_step",
+        "description": (
+            "Update one approved execution step. Mark done only after the step "
+            "is actually verified; failed steps can be retried or replanned."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "step_id": {"type": "string", "description": "Step id from the approved plan."},
+                "status": {
+                    "type": "string",
+                    "enum": ["running", "done", "failed"],
+                    "description": "New status for this step.",
+                },
+                "note": {"type": "string", "description": "Short progress or failure note."},
+                "evidence": {
+                    "type": "string",
+                    "description": "Verification evidence: command output, test result, file:line.",
+                },
+                "plan_id": {"type": "string", "description": "Optional plan id guard."},
+                "revision": {"type": "integer", "description": "Optional plan revision guard."},
+            },
+            "required": ["step_id", "status"],
+        },
+    },
+}
+
+REPLAN_PLAN_SCHEMA: dict[str, Any] = copy.deepcopy(SUBMIT_PLAN_SCHEMA)
+REPLAN_PLAN_SCHEMA["function"]["name"] = "replan_plan"
+REPLAN_PLAN_SCHEMA["function"]["description"] = (
+    "Submit a revised plan after a failed execution. Only available when the "
+    "current plan is in failed state. The agent stops and waits for approval."
+)
+REPLAN_PLAN_SCHEMA["function"]["parameters"]["properties"]["reason"] = {
+    "type": "string",
+    "description": "Why the previous plan failed and what the new revision changes.",
+}
+
+GET_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_plan",
+        "description": (
+            "Read the current plan record: objective, status, revision, steps, "
+            "questions/answers, execution state and optional history."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_history": {
+                    "type": "boolean",
+                    "description": "Also list previous revisions. Default false.",
+                },
+            },
+        },
+    },
+}
+
+REQUEST_SIDE_EFFECT_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "request_side_effect",
+        "description": (
+            "Request one explicit, audited permission to run a side-effecting "
+            "command while plan mode is strictly read-only. Use only when the "
+            "investigation truly cannot proceed without it, e.g. build/install "
+            "to reveal a compile error. The command runs immediately after the "
+            "user approves; this is not a general execution bypass."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "Short action label, e.g. run build."},
+                "reason": {"type": "string", "description": "Why the side effect is necessary."},
+                "command": {"type": "string", "description": "Exact command to run."},
+                "expected_effect": {
+                    "type": "string",
+                    "description": "Files/state expected to change.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Command timeout. Default 180.",
+                },
+            },
+            "required": ["action", "reason", "command"],
+        },
+    },
+}
+
+UPDATE_PLAN_DRAFT_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "update_plan_draft",
+        "description": (
+            "Edit the current pending/rejected draft plan without resubmitting "
+            "the whole plan. Can update or remove one step, add a step, or "
+            "change the objective. After editing, the draft is submitted again "
+            "for approval."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "step_id": {"type": "string", "description": "Step to update or remove."},
+                "title": {"type": "string"},
+                "details": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "commands": {"type": "array", "items": {"type": "string"}},
+                "verification": {"type": "array", "items": {"type": "string"}},
+                "verification_commands": {"type": "array", "items": {"type": "string"}},
+                "remove": {"type": "boolean", "description": "Remove step_id instead of updating it."},
+                "add_step": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "details": {"type": "string"},
+                        "files": {"type": "array", "items": {"type": "string"}},
+                        "commands": {"type": "array", "items": {"type": "string"}},
+                        "verification": {"type": "array", "items": {"type": "string"}},
+                        "verification_commands": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["title"],
+                },
+                "objective": {"type": "string"},
+            },
         },
     },
 }
@@ -17876,6 +18137,11 @@ def session_read_only(workspace: "Workspace") -> bool:
     return bool(getattr(session, "read_only", False))
 
 
+def plan_strict_mode(workspace: "Workspace") -> bool:
+    """Plan mode is always a hard read-only investigation mode."""
+    return bool(workspace.plan_mode)
+
+
 def _with_profile_hint(tool: dict[str, Any], workspace: "Workspace") -> dict[str, Any]:
     """Copy ``spawn_task``'s schema with the live preset list in its argument.
 
@@ -17929,10 +18195,12 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         "read_screen_text": bool(gui_caps.get("capture") and gui_caps.get("ocr")),
     }
     read_only = session_read_only(workspace)
-    if read_only:
-        # spawn_task is excluded in scheduled runs: a background run should
-        # not spawn further subtasks (nobody is watching, and it burns quota).
-        skip_spawn = workspace.scheduled_run
+    plan_strict = plan_strict_mode(workspace)
+    if read_only or plan_strict:
+        # spawn_task is excluded in scheduled runs and in strict plan mode:
+        # a background run should not spawn further subtasks, and a subtask
+        # could otherwise bypass the plan-mode read-only tool list.
+        skip_spawn = workspace.scheduled_run or plan_strict
         tools = []
         for tool in TOOL_SCHEMAS:
             name = tool["function"]["name"]
@@ -17948,7 +18216,7 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
                 name = schema["function"]["name"]
                 if name in READ_ONLY_TOOL_NAMES and gui_available.get(name, False):
                     tools.append(schema)
-        if workspace.ssh_enabled and workspace.ssh is not None:
+        if read_only and workspace.ssh_enabled and workspace.ssh is not None:
             tools.extend(SSH_SCHEMAS)
         if workspace.memory is not None:
             tools.extend(
@@ -17963,6 +18231,28 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             if kind == IMAGE_TOOL_IMAGE_GEN:
                 continue
             tools.append(copy.deepcopy(IMAGE_TOOL_SCHEMAS[kind]))
+        if plan_strict and not read_only:
+            # Strict plan mode can inspect the workspace with read-only
+            # commands, but write/state-changing commands are rejected at
+            # dispatch by the plan guard. Keeping run_command in the list
+            # avoids a second blind round once the model needs `git status`.
+            for tool in TOOL_SCHEMAS:
+                if tool["function"]["name"] != "run_command":
+                    continue
+                if not workspace.allow_shell:
+                    break
+                tool = copy.deepcopy(tool)
+                tool["function"]["description"] = (
+                    "Run a READ-ONLY shell command in the workspace root. "
+                    "Strict plan mode rejects writes, installs, git mutations, "
+                    "background jobs, servers and any command with side effects. "
+                    "Use this for listing, reading, git status/diff/log and probing "
+                    "already-built artifacts. Always set timeout_seconds."
+                )
+                tools.append(tool)
+                break
+            if workspace.allow_shell:
+                tools.append(copy.deepcopy(LIST_SHELLS_SCHEMA))
     else:
         tools = []
         for tool in TOOL_SCHEMAS:
@@ -18050,7 +18340,7 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         tools.append(LOAD_SKILL_SCHEMA)
         if any(skill["has_resources"] for skill in workspace.skills.values()):
             tools.append(READ_SKILL_RESOURCE_SCHEMA)
-        if not read_only:
+        if not read_only and not plan_strict:
             if workspace.allow_skill_scripts and any(
                 skill["has_scripts"] for skill in workspace.skills.values()
             ):
@@ -18080,19 +18370,34 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
         workspace.bot_store is not None
         and workspace.create_bot_enabled
         and not workspace.scheduled_run
+        and not plan_strict
     ):
         tools.append(copy.deepcopy(CREATE_BOT_SCHEMA))
     # 管理预设是配置变更：写文件、改子代理行为。这段与 CREATE_BOT 一样在
     # if/else 之外，两个分支都会执行到这里，所以只读会话必须自己排除——
     # 它不能被一个只读会话里的模型拿去改预设。
-    if not read_only and not workspace.scheduled_run:
+    if not read_only and not workspace.scheduled_run and not plan_strict:
         tools.append(copy.deepcopy(MANAGE_TASK_PROFILE_SCHEMA))
-    if workspace.scheduler is not None and not workspace.scheduled_run:
+    if workspace.scheduler is not None and not workspace.scheduled_run and not plan_strict:
         tools.extend(SCHEDULE_SCHEMAS)
+    plan_record = workspace.plan_result
+    if isinstance(plan_record, dict):
+        tools.append(GET_PLAN_SCHEMA)
     if workspace.plan_mode:
         tools.append(SUBMIT_PLAN_SCHEMA)
+        if workspace.allow_shell:
+            tools.append(REQUEST_SIDE_EFFECT_SCHEMA)
+        if plan_status(plan_record) in ("submitted", "rejected"):
+            tools.append(UPDATE_PLAN_DRAFT_SCHEMA)
+    elif not read_only:
+        if plan_can_update_steps(plan_record):
+            tools.append(UPDATE_PLAN_STEP_SCHEMA)
+        if plan_execution_failed(plan_record):
+            tools.append(REPLAN_PLAN_SCHEMA)
     if workspace.mcp is not None:
-        tools.extend(workspace.mcp.tool_schemas(read_only=read_only))
+        tools.extend(
+            workspace.mcp.tool_schemas(read_only=read_only or plan_strict)
+        )
         if workspace.mcp.has_resources():
             tools.extend(copy.deepcopy(MCP_RESOURCE_SCHEMAS))
     return tools
@@ -24183,35 +24488,1341 @@ class FileToolsMixin:
         return shown + (" (overwritten)" if existed else "")
 
 
+PLAN_STATUSES = ("submitted", "approved", "rejected", "completed", "failed")
+PLAN_STEP_STATUSES = ("pending", "running", "done", "failed", "skipped")
+PLAN_EXECUTION_STATUSES = ("running", "completed", "failed")
+PLAN_TEXT_LIMIT = 4000
+PLAN_ITEM_LIMIT = 20
+PLAN_STEP_LIMIT = 40
+PLAN_QUESTION_LIMIT = 20
+PLAN_HISTORY_LIMIT = 8
+PLAN_CHECK_LIMIT = 6
+PLAN_CHECK_OUTPUT_LIMIT = 2000
+PLAN_CHECK_TIMEOUT_DEFAULT = 180
+PLAN_CHECK_TIMEOUT_MAX = 3600
+PLAN_FILE_MAX = 512_000
+
+
+def _plan_now() -> str:
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _plan_text(value: Any, limit: int = PLAN_TEXT_LIMIT) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return text[:limit]
+
+
+def _plan_list(value: Any, limit: int = PLAN_ITEM_LIMIT) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = value.splitlines() if "\n" in value else [value]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [value]
+    out: list[str] = []
+    for item in raw:
+        text = _plan_text(item, 1000)
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _plan_snapshot(record: dict[str, Any]) -> dict[str, Any]:
+    """Copy a revision for history without recursively copying its history."""
+    snapshot = copy.deepcopy(record)
+    snapshot.pop("history", None)
+    return snapshot
+
+
+def _plan_history_for(previous: Any) -> list[dict[str, Any]]:
+    if not isinstance(previous, dict) or not previous.get("id"):
+        return []
+    history = previous.get("history")
+    entries = list(history) if isinstance(history, list) else []
+    entries.append(_plan_snapshot(previous))
+    return entries[-PLAN_HISTORY_LIMIT:]
+
+
+def _plan_unique_id(wanted: str, prefix: str, index: int, used: set[str]) -> str:
+    base = _plan_text(wanted, 80) or f"{prefix}-{index + 1}"
+    base = re.sub(r"\s+", "-", base)
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _normalize_plan_steps(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    steps: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for index, item in enumerate(raw[:PLAN_STEP_LIMIT]):
+        if isinstance(item, str):
+            item = {"title": item}
+        if not isinstance(item, dict):
+            continue
+        title = _plan_text(item.get("title") or item.get("name") or item.get("task"), 1000)
+        details = _plan_text(item.get("details") or item.get("description") or item.get("detail"))
+        if not title and not details:
+            continue
+        if not title:
+            title = _one_line(details, 100)
+        step_id = _plan_unique_id(
+            str(item.get("id") or ""), "step", index, used
+        )
+        steps.append({
+            "id": step_id,
+            "title": title,
+            "details": details,
+            "files": _plan_list(item.get("files") or item.get("paths")),
+            "commands": _plan_list(item.get("commands") or item.get("command")),
+            "verification": _plan_list(
+                item.get("verification") or item.get("verify") or item.get("tests")
+            ),
+            "verification_commands": _plan_list(
+                item.get("verification_commands") or item.get("checks")
+            ),
+        })
+    return steps
+
+
+def _normalize_plan_questions(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [
+            line.strip().lstrip("-*0123456789. ")
+            for line in raw.splitlines()
+            if line.strip()
+        ]
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    questions: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for index, item in enumerate(raw[:PLAN_QUESTION_LIMIT]):
+        if isinstance(item, str):
+            text = _plan_text(item, 1000)
+            item = {"text": text}
+        if not isinstance(item, dict):
+            continue
+        text = _plan_text(item.get("text") or item.get("question"), 2000)
+        if not text:
+            continue
+        question_id = _plan_unique_id(
+            str(item.get("id") or ""), "q", index, used
+        )
+        questions.append({
+            "id": question_id,
+            "text": text,
+            "answer": _plan_text(item.get("answer"), 2000),
+        })
+    return questions
+
+
+def _plan_markdown(
+    objective: str,
+    steps: list[dict[str, Any]],
+    verification: list[str],
+) -> str:
+    lines = ["## 目标", objective or "（未填写目标）", "", "## 步骤"]
+    for index, step in enumerate(steps, 1):
+        lines.append(
+            f"{index}. **{step['title']}**"
+            f" (`{step['id']}`)"
+        )
+        if step.get("details"):
+            lines.append(f"   - {step['details']}")
+        if step.get("files"):
+            lines.append("   - 文件: " + ", ".join(step["files"]))
+        if step.get("commands"):
+            lines.append("   - 命令: " + "; ".join(step["commands"]))
+        if step.get("verification"):
+            lines.append("   - 验证: " + "; ".join(step["verification"]))
+        if step.get("verification_commands"):
+            lines.append("   - 验收命令: " + "; ".join(step["verification_commands"]))
+    if verification:
+        lines.extend(["", "## 验收", *[f"- {item}" for item in verification]])
+    return "\n".join(lines).strip()
+
+
+def _plan_timeout(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return PLAN_CHECK_TIMEOUT_DEFAULT
+    try:
+        timeout = int(float(value))
+    except (TypeError, ValueError):
+        return PLAN_CHECK_TIMEOUT_DEFAULT
+    return max(1, min(timeout, PLAN_CHECK_TIMEOUT_MAX))
+
+
+def normalize_plan_submission(
+    plan: Any,
+    objective: Any = "",
+    steps: Any = None,
+    questions: Any = None,
+    verification: Any = None,
+    previous: dict[str, Any] | None = None,
+    acceptance_commands: Any = None,
+    acceptance_timeout_seconds: Any = None,
+) -> dict[str, Any]:
+    """Validate and normalize a submit_plan payload into a stored plan record."""
+    plan_text = _plan_text(plan)
+    raw_steps = _normalize_plan_steps(steps)
+    objective_text = _plan_text(objective, 2000)
+    if not objective_text:
+        for line in plan_text.splitlines():
+            stripped = line.strip().lstrip("#").strip()
+            if stripped:
+                objective_text = stripped[:2000]
+                break
+    if not objective_text and raw_steps:
+        objective_text = raw_steps[0]["title"]
+    if not objective_text and not plan_text and not raw_steps:
+        raise ToolError("plan must not be empty")
+    if not raw_steps:
+        raw_steps = [{
+            "id": "step-1",
+            "title": "执行计划",
+            "details": plan_text[:PLAN_TEXT_LIMIT],
+            "files": [],
+            "commands": [],
+            "verification": [],
+        }]
+    for step in raw_steps:
+        step["status"] = "pending"
+        step["note"] = ""
+        step["evidence"] = ""
+        step["updated_at"] = ""
+    verification_items = _plan_list(verification, PLAN_STEP_LIMIT)
+    for step in raw_steps:
+        for item in step.get("verification") or []:
+            if item not in verification_items:
+                verification_items.append(item)
+    if not plan_text:
+        plan_text = _plan_markdown(objective_text, raw_steps, verification_items)
+    if not objective_text:
+        objective_text = raw_steps[0]["title"]
+    previous = previous if isinstance(previous, dict) else {}
+    if previous.get("id"):
+        plan_id = str(previous.get("id") or "") or "plan-" + secrets.token_hex(4)
+        revision = max(0, int(previous.get("revision") or 0)) + 1
+    else:
+        plan_id = "plan-" + secrets.token_hex(4)
+        revision = 1
+    record: dict[str, Any] = {
+        "id": plan_id,
+        "revision": revision,
+        "status": "submitted",
+        "objective": objective_text,
+        "plan": plan_text,
+        "steps": raw_steps,
+        "questions": _normalize_plan_questions(questions),
+        "verification": verification_items,
+        "acceptance_commands": _plan_list(
+            acceptance_commands, PLAN_CHECK_LIMIT
+        ),
+        "acceptance_timeout_seconds": _plan_timeout(acceptance_timeout_seconds),
+        "approved": False,
+        "approval": None,
+        "execution": None,
+        "anchor": 0,
+        "history": _plan_history_for(previous),
+        "created_at": _plan_now(),
+        "updated_at": _plan_now(),
+    }
+    return record
+
+
+def plan_status(record: Any) -> str:
+    if not isinstance(record, dict):
+        return ""
+    return str(record.get("status") or "submitted")
+
+
+def plan_is_pending(record: Any) -> bool:
+    return plan_status(record) == "submitted"
+
+
+def plan_approval_step_ids(record: Any) -> list[str]:
+    if not isinstance(record, dict):
+        return []
+    approval = record.get("approval")
+    if not isinstance(approval, dict):
+        return []
+    ids = approval.get("step_ids")
+    if not isinstance(ids, list):
+        return []
+    return [str(item) for item in ids if str(item)]
+
+
+def plan_execution_status(record: Any) -> str:
+    if not isinstance(record, dict):
+        return ""
+    execution = record.get("execution")
+    if not isinstance(execution, dict):
+        return ""
+    return str(execution.get("status") or "")
+
+
+def plan_has_execution(record: Any) -> bool:
+    return (
+        isinstance(record, dict)
+        and plan_status(record) in ("approved", "failed", "completed")
+        and isinstance(record.get("approval"), dict)
+        and bool(record.get("steps"))
+    )
+
+
+def plan_execution_failed(record: Any) -> bool:
+    return plan_status(record) == "failed" or plan_execution_status(record) == "failed"
+
+
+def plan_execution_pending(record: Any) -> bool:
+    return (
+        plan_has_execution(record)
+        and plan_status(record) == "approved"
+        and plan_execution_status(record) == "running"
+    )
+
+
+def plan_execution_active(record: Any) -> bool:
+    return (
+        plan_has_execution(record)
+        and plan_status(record) in ("approved", "failed")
+        and not plan_execution_failed(record)
+    )
+
+
+def plan_can_update_steps(record: Any) -> bool:
+    return (
+        plan_has_execution(record)
+        and plan_status(record) in ("approved", "failed")
+    )
+
+
+def plan_active_step(record: Any) -> str:
+    if not isinstance(record, dict):
+        return ""
+    execution = record.get("execution")
+    if not isinstance(execution, dict):
+        return ""
+    return str(execution.get("current_step") or "")
+
+
+def plan_execution_gate_active(record: Any) -> bool:
+    return (
+        plan_has_execution(record)
+        and plan_status(record) in ("approved", "failed")
+    )
+
+
+def plan_step_ids(record: Any) -> list[str]:
+    if not isinstance(record, dict):
+        return []
+    steps = record.get("steps")
+    if not isinstance(steps, list):
+        return []
+    return [
+        str(step.get("id") or "")
+        for step in steps
+        if isinstance(step, dict) and step.get("id")
+    ]
+
+
+def format_plan_record(record: dict[str, Any]) -> str:
+    status = plan_status(record) or "submitted"
+    label = {
+        "submitted": "待批准",
+        "approved": "已批准",
+        "rejected": "已退回修改",
+        "completed": "已完成",
+        "failed": "执行失败",
+    }.get(status, status)
+    lines = [
+        f"计划 {record.get('id', '?')} · 修订 {record.get('revision', 1)} · {label}",
+        f"目标：{record.get('objective') or '(未填写)'}",
+    ]
+    plan_text = record.get("plan")
+    if isinstance(plan_text, str) and plan_text.strip():
+        lines.extend(["", plan_text.strip()])
+    steps = record.get("steps")
+    if isinstance(steps, list) and steps:
+        lines.extend(["", "步骤："])
+        for index, step in enumerate(steps, 1):
+            if not isinstance(step, dict):
+                continue
+            step_id = step.get("id") or f"step-{index}"
+            step_status = str(step.get("status") or "")
+            suffix = f" · {step_status}" if step_status else ""
+            lines.append(
+                f"{index}. [{step_id}] {step.get('title') or ''}{suffix}"
+            )
+            for label_name, key in (
+                ("文件", "files"), ("命令", "commands"), ("验证", "verification"),
+                ("步骤验收", "verification_commands"),
+            ):
+                values = step.get(key)
+                if isinstance(values, list) and values:
+                    lines.append(f"   {label_name}: " + "; ".join(str(v) for v in values))
+            if step.get("note"):
+                lines.append(f"   备注: {step['note']}")
+            if step.get("evidence"):
+                lines.append(f"   证据: {step['evidence']}")
+            checks = step.get("check_results")
+            if isinstance(checks, list):
+                for check in checks:
+                    if isinstance(check, dict):
+                        flag = "通过" if check.get("ok") else "失败"
+                        lines.append(
+                            f"   步骤验收{flag}: {check.get('command') or ''}"
+                        )
+    commands = record.get("acceptance_commands")
+    if isinstance(commands, list) and commands:
+        lines.extend(["", "验收命令："])
+        for command in commands:
+            lines.append(f"- {command}")
+    questions = record.get("questions")
+    if isinstance(questions, list) and questions:
+        lines.extend(["", "待确认："])
+        for index, question in enumerate(questions, 1):
+            if isinstance(question, dict):
+                text = question.get("text") or ""
+                answer = question.get("answer") or ""
+            else:
+                text = str(question)
+                answer = ""
+            item = f"{index}. {text}"
+            if answer:
+                item += f"\n   回答: {answer}"
+            lines.append(item)
+    approval = record.get("approval")
+    if isinstance(approval, dict):
+        mode = approval.get("mode") or "all"
+        step_ids = approval.get("step_ids") or []
+        lines.append("")
+        lines.append(
+            "批准范围：" + ("全部步骤" if mode == "all" else ", ".join(str(item) for item in step_ids))
+        )
+    execution = record.get("execution")
+    if isinstance(execution, dict):
+        lines.append("")
+        lines.append(f"执行状态：{execution.get('status') or 'running'}")
+        checks = execution.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if not isinstance(check, dict):
+                    continue
+                flag = "通过" if check.get("ok") else "失败"
+                lines.append(
+                    f"验收 {flag}: {check.get('command') or ''}"
+                    f" (exit {check.get('returncode')})"
+                )
+    history = record.get("history")
+    if isinstance(history, list) and history:
+        lines.append("")
+        lines.append("历史修订：" + ", ".join(
+            f"r{item.get('revision')}"
+            for item in history
+            if isinstance(item, dict)
+        ))
+    return "\n".join(lines)
+
+
+def resolve_plan_step_selection(
+    record: dict[str, Any],
+    tokens: Any,
+) -> list[str]:
+    """Resolve step ids from ids or 1-based numbers shown in the plan card."""
+    available = plan_step_ids(record)
+    if isinstance(tokens, str):
+        raw = [item for item in re.split(r"[,\s]+", tokens) if item]
+    elif isinstance(tokens, (list, tuple)):
+        raw = [str(item) for item in tokens if str(item).strip()]
+    else:
+        raw = []
+    selected: list[str] = []
+    for token in raw:
+        value = str(token).strip()
+        if value in available:
+            step_id = value
+        elif value.isdigit():
+            index = int(value) - 1
+            if not 0 <= index < len(available):
+                raise ToolError(f"unknown plan step number: {value}")
+            step_id = available[index]
+        else:
+            raise ToolError(f"unknown plan step: {value}")
+        if step_id not in selected:
+            selected.append(step_id)
+    if not selected:
+        raise ToolError("select at least one step")
+    return selected
+
+
+def plan_execution_message(
+    record: dict[str, Any],
+    mode: str = "all",
+    step_ids: list[str] | None = None,
+) -> str:
+    selected = list(step_ids or [])
+    if mode == "all":
+        selected = plan_step_ids(record)
+        scope = "全部步骤"
+    else:
+        scope = "选中的步骤：" + ", ".join(selected)
+    checks = record.get("acceptance_commands")
+    check_note = ""
+    if isinstance(checks, list) and checks:
+        check_note = (
+            "\n- 所有步骤完成后运行验收命令（控制器会自动执行）：\n"
+            + "\n".join(f"  - {item}" for item in checks)
+        )
+    return (
+        f"计划 {record.get('id')}（修订 {record.get('revision', 1)}）已批准，"
+        f"请严格按下面的计划执行。{scope}。\n\n"
+        + format_plan_record(record)
+        + "\n\n执行要求：\n"
+        "- 只执行批准范围内的步骤；未批准或未选中的步骤不要动。\n"
+        "- 每步完成后调用 update_plan_step 标记 running/done/failed；"
+        "done 需要提供证据或备注。\n"
+        "- 如果发现计划不可行或步骤失败，调用 replan_plan 提交修订计划。\n"
+        + check_note
+    )
+
+
+def _plan_file_path(session_uuid: str | None) -> str:
+    value = str(session_uuid or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}", value):
+        return ""
+    return os.path.join(PLANS_DIR, f"{value}.json")
+
+
+def _load_plan_file(session_uuid: str | None) -> dict[str, Any] | None:
+    path = _plan_file_path(session_uuid)
+    if not path:
+        return None
+    try:
+        if os.path.getsize(path) > PLAN_FILE_MAX:
+            return None
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("plan_result")
+    if result is not None and not isinstance(result, dict):
+        result = None
+    if result is not None:
+        status = plan_status(result)
+        if status not in PLAN_STATUSES:
+            result["status"] = "rejected"
+    return {
+        "version": int(payload.get("version") or 1),
+        "plan_mode": bool(payload.get("plan_mode")),
+        "plan_guard": str(payload.get("plan_guard") or "deny"),
+        "plan_result": result,
+    }
+
+
+def _delete_plan_file(session_uuid: str | None) -> None:
+    path = _plan_file_path(session_uuid)
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _persist_plan_file(session_uuid: str | None, state: dict[str, Any]) -> None:
+    path = _plan_file_path(session_uuid)
+    if not path:
+        return
+    plan_mode = bool(state.get("plan_mode"))
+    plan_result = state.get("plan_result")
+    if not plan_mode and plan_result is None:
+        _delete_plan_file(session_uuid)
+        return
+    payload = {
+        "version": 1,
+        "plan_mode": plan_mode,
+        "plan_result": plan_result,
+    }
+    try:
+        payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):
+        return
+    if len(payload_text.encode("utf-8")) > PLAN_FILE_MAX:
+        return
+    directory = os.path.dirname(path)
+    temp_path = ""
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        fd, temp_path = tempfile.mkstemp(prefix=".plan-", dir=directory, text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload_text)
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, path)
+            temp_path = ""
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    except OSError:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _move_plan_file(old_uuid: str | None, new_uuid: str | None) -> None:
+    old_path = _plan_file_path(old_uuid)
+    new_path = _plan_file_path(new_uuid)
+    if not old_path or not new_path or old_path == new_path:
+        return
+    if not os.path.isfile(old_path):
+        return
+    try:
+        os.makedirs(os.path.dirname(new_path), mode=0o700, exist_ok=True)
+        os.replace(old_path, new_path)
+    except OSError:
+        pass
+
+
+def _copy_plan_file(source_uuid: str | None, target_uuid: str | None) -> None:
+    state = _load_plan_file(source_uuid)
+    if state is not None:
+        _persist_plan_file(target_uuid, state)
+
+
+def remove_session_plan(session_uuid: str | None) -> None:
+    _delete_plan_file(session_uuid)
+
+
 class PlanToolsMixin:
-    """Plan submission and per-session plan state."""
+    """Plan submission, approval and per-session plan state."""
 
 
-    def submit_plan(self, plan: str, questions: str = "") -> str:
-        """Record a plan and let the caller stop the agent loop for approval."""
+    def _plan_session_uuid(self) -> str | None:
+        owner = self._plan_owner
+        value = getattr(owner, "uuid", None) if owner is not None else None
+        return str(value or self.session_uuid or "").strip() or None
+
+    def _plan_state_payload(self) -> dict[str, Any]:
+        return {
+            "plan_mode": self.plan_mode,
+            "plan_result": copy.deepcopy(self.plan_result),
+        }
+
+    def submit_plan(
+        self,
+        plan: str = "",
+        objective: str = "",
+        steps: Any = None,
+        questions: Any = None,
+        verification: Any = None,
+        acceptance_commands: Any = None,
+        acceptance_timeout_seconds: Any = None,
+        **extra: Any,
+    ) -> str:
+        """Record a structured plan and let the caller stop the loop for approval."""
         if not self.plan_mode:
             raise ToolError(
                 "submit_plan is only available in plan mode; "
                 "ask the user to enable it first (CLI: /plan on)"
             )
-        text = (plan or "").strip()
-        if not text:
-            raise ToolError("plan must not be empty")
-        self.plan_result = {
-            "plan": text,
-            "questions": (questions or "").strip(),
-            "approved": False,
+        if extra:
+            raise ToolError(
+                "unexpected submit_plan arguments: " + ", ".join(sorted(extra))
+            )
+        record = normalize_plan_submission(
+            plan,
+            objective,
+            steps,
+            questions,
+            verification,
+            previous=self.plan_result if isinstance(self.plan_result, dict) else None,
+            acceptance_commands=acceptance_commands,
+            acceptance_timeout_seconds=acceptance_timeout_seconds,
+        )
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        return (
+            "plan submitted; waiting for the user's approval "
+            f"(id={record['id']}, revision={record['revision']})"
+        )
+
+    def _pending_plan(
+        self,
+        plan_id: str = "",
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        record = self.plan_result
+        if not isinstance(record, dict) or not plan_is_pending(record):
+            raise ToolError("no submitted plan is waiting for approval")
+        wanted_id = str(plan_id or "").strip()
+        if wanted_id and wanted_id != str(record.get("id") or ""):
+            raise ToolError("the submitted plan changed; refresh and try again")
+        if revision is not None:
+            try:
+                wanted_revision = int(revision)
+            except (TypeError, ValueError):
+                raise ToolError("revision must be an integer") from None
+            if wanted_revision != int(record.get("revision") or 0):
+                raise ToolError("the submitted plan changed; refresh and try again")
+        return copy.deepcopy(record)
+
+    def approve_plan(
+        self,
+        plan_id: str = "",
+        revision: int | None = None,
+        mode: str = "all",
+        step_ids: Any = None,
+    ) -> dict[str, Any]:
+        """Mark a submitted plan approved and leave plan mode without dropping it."""
+        record = self._pending_plan(plan_id, revision)
+        questions = record.get("questions")
+        if isinstance(questions, list):
+            unanswered = [
+                str(item.get("id") or item.get("text") or "")
+                for item in questions
+                if isinstance(item, dict) and not str(item.get("answer") or "").strip()
+            ]
+            if unanswered:
+                raise ToolError(
+                    "answer all plan questions before approving: "
+                    + ", ".join(unanswered)
+                )
+        mode_value = str(mode or "all").strip().lower()
+        if mode_value not in ("all", "steps"):
+            raise ToolError("approval mode must be all or steps")
+        available = plan_step_ids(record)
+        wanted = _plan_list(step_ids, PLAN_STEP_LIMIT)
+        if mode_value == "steps":
+            if not wanted:
+                raise ToolError("select at least one step to approve")
+            unknown = [item for item in wanted if item not in available]
+            if unknown:
+                raise ToolError("unknown plan step: " + ", ".join(unknown))
+            selected = wanted
+        else:
+            selected = available
+        now = _plan_now()
+        record["status"] = "approved"
+        record["approved"] = True
+        record["approval"] = {
+            "mode": mode_value,
+            "step_ids": selected,
+            "approved_at": now,
         }
-        return "plan submitted; waiting for the user's approval"
+        steps = record.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                if str(step.get("id") or "") in selected:
+                    step["status"] = "pending"
+                    step["note"] = ""
+                    step["evidence"] = ""
+                    step["updated_at"] = now
+                else:
+                    step["status"] = "skipped"
+                    step["note"] = "not approved"
+                    step["updated_at"] = now
+        record["execution"] = {
+            "status": "running",
+            "started_at": now,
+            "updated_at": now,
+            "current_step": "",
+            "checks": [],
+            "last_error": "",
+        }
+        record["updated_at"] = now
+        self.plan_result = record
+        self.set_plan_mode(False, clear_result=False)
+        self.save_plan_state(self._plan_session_uuid())
+        return record
+
+    def reject_plan(
+        self,
+        plan_id: str = "",
+        revision: int | None = None,
+        feedback: str = "",
+    ) -> dict[str, Any]:
+        """Return a submitted plan to the model for revision; plan mode stays on."""
+        record = self._pending_plan(plan_id, revision)
+        record["status"] = "rejected"
+        record["approved"] = False
+        record["approval"] = None
+        record["feedback"] = _plan_text(feedback, 2000)
+        record["updated_at"] = _plan_now()
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        return record
+
+    def _run_plan_checks(
+        self,
+        record: dict[str, Any],
+        commands: Any = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if commands is None:
+            commands = record.get("acceptance_commands")
+        if not isinstance(commands, list) or not commands:
+            return [], True
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        timeout = _plan_timeout(record.get("acceptance_timeout_seconds"))
+        for command in commands[:PLAN_CHECK_LIMIT]:
+            command_text = str(command).strip()
+            if not command_text:
+                continue
+            try:
+                output = self.run_command(command_text, timeout_seconds=timeout)
+            except ToolError as exc:
+                output = str(exc)
+                returncode = -1
+                ok = False
+            else:
+                match = re.search(r"exit code:\s*(-?\d+)", output)
+                returncode = int(match.group(1)) if match else -1
+                ok = returncode == 0
+            if not ok:
+                all_ok = False
+            results.append({
+                "command": command_text,
+                "returncode": returncode,
+                "ok": ok,
+                "output": _plan_text(output, PLAN_CHECK_OUTPUT_LIMIT),
+                "ran_at": _plan_now(),
+            })
+        return results, all_ok
+
+    def _execution_defaults(self, record: dict[str, Any]) -> dict[str, Any]:
+        execution = record.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+            record["execution"] = execution
+        execution.setdefault("status", "running")
+        execution.setdefault("started_at", _plan_now())
+        execution.setdefault("updated_at", _plan_now())
+        execution.setdefault("current_step", "")
+        execution.setdefault("checks", [])
+        execution.setdefault("last_error", "")
+        return execution
+
+    def _approved_step_ids(self, record: dict[str, Any]) -> list[str]:
+        approved = plan_approval_step_ids(record)
+        return approved if approved else plan_step_ids(record)
+
+    def update_plan_step(
+        self,
+        step_id: str,
+        status: str,
+        note: str = "",
+        evidence: str = "",
+        plan_id: str = "",
+        revision: int | None = None,
+    ) -> str:
+        """Update one executed step, run acceptance checks and finish the plan."""
+        record = self.plan_result
+        if not isinstance(record, dict) or not plan_can_update_steps(record):
+            raise ToolError("no approved plan is being executed")
+        wanted_id = str(plan_id or "").strip()
+        if wanted_id and wanted_id != str(record.get("id") or ""):
+            raise ToolError("the active plan changed; refresh and try again")
+        if revision is not None:
+            try:
+                wanted_revision = int(revision)
+            except (TypeError, ValueError):
+                raise ToolError("revision must be an integer") from None
+            if wanted_revision != int(record.get("revision") or 0):
+                raise ToolError("the active plan changed; refresh and try again")
+        step_value = str(step_id or "").strip()
+        if not step_value:
+            raise ToolError("step_id must not be empty")
+        status_value = str(status or "").strip().lower()
+        if status_value not in ("running", "done", "failed"):
+            raise ToolError("status must be running, done or failed")
+        steps = record.get("steps")
+        step = None
+        if isinstance(steps, list):
+            for item in steps:
+                if isinstance(item, dict) and str(item.get("id") or "") == step_value:
+                    step = item
+                    break
+        if step is None:
+            raise ToolError(f"unknown plan step: {step_value}")
+        approved = self._approved_step_ids(record)
+        if approved and step_value not in approved:
+            raise ToolError(f"step {step_value} was not approved for execution")
+        current_step = plan_active_step(record)
+        if current_step and current_step != step_value:
+            raise ToolError(
+                f"step {current_step} is still running; finish it before "
+                f"updating step {step_value}"
+            )
+        if (
+            status_value in ("done", "failed")
+            and str(step.get("status") or "") != "running"
+        ):
+            raise ToolError(
+                f"step {step_value} must be marked running before {status_value}"
+            )
+        note_text = _plan_text(note, 2000)
+        evidence_text = _plan_text(evidence, 2000)
+        if status_value in ("done", "failed") and not (note_text or evidence_text):
+            raise ToolError(
+                "note or evidence is required when marking a step done or failed"
+            )
+        now = _plan_now()
+        step["status"] = status_value
+        step["note"] = note_text
+        step["evidence"] = evidence_text or note_text
+        step["updated_at"] = now
+        step_check_lines = ""
+        step_checks: list[dict[str, Any]] = []
+        if status_value == "done":
+            step_commands = step.get("verification_commands")
+            if isinstance(step_commands, list) and step_commands:
+                previous_plan_check = self.plan_check
+                self.plan_check = True
+                try:
+                    step_checks, step_ok = self._run_plan_checks(record, step_commands)
+                finally:
+                    self.plan_check = previous_plan_check
+                step["check_results"] = step_checks
+                if not step_ok:
+                    status_value = "failed"
+                    step["status"] = "failed"
+                    step["note"] = note_text or "step verification failed"
+                    if not evidence_text:
+                        step["evidence"] = "step verification failed"
+                    step_check_lines = "\n步骤验收结果:\n" + "\n".join(
+                        f"- {'ok' if check['ok'] else 'failed'} (exit {check['returncode']}): {check['command']}"
+                        for check in step_checks
+                    )
+        execution = self._execution_defaults(record)
+        execution["updated_at"] = now
+        if status_value == "running":
+            execution["current_step"] = step_value
+        elif execution.get("current_step") == step_value:
+            execution["current_step"] = ""
+        record["updated_at"] = now
+        selected_steps = [
+            item for item in steps
+            if isinstance(item, dict) and str(item.get("id") or "") in approved
+        ]
+        has_failed = any(
+            str(item.get("status") or "") == "failed"
+            for item in selected_steps
+        )
+        if status_value == "failed" or has_failed:
+            record["status"] = "failed"
+            execution["status"] = "failed"
+            if status_value == "failed":
+                execution["last_error"] = note_text or evidence_text
+            elif not execution.get("last_error"):
+                execution["last_error"] = "one or more approved steps failed"
+        else:
+            record["status"] = "approved"
+            execution["status"] = "running"
+            execution["last_error"] = ""
+        all_terminal = bool(selected_steps) and all(
+            str(item.get("status") or "") in ("done", "skipped")
+            for item in selected_steps
+        )
+        check_lines = step_check_lines
+        if status_value == "done" and all_terminal and record["status"] != "failed":
+            previous_plan_check = self.plan_check
+            self.plan_check = True
+            try:
+                checks, checks_ok = self._run_plan_checks(record)
+            finally:
+                self.plan_check = previous_plan_check
+            execution["checks"] = checks
+            execution["updated_at"] = _plan_now()
+            if checks_ok:
+                record["status"] = "completed"
+                execution["status"] = "completed"
+            else:
+                record["status"] = "failed"
+                execution["status"] = "failed"
+                execution["last_error"] = "acceptance command failed"
+            if checks:
+                check_lines = "\n验收结果:\n" + "\n".join(
+                    f"- {'ok' if check['ok'] else 'failed'} (exit {check['returncode']}): {check['command']}"
+                    for check in checks
+                )
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        self.invalidate_tool_schemas()
+        message = (
+            f"step {step_value}: {status_value}"
+            f" | plan: {record['status']} / {execution.get('status')}"
+        )
+        if record["status"] == "completed":
+            message += "\n全部批准步骤已完成，验收通过。"
+        elif record["status"] == "failed" and execution.get("last_error"):
+            message += "\n计划执行失败: " + str(execution.get("last_error"))
+            message += "\n可调用 replan_plan 提交修订计划。"
+        return message + check_lines
+
+    def answer_plan_question(
+        self,
+        question_id: str,
+        answer: str,
+        plan_id: str = "",
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        record = self.plan_result
+        if not isinstance(record, dict):
+            raise ToolError("no plan is available")
+        wanted_id = str(plan_id or "").strip()
+        if wanted_id and wanted_id != str(record.get("id") or ""):
+            raise ToolError("the plan changed; refresh and try again")
+        if revision is not None:
+            try:
+                wanted_revision = int(revision)
+            except (TypeError, ValueError):
+                raise ToolError("revision must be an integer") from None
+            if wanted_revision != int(record.get("revision") or 0):
+                raise ToolError("the plan changed; refresh and try again")
+        question_value = str(question_id or "").strip()
+        questions = record.get("questions")
+        if not isinstance(questions, list):
+            raise ToolError("plan has no questions")
+        found = None
+        for item in questions:
+            if isinstance(item, dict) and str(item.get("id") or "") == question_value:
+                found = item
+                break
+        if found is None:
+            raise ToolError(f"unknown plan question: {question_value}")
+        found["answer"] = _plan_text(answer, 2000)
+        record["updated_at"] = _plan_now()
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        return record
+
+    def get_plan(self, include_history: bool = False) -> str:
+        """Return the current plan in a model-readable form."""
+        record = self.plan_result
+        if not isinstance(record, dict):
+            return "no plan is available"
+        text = format_plan_record(record)
+        if include_history:
+            history = record.get("history")
+            if isinstance(history, list) and history:
+                lines = ["", "历史修订:"]
+                for item in history:
+                    if isinstance(item, dict):
+                        lines.append(
+                            f"- r{item.get('revision', '?')} | "
+                            f"{plan_status(item)} | {item.get('objective') or ''}"
+                        )
+                text += "\n".join(lines)
+        return text
+
+    def request_side_effect(
+        self,
+        action: str,
+        reason: str,
+        command: str,
+        expected_effect: str = "",
+        timeout_seconds: Any = None,
+    ) -> str:
+        """Ask for one explicit approval, then run a side-effecting command."""
+        if not self.plan_mode:
+            raise ToolError("request_side_effect is only available in plan mode")
+        action_text = _plan_text(action, 200)
+        reason_text = _plan_text(reason, 2000)
+        command_text = _plan_text(command, 4000)
+        effect_text = _plan_text(expected_effect, 2000)
+        if not action_text or not reason_text or not command_text:
+            raise ToolError("action, reason and command must not be empty")
+        handler = _turn_context().approval
+        if handler is None:
+            handler = self.approval_handler
+        detail = (
+            f"action: {action_text}\nreason: {reason_text}\n"
+            f"command: {command_text}\n"
+            f"expected effect: {effect_text or '(not specified)'}"
+        )
+        if handler is None:
+            self._audit_event(
+                "permission", "plan_side_effect", "deny",
+                "no approver available", "",
+            )
+            raise ToolError(
+                "plan side effect needs explicit user approval, but nobody can "
+                "confirm it here; ask the user to run the command or approve it"
+            )
+        allowed = bool(handler("plan_side_effect: " + action_text, detail))
+        self._audit_event(
+            "permission", "plan_side_effect",
+            "allow" if allowed else "deny", detail, "",
+        )
+        if not allowed:
+            raise ToolError("plan side effect was denied by the user")
+        timeout = _plan_timeout(timeout_seconds)
+        try:
+            output = self.run_command(
+                command_text,
+                timeout_seconds=timeout,
+                preapproved=True,
+            )
+        except ToolError as exc:
+            raise ToolError(f"approved side effect failed: {exc}") from exc
+        return (
+            f"side effect approved and executed: {action_text}\n"
+            f"command: {command_text}\n\n{output}"
+        )
+
+    def update_plan_draft(
+        self,
+        step_id: str = "",
+        title: Any = None,
+        details: Any = None,
+        files: Any = None,
+        commands: Any = None,
+        verification: Any = None,
+        verification_commands: Any = None,
+        remove: bool = False,
+        add_step: Any = None,
+        objective: Any = None,
+    ) -> str:
+        """Edit a pending/rejected plan draft and submit it again."""
+        record = self.plan_result
+        if not self.plan_mode or not isinstance(record, dict):
+            raise ToolError("update_plan_draft is only available for a plan draft")
+        if plan_status(record) not in ("submitted", "rejected"):
+            raise ToolError("the plan is no longer a draft")
+        steps = record.get("steps")
+        if not isinstance(steps, list):
+            steps = []
+            record["steps"] = steps
+        changed = False
+        step_value = str(step_id or "").strip()
+        if add_step is not None:
+            new_steps = _normalize_plan_steps([add_step])
+            if not new_steps:
+                raise ToolError("add_step must contain a title")
+            used = {str(item.get("id") or "") for item in steps if isinstance(item, dict)}
+            new_step = new_steps[0]
+            new_step["id"] = _plan_unique_id(
+                str(new_step.get("id") or ""), "step", len(steps), used
+            )
+            if len(steps) >= PLAN_STEP_LIMIT:
+                raise ToolError(f"plan already has {PLAN_STEP_LIMIT} steps")
+            steps.append(new_step)
+            changed = True
+        elif step_value:
+            step = None
+            for item in steps:
+                if isinstance(item, dict) and str(item.get("id") or "") == step_value:
+                    step = item
+                    break
+            if step is None:
+                raise ToolError(f"unknown plan step: {step_value}")
+            if remove:
+                if len(steps) <= 1:
+                    raise ToolError("a plan must keep at least one step")
+                steps.remove(step)
+                changed = True
+            else:
+                if title is not None:
+                    title_text = _plan_text(title, 1000)
+                    if not title_text:
+                        raise ToolError("step title must not be empty")
+                    step["title"] = title_text
+                    changed = True
+                if details is not None:
+                    step["details"] = _plan_text(details)
+                    changed = True
+                if files is not None:
+                    step["files"] = _plan_list(files)
+                    changed = True
+                if commands is not None:
+                    step["commands"] = _plan_list(commands)
+                    changed = True
+                if verification is not None:
+                    step["verification"] = _plan_list(verification)
+                    changed = True
+                if verification_commands is not None:
+                    step["verification_commands"] = _plan_list(verification_commands)
+                    changed = True
+                if changed:
+                    step["status"] = "pending"
+                    step["note"] = ""
+                    step["evidence"] = ""
+                    step["updated_at"] = _plan_now()
+        if objective is not None:
+            objective_text = _plan_text(objective, 2000)
+            if not objective_text:
+                raise ToolError("objective must not be empty")
+            record["objective"] = objective_text
+            changed = True
+        if not changed:
+            raise ToolError("nothing to update")
+        record["plan"] = _plan_markdown(
+            str(record.get("objective") or ""),
+            [item for item in steps if isinstance(item, dict)],
+            _plan_list(record.get("verification"), PLAN_STEP_LIMIT),
+        )
+        record["status"] = "submitted"
+        record["approved"] = False
+        record["approval"] = None
+        record["execution"] = None
+        record["updated_at"] = _plan_now()
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        self.invalidate_tool_schemas()
+        return format_plan_record(record)
+
+    def set_plan_anchor(self, anchor: int) -> None:
+        record = self.plan_result
+        if not isinstance(record, dict):
+            return
+        try:
+            record["anchor"] = max(0, int(anchor))
+        except (TypeError, ValueError):
+            return
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+
+    def mark_plan_stalled(self, reason: str = "model stopped without updating the plan") -> dict[str, Any]:
+        record = self.plan_result
+        if not isinstance(record, dict) or not plan_execution_pending(record):
+            return record if isinstance(record, dict) else {}
+        execution = self._execution_defaults(record)
+        record["status"] = "failed"
+        execution["status"] = "failed"
+        execution["current_step"] = ""
+        execution["last_error"] = _plan_text(reason, 2000)
+        execution["updated_at"] = _plan_now()
+        record["updated_at"] = _plan_now()
+        self.plan_result = record
+        self.save_plan_state(self._plan_session_uuid())
+        self.invalidate_tool_schemas()
+        return record
+
+    def replan_plan(
+        self,
+        plan: str = "",
+        objective: str = "",
+        steps: Any = None,
+        questions: Any = None,
+        verification: Any = None,
+        acceptance_commands: Any = None,
+        acceptance_timeout_seconds: Any = None,
+        reason: str = "",
+        **extra: Any,
+    ) -> str:
+        """Submit a new revision after a failed execution, re-entering plan mode."""
+        if self.plan_mode:
+            raise ToolError("already in plan mode; use submit_plan")
+        if extra:
+            raise ToolError(
+                "unexpected replan_plan arguments: " + ", ".join(sorted(extra))
+            )
+        record = self.plan_result
+        if not isinstance(record, dict) or not plan_execution_failed(record):
+            raise ToolError("replan is only available after a failed plan execution")
+        new_record = normalize_plan_submission(
+            plan,
+            objective,
+            steps,
+            questions,
+            verification,
+            previous=record,
+            acceptance_commands=acceptance_commands,
+            acceptance_timeout_seconds=acceptance_timeout_seconds,
+        )
+        new_record["replan_reason"] = _plan_text(reason, 2000)
+        self.plan_result = new_record
+        self.set_plan_mode(True, clear_result=False)
+        self.save_plan_state(self._plan_session_uuid())
+        self.invalidate_tool_schemas()
+        return (
+            "replan submitted; waiting for the user's approval "
+            f"(id={new_record['id']}, revision={new_record['revision']})"
+        )
+
+    def rollback_plan(
+        self,
+        revision: int,
+        plan_id: str = "",
+    ) -> dict[str, Any]:
+        """Create a new pending revision from a historical revision."""
+        record = self.plan_result
+        if not isinstance(record, dict):
+            raise ToolError("no plan is available")
+        wanted_id = str(plan_id or "").strip()
+        if wanted_id and wanted_id != str(record.get("id") or ""):
+            raise ToolError("the plan changed; refresh and try again")
+        try:
+            wanted_revision = int(revision)
+        except (TypeError, ValueError):
+            raise ToolError("revision must be an integer") from None
+        if wanted_revision == int(record.get("revision") or 0):
+            raise ToolError("already on that revision")
+        history = record.get("history")
+        target = None
+        if isinstance(history, list):
+            for item in history:
+                if isinstance(item, dict) and int(item.get("revision") or 0) == wanted_revision:
+                    target = item
+                    break
+        if target is None:
+            raise ToolError(f"revision {wanted_revision} is not in the plan history")
+        new_record = normalize_plan_submission(
+            target.get("plan"),
+            target.get("objective"),
+            target.get("steps"),
+            target.get("questions"),
+            target.get("verification"),
+            previous=record,
+            acceptance_commands=target.get("acceptance_commands"),
+            acceptance_timeout_seconds=target.get("acceptance_timeout_seconds"),
+        )
+        new_record["replan_reason"] = f"rollback to revision {wanted_revision}"
+        self.plan_result = new_record
+        self.set_plan_mode(True, clear_result=False)
+        self.save_plan_state(self._plan_session_uuid())
+        self.invalidate_tool_schemas()
+        return new_record
 
     def save_plan_state(self, session_uuid: str | None) -> None:
         if not session_uuid:
             return
-        self.plan_sessions[session_uuid] = {
-            "plan_mode": self.plan_mode,
-            "plan_guard": self.plan_guard,
-            "plan_result": copy.deepcopy(self.plan_result),
-        }
+        self.plan_sessions[session_uuid] = self._plan_state_payload()
+        _persist_plan_file(session_uuid, self._plan_state_payload())
 
     def restore_plan_state(
         self,
@@ -24219,14 +25830,23 @@ class PlanToolsMixin:
         default_mode: bool,
         default_guard: str,
     ) -> None:
-        saved = self.plan_sessions.get(session_uuid or "") or {}
-        self.plan_mode = bool(saved.get("plan_mode", default_mode))
-        self.plan_guard = str(saved.get("plan_guard", default_guard))
+        saved = self.plan_sessions.get(session_uuid or "")
+        if saved is None and session_uuid:
+            saved = _load_plan_file(session_uuid)
+        saved = saved if isinstance(saved, dict) else {}
+        self.set_plan_mode(
+            bool(saved.get("plan_mode", default_mode)),
+            str(saved.get("plan_guard", default_guard)),
+            clear_result=False,
+        )
         self.plan_result = copy.deepcopy(saved.get("plan_result"))
+        if session_uuid and saved:
+            self.plan_sessions[session_uuid] = self._plan_state_payload()
 
     def drop_plan_state(self, session_uuid: str | None) -> None:
         if session_uuid:
             self.plan_sessions.pop(session_uuid, None)
+            _delete_plan_file(session_uuid)
 
 
 class SkillToolsMixin:
@@ -24727,6 +26347,7 @@ class ShellToolsMixin:
         timeout_seconds: int | None = None,
         shell: str | None = None,
         background: bool = False,
+        preapproved: bool = False,
     ) -> str:
         if not self.allow_shell:
             raise ToolError("the run_command tool is disabled")
@@ -24758,7 +26379,9 @@ class ShellToolsMixin:
         read_only = is_read_only_command(
             command, current.kind, shell_name=current.name
         )
-        if not self._approve("run_command", command, read_only=read_only):
+        if not preapproved and not self._approve(
+            "run_command", command, read_only=read_only
+        ):
             raise ToolError("permission denied by user")
         sandbox_runner = self.sandbox
         if (
@@ -26645,7 +28268,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         self.memory_only = False
         self.scheduled_run = False
         self._plan_mode_default = False
-        self._plan_guard_default = "off"
+        self._plan_guard_default = "deny"
         self._plan_result_default: dict[str, Any] | None = None
         self.plan_sessions: dict[str, dict[str, Any]] = {}
         # 当前处理的会话 id。Web 是多会话并发的，所以真值在 TurnContext
@@ -26740,6 +28363,14 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         _turn_context().pending_images = value
 
     @property
+    def plan_check(self) -> bool:
+        return bool(_turn_context().plan_check)
+
+    @plan_check.setter
+    def plan_check(self, value: bool) -> None:
+        _turn_context().plan_check = bool(value)
+
+    @property
     def plan_mode(self) -> bool:
         owner = self._plan_owner
         return owner.plan_state()["plan_mode"] if owner is not None else self._plan_mode_default
@@ -26778,10 +28409,37 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         else:
             self._plan_result_default = value
 
+    def set_plan_mode(
+        self,
+        enabled: bool,
+        guard: str | None = None,
+        *,
+        clear_result: bool = True,
+    ) -> None:
+        """Set mode/guard, optionally keeping an approved plan record."""
+        owner = self._plan_owner
+        if owner is not None:
+            owner.set_plan(enabled, guard, clear_result=clear_result)
+            return
+        self._plan_mode_default = bool(enabled)
+        if guard is not None:
+            self._plan_guard_default = str(guard)
+        if clear_result:
+            self._plan_result_default = None
+
     def tool_schema_signature(self) -> "tuple[Any, ...]":
         """Everything tool_schemas() reads that can change after construction."""
         skills = self.skills or {}
         mcp = self.mcp
+        plan_record = self.plan_result
+        plan_tool_sig = (
+            plan_status(plan_record),
+            plan_execution_status(plan_record),
+            plan_execution_failed(plan_record),
+            plan_can_update_steps(plan_record),
+            int(plan_record.get("revision") or 0) if isinstance(plan_record, dict) else 0,
+            tuple(plan_approval_step_ids(plan_record)),
+        )
         return (
             self.memory_only,
             self.read_only,
@@ -26792,6 +28450,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             self.allow_skill_scripts,
             self.skills_enabled,
             self.plan_mode,
+            self.plan_guard,
+            plan_tool_sig,
             self.ssh_enabled,
             self.ssh is not None,
             self.memory is not None,
@@ -26904,8 +28564,19 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         require_confirm: bool | None = None,
         path: str = "",
     ) -> bool:
-        if not read_only and self.plan_mode and self.plan_guard != "off":
+        if not read_only and self.plan_mode:
             return self._plan_guard(action, detail)
+        if (
+            not read_only
+            and not self.plan_check
+            and plan_execution_gate_active(self.plan_result)
+            and not plan_active_step(self.plan_result)
+        ):
+            raise ToolError(
+                "an approved plan is executing: call update_plan_step with "
+                "status=running for the current approved step before changing "
+                "files or running state-changing commands"
+            )
         manager = self.permissions
         if manager is None and read_only:
             self._audit_event("permission", action, "allow", detail, path)
@@ -27010,21 +28681,11 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         )
 
     def _plan_guard(self, action: str, detail: str) -> bool:
-        """Gate state-changing actions while plan mode is on."""
-        if self.plan_guard == "deny":
-            raise ToolError(
-                f"plan mode: {action} is blocked by the plan guard (deny). "
-                "Investigate and submit a plan first; the user can approve it "
-                "to continue."
-            )
-        scoped = _turn_context().approval
-        handler = scoped if scoped is not None else self.approval_handler
-        if handler is not None:
-            return bool(handler("plan: " + action, detail))
+        """Plan mode is strictly read-only; state-changing actions are denied."""
         raise ToolError(
-            f"plan mode: {action} needs explicit approval and nobody can "
-            "confirm it here. Tell the user exactly what you want to do "
-            "and ask them to approve the plan before you continue."
+            f"plan mode: {action} is blocked because plan mode is read-only. "
+            "Investigate and submit a plan first; the user can approve it "
+            "to continue."
         )
 
     def _display(self, path: str) -> str:
@@ -27194,10 +28855,16 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
                 "scheduled task tools are disabled inside a scheduled run"
             )
         if (
-            self.plan_mode
-            and self.plan_guard != "off"
-            and (name in PLAN_GUARDED_TOOL_NAMES or mcp_call)
+            plan_execution_gate_active(self.plan_result)
+            and not self.plan_check
+            and not plan_active_step(self.plan_result)
+            and name in PLAN_GUARDED_TOOL_NAMES
         ):
+            raise ToolError(
+                "an approved plan is executing: mark a current approved step "
+                "running before changing schedules, memory or managed resources"
+            )
+        if self.plan_mode and (name in PLAN_GUARDED_TOOL_NAMES or mcp_call):
             self._plan_guard(name, json.dumps(arguments, ensure_ascii=False)[:200])
         if resource_call:
             manager = self.mcp
@@ -27212,8 +28879,19 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
                 raise ToolError("uri must be a non-empty string")
             return manager.read_resource_text(server, uri)
         if mcp_call:
+            force_mcp_read_only = bool(
+                self.read_only
+                or plan_strict_mode(self)
+                or (
+                    plan_execution_gate_active(self.plan_result)
+                    and not self.plan_check
+                    and not plan_active_step(self.plan_result)
+                )
+            )
             return self.mcp.call_tool(  # type: ignore[union-attr]
-                name, arguments, read_only=self.read_only
+                name,
+                arguments,
+                read_only=force_mcp_read_only,
             )
         handlers = {
             name: getattr(self, name)
@@ -27343,6 +29021,7 @@ class TurnContext:
         "command_output",
         "command_tick",
         "pending_images",
+        "plan_check",
     )
 
     def __init__(
@@ -27354,6 +29033,7 @@ class TurnContext:
         command_output: Any = None,
         command_tick: Any = None,
         pending_images: "list[Any] | None" = None,
+        plan_check: bool = False,
     ) -> None:
         self.session = session
         self.workspace = workspace
@@ -27362,6 +29042,7 @@ class TurnContext:
         self.command_output = command_output
         self.command_tick = command_tick
         self.pending_images = pending_images if pending_images is not None else []
+        self.plan_check = bool(plan_check)
 
 
 _turn: "ContextVar[Any | None]" = ContextVar("benben_turn", default=None)
@@ -27437,16 +29118,20 @@ class PlanModeController:
             "guard": str(workspace.plan_guard),
         }
 
-    def apply(self, enabled: bool, guard: "str | None" = None) -> None:
-        """Switch plan mode, clearing any pending plan, then refresh the prompt."""
+    def apply(
+        self,
+        enabled: bool,
+        guard: "str | None" = None,
+        *,
+        clear_result: bool = True,
+    ) -> None:
+        """Switch plan mode, optionally keeping an approved plan, then refresh."""
         target = self._target() if self._target is not None else None
         if target is not None:
-            target.set_plan(enabled, guard)
+            target.set_plan(enabled, guard, clear_result=clear_result)
         else:
-            self.workspace.plan_mode = enabled
-            self.workspace.plan_result = None
-            if guard is not None:
-                self.workspace.plan_guard = guard
+            self.workspace.set_plan_mode(enabled, guard, clear_result=clear_result)
+        self.save_current()
         self._refresh_prompt()
 
     def save_current(self) -> None:
@@ -29600,6 +31285,17 @@ def _run_turn_impl(
             max_model_calls=cfg.get("max_model_calls", 0),
         )
     budget_exceeded = {"reason": ""}
+    plan_reminders = 0
+
+    def stop_plan_for_limit(reason: str) -> None:
+        if plan_execution_pending(workspace.plan_result):
+            stalled = workspace.mark_plan_stalled(reason)
+            report(
+                "plan_step",
+                "plan stalled",
+                {"plan": copy.deepcopy(stalled), "status": "failed"},
+            )
+
     workspace.events.emit(
         "turn_start",
         {
@@ -29843,6 +31539,7 @@ def _run_turn_impl(
                 return False
             exhausted = turn_budget.check_model()
             if exhausted:
+                stop_plan_for_limit(f"budget exhausted: {exhausted}")
                 report("warning", f"[budget] {exhausted}; stopping this turn")
                 return False
             reply_index += 1
@@ -29974,6 +31671,36 @@ def _run_turn_impl(
 
             tool_calls = reply.get("tool_calls") or []
             if not tool_calls:
+                plan_record = workspace.plan_result
+                if plan_execution_pending(plan_record):
+                    if plan_reminders < 2:
+                        plan_reminders += 1
+                        conversation.append(Message(
+                            role="user",
+                            content=(
+                                f"[plan] 计划 {plan_record.get('id')} "
+                                f"r{plan_record.get('revision')} 还在执行中，"
+                                "还有批准步骤没有完成。请先用 update_plan_step "
+                                "把当前步骤标记为 running，执行并验证后再标记 "
+                                "done；失败就标记 failed 并调用 replan_plan。"
+                            ),
+                        ))
+                        continue
+                    stalled = workspace.mark_plan_stalled(
+                        "model ended the turn twice without completing the "
+                        "approved plan steps"
+                    )
+                    report(
+                        "plan_step",
+                        "plan stalled",
+                        {"plan": copy.deepcopy(stalled), "status": "failed"},
+                    )
+                    report(
+                        "warning",
+                        "计划执行未完成且模型没有继续更新步骤；计划已标记为 failed，"
+                        "可在计划卡或 /plan history 中重新规划。",
+                        {"plan": copy.deepcopy(stalled)},
+                    )
                 return True
 
             # 先把 tool_calls 规范化，保持模型给出的顺序（OpenAI 要求 tool
@@ -30038,6 +31765,29 @@ def _run_turn_impl(
                 tool_image: ToolImage | None = (
                     outcome.image if isinstance(outcome.image, ToolImage) else None
                 )
+                if name == "update_plan_step" and outcome.ok:
+                    record = workspace.plan_result
+                    if isinstance(record, dict):
+                        report(
+                            "plan_step",
+                            f"plan {record.get('id')} r{record.get('revision')} "
+                            f"step {arguments.get('step_id')}: "
+                            f"{arguments.get('status')} "
+                            f"(plan: {plan_status(record)})",
+                            {
+                                "plan": copy.deepcopy(record),
+                                "step_id": arguments.get("step_id"),
+                                "status": arguments.get("status"),
+                            },
+                        )
+                if name == "update_plan_draft" and outcome.ok:
+                    record = workspace.plan_result
+                    if isinstance(record, dict):
+                        report(
+                            "plan",
+                            format_plan_record(record),
+                            {"plan": copy.deepcopy(record)},
+                        )
                 return outcome.text, tool_image
 
             # 同一回合里模型经常重复请求同一个文件/搜索（尤其是并行调用时），
@@ -30174,7 +31924,7 @@ def _run_turn_impl(
                 fresh = results[before:]
                 for _name, _call_id, result_text, _image in fresh:
                     if (
-                        _name == "submit_plan"
+                        _name in ("submit_plan", "replan_plan")
                         and not str(result_text).startswith("error:")
                     ):
                         plan_submitted_this_turn = True
@@ -30208,11 +31958,19 @@ def _run_turn_impl(
             pending_images.clear()
 
             if budget_exceeded["reason"]:
+                stop_plan_for_limit(f"budget exhausted: {budget_exceeded['reason']}")
                 report("warning", f"[budget] {budget_exceeded['reason']}; stopping this turn")
                 return False
 
-            if workspace.plan_result is not None:
-                report("plan", workspace.plan_result.get("plan", ""))
+            plan_record = workspace.plan_result
+            if plan_submitted_this_turn and plan_is_pending(plan_record):
+                workspace.set_plan_anchor(len(conversation) - 1)
+                plan_record = workspace.plan_result
+                report(
+                    "plan",
+                    format_plan_record(plan_record),
+                    {"plan": copy.deepcopy(plan_record)},
+                )
                 return True
 
             outcome = loop_detector.observe(calls, results)
@@ -30227,6 +31985,9 @@ def _run_turn_impl(
                     )
                     return False
 
+        stop_plan_for_limit(
+            f"reached max_steps={max_steps} before completing the plan"
+        )
         report(
             "warning",
             f"[stopped] reached the limit of {max_steps} model calls "
@@ -33171,6 +34932,8 @@ class CliTurnSink:
         elif kind == "plan":
             for line in (text or "").splitlines():
                 print(_style(f"  {line}", DIM, supports_color()), flush=True)
+        elif kind in ("plan_step", "plan_answer"):
+            print(_style(f"  [plan] {text}", DIM, supports_color()), flush=True)
         elif kind == "warning":
             print(
                 _style(f"  {text}", YELLOW, supports_color()),
@@ -34026,9 +35789,12 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
         "plan", "计划模式：先调查出计划，批准后再动手", scopes=BOTH,
         children=[
             _lit("on", "开启计划模式"), _lit("off", "关闭计划模式"),
-            _lit("guard", "守卫档位", children=[
-                _lit("off", "只靠提示词"), _lit("approve", "必须批准"), _lit("deny", "直接拒绝"),
-            ]),
+            _lit("show", "查看当前计划"),
+            _lit("approve", "批准并执行", children=[_free("all|步骤")]),
+            _lit("reject", "退回修改", children=[_free("说明")]),
+            _lit("answer", "回答计划问题", children=[_free("id"), _free("回答", repeat=True)]),
+            _lit("history", "查看历史修订"),
+            _lit("rollback", "回滚到历史修订", children=[_free("修订号")]),
         ],
     ),
     SlashCommand(
@@ -35654,6 +37420,41 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-actions button.primary { border-color: var(--accent); background: var(--accent); color: var(--surface); }
 .plan-actions button:hover { filter: brightness(0.97); }
 .plan-actions button[disabled] { opacity: 0.6; cursor: default; }
+.plan-status { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-xs); background: var(--surface-3); color: var(--text-muted); }
+.plan-status.approved { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-status.rejected { background: var(--danger-bg); color: var(--danger); }
+.plan-objective { margin: 4px 0 8px; color: var(--text-body); }
+.plan-steps { margin: 8px 0 0; display: flex; flex-direction: column; gap: 6px; }
+.plan-step { display: flex; gap: 8px; align-items: flex-start; padding: 7px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.plan-step input { margin-top: 2px; }
+.plan-step-main { min-width: 0; flex: 1; }
+.plan-step-title { font-weight: 600; color: var(--text-strong); }
+.plan-step-id { margin-left: 6px; font-size: var(--fs-xs); color: var(--text-muted); }
+.plan-step-meta { margin-top: 3px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
+.plan-step[data-approved="true"] { border-color: var(--accent-border); background: var(--accent-bg-3); }
+.plan-questions { margin-top: 8px; font-size: var(--fs-sm); color: var(--text-body); display: flex; flex-direction: column; gap: 6px; }
+.plan-question { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.plan-question-text { color: var(--text-strong); }
+.plan-answer { margin-top: 4px; color: var(--accent-strong); }
+.plan-answer-row { display: flex; gap: 6px; margin-top: 5px; }
+.plan-answer-row input { flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid var(--border-input); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; }
+.plan-answer-row button, .plan-history-row button { padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.plan-step-status { margin-left: 7px; padding: 0 6px; border-radius: 999px; font-size: var(--fs-xs); background: var(--surface-3); color: var(--text-muted); }
+.plan-step-status.running { background: var(--warn-bg); color: var(--warn-text); }
+.plan-step-status.done { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-step-status.failed { background: var(--danger-bg); color: var(--danger); }
+.plan-step-status.skipped { opacity: .7; }
+.plan-status.execution.running { background: var(--warn-bg); color: var(--warn-text); }
+.plan-status.execution.completed { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-status.execution.failed { background: var(--danger-bg); color: var(--danger); }
+.plan-checks { font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
+.plan-check { padding: 4px 7px; margin-top: 4px; border-radius: var(--r-sm); background: var(--surface-3); }
+.plan-check.ok { color: var(--ok); }
+.plan-check.failed { color: var(--danger); }
+.plan-error { margin-top: 8px; color: var(--danger); white-space: pre-wrap; }
+.plan-history { margin-top: 8px; font-size: var(--fs-sm); }
+.plan-history summary { cursor: pointer; color: var(--text-muted); }
+.plan-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--border); }
 /* 实时上下文指示器：单独占一行放在输入框上方，跟着每次模型调用的
    usage_live 事件更新，而不是等整轮结束。放在 composer 里而不是 #status 里，
    因为页面有 90 多处会直接赋值 statusEl.textContent，会把子元素一起清掉。 */
@@ -37130,17 +38931,9 @@ option { background: var(--surface); color: var(--text); }
             <input type="checkbox" id="plan-toggle"> 计划模式
           </label>
           <details class="composer-more" id="composer-more">
-            <summary title="流式输出、思考等级、计划模式守卫等低频选项">⚙ 高级</summary>
+            <summary title="流式输出、思考等级等低频选项">⚙ 高级</summary>
             <div class="composer-more-body">
               <label class="toggle"><input type="checkbox" id="stream-toggle" checked> 流式输出</label>
-              <div class="toggle-row">
-                <span>计划模式守卫</span>
-                <select id="plan-guard">
-                  <option value="off">关</option>
-                  <option value="approve">确认</option>
-                  <option value="deny">拒绝</option>
-                </select>
-              </div>
               <div class="toggle-row">
                 <span>思考等级</span>
                 <select id="reasoning">
@@ -37771,15 +39564,7 @@ option { background: var(--surface); color: var(--text); }
           <label class="toggle"><input id="set-stream" type="checkbox"> 流式输出</label>
         </div>
         <div class="form-row">
-          <label class="toggle"><input id="set-plan-mode" type="checkbox"> 计划模式</label>
-        </div>
-        <div class="form-row">
-          <label for="set-plan-guard">计划模式守卫</label>
-          <select id="set-plan-guard">
-            <option value="off">off</option>
-            <option value="approve">approve</option>
-            <option value="deny">deny</option>
-          </select>
+          <label class="toggle"><input id="set-plan-mode" type="checkbox"> 计划模式（严格只读）</label>
         </div>
       </div>
     </details>
@@ -37877,6 +39662,10 @@ option { background: var(--surface); color: var(--text); }
         <div class="form-row">
           <label for="set-notification-days">通知保留天数</label>
           <input id="set-notification-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
+          <label for="set-plan-days">计划保留天数</label>
+          <input id="set-plan-days" type="number" min="0" max="3650">
         </div>
         <div class="form-row">
           <label for="set-audit-days">审计保留天数</label>
@@ -38344,21 +40133,24 @@ option { background: var(--surface); color: var(--text); }
             </table>
             <div class="help-note">
               审批弹窗会显示动作和完整内容。120 秒内没有响应、点击停止、关闭页面或连接中断都会按拒绝处理。
-              计划模式「守卫」为 approve 时也使用同一个弹窗。审批只在 --confirm --web 或计划模式守卫下出现。
+              计划模式本身是严格只读，不会触发工具审批。审批只在 --confirm --web 下出现。
             </div>
 
             <h3>计划模式</h3>
             <table class="help-table">
-              <tr><td>/plan</td><td>查看当前模式和守卫档位</td></tr>
-              <tr><td>/plan on</td><td>进入计划模式：先调查、出计划，等批准后再动手</td></tr>
-              <tr><td>/plan off</td><td>退出计划模式</td></tr>
-              <tr><td>/plan guard off</td><td>守卫关：只靠提示词约束，工具全部可用</td></tr>
-              <tr><td>/plan guard approve</td><td>守卫需确认：改状态的操作要用户批准</td></tr>
-              <tr><td>/plan guard deny</td><td>守卫拒绝：计划模式下禁止改状态的操作</td></tr>
+              <tr><td>/plan</td><td>查看当前模式和计划状态</td></tr>
+              <tr><td>/plan on</td><td>进入计划模式：先调查、出结构化计划，等批准后再动手</td></tr>
+              <tr><td>/plan off</td><td>退出计划模式并清除待批准计划</td></tr>
+              <tr><td>/plan show</td><td>查看当前计划、步骤、验收和待确认问题</td></tr>
+              <tr><td>/plan approve [all|步骤]</td><td>批准全部或选中步骤并开始执行</td></tr>
+              <tr><td>/plan reject [说明]</td><td>退回计划继续修改，计划模式保持开启</td></tr>
+              <tr><td>/plan answer <qid> <回答></td><td>回答计划里的待确认问题</td></tr>
+              <tr><td>/plan history</td><td>查看历史修订</td></tr>
+              <tr><td>/plan rollback <修订号></td><td>回滚到历史修订，重新批准</td></tr>
             </table>
             <div class="help-note">
-              输入框下方的「计划模式」和「守卫」下拉框是同一套开关。计划模式下工具不会被削减，
-              模型靠提示词约束只做调查；提交计划后会显示「批准执行」按钮。
+              计划模式永远严格只读：写工具不暴露，只允许只读命令。
+              提交计划后显示步骤清单，可批准全部、只批准选中步骤，或退回继续规划。
             </div>
 
             <h3>默认设置</h3>
@@ -38613,6 +40405,7 @@ const logRootEl = document.getElementById("log");
 const logWrapEl = document.getElementById("log-wrap");
 const emptyStateEl = document.getElementById("empty-state");
 const sessionPanes = new Map();   // key -> pane 状态快照
+const sessionPlans = new Map();   // session uuid -> latest plan record
 
 // 这些渲染状态原本是进程级的一份，现在跟着会话走。切换时先把当前值存回
 // 旧会话，再把新会话的值装回来，所以所有渲染函数都不用改。
@@ -39590,7 +41383,6 @@ if (composerMoreEl) {
 }
 const streamToggleEl = document.getElementById("stream-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
-const planGuardEl = document.getElementById("plan-guard");
 // 底部的折叠组换成了横向工具条，这里只保留 Tab 切换需要的节点。
 const settingsModelInfoEl = document.getElementById("model-info");
 const reasoningEl = document.getElementById("reasoning");
@@ -40070,6 +41862,8 @@ previewsEl.addEventListener("dblclick", (event) => {
 const SESSION_SCOPED_PATHS = new Set([
   "/api/chat", "/api/chat/stream", "/api/chat/stop",
   "/api/model", "/api/stream", "/api/thinking", "/api/plan",
+  "/api/plan/approve", "/api/plan/reject",
+  "/api/plan/answer", "/api/plan/rollback",
   "/api/compact", "/api/approvals/respond",
 ]);
 const SESSION_SCOPED_GET = [
@@ -40687,49 +42481,429 @@ function addMarkdown(text, images) {
   if (!historyFragment) scrollLog();
 }
 
-function addPlanBlock(text) {
-  const wrapped = document.createElement("div");
-  wrapped.className = "plan";
+function planStatusLabel(record) {
+  const status = (record && record.status) || "submitted";
+  if (status === "approved") return "已批准";
+  if (status === "rejected") return "已退回修改";
+  if (status === "completed") return "已完成";
+  if (status === "failed") return "执行失败";
+  return "待批准";
+}
+
+function planExecutionLabel(record) {
+  const execution = (record && record.execution) || {};
+  const status = execution.status || "";
+  if (status === "running") return "执行中";
+  if (status === "completed") return "验收通过";
+  if (status === "failed") return "验收失败";
+  return "";
+}
+
+function planStepMeta(step) {
+  const parts = [];
+  if (step.files && step.files.length) parts.push("文件: " + step.files.join(", "));
+  if (step.commands && step.commands.length) parts.push("命令: " + step.commands.join("; "));
+  if (step.verification && step.verification.length) {
+    parts.push("验证: " + step.verification.join("; "));
+  }
+  if (step.note) parts.push("备注: " + step.note);
+  if (step.evidence) parts.push("证据: " + step.evidence);
+  if (step.verification_commands && step.verification_commands.length) {
+    parts.push("步骤验收: " + step.verification_commands.join("; "));
+  }
+  if (Array.isArray(step.check_results) && step.check_results.length) {
+    for (const check of step.check_results) {
+      parts.push((check.ok ? "✓ " : "✗ ") + check.command +
+        " (exit " + check.returncode + ")");
+    }
+  }
+  if (step.details) parts.push(step.details);
+  return parts.join("\n");
+}
+
+function findPlanCard(planId) {
+  if (!planId || !logEl || !logEl.querySelector) return null;
+  const cards = logEl.querySelectorAll(".plan");
+  for (const card of cards) {
+    if (card.dataset && card.dataset.planId === planId) return card;
+  }
+  return null;
+}
+
+function planCardHost() {
+  return historyFragment || logEl;
+}
+
+function makePlanSection(card, title, className) {
+  const heading = document.createElement("div");
+  heading.className = "plan-objective " + (className || "");
+  heading.textContent = title;
+  card.appendChild(heading);
+  return heading;
+}
+
+function renderPlanCardContent(card, record, fallbackText) {
+  const status = (record && record.status) || "submitted";
+  card.dataset.planId = (record && record.id) || "";
+  card.textContent = "";
   const title = document.createElement("div");
   title.className = "plan-title";
   title.textContent = "📋 计划";
+  const badge = document.createElement("span");
+  badge.className = "plan-status " + status;
+  badge.textContent = planStatusLabel(record);
+  title.appendChild(badge);
+  const executionLabel = planExecutionLabel(record);
+  if (executionLabel) {
+    const execBadge = document.createElement("span");
+    execBadge.className = "plan-status execution " + ((record.execution || {}).status || "");
+    execBadge.textContent = executionLabel;
+    title.appendChild(execBadge);
+  }
+  card.appendChild(title);
+
+  if (record && record.objective) {
+    const objective = document.createElement("div");
+    objective.className = "plan-objective";
+    objective.textContent = "目标：" + record.objective;
+    card.appendChild(objective);
+  }
+
   const body = document.createElement("div");
   body.className = "plan-body";
-  body.innerHTML = renderMarkdown(text || "");
+  const planText = (record && record.plan) || fallbackText || "";
+  body.innerHTML = renderMarkdown(planText);
+  card.appendChild(body);
+
+  const steps = (record && Array.isArray(record.steps)) ? record.steps : [];
+  if (steps.length) {
+    makePlanSection(card, "步骤：");
+    const list = document.createElement("div");
+    list.className = "plan-steps";
+    const approved = new Set(
+      (record.approval && record.approval.step_ids) || []
+    );
+    steps.forEach((step, index) => {
+      const row = document.createElement("div");
+      row.className = "plan-step";
+      row.dataset.stepId = step.id || "";
+      row.dataset.approved = approved.has(step.id) ? "true" : "false";
+      if (status === "submitted") {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.dataset.stepId = step.id || "";
+        checkbox.checked = true;
+        row.appendChild(checkbox);
+      }
+      const main = document.createElement("div");
+      main.className = "plan-step-main";
+      const heading = document.createElement("div");
+      const stepTitle = document.createElement("span");
+      stepTitle.className = "plan-step-title";
+      stepTitle.textContent = (index + 1) + ". " + (step.title || "(未命名步骤)");
+      heading.appendChild(stepTitle);
+      const stepId = document.createElement("span");
+      stepId.className = "plan-step-id";
+      stepId.textContent = "[" + (step.id || "") + "]";
+      heading.appendChild(stepId);
+      const stepStatus = step.status || "";
+      if (stepStatus) {
+        const statusBadge = document.createElement("span");
+        statusBadge.className = "plan-step-status " + stepStatus;
+        statusBadge.textContent = stepStatus;
+        heading.appendChild(statusBadge);
+      }
+      main.appendChild(heading);
+      const meta = planStepMeta(step);
+      if (meta) {
+        const metaEl = document.createElement("div");
+        metaEl.className = "plan-step-meta";
+        metaEl.textContent = meta;
+        main.appendChild(metaEl);
+      }
+      row.appendChild(main);
+      list.appendChild(row);
+    });
+    card.appendChild(list);
+  }
+
+  const commands = (record && Array.isArray(record.acceptance_commands)) ? record.acceptance_commands : [];
+  if (commands.length) {
+    makePlanSection(card, "验收命令：");
+    const list = document.createElement("div");
+    list.className = "plan-checks";
+    for (const command of commands) {
+      const item = document.createElement("div");
+      item.className = "plan-check";
+      item.textContent = "$ " + command;
+      list.appendChild(item);
+    }
+    card.appendChild(list);
+  }
+  const execution = (record && record.execution) || {};
+  const checks = Array.isArray(execution.checks) ? execution.checks : [];
+  if (checks.length) {
+    makePlanSection(card, "验收结果：");
+    const list = document.createElement("div");
+    list.className = "plan-checks";
+    for (const check of checks) {
+      const item = document.createElement("div");
+      item.className = "plan-check " + (check.ok ? "ok" : "failed");
+      item.textContent = (check.ok ? "✓ " : "✗ ") + check.command +
+        " (exit " + check.returncode + ")" +
+        (check.output ? "\n" + check.output : "");
+      list.appendChild(item);
+    }
+    card.appendChild(list);
+  }
+  if (execution.last_error) {
+    const error = document.createElement("div");
+    error.className = "plan-error";
+    error.textContent = "执行失败：" + execution.last_error;
+    card.appendChild(error);
+  }
+
+  const questions = (record && Array.isArray(record.questions)) ? record.questions : [];
+  if (questions.length) {
+    makePlanSection(card, "待确认：");
+    const list = document.createElement("div");
+    list.className = "plan-questions";
+    for (const question of questions) {
+      const item = document.createElement("div");
+      item.className = "plan-question";
+      const text = document.createElement("div");
+      text.className = "plan-question-text";
+      text.textContent = typeof question === "string"
+        ? question
+        : (question.text || question.question || "");
+      item.appendChild(text);
+      if (typeof question !== "string" && question.id) {
+        if (question.answer) {
+          const answer = document.createElement("div");
+          answer.className = "plan-answer";
+          answer.textContent = "回答：" + question.answer;
+          item.appendChild(answer);
+        } else {
+          const row = document.createElement("div");
+          row.className = "plan-answer-row";
+          const answerInput = document.createElement("input");
+          answerInput.type = "text";
+          answerInput.placeholder = "回答这个问题";
+          const save = document.createElement("button");
+          save.type = "button";
+          save.textContent = "保存回答";
+          save.onclick = async () => {
+            try {
+              await answerPlanQuestion(record, question, answerInput.value);
+            } catch (err) {
+              statusEl.textContent = String(err);
+            }
+          };
+          row.appendChild(answerInput);
+          row.appendChild(save);
+          item.appendChild(row);
+        }
+      }
+      list.appendChild(item);
+    }
+    card.appendChild(list);
+  }
+
+  if (record && record.approval) {
+    const approvedIds = record.approval.step_ids || [];
+    const note = document.createElement("div");
+    note.className = "plan-objective";
+    note.textContent = record.approval.mode === "all"
+      ? "批准范围：全部步骤"
+      : "批准范围：" + approvedIds.join(", ");
+    card.appendChild(note);
+  }
+
+  const history = (record && Array.isArray(record.history)) ? record.history : [];
+  if (history.length) {
+    const details = document.createElement("details");
+    details.className = "plan-history";
+    const summary = document.createElement("summary");
+    summary.textContent = "历史修订（" + history.length + "）";
+    details.appendChild(summary);
+    for (const item of history) {
+      if (!item || !item.revision) continue;
+      const row = document.createElement("div");
+      row.className = "plan-history-row";
+      const label = document.createElement("span");
+      label.textContent = "r" + item.revision + " · " + planStatusLabel(item) +
+        " · " + (item.objective || "");
+      const rollback = document.createElement("button");
+      rollback.type = "button";
+      rollback.textContent = "回滚到 r" + item.revision;
+      rollback.onclick = async () => {
+        try {
+          await rollbackPlan(record, item.revision);
+        } catch (err) {
+          statusEl.textContent = String(err);
+        }
+      };
+      row.appendChild(label);
+      row.appendChild(rollback);
+      details.appendChild(row);
+    }
+    card.appendChild(details);
+  }
+
   const actions = document.createElement("div");
   actions.className = "plan-actions";
-  const approve = document.createElement("button");
-  approve.type = "button";
-  approve.className = "primary";
-  approve.textContent = "批准执行";
-  approve.onclick = async () => {
-    approve.disabled = true;
-    reject.textContent = "已批准";
-    reject.disabled = true;
-    try {
-      await setPlanMode(false);
-      statusEl.textContent = "计划已批准，正在执行";
-      await send("计划已批准，请按上面的计划执行。");
-    } catch (err) {
-      statusEl.textContent = String(err);
-      approve.disabled = false;
+  if (status === "submitted") {
+    const unanswered = questions.filter((question) =>
+      question && typeof question === "object" && !String(question.answer || "").trim()
+    );
+    const approveAll = document.createElement("button");
+    approveAll.type = "button";
+    approveAll.className = "primary";
+    approveAll.textContent = "批准全部";
+    approveAll.onclick = async () => {
+      try {
+        await approvePlanRecord(record, "all", []);
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    };
+    const approveSelected = document.createElement("button");
+    approveSelected.type = "button";
+    approveSelected.textContent = "批准选中";
+    approveSelected.onclick = async () => {
+      const checked = Array.from(
+        card.querySelectorAll("input[data-step-id]:checked")
+      ).map((el) => el.dataset.stepId);
+      if (!checked.length) {
+        statusEl.textContent = "先选择要批准的步骤";
+        return;
+      }
+      try {
+        await approvePlanRecord(record, "steps", checked);
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    };
+    const reject = document.createElement("button");
+    reject.type = "button";
+    reject.textContent = "继续规划";
+    reject.onclick = async () => {
+      try {
+        await rejectPlanRecord(record, "");
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    };
+    if (unanswered.length) {
+      approveAll.disabled = true;
+      approveSelected.disabled = true;
+      const note = document.createElement("div");
+      note.className = "plan-objective";
+      note.textContent = "先回答全部计划问题再批准（" + unanswered.length + " 个未回答）";
+      card.appendChild(note);
     }
-  };
-  const reject = document.createElement("button");
-  reject.type = "button";
-  reject.textContent = "继续规划";
-  reject.onclick = () => {
-    actions.textContent = "";
-    statusEl.textContent = "继续规划：补充说明或修改计划";
-    inputEl.focus();
-  };
-  actions.appendChild(approve);
-  actions.appendChild(reject);
-  wrapped.appendChild(title);
-  wrapped.appendChild(body);
-  wrapped.appendChild(actions);
-  logEl.appendChild(wrapped);
+    actions.appendChild(approveAll);
+    actions.appendChild(approveSelected);
+    actions.appendChild(reject);
+    card.appendChild(actions);
+  } else if (status === "failed") {
+    const replan = document.createElement("button");
+    replan.type = "button";
+    replan.className = "primary";
+    replan.textContent = "请求重新规划";
+    replan.onclick = async () => {
+      try {
+        await send("计划执行失败，请调用 replan_plan 提交修订计划。");
+      } catch (err) {
+        statusEl.textContent = String(err);
+      }
+    };
+    actions.appendChild(replan);
+    card.appendChild(actions);
+  }
+}
+
+function addPlanBlock(text, record) {
+  const planId = record && record.id;
+  let card = planId ? findPlanCard(planId) : null;
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "plan";
+    planCardHost().appendChild(card);
+  }
+  renderPlanCardContent(card, record, text);
+  const sid = activeSessionId();
+  if (sid && record) sessionPlans.set(sid, record);
   scrollLog(true);
+}
+
+async function approvePlanRecord(record, mode, stepIds) {
+  if (!record || !record.id) throw new Error("计划缺少 id，无法批准");
+  const data = await api("/api/plan/approve", {
+    plan_id: record.id,
+    revision: record.revision,
+    mode: mode,
+    step_ids: stepIds || [],
+  });
+  planToggleEl.checked = !!data.plan_mode;
+  const sid = activeSessionId();
+  if (sid && data.plan) sessionPlans.set(sid, data.plan);
+  if (data.plan) addPlanBlock("", data.plan);
+  statusEl.textContent = "计划已批准，开始执行";
+  if (data.execution) {
+    await send(data.execution);
+  }
+  return data;
+}
+
+async function rejectPlanRecord(record, feedback) {
+  if (!record || !record.id) throw new Error("计划缺少 id，无法退回");
+  const data = await api("/api/plan/reject", {
+    plan_id: record.id,
+    revision: record.revision,
+    feedback: feedback || "",
+  });
+  const sid = activeSessionId();
+  if (sid && data.plan) sessionPlans.set(sid, data.plan);
+  if (data.plan) addPlanBlock("", data.plan);
+  statusEl.textContent = "计划已退回修改；补充说明后让模型重新提交";
+  if (inputEl) inputEl.focus();
+  return data;
+}
+
+async function answerPlanQuestion(record, question, answer) {
+  if (!record || !record.id || !question || !question.id) {
+    throw new Error("计划问题缺少 id");
+  }
+  const data = await api("/api/plan/answer", {
+    plan_id: record.id,
+    revision: record.revision,
+    question_id: question.id,
+    answer: answer || "",
+  });
+  if (data.plan) {
+    const sid = activeSessionId();
+    if (sid) sessionPlans.set(sid, data.plan);
+    addPlanBlock("", data.plan);
+  }
+  statusEl.textContent = "计划问题已回答";
+  return data;
+}
+
+async function rollbackPlan(record, revision) {
+  if (!record || !record.id) throw new Error("计划缺少 id，无法回滚");
+  const data = await api("/api/plan/rollback", {
+    plan_id: record.id,
+    revision: revision,
+  });
+  planToggleEl.checked = !!data.plan_mode;
+  if (data.plan) {
+    const sid = activeSessionId();
+    if (sid) sessionPlans.set(sid, data.plan);
+    addPlanBlock("", data.plan);
+  }
+  statusEl.textContent = "已回滚到修订 " + revision + "，等待批准";
+  return data;
 }
 
 function addUserMessage(text, images, lazy) {
@@ -40774,7 +42948,7 @@ function appendCompactBlock(message, parent) {
   parent.appendChild(details);
 }
 
-function renderHistory(messages, inplaceCompact = false) {
+function renderHistory(messages, inplaceCompact = false, planRecord = null) {
   // 只清「某一格会话」的容器，绝不清根容器 #log。
   // #log 装着所有会话格子，一旦被清空，sessionPanes 里的条目还在，paneFor
   // 看 Map 有值就不再重建 DOM，其它会话于是永久空白，只有刷新才恢复。
@@ -40807,7 +42981,16 @@ function renderHistory(messages, inplaceCompact = false) {
     // 时间位置插入，不然多次压缩的块全挤在会话最后，看不出每次压缩影响
     // 的是哪一段。
     const notices = [];
-    for (const message of messages) {
+    let planInserted = false;
+    const planAnchor = planRecord
+      ? Math.max(0, Number(planRecord.anchor) || 0)
+      : -1;
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+      if (!planInserted && planRecord && planAnchor <= messageIndex) {
+        addPlanBlock("", planRecord);
+        planInserted = true;
+      }
+      const message = messages[messageIndex];
       if (message.role === "notice") {
         if (inplaceCompact) {
           appendCompactBlock(message, fragment);
@@ -40833,6 +43016,10 @@ function renderHistory(messages, inplaceCompact = false) {
     }
     for (const message of notices) {
       appendCompactBlock(message, fragment);
+    }
+    if (!planInserted && planRecord) {
+      addPlanBlock("", planRecord);
+      planInserted = true;
     }
     logEl.appendChild(fragment);
   } finally {
@@ -43022,7 +45209,6 @@ function populateSettings(defaults) {
   settingsSet("thinking", d.thinking);
   settingsSet("stream", d.stream);
   settingsSet("plan-mode", d.plan_mode);
-  settingsSet("plan-guard", d.plan_guard || "off");
   settingsSet("max-steps", d.max_steps);
   settingsSet("timeout", d.timeout);
   settingsSet("temperature", d.temperature);
@@ -43095,6 +45281,7 @@ function populateSettings(defaults) {
   settingsSet("trace-days", retention.trace_days);
   settingsSet("checkpoint-days", retention.checkpoint_days);
   settingsSet("notification-days", retention.notification_days);
+  settingsSet("plan-days", retention.plan_days);
   settingsSet("audit-days", retention.audit_days);
 }
 
@@ -43105,7 +45292,6 @@ function collectSettings() {
     thinking: settingsBool("thinking"),
     stream: settingsBool("stream"),
     plan_mode: settingsBool("plan-mode"),
-    plan_guard: settingsText("plan-guard") || "off",
     max_steps: settingsNumber("max-steps"),
     timeout: settingsNumber("timeout"),
     temperature: settingsNumber("temperature", true),
@@ -43182,6 +45368,7 @@ function collectSettings() {
       trace_days: settingsNumber("trace-days"),
       checkpoint_days: settingsNumber("checkpoint-days"),
       notification_days: settingsNumber("notification-days"),
+      plan_days: settingsNumber("plan-days"),
       audit_days: settingsNumber("audit-days"),
     },
   };
@@ -43771,12 +45958,8 @@ async function saveSettings() {
     if (typeof runtime.plan_mode === "boolean") {
       planToggleEl.checked = runtime.plan_mode;
     }
-    if (runtime.plan_guard) {
-      planGuardEl.value = runtime.plan_guard;
-    }
     // 守卫下拉跟着计划模式显隐：关掉计划模式后它没有意义，占一行只是干扰。
-    syncPlanGuard();
-    const restart = data.restart_required || [];
+      const restart = data.restart_required || [];
     settingsStatusEl.textContent =
       "已保存" +
       (restart.length ? "；重启生效：" + restart.join("、") : "");
@@ -44109,10 +46292,6 @@ function applyRuntimeSettings(data) {
   if (typeof data.plan_mode === "boolean") {
     planToggleEl.checked = data.plan_mode;
   }
-  if (data.plan_guard) {
-    planGuardEl.value = data.plan_guard;
-  }
-  syncPlanGuard();
   const reasoning = data.reasoning || {};
   const label = reasoning.label || "";
   const apiFormat = data.api_format || "openai-chat-completions";
@@ -44149,21 +46328,10 @@ streamToggleEl.onchange = async () => {
 
 // 守卫下拉在计划模式关掉时禁用。它现在收在"高级"里，不再需要跟着显隐
 // ——折叠面板本身就是低频区，展开时能看见全部选项反而更好。
-function syncPlanGuard() {
-  if (!planGuardEl) return;
-  const on = !!(planToggleEl && planToggleEl.checked);
-  planGuardEl.disabled = !on;
-}
-
-async function setPlanMode(enabled, guard) {
-  const payload = { enabled: enabled };
-  if (guard) payload.guard = guard;
-  const data = await api("/api/plan", payload);
+async function setPlanMode(enabled) {
+  const data = await api("/api/plan", { enabled: enabled });
   planToggleEl.checked = data.plan_mode;
-  planGuardEl.value = data.plan_guard;
-  syncPlanGuard();
-  statusEl.textContent = "计划模式: " + (data.plan_mode ? "on" : "off")
-    + " | 守卫: " + data.plan_guard;
+  statusEl.textContent = "计划模式: " + (data.plan_mode ? "on（严格只读）" : "off");
   return data;
 }
 
@@ -44176,45 +46344,153 @@ planToggleEl.onchange = async () => {
   }
 };
 
-planGuardEl.onchange = async () => {
-  const previous = planGuardEl.value;
+async function getActivePlan() {
+  const sid = activeSessionId();
+  if (!sid) return null;
   try {
-    await setPlanMode(planToggleEl.checked, planGuardEl.value);
+    // Always ask the server for the active session. A plan event from a
+    // background pane must not leak a different session's plan into this one.
+    const data = await api("/api/runtime");
+    if (data.plan) sessionPlans.set(sid, data.plan);
+    return data.plan || null;
   } catch (err) {
-    planGuardEl.value = previous;
-    statusEl.textContent = String(err);
+    return null;
   }
-};
+}
+
+function resolvePlanTokens(record, text) {
+  const available = ((record && record.steps) || []).map((step) => step.id);
+  const tokens = String(text || "").split(/[,\s]+/).filter(Boolean);
+  if (!tokens.length) throw new Error("select at least one step");
+  const selected = [];
+  for (const token of tokens) {
+    let stepId = token;
+    if (!available.includes(stepId)) {
+      const index = Number(token);
+      if (!Number.isInteger(index) || index < 1 || index > available.length) {
+        throw new Error("unknown plan step: " + token);
+      }
+      stepId = available[index - 1];
+    }
+    if (!selected.includes(stepId)) selected.push(stepId);
+  }
+  return selected;
+}
 
 async function handlePlanCommand(argument) {
   const parts = argument.split(/\s+/).filter(Boolean);
-  if (parts[0] === "guard") {
-    const guard = (parts[1] || "").toLowerCase();
-    if (!guard) {
-      statusEl.textContent = "守卫: " + planGuardEl.value;
-      return;
-    }
-    if (!["off", "approve", "deny"].includes(guard)) {
-      statusEl.textContent = "用法: /plan guard off|approve|deny";
-      return;
-    }
+  const action = (parts[0] || "").toLowerCase();
+  if (action === "on" || action === "off") {
     try {
-      await setPlanMode(planToggleEl.checked, guard);
+      await setPlanMode(action === "on");
     } catch (err) {
       statusEl.textContent = String(err);
     }
     return;
   }
-  if (parts[0] === "on" || parts[0] === "off") {
+  const record = await getActivePlan();
+  if (action === "approve" || action === "ok") {
+    if (!record || record.status !== "submitted") {
+      statusEl.textContent = "没有待批准的计划";
+      return;
+    }
+    let mode = "all";
+    let stepIds = [];
+    const rest = parts.slice(parts[1] === "steps" ? 2 : 1).join(" ");
+    if (rest && rest.toLowerCase() !== "all" && rest !== "*") {
+      try {
+        stepIds = resolvePlanTokens(record, rest);
+        mode = "steps";
+      } catch (err) {
+        statusEl.textContent = String(err);
+        return;
+      }
+    }
     try {
-      await setPlanMode(parts[0] === "on");
+      await approvePlanRecord(record, mode, stepIds);
     } catch (err) {
       statusEl.textContent = String(err);
     }
     return;
   }
-  statusEl.textContent = "计划模式: " + (planToggleEl.checked ? "on" : "off")
-    + " | 守卫: " + planGuardEl.value;
+  if (action === "reject" || action === "no") {
+    if (!record || record.status !== "submitted") {
+      statusEl.textContent = "没有待批准的计划";
+      return;
+    }
+    try {
+      await rejectPlanRecord(record, parts.slice(1).join(" "));
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+    return;
+  }
+  if (action === "answer") {
+    if (!record) {
+      statusEl.textContent = "没有计划记录";
+      return;
+    }
+    const questionId = parts[1] || "";
+    const answerText = parts.slice(2).join(" ");
+    if (!questionId || !answerText) {
+      statusEl.textContent = "用法: /plan answer <问题 id> <回答>";
+      return;
+    }
+    const question = (record.questions || []).find((item) => item.id === questionId);
+    if (!question) {
+      statusEl.textContent = "未知计划问题: " + questionId;
+      return;
+    }
+    try {
+      await answerPlanQuestion(record, question, answerText);
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+    return;
+  }
+  if (action === "rollback" || action === "back") {
+    if (!record) {
+      statusEl.textContent = "没有计划记录";
+      return;
+    }
+    const revision = Number(parts[1]);
+    if (!Number.isInteger(revision)) {
+      statusEl.textContent = "用法: /plan rollback <修订号>";
+      return;
+    }
+    try {
+      await rollbackPlan(record, revision);
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+    return;
+  }
+  if (action === "history" || action === "log") {
+    if (!record) {
+      statusEl.textContent = "没有计划记录";
+      return;
+    }
+    addPlanBlock("", record);
+    const history = Array.isArray(record.history) ? record.history : [];
+    statusEl.textContent = history.length
+      ? "计划历史: " + history.map((item) => "r" + item.revision).join(", ")
+      : "没有历史修订";
+    return;
+  }
+  if (action === "show" || action === "status") {
+    if (record) {
+      addPlanBlock("", record);
+      statusEl.textContent = "计划状态: " + planStatusLabel(record);
+    } else {
+      statusEl.textContent = "没有计划记录";
+    }
+    return;
+  }
+  statusEl.textContent = "计划模式: " + (planToggleEl.checked ? "on（严格只读）" : "off")
+    + (record ? " | 计划: " + planStatusLabel(record) : "");
+  if (record && record.status === "submitted") {
+    addPlanBlock("", record);
+  }
 }
 
 reasoningEl.onchange = async () => {
@@ -44761,7 +47037,7 @@ async function openSession(uuid) {
     const unchanged = sameSession && pane.renderedCount === messageCount;
     if (!serverRunning || !sameSession || !unchanged || !paneHasContent) {
       // 打开历史会话：压缩块回到它真实发生的位置。
-      renderHistory(data.messages, true);
+      renderHistory(data.messages, true, data.plan);
       if (pane) {
         pane.renderedCount = messageCount;
         pane.renderedMessages = data.messages;
@@ -45452,7 +47728,11 @@ async function compactContext(keep) {
   try {
     const data = await api("/api/compact", { keep: value });
     currentSession = data.session;
-    renderHistory(data.messages);
+    renderHistory(
+      data.messages,
+      false,
+      currentSession ? sessionPlans.get(currentSession) || null : null
+    );
     // 摘要默认折叠在 <details> 里，压缩完直接展开，否则点完按钮只看得到
     // 状态栏那行统计，看不到压缩出来的摘要本身。
     const blocks = logEl.querySelectorAll("details.compact");
@@ -47159,7 +49439,27 @@ function dispatchStreamEvent(event) {
   else if (event.type === "plan") {
     finishStreamBubble();
     endStreamThinking();
-    addPlanBlock(event.text);
+    const planRecord = event.data && event.data.plan ? event.data.plan : null;
+    addPlanBlock(event.text, planRecord);
+  }
+  else if (
+    event.type === "plan_approved" ||
+    event.type === "plan_rejected" ||
+    event.type === "plan_step" ||
+    event.type === "plan_answer"
+  ) {
+    finishStreamBubble();
+    endStreamThinking();
+    const planRecord = event.data && event.data.plan ? event.data.plan : null;
+    if (planRecord) {
+      const sid = activeSessionId();
+      if (sid) sessionPlans.set(sid, planRecord);
+      addPlanBlock("", planRecord);
+      if (event.type === "plan_approved") statusEl.textContent = "计划已批准";
+      else if (event.type === "plan_rejected") statusEl.textContent = "计划已退回修改";
+      else if (event.type === "plan_answer") statusEl.textContent = "计划问题已回答";
+      else statusEl.textContent = "计划步骤: " + (event.text || "");
+    }
   }
   else if (event.type === "thinking") {
     finishStreamBubble();
@@ -47273,7 +49573,7 @@ async function attachToTurn(sessionId) {
       // 拉一次最新历史，把跑完的内容补上来。
       try {
         const data = await api("/api/open", { session: sessionId });
-        withPane(() => renderHistory(data.messages, true));
+        withPane(() => renderHistory(data.messages, true, data.plan));
       } catch (err) { /* 打不开就维持现状 */ }
       return;
     }
@@ -47311,7 +49611,7 @@ async function attachToTurn(sessionId) {
           // （attached: false），那种也是拉历史就对了。
           try {
             const data = await api("/api/open", { session: sessionId });
-            withPane(() => renderHistory(data.messages, true));
+            withPane(() => renderHistory(data.messages, true, data.plan));
           } catch (err) { /* 忽略 */ }
           return;
         }
@@ -47848,7 +50148,7 @@ inputEl.addEventListener("keydown", (event) => {
       currentModel = opened.model || "";
       currentWorkspace = opened.workspace || currentWorkspace;
       switchToPane(currentSession);
-      renderHistory(opened.messages, true);
+      renderHistory(opened.messages, true, opened.plan);
       // 服务端说它还在跑：恢复停止按钮，否则用户没法停掉刷新前的那一轮。
       const pane = sessionPanes.get(currentSession);
       if (pane) {
@@ -47880,7 +50180,7 @@ inputEl.addEventListener("keydown", (event) => {
       globalWorkspace = state.default_workspace || globalWorkspace;
       if (currentModel) setModelOptions([currentModel], currentModel);
       // 已经恢复过历史就不再重绘（renderHistory 会清空容器）。
-      if (!remembered) renderHistory(state.messages, true);
+      if (!remembered) renderHistory(state.messages, true, state.plan);
       renderModelInfo(state.model_info, state.context);
       applyRuntimeSettings(state);
     } catch (err) {
@@ -47907,7 +50207,6 @@ inputEl.addEventListener("keydown", (event) => {
   syncSessionControls();
   // 守卫的可用状态跟计划模式走。loadRuntimeSettings 只在恢复会话那条分支里
   // 跑，空状态进来时不会调，这里补一次。
-  syncPlanGuard();
   refreshMCPStatus();
   refreshSkillStatus();
   loadSSH();
@@ -48065,7 +50364,7 @@ class WebSession:
         show_thinking: bool = True,
         stream_enabled: bool = True,
         plan_mode: bool = False,
-        plan_guard: str = "off",
+        plan_guard: str = "deny",
         bot: str = DEFAULT_BOT_ID,
         bot_resolver: "Callable[[str], dict[str, Any] | None] | None" = None,
         system_builder: "Callable[[WebSession | None], dict[str, Any]] | None" = None,
@@ -48294,7 +50593,8 @@ class WebSession:
                 "waiting": self._approval is not None,
                 "plan_mode": self._plan_mode,
                 "plan_guard": self._plan_guard,
-                "plan_pending": self._plan_result is not None,
+                "plan_pending": plan_is_pending(self._plan_result),
+                "plan": copy.deepcopy(self._plan_result),
             }
 
     def message_list(self) -> list[dict[str, Any]]:
@@ -48383,6 +50683,14 @@ class WebSession:
                         self._model = wanted_model
                         self._client = None
                         self._client_connection = None
+            # Plan state is per conversation and survives restarts. Load it
+            # before rebuilding the prompt so plan mode and the tool list agree.
+            saved_plan = _load_plan_file(self.uuid)
+            if isinstance(saved_plan, dict):
+                self._plan_mode = bool(saved_plan.get("plan_mode"))
+                self._plan_guard = str(saved_plan.get("plan_guard") or self._plan_guard)
+                result = saved_plan.get("plan_result")
+                self._plan_result = copy.deepcopy(result) if isinstance(result, dict) else None
             # The transcript may belong to another bot than the one this slot
             # was created for, so the prompt is rebuilt for the bot it names.
             if self._system_builder is not None:
@@ -48421,6 +50729,8 @@ class WebSession:
                 disk.set_model(self._connection_name, client.model)
             messages = self._messages
             last_activity = self._last_activity
+        if self._plan_mode or self._plan_result is not None:
+            self._persist_current_plan()
         idle_stats = maybe_idle_compact(
             client,
             messages,
@@ -48619,18 +50929,29 @@ class WebSession:
             return {
                 "plan_mode": self._plan_mode,
                 "plan_guard": self._plan_guard,
-                "plan_pending": self._plan_result is not None,
+                "plan_pending": plan_is_pending(self._plan_result),
+                "plan": copy.deepcopy(self._plan_result),
             }
 
-    def set_plan(self, enabled: bool, guard: str | None = None) -> dict[str, Any]:
+    def set_plan(
+        self,
+        enabled: bool,
+        guard: str | None = None,
+        *,
+        clear_result: bool = True,
+    ) -> dict[str, Any]:
         with self._lock:
             self._plan_mode = bool(enabled)
-            # Switching modes always drops a pending plan: it was produced for
-            # the old mode and approving it later would be surprising.
-            self._plan_result = None
+            if clear_result:
+                # Switching modes manually drops an unapproved plan: it was
+                # produced for the old mode and approving it later would be
+                # surprising. Approval uses clear_result=False to keep the
+                # approved record visible.
+                self._plan_result = None
             if guard is not None:
                 self._plan_guard = str(guard)
-            return self.plan_state()
+        self._persist_current_plan()
+        return self.plan_state()
 
     def plan_taken(self) -> dict[str, Any] | None:
         with self._lock:
@@ -48638,20 +50959,23 @@ class WebSession:
 
     def plan_pending(self) -> bool:
         with self._lock:
-            return self._plan_result is not None
+            return plan_is_pending(self._plan_result)
 
     def set_plan_result(self, result: dict[str, Any] | None) -> None:
         with self._lock:
-            self._plan_result = result
+            self._plan_result = copy.deepcopy(result) if isinstance(result, dict) else result
+        self._persist_current_plan()
 
-    def plan_blocks_writes(self) -> bool:
-        """True when this session's plan guard should ask before writing."""
-        with self._lock:
-            return self._plan_mode and self._plan_guard == "approve"
-
-    def plan_guard_mode(self) -> str:
-        with self._lock:
-            return self._plan_guard
+    def _persist_current_plan(self) -> None:
+        # An /api/new slot has no transcript yet. Persisting a plan for a
+        # placeholder id would leave an orphan file the user can never reopen;
+        # prepare_turn writes it once the real session exists.
+        if self._disk_session is None:
+            return
+        _persist_plan_file(self.uuid, {
+            "plan_mode": self._plan_mode,
+            "plan_result": copy.deepcopy(self._plan_result),
+        })
 
     def set_title(self, title: str) -> str:
         with self._lock:
@@ -49298,11 +51622,6 @@ class WebApp:
                     network_enabled=not workspace.memory_only,
                     write_enabled=not read_only,
                     read_only=read_only,
-                    plan_guard=(
-                        session.plan_state()["plan_guard"]
-                        if session is not None
-                        else str(workspace._plan_guard_default)
-                    ),
                     bot=preview_bot if preview_bot is not None else bot_store.get(bot_id),
                 ),
             }
@@ -49331,7 +51650,6 @@ class WebApp:
             show_thinking=bool(defaults["show_thinking"]),
             stream_enabled=bool(defaults["stream_enabled"]),
             plan_mode=bool(workspace._plan_mode_default),
-            plan_guard=str(workspace._plan_guard_default),
             bot_resolver=lambda bot_id: bot_store.get(bot_id),
             system_builder=build_system_message,
             # 会话还没定下自己的目录时（以及复制默认 shell 时）要读进程默认，
@@ -49439,8 +51757,7 @@ class WebApp:
                 "runtime": {
                     "confirm": bool(workspace.confirm),
                     "plan_mode": bool(plan.defaults["mode"]),
-                    "plan_guard": str(plan.defaults["guard"]),
-                    "stream": bool(defaults["stream_enabled"]),
+                                "stream": bool(defaults["stream_enabled"]),
                     "show_thinking": bool(defaults["show_thinking"]),
                     "workspace": workspace.root,
                     "shell": workspace.shell_state.current.path,
@@ -49559,17 +51876,14 @@ class WebApp:
             if "stream" in values:
                 defaults["stream_enabled"] = bool(values["stream"])
                 applied.append("stream")
-            if "plan_mode" in values or "plan_guard" in values:
+            if "plan_mode" in values:
                 # Plan mode is per session; settings only move the default that
-                # new conversations start from.
+                # new conversations start from. Plan mode is always strict.
                 plan.update_defaults(
                     bool(values.get("plan_mode", plan.defaults["mode"])),
-                    str(values.get("plan_guard", plan.defaults["guard"])),
+                    plan.defaults["guard"],
                 )
-            if "plan_mode" in values:
                 applied.append("plan_mode")
-            if "plan_guard" in values:
-                applied.append("plan_guard")
             if "command_timeout" in values:
                 workspace.command_timeout = max(
                     1, int(values["command_timeout"])
@@ -50049,7 +52363,7 @@ class Handler(BaseHTTPRequestHandler):
             # 图片已经变成文字，不能再把 data URL 发出去。
             loaded = []
             image_degraded = True
-        if not stream and (workspace.confirm or session.plan_blocks_writes()):
+        if not stream and workspace.confirm:
             self._error(
                 409,
                 "approval requires streaming; use /api/chat/stream",
@@ -50098,6 +52412,7 @@ class Handler(BaseHTTPRequestHandler):
             old_uuid = session.uuid
             session.uuid = turn_session.uuid
             registry.rekey(old_uuid, turn_session.uuid)
+            _move_plan_file(old_uuid, turn_session.uuid)
         turn_show_thinking, turn_stream_enabled = session.turn_flags()
         # Nothing below holds the session lock until the final bookkeeping.
         if stream and not self._sse_start():
@@ -51088,7 +53403,9 @@ def route_get_api_state(self, request):
             "busy": snapshot["active"],
             "waiting": snapshot["waiting"],
             "confirm": bool(workspace.confirm),
-            "plan_pending": snapshot["plan_pending"],
+            "plan_mode": snapshot["plan_mode"],
+                "plan_pending": snapshot["plan_pending"],
+            "plan": copy.deepcopy(snapshot.get("plan")),
             "show_thinking": snapshot["show_thinking"],
             "stream": snapshot["stream"],
             "reasoning": {
@@ -51227,8 +53544,8 @@ def route_get_api_runtime(self, request):
             "model_info": current_info.to_dict(),
             "context": {"tokens": 0, "window": current_info.context_window, "percent": 0},
             "plan_mode": bool(workspace._plan_mode_default),
-            "plan_guard": str(workspace._plan_guard_default),
-            "plan_pending": False,
+                "plan_pending": False,
+            "plan": None,
             "bot": DEFAULT_BOT_ID,
             "read_only": bool(workspace.read_only),
             "confirm": bool(workspace.confirm),
@@ -51261,8 +53578,8 @@ def route_get_api_runtime(self, request):
             "model_info": current_info.to_dict(),
             "context": context_state,
             "plan_mode": snapshot["plan_mode"],
-            "plan_guard": snapshot["plan_guard"],
-            "plan_pending": snapshot["plan_pending"],
+                "plan_pending": snapshot["plan_pending"],
+            "plan": copy.deepcopy(snapshot.get("plan")),
             "bot": session.bot_id,
             "read_only": session.read_only,
             "confirm": bool(workspace.confirm),
@@ -52714,6 +55031,9 @@ def route_post_api_open(self, request):
         "workspace_missing": session.workspace_missing(),
         "model": snapshot["model"] or defaults["client"].model,
         "connection": snapshot["connection"] or defaults["connection"].name,
+        "plan_mode": snapshot["plan_mode"],
+        "plan_pending": snapshot["plan_pending"],
+        "plan": copy.deepcopy(snapshot.get("plan")),
         # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
         # 前端两处写法就得分叉，容易一处漏改。
         "running": (
@@ -52939,13 +55259,6 @@ def route_post_api_plan(self, request):
     if not isinstance(enabled, bool):
         self._error(400, "enabled must be a boolean")
         return
-    guard = payload.get("guard")
-    if guard is not None and guard not in PLAN_GUARD_MODES:
-        self._error(
-            400,
-            "guard must be one of: " + ", ".join(PLAN_GUARD_MODES),
-        )
-        return
     uuid = payload.get("session")
     if not isinstance(uuid, str) or not uuid.strip():
         self._error(400, "session is required")
@@ -52955,12 +55268,261 @@ def route_post_api_plan(self, request):
         self._error(404, "session is not open")
         return
     # Plan mode belongs to this conversation only; another session
-    # can stay in execute mode.
-    state_now = session.set_plan(enabled, guard)
+    # can stay in execute mode. Repeating the same state keeps a pending or
+    # approved plan; toggling the mode drops it.
+    before = session.plan_state()
+    keep_result = bool(enabled == before["plan_mode"])
+    state_now = session.set_plan(enabled, clear_result=not keep_result)
     refresh_web_system_message()
     self._json(200, {
         "plan_mode": state_now["plan_mode"],
-        "plan_guard": state_now["plan_guard"],
+        "plan_pending": state_now["plan_pending"],
+        "plan": state_now.get("plan"),
+    })
+    return
+
+def route_post_api_plan_approve(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    plan_id = payload.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        self._error(400, "plan_id is required")
+        return
+    revision = payload.get("revision")
+    if revision is not None and (
+        not isinstance(revision, int) or isinstance(revision, bool)
+    ):
+        self._error(400, "revision must be an integer")
+        return
+    mode = payload.get("mode", "all")
+    if not isinstance(mode, str) or mode not in ("all", "steps"):
+        self._error(400, "mode must be all or steps")
+        return
+    step_ids = payload.get("step_ids") or []
+    if not isinstance(step_ids, list) or not all(
+        isinstance(item, str) for item in step_ids
+    ):
+        self._error(400, "step_ids must be an array of strings")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    if not self.require_idle(session, "approve the plan"):
+        return
+    try:
+        with _SessionScope(session):
+            record = workspace.approve_plan(
+                plan_id=plan_id.strip(),
+                revision=revision,
+                mode=mode,
+                step_ids=step_ids,
+            )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    workspace.events.emit(
+        "plan_approved",
+        {"plan": copy.deepcopy(record)},
+        turn_id=session.uuid or "",
+    )
+    event = {
+        "type": "plan_approved",
+        "text": "计划已批准",
+        "data": {"plan": copy.deepcopy(record)},
+    }
+    session.publish(event)
+    session.touch()
+    self._json(200, {
+        "ok": True,
+        "plan_mode": session.plan_state()["plan_mode"],
+        "plan_pending": session.plan_state()["plan_pending"],
+        "plan": record,
+        "execution": plan_execution_message(
+            record, mode=mode, step_ids=step_ids
+        ),
+    })
+    return
+
+def route_post_api_plan_reject(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    plan_id = payload.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        self._error(400, "plan_id is required")
+        return
+    revision = payload.get("revision")
+    if revision is not None and (
+        not isinstance(revision, int) or isinstance(revision, bool)
+    ):
+        self._error(400, "revision must be an integer")
+        return
+    feedback = payload.get("feedback") or ""
+    if not isinstance(feedback, str):
+        self._error(400, "feedback must be a string")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    if not self.require_idle(session, "reject the plan"):
+        return
+    try:
+        with _SessionScope(session):
+            record = workspace.reject_plan(
+                plan_id=plan_id.strip(),
+                revision=revision,
+                feedback=feedback,
+            )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    workspace.events.emit(
+        "plan_rejected",
+        {"plan": copy.deepcopy(record)},
+        turn_id=session.uuid or "",
+    )
+    event = {
+        "type": "plan_rejected",
+        "text": "计划已退回修改",
+        "data": {"plan": copy.deepcopy(record)},
+    }
+    session.publish(event)
+    session.touch()
+    self._json(200, {
+        "ok": True,
+        "plan_mode": session.plan_state()["plan_mode"],
+        "plan_pending": session.plan_state()["plan_pending"],
+        "plan": record,
+    })
+    return
+
+def route_post_api_plan_answer(self, request):
+    app = self.app
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    plan_id = payload.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        self._error(400, "plan_id is required")
+        return
+    revision = payload.get("revision")
+    if revision is not None and (
+        not isinstance(revision, int) or isinstance(revision, bool)
+    ):
+        self._error(400, "revision must be an integer")
+        return
+    question_id = payload.get("question_id")
+    if not isinstance(question_id, str) or not question_id.strip():
+        self._error(400, "question_id is required")
+        return
+    answer = payload.get("answer")
+    if not isinstance(answer, str):
+        self._error(400, "answer must be a string")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    if not self.require_idle(session, "answer a plan question"):
+        return
+    try:
+        with _SessionScope(session):
+            record = workspace.answer_plan_question(
+                question_id=question_id.strip(),
+                answer=answer,
+                plan_id=plan_id.strip(),
+                revision=revision,
+            )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    workspace.events.emit(
+        "plan_answer",
+        {"plan": copy.deepcopy(record)},
+        turn_id=session.uuid or "",
+    )
+    session.publish({
+        "type": "plan_answer",
+        "text": "计划问题已回答",
+        "data": {"plan": copy.deepcopy(record)},
+    })
+    session.touch()
+    self._json(200, {"ok": True, "plan": record})
+    return
+
+def route_post_api_plan_rollback(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    revision = payload.get("revision")
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        self._error(400, "revision must be an integer")
+        return
+    plan_id = payload.get("plan_id") or ""
+    if not isinstance(plan_id, str):
+        self._error(400, "plan_id must be a string")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    if not self.require_idle(session, "roll back the plan"):
+        return
+    try:
+        with _SessionScope(session):
+            record = workspace.rollback_plan(revision, plan_id=plan_id.strip())
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    workspace.events.emit(
+        "plan",
+        {"plan": copy.deepcopy(record)},
+        turn_id=session.uuid or "",
+    )
+    event = {
+        "type": "plan",
+        "text": format_plan_record(record),
+        "data": {"plan": copy.deepcopy(record)},
+    }
+    session.publish(event)
+    session.touch()
+    self._json(200, {
+        "ok": True,
+        "plan_mode": session.plan_state()["plan_mode"],
+        "plan_pending": session.plan_state()["plan_pending"],
+        "plan": record,
     })
     return
 
@@ -54415,7 +56977,7 @@ def _tui_row_token(role: str, line: str) -> str:
         return "tool"
     if role == "tool_result":
         return "tool"
-    if role == "plan":
+    if role in ("plan", "plan_block"):
         return "plan"
     if role == "plan_label":
         return "plan_label"
@@ -54531,8 +57093,10 @@ def run_tui(
                 workspace.invalidate_tool_schemas()
                 resume_note = f" (switched workspace to {saved_root})"
     state_lock = threading.RLock()
-    messages: list[dict[str, Any]] = [
-        {
+    startup_plan_mode = bool(workspace.plan_mode)
+
+    def tui_system_message() -> dict[str, Any]:
+        return {
             "role": "system",
             "content": build_system_prompt(
                 workspace.root,
@@ -54544,17 +57108,27 @@ def run_tui(
                 write_enabled=not workspace.read_only,
                 read_only=bool(workspace.read_only),
                 plan_mode=workspace.plan_mode,
-                plan_guard=workspace.plan_guard,
                 skills_enabled=workspace.skills_enabled,
                 gui_enabled=bool(workspace.allow_gui),
                 ssh_enabled=bool(workspace.ssh_enabled),
             ),
         }
-    ]
+
+    messages: list[dict[str, Any]] = [tui_system_message()]
     tools = tool_schemas(workspace)
     transcript: list[tuple[str, str]] = [
         ("system", "benben-agent TUI. Type /help for commands.")
     ]
+
+    def set_plan_block(value: Any) -> None:
+        text = format_plan_record(value) if isinstance(value, dict) else str(value or "")
+        with state_lock:
+            for index, (role, _old) in enumerate(transcript):
+                if role == "plan_block":
+                    transcript[index] = ("plan_block", text)
+                    return
+            transcript.append(("plan_block", text))
+
     resumed_session: "Session | None" = None
     if target_uuid:
         try:
@@ -54611,6 +57185,13 @@ def run_tui(
 
     if resumed_session is not None:
         set_session(resumed_session)
+        workspace.restore_plan_state(
+            resumed_session.uuid,
+            startup_plan_mode,
+            "deny",
+        )
+        messages[0] = tui_system_message()
+        tools = tool_schemas(workspace)
         history_entries = _tui_history_entries(messages, max(0, int(history_turns)))
         transcript.append((
             "system",
@@ -54618,6 +57199,9 @@ def run_tui(
             f"showing the last {max(1, int(history_turns))} turn(s) ──",
         ))
         transcript.extend(history_entries)
+        pending_plan = workspace.plan_result
+        if isinstance(pending_plan, dict):
+            set_plan_block(pending_plan)
 
     def add(role: str, text: str) -> None:
         with state_lock:
@@ -54631,6 +57215,17 @@ def run_tui(
                             shifted[key - 1000] = value
                     mapping.clear()
                     mapping.update(shifted)
+
+    def refresh_tui_prompt() -> None:
+        nonlocal tools
+        workspace.invalidate_tool_schemas()
+        messages[0] = tui_system_message()
+        tools = tool_schemas(workspace)
+
+    def save_tui_plan() -> None:
+        workspace.save_plan_state(
+            getattr(session["value"], "uuid", None)
+        )
 
     def capture_output(callback: Callable[..., Any], *call_args: Any, **call_kwargs: Any) -> str:
         """Run a CLI helper and return what it printed, for the TUI transcript."""
@@ -54721,11 +57316,10 @@ def run_tui(
                 thinking_stream["index"] = -1
             return
         if kind == "plan":
-            add("plan_label", "\u250c plan")
-            lines = str(text).splitlines() or [""]
-            for line in lines:
-                add("plan", "\u2502 " + line)
-            add("plan_label", "\u2514")
+            set_plan_block(data.get("plan") if isinstance(data, dict) else text)
+            return
+        if kind in ("plan_step", "plan_answer"):
+            set_plan_block(data.get("plan") if isinstance(data, dict) else text)
             return
         if kind == "tool":
             add("tool", "\u2699 " + text)
@@ -54768,6 +57362,7 @@ def run_tui(
                     add("error", f"session: {exc}")
                     return
                 set_session(created)
+                workspace.save_plan_state(created.uuid)
             cancel = threading.Event()
             turn.update({
                 "running": True,
@@ -55049,16 +57644,21 @@ def run_tui(
                     if turn["error"]:
                         transcript.append(("error", turn["error"]))
                     status_note = ""
-                    if not turn["result"] and not (
+                    pending = workspace.plan_result
+                    if plan_is_pending(pending):
+                        status_note = "plan ready: /plan approve [all|steps] | /plan reject [note]"
+                    elif not turn["result"] and not (
                         turn["cancel"] and turn["cancel"].is_set()
                     ):
                         status_note = "turn stopped"
 
             height, width = screen.getmaxyx()
             screen.erase()
+            plan_flag = " | plan:strict" if workspace.plan_mode else ""
             header = (
                 f"benben-agent | {client.model} | {workspace.root} | "
                 f"session {getattr(session['value'], 'uuid', '(new)')}"
+                f"{plan_flag}"
             )
             screen.addnstr(0, 0, header, width - 1, palette["header"])
             text = input_text()
@@ -55157,7 +57757,7 @@ def run_tui(
                             shown = text
                         elif role in (
                             "tool", "tool_result", "warning", "error", "thinking",
-                            "thinking_label", "plan", "plan_label",
+                            "thinking_label", "plan", "plan_label", "plan_block",
                         ):
                             first_prefix = next_prefix = "  "
                             shown = text
@@ -55597,10 +58197,16 @@ def run_tui(
                     add("system", f"model switched to: {client.model}\n{model_info_summary(info)}")
                     continue
                 if line == "/new":
+                    save_tui_plan()
                     with state_lock:
                         set_session(None)
+                        workspace.set_plan_mode(
+                            startup_plan_mode,
+                            clear_result=True,
+                        )
                         messages[:] = messages[:1]
                         transcript[:] = []
+                    refresh_tui_prompt()
                     usage_text = ""
                     add("system", "new conversation")
                     continue
@@ -55796,23 +58402,149 @@ def run_tui(
                     add("system", f"confirmation is {'on' if workspace.confirm else 'off'}")
                     continue
                 if line == "/plan" or line.startswith("/plan "):
-                    parts = line.split()
+                    parts = line.split(maxsplit=2)
                     argument = parts[1].lower() if len(parts) > 1 else ""
-                    if argument == "guard":
-                        if len(parts) != 3 or parts[2].lower() not in PLAN_GUARD_MODES:
-                            add("warning", "usage: /plan guard off|approve|deny")
+                    rest = parts[2].strip() if len(parts) > 2 else ""
+                    if argument in ("on", "off"):
+                        workspace.set_plan_mode(
+                            argument == "on",
+                            clear_result=True,
+                        )
+                        save_tui_plan()
+                        refresh_tui_prompt()
+                    elif argument in ("approve", "ok"):
+                        pending = workspace.plan_result
+                        if not plan_is_pending(pending):
+                            add("warning", "没有待批准的计划")
                             continue
-                        workspace.plan_guard = parts[2].lower()
-                    elif argument in ("on", "off"):
-                        workspace.plan_mode = argument == "on"
-                    elif argument:
-                        add("warning", "usage: /plan on|off | /plan guard off|approve|deny")
+                        if rest and rest.lower() not in ("all", "*"):
+                            try:
+                                selected = resolve_plan_step_selection(pending, rest)
+                            except ToolError as exc:
+                                add("error", str(exc))
+                                continue
+                            mode = "steps"
+                        else:
+                            selected = None
+                            mode = "all"
+                        try:
+                            record = workspace.approve_plan(
+                                plan_id=str(pending.get("id") or ""),
+                                revision=int(pending.get("revision") or 0),
+                                mode=mode,
+                                step_ids=selected,
+                            )
+                        except ToolError as exc:
+                            add("error", str(exc))
+                            continue
+                        save_tui_plan()
+                        refresh_tui_prompt()
+                        set_plan_block(record)
+                        add("system", "计划已批准，开始执行。")
+                        start_turn(plan_execution_message(
+                            record, mode=mode, step_ids=selected
+                        ))
                         continue
-                    workspace.invalidate_tool_schemas()
+                    elif argument in ("reject", "no"):
+                        pending = workspace.plan_result
+                        if not plan_is_pending(pending):
+                            add("warning", "没有待批准的计划")
+                            continue
+                        try:
+                            workspace.reject_plan(
+                                plan_id=str(pending.get("id") or ""),
+                                revision=int(pending.get("revision") or 0),
+                                feedback=rest,
+                            )
+                        except ToolError as exc:
+                            add("error", str(exc))
+                            continue
+                        save_tui_plan()
+                        set_plan_block(workspace.plan_result)
+                        add("system", "计划已退回修改；计划模式保持开启。")
+                        continue
+                    elif argument in ("answer",):
+                        pending = workspace.plan_result
+                        if not isinstance(pending, dict):
+                            add("warning", "没有计划记录")
+                            continue
+                        answer_parts = rest.split(maxsplit=1)
+                        if len(answer_parts) != 2:
+                            add("warning", "usage: /plan answer <问题 id> <回答>")
+                            continue
+                        try:
+                            workspace.answer_plan_question(
+                                question_id=answer_parts[0],
+                                answer=answer_parts[1],
+                                plan_id=str(pending.get("id") or ""),
+                                revision=int(pending.get("revision") or 0),
+                            )
+                        except ToolError as exc:
+                            add("error", str(exc))
+                            continue
+                        save_tui_plan()
+                        set_plan_block(workspace.plan_result)
+                        add("system", "计划问题已回答")
+                        continue
+                    elif argument in ("rollback", "back"):
+                        pending = workspace.plan_result
+                        if not isinstance(pending, dict):
+                            add("warning", "没有计划记录")
+                            continue
+                        if not rest.isdigit():
+                            add("warning", "usage: /plan rollback <修订号>")
+                            continue
+                        try:
+                            record = workspace.rollback_plan(
+                                int(rest),
+                                plan_id=str(pending.get("id") or ""),
+                            )
+                        except ToolError as exc:
+                            add("error", str(exc))
+                            continue
+                        save_tui_plan()
+                        refresh_tui_prompt()
+                        set_plan_block(record)
+                        add("system", f"已回滚到修订 {rest}，等待批准")
+                        continue
+                    elif argument in ("history", "log"):
+                        pending = workspace.plan_result
+                        if not isinstance(pending, dict):
+                            add("warning", "没有计划记录")
+                            continue
+                        history = pending.get("history")
+                        if not isinstance(history, list) or not history:
+                            add("system", "没有历史修订")
+                            continue
+                        for item in history:
+                            if isinstance(item, dict):
+                                add("system", (
+                                    f"r{item.get('revision', '?')} | "
+                                    f"{plan_status(item)} | "
+                                    f"{item.get('objective') or ''}"
+                                ))
+                        continue
+                    elif argument in ("show", "status"):
+                        pending = workspace.plan_result
+                        if isinstance(pending, dict):
+                            set_plan_block(pending)
+                        else:
+                            add("system", "没有计划记录")
+                        continue
+                    elif argument:
+                        add("warning", (
+                            "usage: /plan on|off | /plan show | /plan approve [all|steps] | "
+                            "/plan reject [note] | /plan answer <qid> <answer> | "
+                            "/plan history | /plan rollback <rev>"
+                        ))
+                        continue
+                    pending = workspace.plan_result
                     add("system", (
-                        f"plan mode: {'on' if workspace.plan_mode else 'off'} | "
-                        f"guard: {workspace.plan_guard}"
+                        f"plan mode: {'on (strict read-only)' if workspace.plan_mode else 'off'} | "
+                        f"plan: {plan_status(pending) or 'none'}"
                     ))
+                    if isinstance(pending, dict):
+                        set_plan_block(pending)
                     continue
                 if line == "/stream":
                     add("system", "TUI always streams model output; use the CLI for /stream on|off")
@@ -56199,7 +58931,6 @@ def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
                 write_enabled=not workspace.read_only,
                 read_only=bool(workspace.read_only),
                 plan_mode=workspace.plan_mode,
-                plan_guard=workspace.plan_guard,
                 skills_enabled=workspace.skills_enabled,
                 gui_enabled=bool(workspace.allow_gui),
                 ssh_enabled=bool(workspace.ssh_enabled),
@@ -56478,6 +59209,10 @@ def run_web(
     router.add("POST", "/api/stream", route_post_api_stream, auth="header", body=True)
     router.add("POST", "/api/thinking", route_post_api_thinking, auth="header", body=True)
     router.add("POST", "/api/plan", route_post_api_plan, auth="header", body=True)
+    router.add("POST", "/api/plan/approve", route_post_api_plan_approve, auth="header", body=True)
+    router.add("POST", "/api/plan/reject", route_post_api_plan_reject, auth="header", body=True)
+    router.add("POST", "/api/plan/answer", route_post_api_plan_answer, auth="header", body=True)
+    router.add("POST", "/api/plan/rollback", route_post_api_plan_rollback, auth="header", body=True)
     router.add("POST", "/api/reasoning", route_post_api_reasoning, auth="header", body=True)
     router.add("POST", "/api/shell", route_post_api_shell, auth="header", body=True)
     router.add("POST", "/api/connections/models", route_post_api_connections_models, auth="header", body=True)
@@ -56981,16 +59716,6 @@ def main(argv: list[str] | None = None) -> int:
         dest="plan_mode",
         action="store_false",
         help="do not start in plan mode",
-    )
-    parser.add_argument(
-        "--plan-guard",
-        dest="plan_guard",
-        choices=PLAN_GUARD_MODES,
-        default=None,
-        help=(
-            "plan mode guard: off (prompt only, default), approve (ask before "
-            "state-changing actions), deny (block them)"
-        ),
     )
     stream_group = parser.add_mutually_exclusive_group()
     stream_group.add_argument(
@@ -57581,7 +60306,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.skills:
         workspace.skill_manager = SkillManager(workspace)
     workspace.plan_mode = bool(args.plan_mode)
-    workspace.plan_guard = str(args.plan_guard or "off")
     # 机器人：每个会话都绑定一个 bot，默认是内置的那个。
     bot_store = BotStore()
     workspace.bot_store = bot_store
@@ -57897,7 +60621,6 @@ def main(argv: list[str] | None = None) -> int:
                 network_enabled=not workspace.memory_only,
                 write_enabled=not workspace.read_only,
                 read_only=bool(workspace.read_only),
-                plan_guard=str(workspace.plan_guard),
                 bot=bot_store.get(current_bot_id),
             ),
         }
@@ -57959,6 +60682,9 @@ def main(argv: list[str] | None = None) -> int:
     def restore_session_plan(uuid: str | None = None) -> None:
         plan.restore(uuid)
 
+    if resume_uuid is not None and session is not None:
+        plan.restore(session.uuid)
+
     def make_turn_sink(show_thinking_flag: bool) -> "CliTurnSink":
         return CliTurnSink(
             render=render_output,
@@ -57984,26 +60710,88 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             sink.finish()
 
+    def execute_approved_plan(mode: str, step_ids: list[str] | None = None) -> bool:
+        """Record approval, refresh the prompt, and queue the execution message."""
+        pending = workspace.plan_result
+        if not plan_is_pending(pending):
+            print("没有待批准的计划")
+            return False
+        try:
+            record = workspace.approve_plan(
+                plan_id=str(pending.get("id") or ""),
+                revision=int(pending.get("revision") or 0),
+                mode=mode,
+                step_ids=step_ids,
+            )
+        except ToolError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return False
+        save_current_plan_state()
+        refresh_system_prompt()
+        messages.append(build_user_message(
+            plan_execution_message(record, mode=mode, step_ids=step_ids)
+        ))
+        print("计划已批准，开始执行。", flush=True)
+        return True
+
+    def reject_pending_plan(feedback: str = "") -> bool:
+        pending = workspace.plan_result
+        if not plan_is_pending(pending):
+            print("没有待批准的计划")
+            return False
+        try:
+            workspace.reject_plan(
+                plan_id=str(pending.get("id") or ""),
+                revision=int(pending.get("revision") or 0),
+                feedback=feedback,
+            )
+        except ToolError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return False
+        save_current_plan_state()
+        print("计划已退回修改，计划模式保持开启。可以补充说明后让模型重新提交。")
+        return True
+
     def approve_pending_plan() -> bool:
         """Ask the user to approve a submitted plan; execute it when approved."""
         pending = workspace.plan_result
-        if pending is None or pending.get("approved"):
+        if not plan_is_pending(pending):
             return False
         print(_style("  计划已提交，等待批准。", DIM, supports_color()), flush=True)
-        questions = str(pending.get("questions") or "").strip()
-        if questions:
-            print(_style(f"  待确认：{questions}", YELLOW, supports_color()), flush=True)
+        print(format_plan_record(pending))
         try:
-            answer = input("Approve and execute? [Y/n] ").strip().lower()
+            answer = input(
+                "批准执行？[a]ll / [s]elect steps / [n]o / [r]eject with note: "
+            ).strip().lower()
         except EOFError:
             answer = "n"
         if answer in ("n", "no"):
-            print("计划未批准，保持计划模式；可以补充说明或修改计划。")
+            reject_pending_plan("user declined the plan")
             return False
-        pending["approved"] = True
-        apply_plan_mode(False)
-        messages.append(build_user_message("计划已批准，请按上面的计划执行。"))
-        return True
+        if answer not in ("", "a", "all", "y", "yes", "s", "select", "steps") and not answer.startswith("r"):
+            print("未批准；保持计划模式。可用 /plan approve 或 /plan reject 再操作。")
+            return False
+        mode = "all"
+        selected: list[str] | None = None
+        if answer in ("s", "select", "steps"):
+            try:
+                raw = input("要执行的步骤（编号或 id，逗号分隔）: ").strip()
+                selected = resolve_plan_step_selection(pending, raw)
+                mode = "steps"
+            except (EOFError, ToolError) as exc:
+                if isinstance(exc, ToolError):
+                    print(f"error: {exc}", file=sys.stderr)
+                return False
+        elif answer.startswith("r"):
+            feedback = answer[1:].strip()
+            if not feedback:
+                try:
+                    feedback = input("退回原因（可选）: ").strip()
+                except EOFError:
+                    feedback = ""
+            reject_pending_plan(feedback)
+            return False
+        return execute_approved_plan(mode, selected)
 
     try:
         if args.prompt or args.image:
@@ -59227,22 +62015,125 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"thinking is {'on' if show_thinking else 'off'}")
                 continue
             if user_input == "/plan" or user_input.startswith("/plan "):
-                parts = user_input.split()
+                parts = user_input.split(maxsplit=2)
                 argument = parts[1].lower() if len(parts) > 1 else ""
-                if argument == "guard":
-                    if len(parts) != 3 or parts[2].lower() not in PLAN_GUARD_MODES:
-                        print(f"usage: /plan guard <{'|'.join(PLAN_GUARD_MODES)}>")
-                        continue
-                    workspace.plan_guard = parts[2].lower()
-                elif argument in ("on", "off"):
+                rest = parts[2].strip() if len(parts) > 2 else ""
+                if argument in ("on", "off"):
                     apply_plan_mode(argument == "on")
-                elif argument:
-                    print("usage: /plan on|off | /plan guard off|approve|deny")
+                elif argument in ("approve", "ok"):
+                    pending = workspace.plan_result
+                    if not plan_is_pending(pending):
+                        print("没有待批准的计划")
+                        continue
+                    if rest and rest.lower() not in ("all", "*"):
+                        try:
+                            selected = resolve_plan_step_selection(pending, rest)
+                        except ToolError as exc:
+                            print(f"error: {exc}", file=sys.stderr)
+                            continue
+                        mode = "steps"
+                    else:
+                        selected = None
+                        mode = "all"
+                    if not execute_approved_plan(mode, selected):
+                        continue
+                    try:
+                        run_current_turn()
+                    except ChatError as exc:
+                        print(f"error: {exc}", file=sys.stderr)
+                    except KeyboardInterrupt:
+                        repair_interrupted_turn(messages)
+                        if session is not None:
+                            try:
+                                session.log(messages)
+                            except SessionError as exc:
+                                print(f"[session] {exc}", file=sys.stderr)
                     continue
+                elif argument in ("reject", "no"):
+                    reject_pending_plan(rest)
+                    continue
+                elif argument == "answer":
+                    pending = workspace.plan_result
+                    if not isinstance(pending, dict):
+                        print("没有计划记录")
+                        continue
+                    answer_parts = rest.split(maxsplit=1)
+                    if len(answer_parts) != 2:
+                        print("usage: /plan answer <问题 id> <回答>")
+                        continue
+                    try:
+                        workspace.answer_plan_question(
+                            question_id=answer_parts[0],
+                            answer=answer_parts[1],
+                            plan_id=str(pending.get("id") or ""),
+                            revision=int(pending.get("revision") or 0),
+                        )
+                    except ToolError as exc:
+                        print(f"error: {exc}", file=sys.stderr)
+                        continue
+                    save_current_plan_state()
+                    print("计划问题已回答")
+                    continue
+                elif argument in ("rollback", "back"):
+                    pending = workspace.plan_result
+                    if not isinstance(pending, dict):
+                        print("没有计划记录")
+                        continue
+                    if not rest.isdigit():
+                        print("usage: /plan rollback <修订号>")
+                        continue
+                    try:
+                        record = workspace.rollback_plan(
+                            int(rest),
+                            plan_id=str(pending.get("id") or ""),
+                        )
+                    except ToolError as exc:
+                        print(f"error: {exc}", file=sys.stderr)
+                        continue
+                    save_current_plan_state()
+                    refresh_system_prompt()
+                    print(f"已回滚到修订 {rest}，等待批准")
+                    print(format_plan_record(record))
+                    continue
+                elif argument in ("history", "log"):
+                    pending = workspace.plan_result
+                    if not isinstance(pending, dict):
+                        print("没有计划记录")
+                        continue
+                    history = pending.get("history")
+                    if not isinstance(history, list) or not history:
+                        print("没有历史修订")
+                        continue
+                    for item in history:
+                        if isinstance(item, dict):
+                            print(
+                                f"r{item.get('revision', '?')} | "
+                                f"{plan_status(item)} | "
+                                f"{item.get('objective') or ''}"
+                            )
+                    continue
+                elif argument in ("show", "status"):
+                    pending = workspace.plan_result
+                    if isinstance(pending, dict):
+                        print(format_plan_record(pending))
+                    else:
+                        print("没有计划记录")
+                    continue
+                elif argument:
+                    print(
+                        "usage: /plan on|off | /plan show | /plan approve [all|步骤] | "
+                        "/plan reject [说明] | /plan answer <qid> <回答> | "
+                        "/plan answer <qid> <回答> | /plan history | /plan rollback <修订>"
+                    )
+                    continue
+                pending = workspace.plan_result
                 print(
-                    f"plan mode: {'on' if workspace.plan_mode else 'off'} | "
-                    f"guard: {workspace.plan_guard}"
+                    f"plan mode: {'on (strict read-only)' if workspace.plan_mode else 'off'} | "
+                    f"plan: {plan_status(pending) or 'none'}"
                 )
+                if plan_is_pending(pending):
+                    print(format_plan_record(pending))
+                    print("use /plan approve [all|步骤] or /plan reject [说明]")
                 continue
             if user_input == "/model" or user_input.startswith("/model "):
                 parts = user_input.split(maxsplit=1)

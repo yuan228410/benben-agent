@@ -363,48 +363,6 @@ finally:
         process.kill()
     log_handle.close()
 
-print("== web plan guard approval ==")
-home_plan = tempfile.mkdtemp(prefix="web-approval-plan-")
-plan_process, plan_url, plan_log, plan_workspace = start_web(
-    home_plan, ["--plan", "--plan-guard", "approve"]
-)
-plan_request, _plan_api, _plan_html, plan_chat = make_api(plan_url)
-try:
-    response = plan_chat("write plan")
-    try:
-        approval_event, events = read_until(response, "approval")
-        approval = (
-            json.loads(approval_event["text"])
-            if approval_event is not None
-            else None
-        )
-        check("plan approval event", approval is not None, events[-5:])
-        check(
-            "plan approval action",
-            approval is not None
-            and approval.get("action", "").startswith("plan:"),
-            approval,
-        )
-        plan_request(
-            "/api/approvals/respond",
-            {"id": approval["id"], "allow": True},
-        )
-        done, rest = read_until(response, "done")
-        check("plan approval done", done is not None, done)
-        check(
-            "plan approval file",
-            os.path.isfile(os.path.join(plan_workspace, "plan.txt")),
-        )
-    finally:
-        response.close()
-finally:
-    plan_process.terminate()
-    try:
-        plan_process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        plan_process.kill()
-    plan_log.close()
-
 print("== web approval timeout ==")
 home_timeout = tempfile.mkdtemp(prefix="web-approval-timeout-")
 timeout_process, timeout_url, timeout_log, timeout_workspace = start_web(

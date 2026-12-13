@@ -1,4 +1,4 @@
-"""Core 0.63 features: permissions, sandbox, budget, events, trace,
+"""Core 0.65 features: permissions, sandbox, budget, events, trace,
 custom commands, hooks, notifications, rewind and tool search."""
 from pathlib import Path
 import importlib.util

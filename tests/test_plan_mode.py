@@ -30,6 +30,7 @@ def check(name, cond, detail=""):
 root = tempfile.mkdtemp(prefix="plan-test-")
 ws_root = os.path.join(root, "ws")
 os.makedirs(ws_root, exist_ok=True)
+agent.PLANS_DIR = os.path.join(root, "plans")
 
 
 def find_posix_shell():
@@ -75,8 +76,13 @@ ws.plan_mode = True
 on_names = {tool["function"]["name"] for tool in agent.tool_schemas(ws)}
 check("plan on adds submit_plan", "submit_plan" in on_names, on_names)
 check(
-    "plan on keeps write tools",
-    {"write_file", "edit_file", "run_command"} <= on_names,
+    "strict plan hides write tools",
+    "write_file" not in on_names and "edit_file" not in on_names,
+    on_names,
+)
+check(
+    "strict plan keeps read-only commands",
+    "run_command" in on_names,
     on_names,
 )
 check(
@@ -96,11 +102,21 @@ except agent.ToolError as exc:
         str(exc),
     )
 
-result = ws.dispatch("submit_plan", {"plan": "  ## 目标\n做点事  ", "questions": "用哪个库?"})
+result = ws.dispatch("submit_plan", {
+    "plan": "  ## 目标\n做点事  ",
+    "objective": "做点事",
+    "steps": [
+        {"id": "s1", "title": "改文件", "files": ["a.txt"], "verification": ["跑测试"]},
+        {"id": "s2", "title": "验证", "verification": ["检查输出"]},
+    ],
+    "questions": ["用哪个库?"],
+    "verification": ["测试通过"],
+})
 check("submit_plan returns notice", "waiting for the user's approval" in result, result)
 check("submit_plan stores plan", ws.plan_result is not None)
 check("submit_plan trims plan", ws.plan_result["plan"] == "## 目标\n做点事", ws.plan_result)
-check("submit_plan stores questions", ws.plan_result["questions"] == "用哪个库?", ws.plan_result)
+check("submit_plan stores questions", ws.plan_result["questions"][0]["text"] == "用哪个库?", ws.plan_result)
+check("submit_plan stores steps", len(ws.plan_result["steps"]) == 2, ws.plan_result)
 check("submit_plan not approved yet", ws.plan_result["approved"] is False, ws.plan_result)
 
 ws.plan_result = None
@@ -110,90 +126,56 @@ try:
 except agent.ToolError as exc:
     check("submit_plan rejects empty plan", "must not be empty" in str(exc), str(exc))
 
-# ---------- guard: off (default) ----------
-guard_ws = new_workspace()
-guard_ws.plan_mode = True
-guard_ws.plan_guard = "off"
-out = guard_ws.write_file("guard-off.txt", "hello")
-check("guard off allows write", "wrote" in out, out)
-check("guard off file exists", os.path.isfile(os.path.join(ws_root, "guard-off.txt")))
-if has_posix:
-    out = guard_ws.run_command("echo guard-off-ok", timeout_seconds=10)
-    check("guard off allows command", "guard-off-ok" in out, out)
+# ---------- plan mode is always strict read-only ----------
+path = os.path.join(ws_root, "plan-target.txt")
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("hello\n")
 
-# ---------- guard: deny ----------
-deny_ws = new_workspace()
-deny_ws.plan_mode = True
-deny_ws.plan_guard = "deny"
+plan_ws = new_workspace()
+plan_ws.plan_mode = True
 try:
-    deny_ws.write_file("denied.txt", "hello")
-    check("guard deny blocks write", False, "no error raised")
+    plan_ws.write_file("denied.txt", "hello")
+    check("plan mode blocks write", False, "no error raised")
 except agent.ToolError as exc:
-    check("guard deny blocks write", "blocked by the plan guard" in str(exc), str(exc))
-check("guard deny file not written", not os.path.isfile(os.path.join(ws_root, "denied.txt")))
+    check("plan mode blocks write", "read-only" in str(exc), str(exc))
+check("plan mode file not written", not os.path.isfile(os.path.join(ws_root, "denied.txt")))
 try:
-    deny_ws.edit_file("guard-off.txt", "hello", "bye")
-    check("guard deny blocks edit", False, "no error raised")
+    plan_ws.edit_file("plan-target.txt", "hello", "bye")
+    check("plan mode blocks edit", False, "no error raised")
 except agent.ToolError as exc:
-    check("guard deny blocks edit", "blocked by the plan guard" in str(exc), str(exc))
+    check("plan mode blocks edit", "read-only" in str(exc), str(exc))
 try:
-    deny_ws.run_command("echo should-not-run > deny.txt", timeout_seconds=10)
-    check("guard deny blocks command", False, "no error raised")
+    plan_ws.run_command("echo should-not-run > deny.txt", timeout_seconds=10)
+    check("plan mode blocks command", False, "no error raised")
 except agent.ToolError as exc:
-    check("guard deny blocks command", "blocked by the plan guard" in str(exc), str(exc))
+    check("plan mode blocks command", "read-only" in str(exc), str(exc))
 if has_posix:
-    out = deny_ws.run_command("echo read-only-ok", timeout_seconds=10)
-    check("guard deny allows read-only command", "read-only-ok" in out, out)
-
-# ---------- guard: approve ----------
-approve_ws = new_workspace()
-approve_ws.plan_mode = True
-approve_ws.plan_guard = "approve"
-approve_ws.interactive = False
-try:
-    approve_ws.write_file("approve.txt", "hello")
-    check("guard approve blocks without a tty", False, "no error raised")
-except agent.ToolError as exc:
-    check(
-        "guard approve blocks without a tty",
-        "needs explicit approval" in str(exc),
-        str(exc),
+    out = plan_ws.run_command("echo read-only-ok", timeout_seconds=10)
+    check("plan mode allows read-only command", "read-only-ok" in out, out)
+    confirm_ws = new_workspace()
+    confirm_ws.plan_mode = True
+    confirm_ws.permissions = agent.PermissionManager(
+        "auto",
+        confirm=True,
+        workspace_root=ws_root,
     )
-out = approve_ws.run_command("echo approve-read-ok", timeout_seconds=10) if has_posix else ""
-if has_posix:
-    check("guard approve allows read-only command", "approve-read-ok" in out, out)
-
-# web mode has no way to prompt, so it must refuse instead of hanging
-web_ws = new_workspace()
-web_ws.plan_mode = True
-web_ws.plan_guard = "approve"
-web_ws.prompt_mode = "web"
-web_ws.interactive = True
-try:
-    web_ws.write_file("web-approve.txt", "hello")
-    check("guard approve refuses in web mode", False, "no error raised")
-except agent.ToolError as exc:
-    check(
-        "guard approve refuses in web mode",
-        "needs explicit approval" in str(exc),
-        str(exc),
-    )
+    out = confirm_ws.run_command("echo confirm-read-only", timeout_seconds=10)
+    check("--confirm does not gate read-only plan commands",
+          "confirm-read-only" in out, out)
 
 # guarded tools that never reach _approve
 memory_ws = new_workspace()
 memory_ws.plan_mode = True
-memory_ws.plan_guard = "deny"
 try:
     memory_ws.dispatch("remember", {"text": "x"})
-    check("guard deny blocks remember", False, "no error raised")
+    check("plan mode blocks remember", False, "no error raised")
 except agent.ToolError as exc:
-    check("guard deny blocks remember", "blocked by the plan guard" in str(exc), str(exc))
+    check("plan mode blocks remember", "read-only" in str(exc), str(exc))
 
-# guard does not apply outside plan mode
+# plan mode does not affect execution mode
 plain_ws = new_workspace()
-plain_ws.plan_guard = "deny"
 out = plain_ws.write_file("plain.txt", "hello")
-check("guard ignored outside plan mode", "wrote" in out, out)
+check("write allowed outside plan mode", "wrote" in out, out)
 
 # ---------- run_turn stops after submit_plan ----------
 class PlanClient:
@@ -260,7 +242,7 @@ plan_prompt = agent.build_system_prompt(ws_root, {}, None, "interactive", plan_m
 check("prompt has plan section", "当前处于计划模式" in plan_prompt)
 check("prompt mentions submit_plan", "submit_plan" in plan_prompt)
 check("prompt has mode contract", "工作模式：" in plan_prompt)
-check("prompt allows investigation commands", "跑构建或测试看报错" in plan_prompt)
+check("prompt allows investigation commands", "运行只读命令了解现状" in plan_prompt)
 check("prompt forbids writing", "不要写或改文件" in plan_prompt)
 check("prompt allows exceptions", "例外：" in plan_prompt)
 
@@ -275,12 +257,6 @@ check(
     config["defaults"]["plan_mode"] is False,
     config["defaults"].get("plan_mode"),
 )
-check(
-    "config default plan_guard",
-    config["defaults"]["plan_guard"] == "off",
-    config["defaults"].get("plan_guard"),
-)
-
 # ---------- CLI ----------
 cli_home = tempfile.mkdtemp(prefix="plan-cli-")
 cli_env = dict(
@@ -306,11 +282,6 @@ def run_cli(args, stdin=""):
 result = run_cli([], "/plan on\n/plan\n/exit\n")
 check("cli plan on exit", result.returncode == 0, result.stderr[-400:])
 check("cli plan on message", "plan mode: on" in result.stdout, result.stdout[-800:])
-check("cli plan guard line", "guard: off" in result.stdout, result.stdout[-800:])
-
-result = run_cli([], "/plan guard deny\n/plan\n/exit\n")
-check("cli plan guard deny", "guard: deny" in result.stdout, result.stdout[-800:])
-
 result = run_cli([], "/plan on\n/plan off\n/plan\n/exit\n")
 check("cli plan off", "plan mode: off" in result.stdout, result.stdout[-800:])
 
@@ -323,11 +294,8 @@ check("cli --plan starts in plan mode", "plan mode: on" in result.stdout, result
 result = run_cli(["--no-plan"], "/plan\n/exit\n")
 check("cli --no-plan stays off", "plan mode: off" in result.stdout, result.stdout[-800:])
 
-result = run_cli(["--plan", "--plan-guard", "approve"], "/plan\n/exit\n")
-check("cli --plan-guard", "guard: approve" in result.stdout, result.stdout[-800:])
-
-# /config save persists the plan settings
-result = run_cli([], "/plan on\n/plan guard deny\n/config save\n/exit\n")
+# /config save persists plan mode
+result = run_cli([], "/plan on\n/config save\n/exit\n")
 check("cli config save exit", result.returncode == 0, result.stderr[-400:])
 saved_path = os.path.join(cli_home, "config.json")
 saved = json.loads(open(saved_path, encoding="utf-8").read())
@@ -336,19 +304,12 @@ check(
     saved["defaults"]["plan_mode"] is True,
     saved["defaults"].get("plan_mode"),
 )
-check(
-    "config save persists plan_guard",
-    saved["defaults"]["plan_guard"] == "deny",
-    saved["defaults"].get("plan_guard"),
-)
-
 # a saved plan_mode is restored on the next start
 result = run_cli([], "/plan\n/exit\n")
 check("cli restores saved plan mode", "plan mode: on" in result.stdout, result.stdout[-800:])
-check("cli restores saved guard", "guard: deny" in result.stdout, result.stdout[-800:])
 
 # a one-shot plan task must not wait for an approval that nobody can give
-result = run_cli(["--plan", "--plan-guard", "deny"], "hi\n")
+result = run_cli(["--plan"], "hi\n")
 check("cli one-shot plan does not hang", result.returncode in (0, 1), result.returncode)
 check("cli one-shot plan no approval prompt", "Approve and execute?" not in result.stdout)
 
@@ -459,15 +420,14 @@ try:
     with urllib.request.urlopen(url, timeout=10) as response:
         html = response.read().decode("utf-8")
     check("web html plan toggle", 'id="plan-toggle"' in html)
-    check("web html plan guard", 'id="plan-guard"' in html)
+    check("web html no plan guard", 'id="plan-guard"' not in html)
     check("web html plan block", "addPlanBlock" in html)
     check("web html plan command", "handlePlanCommand" in html)
-    check("web html plan help", "/plan guard" in html)
+    check("web html plan help", "/plan approve" in html)
 
     code, text = web_api("/api/runtime")
     data = json.loads(text)
     check("web runtime plan_mode false", data["plan_mode"] is False, data)
-    check("web runtime plan_guard off", data["plan_guard"] == "off", data)
 
     code, text = web_api("/api/plan", {"enabled": True})
     check("web plan enable status", code == 200, text)
@@ -478,14 +438,6 @@ try:
     data = json.loads(text)
     check("web runtime plan_mode true", data["plan_mode"] is True, data)
 
-    code, text = web_api("/api/plan", {"enabled": True, "guard": "approve"})
-    check("web plan guard status", code == 200, text)
-    data = json.loads(text)
-    check("web plan guard", data["plan_guard"] == "approve", data)
-
-    code, text = web_api("/api/plan", {"enabled": True, "guard": "bogus"})
-    check("web plan bad guard rejected", code == 400, f"{code} {text}")
-
     code, text = web_api("/api/plan", {"enabled": "yes"})
     check("web plan bad enabled rejected", code == 400, f"{code} {text}")
 
@@ -493,7 +445,6 @@ try:
     check("web plan disable status", code == 200, text)
     data = json.loads(text)
     check("web plan disable", data["plan_mode"] is False, data)
-    check("web plan guard kept", data["plan_guard"] == "approve", data)
 finally:
     web.terminate()
     try:
@@ -506,20 +457,24 @@ finally:
 # ---------- per-session plan state ----------
 plan_state_ws = agent.Workspace(ws_root)
 plan_state_ws.plan_mode = True
-plan_state_ws.plan_guard = "approve"
 plan_state_ws.plan_result = {
+    "id": "plan-test01",
+    "revision": 1,
+    "status": "submitted",
     "plan": "session A plan",
-    "questions": "",
+    "objective": "session A plan",
+    "steps": [{"id": "s1", "title": "do it"}],
+    "questions": [],
+    "verification": [],
     "approved": False,
+    "approval": None,
 }
 plan_state_ws.save_plan_state("aaaaaaaa")
-plan_state_ws.restore_plan_state("bbbbbbbb", False, "off")
+plan_state_ws.restore_plan_state("bbbbbbbb", False, "deny")
 check("other session plan mode default", plan_state_ws.plan_mode is False, plan_state_ws.plan_mode)
-check("other session plan guard default", plan_state_ws.plan_guard == "off", plan_state_ws.plan_guard)
 check("other session plan result empty", plan_state_ws.plan_result is None, plan_state_ws.plan_result)
-plan_state_ws.restore_plan_state("aaaaaaaa", False, "off")
+plan_state_ws.restore_plan_state("aaaaaaaa", False, "deny")
 check("saved session plan restored", plan_state_ws.plan_mode is True, plan_state_ws.plan_mode)
-check("saved session guard restored", plan_state_ws.plan_guard == "approve", plan_state_ws.plan_guard)
 check(
     "saved session plan text",
     plan_state_ws.plan_result is not None
@@ -527,7 +482,7 @@ check(
     plan_state_ws.plan_result,
 )
 plan_state_ws.drop_plan_state("aaaaaaaa")
-plan_state_ws.restore_plan_state("aaaaaaaa", False, "off")
+plan_state_ws.restore_plan_state("aaaaaaaa", False, "deny")
 check("dropped session plan cleared", plan_state_ws.plan_result is None, plan_state_ws.plan_result)
 check("dropped session mode cleared", plan_state_ws.plan_mode is False, plan_state_ws.plan_mode)
 

@@ -27,7 +27,7 @@ you> 把 hello.txt 里的内容改成 Hello World
 you> /confirm on      # 需要时开启确认；只读命令不会询问
 you> /thinking on     # 显示模型的思考内容（默认关闭）
 you> /plan on         # 计划模式：先调查出计划，批准后再动手
-you> /plan guard approve   # 计划模式下改状态的操作需要确认
+you> /plan                  # 计划模式永远严格只读
 you> /image shot.png  # 附带图片，随下一条消息发送
 you> /skill            # 列出 Agent Skills（启动时加 --skill）
 you> /skill log-triage 排查 502  # 强制用指定技能回答问题
@@ -220,7 +220,7 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 | `## 联网核实` | 不是 memory-only 运行 |
 | `## 当前是只读运行` | 只读运行（定时任务 `read_only=true`、日总结） |
 | `## 屏幕与图像` / `## SSH 与 SFTP` | 对应功能打开时 |
-| `## 当前处于计划模式` | 本会话处于计划模式，段落里写明当前守卫档位 |
+| `## 当前处于计划模式` | 本会话处于计划模式，段落说明严格只读约束 |
 | `## 可用技能` | 加载到技能时，描述标注为“候选信息而非指令”，超长截断 |
 
 网页端每个会话各有一份提示词：计划模式是会话级状态，共用一份会让正在规划的会话和执行中的会话看到同一段说明。
@@ -319,7 +319,6 @@ Windows 乱码处理：
 | `--all-skill-dirs` | 关 | 关闭 `only_own_skills`，重新扫描全部技能目录 |
 | `--reasoning` | 不发送 | 思考控制，格式 `provider:level`；provider 支持 `deepseek`/`kimi`/`minimax`，level 支持 `off/minimal/low/medium/high/max`；详见下文 |
 | `--plan` / `--no-plan` | 关 | 计划模式：先调查出计划，批准后再动手；详见下文 |
-| `--plan-guard` | `off` | 计划模式守卫：`off`（只靠提示词）/ `approve`（改状态要确认）/ `deny`（直接拒绝） |
 | `--permissions` | `auto` | 授权模式：`ask` / `auto` / `read-only` / `plan` / `bypass` |
 | `--sandbox` | `off` | 命令沙箱：`off` / `auto` / `bwrap` / `seatbelt`；后端缺失默认 fail-closed |
 | `--tui` | 关 | 启动全屏终端界面；不可用时回落普通 REPL |
@@ -343,7 +342,7 @@ Windows 乱码处理：
 
 ### 只放配置文件的参数
 
-下面这些参数主要是 `config.json` 的 `defaults` 段设置；0.63 起其中一部分也提供 CLI 开关（见各行说明）。它们是装一次就不动、或者只在个别机器上要改的细节值。
+下面这些参数主要是 `config.json` 的 `defaults` 段设置；0.65 起其中一部分也提供 CLI 开关（见各行说明）。它们是装一次就不动、或者只在个别机器上要改的细节值。
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -384,7 +383,7 @@ Windows 乱码处理：
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
 | `notifications` | `{enabled:true, desktop:false, min_seconds:30}` | 长任务完成通知；仅配置文件/Web |
-| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, audit_days:90}` | trace/checkpoint/通知/审计保留天数，`0` 不自动清理；仅配置文件/Web |
+| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, audit_days:90}` | trace/checkpoint/通知/计划/审计保留天数，`0` 不自动清理；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
@@ -396,7 +395,7 @@ Windows 乱码处理：
 
 ```json
 {
-  "version": 4,
+  "version": 6,
   "active": "deepseek",
   "connections": {},
   "mcpServers": {},
@@ -409,7 +408,6 @@ Windows 乱码处理：
     "thinking": false,
     "reasoning": null,
     "plan_mode": false,
-    "plan_guard": "off",
     "max_steps": 200,
     "timeout": 120.0,
     "temperature": null,
@@ -1030,7 +1028,7 @@ python3 benben-agent.py --mcp
 - 提示词只填入输入框，不自动发送
 - 工具带 `readOnlyHint=true` 时可被只读任务使用
 - 定时任务可以使用 MCP 工具；只读任务只暴露只读工具
-- 计划模式按 `off` / `approve` / `deny` 门控
+- 计划模式默认严格只读（`deny`），MCP 写工具不进入计划工具列表
 - 服务启动失败只打印 warning，不影响主程序
 - 退出时关闭 HTTP session 和 stdio 子进程
 - `/config save` 会保留 `mcpServers`
@@ -1117,7 +1115,7 @@ CLI 命令：
 - 流式：`content_start`、`content_delta`、`content`
 - 思考：`thinking_delta`、`thinking`、`thinking_end`
 - 工具：`tool_start`、`tool`、`tool_end`、`tool_result`
-- 计划/命令/用量：`plan`、`command_output`、`command_tick`、`usage_live`、`usage`
+- 计划/命令/用量：`plan`、`plan_approved`、`plan_rejected`、`plan_step`、`plan_answer`、`command_output`、`command_tick`、`usage_live`、`usage`
 - 诊断/审批：`warning`、`error`、`permission`、`hook`、`approval`
 
 CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
@@ -1826,63 +1824,113 @@ once 2026-11-12 15:00
 
 ## 计划模式（Plan Mode）
 
-计划模式让模型先调查、再给计划，等你批准后才动手改东西。
+计划模式让模型先调查、再提交结构化计划，等你批准后才动手改东西。
 
 ```bash
 python3 benben-agent.py --plan
-python3 benben-agent.py --plan --plan-guard approve
+python3 benben-agent.py --plan   # 计划模式永远严格只读
 ```
 
-交互模式：
+交互模式 / TUI：
 
 ```text
-/plan                          查看当前模式和守卫档位
+/plan                          查看当前模式和计划状态
 /plan on|off                   切换计划模式
-/plan guard off|approve|deny   设置守卫档位
+/plan show                     查看结构化计划
+/plan approve [all|步骤]       批准全部或选中步骤并开始执行
+/plan reject [说明]            退回修改，计划模式保持开启
+/plan answer <qid> <回答>      回答计划里的待确认问题
+/plan history                  查看历史修订
+/plan rollback <修订号>        回滚到历史修订，重新进入批准流程
 ```
 
-Web 端：输入框下方有「计划模式」开关和「守卫」下拉框，聊天框输入 `/plan` 也能切换。
+Web 端：输入框下方有「计划模式」开关，聊天框输入 `/plan` 也能操作。
+计划提交后显示步骤清单、验收方式和待确认问题，可以直接「批准全部」「批准选中」或「继续规划」。
 
-### 工具不会被削减
+### 结构化计划
 
-计划模式**不砍工具**。读文件、搜索、跑命令、写文件全都可用，区别只在于系统提示词要求模型这一轮只做调查和规划。
+`submit_plan` 不再只收一段自由文本，而是要求：
 
-- 可以跑调查性命令：看文件内容、查日志、看 git 状态和差异、跑构建或测试看报错、查依赖版本
-- 不要做：写改文件、删除移动文件、安装升级依赖、改变 git 状态、改系统配置、写数据库、创建定时任务
-- 例外：确实需要产生副作用才能得到结论的命令（例如必须跑一次构建才能看到编译错误），写进计划里在批准环节一并确认
+- `plan`：给用户看的 Markdown 摘要
+- `objective`：一句话目标
+- `steps`：至少一个可执行步骤，每步包含 `title`、`details`、`files`、`commands`、`verification`、`verification_commands`
+- `questions`：需要用户拍板的问题（可选）
+- `verification`：整体验收方式（可选）
+- `acceptance_commands`：机器验收命令（可选），所有批准步骤完成后由控制器自动执行
+- `acceptance_timeout_seconds`：每条验收/步骤检查命令的超时，默认 180 秒
 
-约束靠提示词，不是权限封锁，所以默认档位是 `off`。
+服务端会校验、去重并生成稳定的步骤 id；只传旧格式 `plan` 时也会兼容成单步骤计划。每次修订都会保留历史快照。
+
+### 严格只读（默认）
+
+`deny` 档不是只靠提示词：写文件、改状态工具直接从工具列表移除，`run_command` 只允许只读命令。
+计划模式不会给子代理、定时任务、MCP 写工具或后台任务开后门。
+
+`approve` 档保留完整工具列表，但改状态的操作会逐次请求批准。`off` 档仅用于兼容旧行为。
+
+### 执行追踪与自动验收
+
+批准后进入执行状态。模型通过 `update_plan_step` 更新每个步骤：
+
+```json
+{"step_id":"s1","status":"running|done|failed","note":"...","evidence":"..."}
+```
+
+- 只允许更新已批准步骤；未选中步骤标记为 `skipped`，调用会被拒绝
+- `done`/`failed` 必须带 `note` 或 `evidence`；每个步骤还可以带 `verification_commands`，标记 done 时自动执行
+- 没有 `update_plan_step` 把当前批准步骤标为 running 时，写文件、改文件、非只读命令会被硬性拒绝
+- 某步失败会把计划标记为 `failed`；仍可重试，也可以让模型调用 `replan_plan` 提交修订计划
+- 全部批准步骤完成后自动运行 `acceptance_commands`；任一命令非零退出则计划失败，不会标记完成
+- 模型连续两次结束回合却没有更新计划步骤时，控制器会强制把计划标记为 `failed`，避免永远停在 approved
+- Web/TUI 会实时显示步骤状态、验收输出和失败原因
+
+计划完成/失败后可在 Web 计划卡或 `/plan history` 查看历史修订，`/plan rollback <修订号>` 会生成新的待批准修订。计划问题可在 Web 计划卡内或 `/plan answer <qid> <回答>` 回答；仍有未回答问题时会拒绝批准。
+
+计划模式还提供三个辅助工具：`get_plan` 读取当前计划/历史，`update_plan_draft` 局部修改待批准草稿，`request_side_effect` 申请一次性副作用。
 
 ### 提交与批准
 
-调查完成后模型调用 `submit_plan` 提交计划，内容包含目标、步骤（改哪个文件、跑什么命令）、风险与影响范围、验证方式。提交后本轮立即停止。
+调查完成后模型调用 `submit_plan`，本轮立即停止，等待批准。
 
-- CLI：打印计划后提示 `Approve and execute? [Y/n]`。批准后自动退出计划模式、重建提示词和工具，并**立即按计划执行**，不用再发第二条消息
-- Web：渲染一个计划块，带「批准执行」和「继续规划」按钮。点「批准执行」同样自动执行
-- 一次性模式（`--prompt`）：没有人能批准，模型提交计划后程序直接结束并打印计划，退出码 0
+- CLI：打印计划后提示 `[a]ll / [s]elect steps / [n]o / [r]eject with note`，批准后自动退出计划模式、重建提示词和工具，并立即执行
+- Web：计划块内可勾选步骤；批准后调用 `/api/plan/approve`，服务端记录批准范围并返回执行消息
+- TUI：用 `/plan show` 查看，`/plan approve [all|步骤]` 批准后直接开始下一轮
+- 一次性模式（`--prompt`）：没有人能批准，模型提交计划后程序结束并打印计划，退出码 0
 
-计划和计划模式按**会话隔离**：
+计划和计划模式按**会话隔离**，并持久化到 `~/.benben-agent/plans/<session_uuid>.json`：
 
-- 切换会话时，当前会话的计划模式、守卫档位和待批准计划会保存到内存；切回来时恢复
-- 新会话使用启动参数或 `config.json` 里的默认 `plan_mode` / `plan_guard`，不会继承上一个会话
-- 删除会话会同时丢弃它的计划状态
-- 待批准计划只在当前进程内存里，不写入会话文件；进程退出后不会恢复
+- 计划模式、最新计划、批准状态、执行状态和历史修订会随会话保存，重启或 `-c` 恢复后仍然可见
+- 新会话使用 `config.json` 的默认 `plan_mode`，不继承上一个会话
+- fork 会复制计划；删除会话会删除计划文件
+- 批准记录包含 `plan_id`、`revision`、`mode=all|steps`、`selected_step_ids` 和批准时间
 
-### 守卫档位
+### 严格只读
 
-| 档位 | 行为 |
-| --- | --- |
-| `off`（默认） | 只靠提示词约束，工具全部可用 |
-| `approve` | 改状态的操作需要用户批准。CLI 弹交互确认；Web 弹「需要确认」审批框，和 `--confirm --web` 使用同一套弹窗 |
-| `deny` | 计划模式下直接拒绝改状态的操作（写文件、改文件、非只读命令、写记忆、改定时任务等） |
+计划模式没有 `off/approve/deny` 三档：它永远严格只读。写工具不暴露，`run_command` 只允许只读命令；执行阶段的写操作由批准步骤和 active-step 硬约束管理。
 
-只读命令在 `approve` 和 `deny` 档下都不受影响。cmd 的命令一律按“会改状态”处理；PowerShell 只放行安全的只读 cmdlet，危险动词、危险别名和解释器仍按“会改状态”处理；POSIX 只读白名单只在 Git Bash 等 POSIX shell 下生效。
+如果调查确实必须跑构建/安装/生成缓存，模型可以调用 `request_side_effect`：说明 action、reason、command、预期影响，经用户一次性明确批准后立即执行并写审计。它不是通用执行后门，不会恢复旧的三档守卫。
+
+cmd 的命令一律按“会改状态”处理；PowerShell 只放行安全的只读 cmdlet；POSIX 只读白名单只在 Git Bash 等 POSIX shell 下生效。
+
+### 事件与 API
+
+计划相关事件：`plan`（提交/回滚）、`plan_approved`、`plan_rejected`、`plan_step`（步骤状态）、`plan_answer`（问题回答）。
+
+Web API：
+
+- `POST /api/plan`：切换计划模式，参数 `session`、`enabled`
+- `POST /api/plan/approve`：`session`、`plan_id`、`revision`、`mode`、`step_ids`
+- `POST /api/plan/reject`：`session`、`plan_id`、`revision`、可选 `feedback`
+- `POST /api/plan/answer`：`session`、`plan_id`、`revision`、`question_id`、`answer`
+- `POST /api/plan/rollback`：`session`、`plan_id`、`revision`
+
+`/api/runtime`、`/api/state` 和 `/api/open` 都会返回当前会话的 `plan`、`plan_pending`、`plan_mode`。
 
 ### 注意事项
 
-- 切换模式会重建系统提示词和工具列表，会击穿一次 prompt 缓存（代价很小）
-- 计划模式下模型仍能调用写工具，`off` 档完全依赖模型遵守提示词；不放心就开 `approve` 或 `deny`
-- 待批准计划不写入会话文件；`-c` 恢复会话时只恢复对话历史，不恢复未批准的临时计划
+- 切换计划模式会重建系统提示词和工具列表，会击穿一次 prompt 缓存（代价很小）
+- 计划模式下模型不能改 objective / steps 之外的用户验收标准；批准后模型只按批准范围执行
+- 计划文件按 `retention.plan_days`（默认 30 天）清理终态计划；待批准/执行中的计划不会自动删除
 - 定时任务不受影响：定时运行永远按任务自己的 `read_only` 设置执行
 
 ## 流式输出
@@ -2101,7 +2149,7 @@ python3 benben-agent.py --web --web-token
 - 启用 `--schedule` 后「设置 → 默认设置」里显示「定时任务」分组，可查看/运行/启停/删除任务和查看运行记录，后台每 5 秒轮询一次并提示新结果；
 - 工具调用显示为可展开块，默认折叠；展开后可查看完整参数和工具结果，历史会话也会回放；
 - 输入框下方有「流式输出」「显示思考」开关和「思考等级」选择，旁边是「压缩」按钮；思考等级按协议显示 DeepSeek/Kimi/MiniMax/OpenAI/Anthropic 选项；
-- 输入框下方还有「计划模式」开关和「守卫」下拉框；计划模式下模型提交的计划会渲染成带「批准执行」「继续规划」按钮的计划块，聊天框输入 `/plan` 也能切换；
+- 输入框下方还有「计划模式」开关；计划提交后渲染为带步骤勾选、「批准全部」「批准选中」「继续规划」的计划块，聊天框输入 `/plan` 也能操作；
 - 生成过程中显示「停止」按钮，点击后立即中断浏览器端等待，并请求服务端停止后续模型调用和工具执行；
 - 在输入框直接输入 `/compact` 或 `/compact 3` 也会被前端拦截；
 - 压缩摘要渲染为对话末尾的虚线可展开块，标题显示保留回合数（如「上下文已压缩 · 保留最近 2 轮」）；点完「压缩」会自动展开并滚到可视区域，加载历史时默认折叠；
@@ -2132,7 +2180,6 @@ python3 benben-agent.py --web --confirm
 - 只允许当前这一次，不提供“永久允许”
 - 120 秒内没有响应按拒绝处理；超时时间可用 `BENBEN_WEB_APPROVAL_TIMEOUT` 环境变量改（秒）
 - 点击停止、关闭页面或连接中断也按拒绝处理
-- 计划模式守卫为 `approve` 时使用同一个弹窗，不要求额外加 `--confirm`
 - Web 聊天始终使用 SSE 事件通道，审批事件可以中途送达；「流式输出」开关只影响正文显示方式
 - 非流式 `/api/chat` 遇到需要审批的配置会返回 409，提示改用 `/api/chat/stream`
 
@@ -2162,7 +2209,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `/session ...` | 会话列表、切换、重命名、导出、删除 |
 | `/workspace ...` | 查看或切换工作空间 |
 | `/mcp ...` | MCP 服务状态、工具列表、重启服务 |
-| `/plan ...` | 计划模式开关和守卫档位 |
+| `/plan ...` | 计划模式开关、查看/批准/退回/回答/回滚计划 |
 | `/skill` | 打开技能管理；`/skill create`、`/skill install` 直达表单 |
 | `/stream ...` | 流式输出开关 |
 | `/compact` `/compact N` | 压缩上下文 |
@@ -2214,25 +2261,25 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `ssh_hosts` | 列出或测试 SSH 主机（需 `--ssh`） | 无（只读） |
 | `ssh_exec` | 在远程主机执行命令（需 `--ssh`） | 只读命令不问；否则 `--confirm` 时询问 |
 | `sftp` | 远程文件 list/stat/upload/download/mkdir/remove/rename/chmod（需 `--ssh`） | list/stat 不问；其它 `--confirm` 时询问 |
-| `submit_plan` | 提交实施计划并等待用户批准（仅计划模式下提供） | 无 |
+| `submit_plan` | 提交结构化计划（目标、步骤、验收、问题）并等待批准（仅计划模式下提供） | 无 |
 | `load_skill` | 加载技能的完整 SKILL.md（仅启用技能时提供） | 无 |
 | `read_skill_resource` | 读取技能目录内的参考文件（仅存在资源时提供） | 无 |
 | `run_skill_script` | 执行技能 `scripts/` 下的脚本（仅在启用脚本且存在脚本时提供） | `--confirm` 时询问 |
-| `create_skill` | 创建或更新技能，默认写入全局技能目录（仅启用技能时提供） | 计划模式守卫 |
+| `create_skill` | 创建或更新技能，默认写入全局技能目录（仅启用技能时提供） | 计划模式严格只读 |
 | `install_skill` | 从目录、zip 或 git URL 安装技能（仅启用技能时提供） | 中高风险待确认（低风险直接装） |
 | `remove_skill` | 请求删除技能，批准后移动到备份（仅启用技能时提供） | 待确认 |
-| `create_schedule` | 创建定时任务（仅启用定时任务时提供） | 计划模式守卫 |
+| `create_schedule` | 创建定时任务（仅启用定时任务时提供） | 计划模式严格只读 |
 | `list_schedules` | 列出定时任务（仅启用定时任务时提供） | 无 |
-| `delete_schedule` | 删除定时任务及运行记录（仅启用定时任务时提供） | 计划模式守卫 |
-| `enable_schedule` | 启用或暂停定时任务（仅启用定时任务时提供） | 计划模式守卫 |
-| `run_schedule_now` | 立即排队执行一次定时任务（仅启用定时任务时提供） | 计划模式守卫 |
+| `delete_schedule` | 删除定时任务及运行记录（仅启用定时任务时提供） | 计划模式严格只读 |
+| `enable_schedule` | 启用或暂停定时任务（仅启用定时任务时提供） | 计划模式严格只读 |
+| `run_schedule_now` | 立即排队执行一次定时任务（仅启用定时任务时提供） | 计划模式严格只读 |
 | `schedule_history` | 查看定时任务运行记录（仅启用定时任务时提供） | 无 |
-| `remember` | 写入长期记忆（仅启用记忆时提供） | 计划模式守卫 |
+| `remember` | 写入长期记忆（仅启用记忆时提供） | 计划模式严格只读 |
 | `recall` | 搜索长期记忆和情景记忆（仅启用记忆时提供） | 无 |
-| `save_episode` | 追加当天情景总结（仅启用记忆时提供） | 计划模式守卫 |
+| `save_episode` | 追加当天情景总结（仅启用记忆时提供） | 计划模式严格只读 |
 | `list_episodes` | 列出情景记忆文件（仅启用记忆时提供） | 无 |
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
-| `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式守卫 |
+| `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式严格只读 |
 | `spawn_task` | 派生独立上下文的子任务执行探索/审查/总结，主会话只收最终结论 | 无（只读子代理不询问） |
 | `spawn_tasks` | 并行派生 2-8 个独立子任务，统一收集结果；单个失败不影响其余，父回合取消会级联取消 | 无（只读子代理不询问） |
 | `search_tools` | 按名称/描述搜索当前工具列表，可选返回完整 JSON schema；工具很多时用于定位正确的工具 | 无 |
@@ -2244,7 +2291,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 
 - **无**：任何情况下都不询问。
 - **`--confirm` 时询问**：只有开了 `--confirm`（Web 端在「默认设置」里打开确认）时才会停下来问用户；默认直接执行。
-- **计划模式守卫**：不经过 `--confirm`，但计划模式下按 `--plan-guard` 处理（`approve` 询问、`deny` 直接拒绝）；`off` 档不拦。
+- **计划模式严格只读**：不经过 `--confirm`，计划模式下写状态操作直接拒绝；批准后的执行阶段按 active-step 约束。
 - **待确认**：走独立的待确认队列，不受 `--confirm` 影响，必须由用户在 CLI `/skill approve` 或 Web「技能 → 管理技能 → 待确认」里放行。`remove_skill` 一律走这条路径；`install_skill` 只在风险等级为 medium/high/unknown 时走。
 
 `run_command` 的 `timeout_seconds` 是必填参数：快速查询建议 10-30 秒，构建/测试/安装 60-180 秒，最大 600 秒（配置项 `max_command_timeout`）。命令超时或用户按 Ctrl+C 时会杀掉整个进程树，保留已捕获的部分输出，并提示模型提高超时或拆分任务。不要在前台运行服务器、守护进程、`tail -f`、`watch` 或交互式编辑器。
@@ -2410,7 +2457,7 @@ Markdown 支持范围贴近 GFM：
 - `edit_file` 找不到 `old_string` 时，会列出文件里最接近的几行（行号 + 内容）；同一段出现多次时会给出各次所在行号，模型不用重读整个文件盲试。
 - `read_file_outline` 的解析结果按 `(realpath, mtime_ns, size)` 做 LRU 缓存（上限 128 个文件，带锁）：`ast.parse` 在 3 万行的文件上要 0.5 秒左右，而模型经常反复看同一个文件，命中后降到 0.2 毫秒。缓存的是解析出的结构列表而非最终字符串，所以不同 `max_items` 不会串结果；文件一改，`mtime`/`size` 变化会自动重算。
 - 工具列表（`tool_schemas`）按输入签名缓存：每个模型调用都要带一份工具 schema，而构造它要复制 `run_command` 的描述（含 shell 提示）并探测 GUI 能力。签名覆盖所有影响输出的开关（shell、skills、MCP、计划模式等），任一变化即重算。
-- 系统提示词与工具列表从同一组开关派生：`build_system_message` 按会话取计划模式和守卫档位，`tool_schemas` 也按会话取，两者不会各说各的。以前提示词读的是 workspace 的启动默认值，导致工具列表里有 `submit_plan` 而提示词说不在计划模式（反之亦然）。
+- 系统提示词与工具列表从同一组开关派生：`build_system_message` 按会话取计划模式，`tool_schemas` 也按会话取，两者不会各说各的。以前提示词读的是 workspace 的启动默认值，导致工具列表里有 `submit_plan` 而提示词说不在计划模式（反之亦然）。
 - 缓存挂在**当前会话**上，不是共享的 workspace：签名里的计划模式是会话级的，挂在 workspace 上只有一份，两个会话会互相挤掉对方的缓存，甚至读到对方的工具列表（计划模式的会话看不到 `submit_plan`）。没有会话绑定时（CLI）才回落 workspace。
 - 因此 `/shell` 这类全局改动会让签名变化，但缓存按会话各存一份，各会话在下次调用 `tool_schemas()` 时按新签名重建；它不保证别的会话已经打开的回合立刻看到新描述。
 - 同一个 assistant 回合里的多个 `tool_calls` 按「连续读取段」调度：读取类工具（`read_file`/`read_files`/`search`/`glob`/`list_dir`/`read_file_outline`/`job_output`/`job_list`）连续的若干条用最多 4 个线程并发执行，结果仍按模型给出的顺序回填；遇到任何写类或 GUI 工具就切断，段与段之间严格按模型给的顺序串行。以前只要回合里有一个写操作，整回合就退化成串行，前面那些互相独立的读取白等——而混合回合（读几个文件再改一个）恰恰是最常见的形态。同一回合里重复的 `(工具, 参数)` 只执行一次，后续重复项收到一句指向首个结果的提示而不是完整副本；去重不跨越写操作，写完之后的读取一定重新执行。取消和 `submit_plan` 拦截在每段执行前逐条检查，未执行的调用也以占位符回填，不会出现 `tool_call` 缺项被网关拒绝。
@@ -2444,10 +2491,10 @@ python3 tests/run_all.py
 - 网页使用 SSE 传输，流式关闭时会在完整响应后一次性返回；只适合本机单用户使用，不做多用户隔离。
 - 网页里 assistant 输出的远程 `https` 图片会直接加载，会向图片服务器暴露本机 IP；上传的图片以 base64 写入会话文件，带图会话会明显变大。
 - `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成，`/shell` 切换后不会刷新；需要实时列表时调用 `list_shells`。
-- 计划模式默认只靠提示词约束模型（`--plan-guard off`），模型理论上仍能改动文件；开 `approve` 或 `deny` 才有硬性拦截，网页端的 `approve` 会降级为"拒绝并让模型转述给你"。
+- 计划模式默认 `deny` 严格只读：写工具不暴露，非只读命令在 dispatch 层拒绝；`approve` 会逐次询问，`off` 仅为旧行为兼容。
 - 切换计划模式会重建系统提示词和工具列表，击穿一次 prompt 缓存。
 - 机器人的人设和行为准则是**纯文本注入**，Markdown 语法不会渲染成结构化指令给模型——模型看到的是原文，这一点是刻意的（渲染反而丢信息）。
-- 机器人正文的标题会被降级，所以它伪造不出系统段落；但提示词层面的隔离只有「末尾声明 + 平台事实由代码强制」这两道，`--plan-guard off` 下模型理论上仍可能不听劝阻，硬边界要靠 `read_only` 和工具裁剪。
+- 机器人正文的标题会被降级，所以它伪造不出系统段落；但提示词层面的隔离只有「末尾声明 + 平台事实由代码强制」这两道，计划模式现在由工具裁剪和 active-step 约束强制，不再依赖提示词。
 - 机器人的 `read_only`、可用工具、网络与写入权限都由代码决定，bot 写什么都突破不了；但反过来，用户也不能用 bot 给某一个会话临时**放宽**权限。
 - 机器人的长度有限制：人设 2000 字符、单条准则 200 字符、最多 50 条、名称 32 字符。这些上限是为了防止一个 bot 灌爆上下文。
 - 会话切换机器人只对**之后**的回合生效；已经发出去的历史消息不会回溯改写。

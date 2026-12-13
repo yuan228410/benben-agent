@@ -184,7 +184,6 @@ try:
             "thinking": True,
             "stream": False,
             "plan_mode": False,
-            "plan_guard": "off",
             "skills": True,
             "max_steps": 50,
             "web": {"host": "127.0.0.1", "port": 9999},

@@ -99,20 +99,12 @@ for planning in (False, True):
         f"tool={has_tool} section={has_section}",
     )
 
-# ---------- 2b. 计划模式段写明当前守卫档位 ----------
-for level, expected in (
-    ("off", "没有任何硬性拦截"),
-    ("approve", "会停下来向用户请求批准"),
-    ("deny", "会被直接拒绝"),
-):
-    prompt = agent.build_system_prompt(
-        root, {}, None, "interactive", plan_mode=True, plan_guard=level
-    )
-    check(
-        f"plan guard {level} is stated in the prompt",
-        expected in prompt,
-        [line for line in prompt.splitlines() if "守卫档位" in line],
-    )
+# ---------- 2b. 计划模式永远是严格只读 ----------
+prompt = agent.build_system_prompt(
+    root, {}, None, "interactive", plan_mode=True
+)
+check("plan prompt states strict read-only", "严格只读" in prompt)
+check("plan prompt no longer mentions guard levels", "守卫档位" not in prompt)
 
 # ---------- 2c. 关掉的功能不讲对应工具 ----------
 shell_state = agent.detect_shell_state("auto")

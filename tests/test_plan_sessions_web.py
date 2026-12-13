@@ -48,7 +48,13 @@ class ModelHandler(BaseHTTPRequestHandler):
                         "name": "submit_plan",
                         "arguments": json.dumps({
                             "plan": "Session A plan",
-                            "questions": "",
+                            "objective": "Session A objective",
+                            "steps": [
+                                {"id": "s1", "title": "One"},
+                                {"id": "s2", "title": "Two"},
+                            ],
+                            "questions": [{"id": "q1", "text": "Which library?"}],
+                            "acceptance_commands": [],
                         }),
                     },
                 }],
@@ -225,6 +231,13 @@ try:
     runtime = api_json("/api/runtime", session=new_id)
     check("new session plan mode reset", runtime["plan_mode"] is False, runtime)
     check("new session plan cleared", runtime["plan_pending"] is False, runtime)
+    code, text = api("/api/plan", {"enabled": True, "session": new_id})
+    check("unsaved session plan on", code == 200, text)
+    plans_dir = os.path.join(home, ".benben-agent", "plans")
+    check("unsaved session writes no plan file",
+          not os.path.exists(os.path.join(plans_dir, new_id + ".json")), new_id)
+    code, text = api("/api/plan", {"enabled": False, "session": new_id})
+    check("unsaved session plan off", code == 200, text)
 
     response = chat_stream("hello")
     try:
@@ -260,6 +273,96 @@ try:
     runtime = api_json("/api/runtime", session=session_a)
     check("deleted plan not restored", runtime["plan_pending"] is False, runtime)
     check("deleted plan mode not restored", runtime["plan_mode"] is False, runtime)
+
+    # ---------- approval / rejection endpoints ----------
+    code, text = api("/api/new", {})
+    check("approval session new", code == 200, text)
+    SESSION = json.loads(text)["session"]
+    code, text = api("/api/plan", {"enabled": True})
+    check("approval session plan on", code == 200, text)
+    response = chat_stream("make plan")
+    try:
+        done, events = read_until_done(response)
+        check("approval plan done", done is not None, events[-5:])
+    finally:
+        response.close()
+    runtime = api_json("/api/runtime")
+    plan = runtime.get("plan") or {}
+    check("approval plan pending", runtime.get("plan_pending") is True, runtime)
+    check("approval plan has structured step", bool(plan.get("steps")), plan)
+    code, text = api("/api/plan/answer", {
+        "plan_id": plan.get("id"),
+        "revision": plan.get("revision"),
+        "question_id": plan["questions"][0]["id"],
+        "answer": "standard library",
+    })
+    check("answer endpoint status", code == 200, text)
+    answered = json.loads(text)
+    check("answer stored", answered["plan"]["questions"][0]["answer"] == "standard library", answered)
+    code, text = api("/api/plan/approve", {
+        "plan_id": plan.get("id"),
+        "revision": plan.get("revision"),
+        "mode": "steps",
+        "step_ids": [plan["steps"][0]["id"]],
+    })
+    check("approve endpoint status", code == 200, text)
+    approved = json.loads(text)
+    check("approve clears pending", approved["plan_pending"] is False, approved)
+    check("approve leaves plan mode", approved["plan_mode"] is False, approved)
+    check("approve records selected step",
+          approved["plan"]["approval"]["mode"] == "steps", approved["plan"])
+    check("approve returns execution prompt",
+          "已批准" in approved.get("execution", ""), approved.get("execution"))
+    code, text = api("/api/open", {"session": SESSION})
+    opened = json.loads(text)
+    check("approved plan persists on open",
+          (opened.get("plan") or {}).get("status") == "approved", opened.get("plan"))
+    check("approved plan mode stays off", opened.get("plan_mode") is False, opened)
+
+    code, text = api("/api/new", {})
+    check("reject session new", code == 200, text)
+    SESSION = json.loads(text)["session"]
+    code, text = api("/api/plan", {"enabled": True})
+    check("reject session plan on", code == 200, text)
+    response = chat_stream("make plan")
+    try:
+        done, events = read_until_done(response)
+        check("reject plan done", done is not None, events[-5:])
+    finally:
+        response.close()
+    runtime = api_json("/api/runtime")
+    plan = runtime.get("plan") or {}
+    code, text = api("/api/plan/reject", {
+        "plan_id": plan.get("id"),
+        "revision": plan.get("revision"),
+        "feedback": "please add a test step",
+    })
+    check("reject endpoint status", code == 200, text)
+    rejected = json.loads(text)
+    check("reject clears pending", rejected["plan_pending"] is False, rejected)
+    check("reject keeps plan mode", rejected["plan_mode"] is True, rejected)
+    check("reject stores status", rejected["plan"]["status"] == "rejected", rejected["plan"])
+    check("reject stores feedback",
+          rejected["plan"].get("feedback") == "please add a test step", rejected["plan"])
+    response = chat_stream("make plan")
+    try:
+        done, events = read_until_done(response)
+        check("replan after reject done", done is not None, events[-5:])
+    finally:
+        response.close()
+    runtime = api_json("/api/runtime")
+    plan = runtime.get("plan") or {}
+    check("replan has history", bool(plan.get("history")), plan)
+    code, text = api("/api/plan/rollback", {
+        "plan_id": plan.get("id"),
+        "revision": plan["history"][0]["revision"],
+    })
+    check("rollback endpoint status", code == 200, text)
+    rolled = json.loads(text)
+    check("rollback creates pending revision", rolled["plan_pending"] is True, rolled)
+    check("rollback re-enters plan mode", rolled["plan_mode"] is True, rolled)
+    check("rollback increments revision",
+          rolled["plan"]["revision"] > plan["revision"], rolled["plan"])
 finally:
     process.terminate()
     try:

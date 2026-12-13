@@ -135,7 +135,7 @@ deep = labels("/session trash ")
 check("third level offers literal subcommands", set(deep) == {"delete", "empty"}, deep)
 
 # 固定枚举。
-check("guard choices", labels("/plan guard ") == ["off", "approve", "deny"], labels("/plan guard "))
+check("plan choices", {"on", "off", "show", "approve", "reject", "rollback"} <= set(labels("/plan ")), labels("/plan "))
 check("stream choices", set(labels("/stream ")) == {"on", "off", "auto", "status"}, labels("/stream "))
 
 # 自由输入的位置不给候选：硬补会覆盖用户想打的字。
@@ -298,7 +298,7 @@ try:
     check("cli completes level 2 after a space", ok, got)
     ok, got = _callback("/session tr", ["trash "])
     check("cli completes level 2 with a prefix", ok, got)
-    ok, got = _callback("/plan guard ", ["off ", "approve ", "deny "])
+    ok, got = _callback("/plan ", ["on ", "off ", "show ", "approve ", "reject ", "answer ", "history ", "rollback "])
     check("cli completes choices", ok, got)
     ok, got = _callback("hello", [])
     check("cli ignores plain messages", ok, got)
