@@ -76,6 +76,67 @@ check("code highlighter finds comment", "# note" in code_tokens, code_tokens)
 check("windows VT helper exists", callable(agent._enable_windows_vt))
 check("ANSI key constants are distinct", len({ansi.KEY_UP, ansi.KEY_DOWN, ansi.KEY_PPAGE, ansi.KEY_NPAGE}) == 4)
 
+# Expanding/collapsing a tool changes the row count. A stale scroll offset
+# used to make the body slice empty, which looked like the whole transcript
+# disappeared. The visible window must always contain rows when any exist.
+rows = list(range(100))
+visible, offset = agent._tui_visible_rows(rows, 20, 999)
+check("scroll offset clamps to top page", offset == 80, offset)
+check("clamped window is not empty", visible == rows[0:20], visible)
+# ANSI backend must not rely on CRLF between full-width rows: on Windows the
+# last row can scroll the console and move the cursor. Every row is positioned
+# explicitly, and the cursor is hidden while the frame is painted.
+ansi_screen = agent._AnsiScreen()
+ansi_screen._out = io.StringIO()
+ansi_screen._rows = 2
+ansi_screen._cols = 4
+ansi_screen._cells = [[("a", 0), (" ", 0), (" ", 0), (" ", 0)], [("b", 0), (" ", 0), (" ", 0), (" ", 0)]]
+ansi_screen._cursor_x = 1
+ansi_screen._cursor_y = 1
+ansi_screen.refresh()
+frame_text = ansi_screen._out.getvalue()
+check("ANSI frame positions rows explicitly", "\x1b[1;1H" in frame_text and "\x1b[2;1H" in frame_text, frame_text)
+check("ANSI frame does not use CRLF", "\r\n" not in frame_text, frame_text)
+check("ANSI frame hides cursor while painting", "\x1b[?25l" in frame_text, frame_text)
+check("ANSI frame reasserts no-autowrap", "\x1b[?7l" in frame_text, frame_text)
+check("ANSI frame restores cursor", frame_text.endswith("\x1b[2;2H\x1b[?25h"), frame_text)
+visible, offset = agent._tui_visible_rows(rows, 20, 30)
+check("middle scroll window is preserved", visible == rows[50:70], visible)
+visible, offset = agent._tui_visible_rows(rows, 20, 0)
+check("bottom scroll window is preserved", visible == rows[80:100], visible)
+visible, offset = agent._tui_visible_rows([], 20, 999)
+check("empty transcript has no visible rows", visible == [] and offset == 0, (visible, offset))
+visible, offset = agent._tui_visible_rows(["only"], 20, 999)
+check("single row stays visible", visible == ["only"] and offset == 0, (visible, offset))
+
+
+class _DummyOut:
+    def fileno(self):
+        return 0
+
+_original_size = agent.os.get_terminal_size
+try:
+    agent.os.get_terminal_size = lambda fd: agent.os.terminal_size((70, 30))
+    check("portable terminal size reads visible geometry",
+          agent._tui_terminal_size() == (30, 70), agent._tui_terminal_size())
+    resize_screen = agent._AnsiScreen()
+    resize_screen._out = _DummyOut()
+    resize_screen._cols = 80
+    resize_screen._rows = 24
+    new_rows, new_cols = resize_screen.getmaxyx()
+    check("non-Windows console size helper is inactive", agent._windows_console_size() is None)
+    check("ANSI resize picks up new geometry", (new_rows, new_cols) == (30, 70), (new_rows, new_cols))
+    check("ANSI resize requests a clear", resize_screen._need_clear is True, resize_screen._need_clear)
+    resize_screen.clear()
+    check("ANSI clear requests a repaint", resize_screen._need_clear is True, resize_screen._need_clear)
+    resize_screen._out = io.StringIO()
+    resize_screen.refresh()
+    resized_frame = resize_screen._out.getvalue()
+    check("ANSI resize clears stale rows", "\x1b[2J" in resized_frame, resized_frame)
+    check("ANSI resize consumes clear flag", resize_screen._need_clear is False, resize_screen._need_clear)
+finally:
+    agent.os.get_terminal_size = _original_size
+
 print()
 if failures:
     print("FAILURES: " + ", ".join(failures))

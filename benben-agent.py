@@ -551,7 +551,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.66.0"
+AGENT_VERSION = "0.66.1"
 CONFIG_VERSION = 7
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
@@ -57910,6 +57910,54 @@ def _enable_windows_vt() -> bool:
 
 
 
+def _windows_console_size() -> "tuple[int, int] | None":
+    """Visible Windows console window size, not the scrollback buffer size.
+
+    ``os.get_terminal_size`` can report the backing screen buffer on Windows.
+    After maximize/restore that buffer can be larger than the visible window,
+    so the TUI would draw its input row below the visible area. Ask the console
+    for ``srWindow`` directly and fall back to the portable API if needed.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        class SMALL_RECT(ctypes.Structure):
+            _fields_ = [
+                ("Left", wintypes.SHORT),
+                ("Top", wintypes.SHORT),
+                ("Right", wintypes.SHORT),
+                ("Bottom", wintypes.SHORT),
+            ]
+
+        class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", COORD),
+                ("dwCursorPosition", COORD),
+                ("wAttributes", wintypes.WORD),
+                ("srWindow", SMALL_RECT),
+                ("dwMaximumWindowSize", COORD),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)
+        info = CONSOLE_SCREEN_BUFFER_INFO()
+        if not kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            return None
+        rows = int(info.srWindow.Bottom - info.srWindow.Top + 1)
+        cols = int(info.srWindow.Right - info.srWindow.Left + 1)
+        if rows > 0 and cols > 0:
+            return rows, cols
+    except Exception:  # noqa: BLE001 - legacy console or redirected output
+        return None
+    return None
+
+
 class _WinVtInput:
     """Read Windows console input in VT mode.
 
@@ -58251,6 +58299,7 @@ class _AnsiScreen:
         self._started = False
         self._old_termios: Any = None
         self._last_frame = ""
+        self._need_clear = False
         self._old_output_cp: int | None = None
         self._old_input_cp: int | None = None
         self._win_input: Any = None
@@ -58260,17 +58309,24 @@ class _AnsiScreen:
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
-        try:
-            size = os.get_terminal_size(self._out.fileno())
-        except OSError:
-            size = shutil.get_terminal_size((80, 24))
-        self._cols = max(20, size.columns)
-        self._rows = max(6, size.lines)
+        console_size = _windows_console_size()
+        if console_size is not None:
+            self._rows, self._cols = console_size
+            self._cols = max(20, self._cols)
+            self._rows = max(6, self._rows)
+        else:
+            try:
+                size = os.get_terminal_size(self._out.fileno())
+            except OSError:
+                size = shutil.get_terminal_size((80, 24))
+            self._cols = max(20, size.columns)
+            self._rows = max(6, size.lines)
         self._cells = [
             [(" ", self.A_NORMAL) for _ in range(self._cols)]
             for _ in range(self._rows)
         ]
         self._last_frame = ""
+        self._need_clear = False
         if os.name == "nt":
             try:
                 import ctypes
@@ -58298,14 +58354,17 @@ class _AnsiScreen:
                 termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
             except (OSError, termios.error):
                 self._old_termios = None
-        self._out.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+        # Disable autowrap: the TUI paints every cell, including trailing
+        # blanks. On Windows, writing the bottom-right cell with autowrap on
+        # scrolls the console by one line and makes the cursor jump.
+        self._out.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?7l")
         self._out.flush()
         self._started = True
 
     def stop(self) -> None:
         if not self._started:
             return
-        self._out.write("\x1b[?25h\x1b[?1049l")
+        self._out.write("\x1b[?25h\x1b[?7h\x1b[?1049l")
         self._out.flush()
         if os.name != "nt" and self._old_termios is not None:
             try:
@@ -58329,17 +58388,32 @@ class _AnsiScreen:
     # -- geometry and drawing ---------------------------------------------
 
     def getmaxyx(self) -> "tuple[int, int]":
-        try:
-            size = os.get_terminal_size(self._out.fileno())
-            if size.columns != self._cols or size.lines != self._rows:
-                self._cols = max(20, size.columns)
-                self._rows = max(6, size.lines)
-                self._cells = [
-                    [(" ", self.A_NORMAL) for _ in range(self._cols)]
-                    for _ in range(self._rows)
-                ]
-        except OSError:
-            pass
+        new_rows = new_cols = None
+        console_size = _windows_console_size()
+        if console_size is not None:
+            new_rows = max(6, console_size[0])
+            new_cols = max(20, console_size[1])
+        else:
+            try:
+                size = os.get_terminal_size(self._out.fileno())
+                new_rows = max(6, size.lines)
+                new_cols = max(20, size.columns)
+            except OSError:
+                pass
+        if new_rows is not None and new_cols is not None and (
+            new_cols != self._cols or new_rows != self._rows
+        ):
+            self._cols = new_cols
+            self._rows = new_rows
+            self._cells = [
+                [(" ", self.A_NORMAL) for _ in range(self._cols)]
+                for _ in range(self._rows)
+            ]
+            # A console resize can leave stale rows behind (especially in
+            # Windows Terminal/ConPTY). Force one full terminal clear on the
+            # next paint instead of only repainting the new grid.
+            self._last_frame = ""
+            self._need_clear = True
         return self._rows, self._cols
 
     def erase(self) -> None:
@@ -58347,6 +58421,12 @@ class _AnsiScreen:
             [(" ", self.A_NORMAL) for _ in range(self._cols)]
             for _ in range(self._rows)
         ]
+
+    def clear(self) -> None:
+        """Force the next frame to clear the physical screen as well."""
+        self.erase()
+        self._last_frame = ""
+        self._need_clear = True
 
     def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
         if y < 0 or y >= self._rows:
@@ -58369,10 +58449,23 @@ class _AnsiScreen:
         self._cursor_x = max(0, min(x, self._cols - 1))
 
     def refresh(self) -> None:
-        frame = "\r\n".join(self._render_row(row) for row in self._cells)
+        # Position every row explicitly instead of joining with CRLF. A CRLF
+        # after the last full-width row can scroll the Windows console even
+        # when the content itself fits. Hide the cursor while painting, then
+        # put it back in the input box.
+        frame = "\x1b[H" + "".join(
+            f"\x1b[{index + 1};1H" + self._render_row(row)
+            for index, row in enumerate(self._cells)
+        )
         if frame != self._last_frame:
             self._last_frame = frame
-            self._out.write("\x1b[H" + frame)
+            clear = "\x1b[2J" if self._need_clear else ""
+            self._need_clear = False
+            # Re-assert DECAWM off as well: some Windows terminals reset
+            # wrap mode when the window is maximized/restored. Without this,
+            # painting the bottom-right cell scrolls one line and pushes the
+            # input box off the bottom of the visible window.
+            self._out.write("\x1b[?25l\x1b[?7l" + clear + frame)
         self._out.write(f"\x1b[{self._cursor_y + 1};{self._cursor_x + 1}H\x1b[?25h")
         self._out.flush()
 
@@ -58736,6 +58829,40 @@ def _tui_set_mouse(enabled: bool) -> None:
         sys.stdout.flush()
     except (OSError, ValueError):
         pass
+
+
+def _tui_terminal_size() -> "tuple[int, int] | None":
+    """The real terminal size, independent of curses' cached window state."""
+    console_size = _windows_console_size()
+    if console_size is not None:
+        return console_size
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, AttributeError, ValueError):
+        return None
+    return max(1, int(size.lines)), max(1, int(size.columns))
+
+
+def _tui_visible_rows(
+    rows: list[Any],
+    viewport: int,
+    scroll_offset: int,
+) -> tuple[list[Any], int]:
+    """Clamp scroll_offset to a non-empty window.
+
+    Expanding or collapsing a long tool result changes the row count. The old
+    offset could then point past the start of the transcript, and the slice
+    came back empty, leaving the TUI body blank. Clamp to the furthest useful
+    line (the top page) so content always remains visible.
+    """
+    if not rows:
+        return [], 0
+    viewport = max(1, int(viewport))
+    maximum = max(0, len(rows) - viewport)
+    offset = max(0, min(int(scroll_offset), maximum))
+    end = len(rows) - offset
+    start = max(0, end - viewport)
+    return rows[start:end], offset
 
 
 def _tui_wrap(text: str, width: int) -> list[str]:
@@ -59246,6 +59373,7 @@ def run_tui(
         screen.keypad(True)
         screen.timeout(50)
         suggestion = ""
+        force_clear = False
         # ``get_wch`` may hand back raw ESC, "[", "A" pieces depending on the
         # terminal/terminfo build. Decode the common sequences ourselves so
         # history and scrolling work everywhere.
@@ -59400,7 +59528,24 @@ def run_tui(
                         status_note = "turn stopped"
 
             height, width = screen.getmaxyx()
-            screen.erase()
+            external_size = _tui_terminal_size()
+            if external_size is not None and (height, width) != external_size:
+                resize = getattr(curses, "resizeterm", None)
+                if resize is not None:
+                    try:
+                        resize(*external_size)
+                        height, width = screen.getmaxyx()
+                    except curses.error:
+                        pass
+                force_clear = True
+            if force_clear:
+                # clear() after erase() is deliberate: on curses the
+                # clearok flag must be set after this frame's erase, and on
+                # the ANSI backend clear() also forces the physical 2J.
+                screen.clear()
+                force_clear = False
+            else:
+                screen.erase()
             plan_flag = " | plan:strict" if workspace.plan_mode else ""
             header = (
                 f"benben-agent | {client.model} | {workspace.root} | "
@@ -59529,9 +59674,9 @@ def run_tui(
                     for line in cached:
                         rows.append((role, line, target_index))
                 viewport = max(1, body_bottom - body_top + 1)
-                end = len(rows) - scroll_offset
-                start = max(0, end - viewport)
-                visible = rows[start:end]
+                visible, scroll_offset = _tui_visible_rows(
+                    rows, viewport, scroll_offset
+                )
             click_targets = {}
             y = body_top
             for role, line, target_index in visible:
@@ -60523,6 +60668,9 @@ def run_tui(
                 tab_cycle = None
                 continue
             if key == curses.KEY_RESIZE:
+                # The next loop reads the new geometry; make sure the physical
+                # screen is cleared after erase so stale rows cannot survive.
+                force_clear = True
                 continue
             if key in (curses.KEY_UP,):
                 tab_cycle = None
