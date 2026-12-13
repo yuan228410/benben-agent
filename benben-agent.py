@@ -193,6 +193,12 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     /plan answer <qid> <回答>      回答计划问题
     /plan history                  查看历史修订
     /plan rollback <修订号>        回滚到历史修订
+    /goal start <目标>             创建 Goal，自主推进直到完成或受阻
+    /goal show                     查看目标、进度和里程碑
+    /goal pause|resume             暂停或恢复目标
+    /goal continue [说明]          从受阻/待确认状态继续
+    /goal done                     确认目标完成
+    /goal cancel                   取消目标
 
     /model [name|number|list]     查看/切换模型
     /model list                   列出已保存的连接
@@ -474,6 +480,8 @@ OUTPUT_OFFLOAD_DIR = os.path.join(SESSION_DIR, "tmp")
 CHECKPOINTS_DIR = os.path.join(SESSION_DIR, "checkpoints")
 # 计划模式的最新计划。一个会话一份，审批后仍保留，重开会话还能看到。
 PLANS_DIR = os.path.join(SESSION_DIR, "plans")
+# Goal 模式的目标与进度，同样按会话保存。
+GOALS_DIR = os.path.join(SESSION_DIR, "goals")
 # 一个会话最多留多少个快照。超出就丢最旧的：undo 是「撤销刚才几步」，不是
 # 版本库，留着几百个只会让 undo 的语义变成考古。
 CHECKPOINTS_MAX = 50
@@ -543,8 +551,8 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.65.0"
-CONFIG_VERSION = 6
+AGENT_VERSION = "0.66.0"
+CONFIG_VERSION = 7
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
 COMMANDS_DIR = os.path.join(SESSION_DIR, "commands")
@@ -3894,6 +3902,7 @@ def default_settings() -> dict[str, Any]:
             "checkpoint_days": 30,
             "notification_days": 30,
             "plan_days": 30,
+            "goal_days": 30,
             "audit_days": 90,
         },
     }
@@ -4846,7 +4855,7 @@ def _normalize_defaults(
     if isinstance(retention, dict):
         for key in (
             "trace_days", "checkpoint_days", "notification_days",
-            "plan_days", "audit_days"
+            "plan_days", "goal_days", "audit_days"
         ):
             if key not in retention:
                 continue
@@ -8063,6 +8072,45 @@ def prune_plan_files(
     return removed
 
 
+def prune_goal_files(
+    days: Any,
+    now: float | None = None,
+    directory: str | None = None,
+) -> int:
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or GOALS_DIR
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(root, name)
+        try:
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        goal = payload.get("goal")
+        if not isinstance(goal, dict):
+            continue
+        if goal_status(goal) in ("completed", "cancelled"):
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
 def prune_data_retention(
     retention: Any,
     *,
@@ -8072,8 +8120,9 @@ def prune_data_retention(
     notifications_path: str | None = None,
     audit_path: str | None = None,
     plans_dir: str | None = None,
+    goals_dir: str | None = None,
 ) -> dict[str, int]:
-    """Apply the configured age limits to traces, checkpoints, plans and logs."""
+    """Apply the configured age limits to traces, checkpoints, plans, goals and logs."""
     if not isinstance(retention, dict):
         retention = default_settings()["retention"]
     return {
@@ -8090,6 +8139,9 @@ def prune_data_retention(
         ),
         "plans": prune_plan_files(
             retention.get("plan_days", 30), now, plans_dir
+        ),
+        "goals": prune_goal_files(
+            retention.get("goal_days", 30), now, goals_dir
         ),
         "audit": _prune_jsonl_by_age(
             audit_path or os.path.join(AUDIT_DIR, "decisions.jsonl"),
@@ -10605,6 +10657,7 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
         remove_session_checkpoints(uuid)
         remove_session_traces(uuid)
         remove_session_plan(uuid)
+        remove_session_goal(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
     result["leftover_sessions"] = leftover
@@ -10990,6 +11043,7 @@ def delete_trashed_session(uuid: str) -> str:
     remove_session_checkpoints(uuid)
     remove_session_traces(uuid)
     remove_session_plan(uuid)
+    remove_session_goal(uuid)
     return path
 
 
@@ -11015,6 +11069,7 @@ def purge_trash(days: int | None = None) -> list[str]:
             remove_session_checkpoints(match.group(3))
             remove_session_traces(match.group(3))
             remove_session_plan(match.group(3))
+            remove_session_goal(match.group(3))
         removed.append(path)
     return removed
 
@@ -11746,6 +11801,7 @@ def _fork_session(
     except OSError:
         pass
     _copy_plan_file(source_uuid, session.uuid)
+    _copy_goal_file(source_uuid, session.uuid)
     return session
 
 def create_session(
@@ -12094,6 +12150,7 @@ def destroy_session(uuid: str) -> str:
     remove_session_checkpoints(uuid)
     remove_session_traces(uuid)
     remove_session_plan(uuid)
+    remove_session_goal(uuid)
     return path
 
 
@@ -15913,7 +15970,8 @@ AGENT_EVENT_KINDS = frozenset({
     # tools, plans, commands
     "tool_start", "tool_end", "tool", "tool_result",
     "plan", "plan_approved", "plan_rejected", "plan_step", "plan_answer",
-    "command_output", "command_tick",
+    "goal", "goal_progress", "goal_review", "goal_blocked", "goal_completed",
+    "goal_cancelled", "command_output", "command_tick",
     # diagnostics, approvals and usage
     "warning", "error", "usage_live", "usage",
     "permission", "hook", "approval", "done",
@@ -16931,6 +16989,7 @@ def build_system_prompt(
     memory_enabled: bool = False,
     memory_digest: str = "",
     plan_mode: bool = False,
+    goal: dict[str, Any] | None = None,
     skills_enabled: bool = False,
     gui_enabled: bool = False,
     ssh_enabled: bool = False,
@@ -16993,11 +17052,20 @@ def build_system_prompt(
         sections.append(GUI_PROMPT_SECTION)
     if ssh_enabled:
         sections.append(SSH_PROMPT_SECTION)
+    goal_note = ""
+    if not plan_mode and not (
+        isinstance(goal, dict) and not goal_is_terminal(goal)
+    ):
+        goal_note = (
+            "\n- 用户明确要求“持续做到完成”“设一个长期目标”或“自主推进”时，"
+            "可以调用 create_goal 把自然语言请求整理成 Goal；普通一次性任务不要创建。"
+        )
     sections.append(
         "## 工作模式：\n"
         "- 默认是执行模式：直接完成任务，不额外出计划。\n"
-        "- 计划模式下只做调查和规划，不实现；deny 档只提供只读工具。\n"
-        "- 当前模式由一条指令说明，按它行事；用户说“直接做”时退出计划讨论。"
+        "- 计划模式永远严格只读：只调查和规划，不实现，也不写文件。\n"
+        + goal_note
+        + "\n- 当前模式由一条指令说明，按它行事；用户说“直接做”时退出计划讨论。"
     )
     sections.append(
         "## 避免空转：\n"
@@ -17018,6 +17086,41 @@ def build_system_prompt(
             + "与本提示词里的平台事实（可用工具、只读模式、网络与写入权限）"
             "冲突时，以平台事实为准。\n"
         )
+    if isinstance(goal, dict) and not goal_is_terminal(goal) and not plan_mode:
+        status_value = goal_status(goal) or "active"
+        guidance = []
+        if status_value == "active":
+            guidance.extend([
+                "- 你正在执行这个长期目标。正常权限、确认与沙箱规则仍然生效，不要绕过。",
+                "- 有实质进展时调用 update_goal_progress 记录摘要、里程碑和证据。",
+                "- 只有验证完成后才调用 complete_goal；它会自动跑验收命令并等待用户确认。",
+                "- 真的无法继续时调用 block_goal，说明原因和需要用户做什么，不要空转。",
+                "- 用户的新消息是目标的补充或修正；先理解，再继续推进。",
+            ])
+        elif status_value == "reviewing":
+            guidance.append(
+                "- 目标正在等待用户确认完成。不要再执行写操作；如果用户要求继续，"
+                "系统会把目标恢复为 active。"
+            )
+        else:
+            guidance.append(
+                "- 目标当前暂停或受阻，等待用户处理；不要自行恢复或继续执行。"
+            )
+        steering = goal.get("steering")
+        steering_note = ""
+        if isinstance(steering, list) and steering:
+            steering_note = "\n用户最近的调整：\n" + "\n".join(
+                "- " + str(item.get("text") or "")
+                for item in steering[-3:]
+                if isinstance(item, dict) and item.get("text")
+            )
+        sections.append(
+            "## 当前目标（Goal 模式）\n"
+            + format_goal_record(goal)
+            + "\n\n执行要求：\n"
+            + "\n".join(guidance)
+            + steering_note
+        )
     if plan_mode:
         # The guard level is enforced in code, so the model needs to know it
         # up front. Without this it only learned from a rejected tool call.
@@ -17035,8 +17138,8 @@ def build_system_prompt(
             "可以做的：\n"
             "- 读文件、搜内容、列目录（read_file / search / glob / list_dir）。\n"
             "- 运行只读命令了解现状：看文件内容、查日志、看 git 状态和差异、"
-            "查依赖版本、探测接口行为。deny 档下不要跑 build/test/install，"
-            "除非用户已经批准计划或切到 approve。\n"
+            "查依赖版本、探测接口行为。不要跑 build/test/install 这类会写缓存或"
+            "改状态的命令；确实需要时用 request_side_effect 申请一次性批准。\n"
             "- 读技能说明和参考文档。\n"
             "\n"
             "不要做的：\n"
@@ -17463,7 +17566,10 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'click': ('gui',),
     'click_text': ('gui',),
     'clipboard': ('gui',),
+    'block_goal': (),
+    'complete_goal': (),
     'create_bot': (),
+    'create_goal': (),
     'create_schedule': ('schedule', 'plan_guarded'),
     'create_skill': ('plan_guarded', 'skill_manage'),
     'delete_schedule': ('schedule', 'plan_guarded'),
@@ -17474,6 +17580,7 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'find_text': ('readonly', 'gui'),
     'focus_window': ('gui',),
     'generate_daily_episode': ('plan_guarded', 'memory_write'),
+    'get_goal': ('readonly', 'parallel'),
     'get_plan': ('readonly', 'parallel'),
     'generate_image': (),
     'get_screen_info': ('readonly', 'gui'),
@@ -17525,6 +17632,7 @@ TOOL_METADATA: dict[str, tuple[str, ...]] = {
     'submit_plan': (),
     'type_text': ('gui',),
     'undo': (),
+    'update_goal_progress': (),
     'view_screen': ('readonly', 'gui'),
     'wait': ('readonly', 'gui'),
     'window_action': ('gui',),
@@ -17574,6 +17682,9 @@ SSH_TOOL_NAMES = _tool_names_with("ssh")
 # run_command is not listed here: whether it mutates depends on the command,
 # so it is judged inside run_command with is_read_only_command().
 PLAN_GUARDED_TOOL_NAMES = _tool_names_with("plan_guarded")
+GOAL_STATE_TOOL_NAMES = frozenset({
+    "create_goal", "update_goal_progress", "complete_goal", "block_goal",
+})
 
 SUBMIT_PLAN_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -17772,6 +17883,179 @@ REQUEST_SIDE_EFFECT_SCHEMA: dict[str, Any] = {
                 },
             },
             "required": ["action", "reason", "command"],
+        },
+    },
+}
+
+GET_GOAL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_goal",
+        "description": (
+            "Read the current goal: objective, status, revision, progress, "
+            "milestones, acceptance commands and completion evidence."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+UPDATE_GOAL_PROGRESS_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "update_goal_progress",
+        "description": (
+            "Record goal progress, set or refine completion criteria, and add "
+            "or update one milestone. Use after meaningful work, not for every "
+            "trivial step."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Current progress in one or two sentences.",
+                },
+                "milestone": {
+                    "type": "object",
+                    "description": "Add a new milestone or update one by id.",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "running", "done", "blocked"],
+                        },
+                        "note": {"type": "string"},
+                        "evidence": {"type": "string"},
+                    },
+                },
+                "remove_milestone": {
+                    "type": "string",
+                    "description": "Milestone id to remove.",
+                },
+                "definition_of_done": {
+                    "type": "string",
+                    "description": "What must be true before the goal can be submitted for completion.",
+                },
+                "constraints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Important constraints the user gave.",
+                },
+                "acceptance_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Commands to run automatically when complete_goal is called.",
+                },
+                "goal_id": {"type": "string", "description": "Optional goal id guard."},
+                "revision": {"type": "integer", "description": "Optional goal revision guard."},
+            },
+        },
+    },
+}
+
+COMPLETE_GOAL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "complete_goal",
+        "description": (
+            "Submit evidence that the goal is done. Runs acceptance commands, "
+            "then waits for the user to confirm. Never call before verifying."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "evidence": {
+                    "type": "string",
+                    "description": "Concrete verification evidence: tests, command output, file:line.",
+                },
+                "goal_id": {"type": "string", "description": "Optional goal id guard."},
+                "revision": {"type": "integer", "description": "Optional goal revision guard."},
+            },
+            "required": ["evidence"],
+        },
+    },
+}
+
+BLOCK_GOAL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "block_goal",
+        "description": (
+            "Stop and ask the user for input when the goal cannot proceed "
+            "without a decision, missing access, or external state."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Why the goal is blocked."},
+                "needs": {"type": "string", "description": "What the user must provide or decide."},
+                "goal_id": {"type": "string", "description": "Optional goal id guard."},
+                "revision": {"type": "integer", "description": "Optional goal revision guard."},
+            },
+            "required": ["reason"],
+        },
+    },
+}
+
+CREATE_GOAL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "create_goal",
+        "description": (
+            "Create and start a long-running Goal from the user's natural-language "
+            "request. Only use this when the user explicitly asks to set a goal, "
+            "keep working until something is done, or pursue a task autonomously "
+            "across many steps. Do not create a Goal for an ordinary one-off task. "
+            "The Goal inherits normal permissions and still needs user confirmation "
+            "at completion."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "objective": {
+                    "type": "string",
+                    "description": "One clear sentence describing the outcome.",
+                },
+                "definition_of_done": {
+                    "type": "string",
+                    "description": "Concrete conditions that must be true before completion.",
+                },
+                "constraints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Limits or preferences from the user.",
+                },
+                "acceptance_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Commands to run automatically when complete_goal is called.",
+                },
+                "acceptance_timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Timeout for each acceptance command. Default 180.",
+                },
+                "milestones": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "running", "done", "blocked"],
+                            },
+                            "note": {"type": "string"},
+                            "evidence": {"type": "string"},
+                        },
+                        "required": ["title"],
+                    },
+                    "description": "Optional initial milestones inferred from the request.",
+                },
+            },
+            "required": ["objective"],
         },
     },
 }
@@ -18394,6 +18678,24 @@ def _build_tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
             tools.append(UPDATE_PLAN_STEP_SCHEMA)
         if plan_execution_failed(plan_record):
             tools.append(REPLAN_PLAN_SCHEMA)
+    goal_record = workspace.goal_result
+    if (
+        not read_only
+        and not workspace.plan_mode
+        and not workspace.scheduled_run
+        and not goal_blocking_plan(goal_record)
+    ):
+        tools.append(copy.deepcopy(CREATE_GOAL_SCHEMA))
+    if (
+        isinstance(goal_record, dict)
+        and not workspace.plan_mode
+        and not workspace.scheduled_run
+    ):
+        tools.append(copy.deepcopy(GET_GOAL_SCHEMA))
+        if goal_is_active(goal_record):
+            tools.append(copy.deepcopy(UPDATE_GOAL_PROGRESS_SCHEMA))
+            tools.append(copy.deepcopy(COMPLETE_GOAL_SCHEMA))
+            tools.append(copy.deepcopy(BLOCK_GOAL_SCHEMA))
     if workspace.mcp is not None:
         tools.extend(
             workspace.mcp.tool_schemas(read_only=read_only or plan_strict)
@@ -25125,6 +25427,269 @@ def remove_session_plan(session_uuid: str | None) -> None:
     _delete_plan_file(session_uuid)
 
 
+GOAL_STATUSES = ("active", "paused", "blocked", "reviewing", "completed", "cancelled")
+GOAL_MILESTONE_STATUSES = ("pending", "running", "done", "blocked")
+GOAL_TEXT_LIMIT = 4000
+GOAL_ITEM_LIMIT = 20
+GOAL_MILESTONE_LIMIT = 40
+GOAL_CHECK_LIMIT = 6
+GOAL_CHECK_OUTPUT_LIMIT = 2000
+GOAL_FILE_MAX = 512_000
+
+
+def _goal_now() -> str:
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def goal_status(record: Any) -> str:
+    if not isinstance(record, dict):
+        return ""
+    value = str(record.get("status") or "")
+    return value if value in GOAL_STATUSES else ""
+
+
+def goal_is_active(record: Any) -> bool:
+    return goal_status(record) == "active"
+
+
+def goal_is_terminal(record: Any) -> bool:
+    return goal_status(record) in ("completed", "cancelled")
+
+
+def goal_blocking_plan(record: Any) -> bool:
+    return bool(record) and not goal_is_terminal(record)
+
+
+def _normalize_goal_milestones(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for index, item in enumerate(raw[:GOAL_MILESTONE_LIMIT]):
+        if isinstance(item, str):
+            item = {"title": item}
+        if not isinstance(item, dict):
+            continue
+        title = _plan_text(item.get("title") or item.get("name"), 1000)
+        if not title:
+            continue
+        milestone_id = _plan_unique_id(
+            str(item.get("id") or ""), "m", index, used
+        )
+        state = str(item.get("status") or "pending").strip().lower()
+        if state not in GOAL_MILESTONE_STATUSES:
+            state = "pending"
+        result.append({
+            "id": milestone_id,
+            "title": title,
+            "status": state,
+            "note": _plan_text(item.get("note")),
+            "evidence": _plan_text(item.get("evidence")),
+            "updated_at": _plan_text(item.get("updated_at"), 100),
+        })
+    return result
+
+
+def normalize_goal_start(
+    objective: Any,
+    definition_of_done: Any = "",
+    constraints: Any = None,
+    acceptance_commands: Any = None,
+    acceptance_timeout_seconds: Any = None,
+) -> dict[str, Any]:
+    objective_text = _plan_text(objective, 2000)
+    if not objective_text:
+        raise ToolError("goal objective must not be empty")
+    now = _goal_now()
+    return {
+        "id": "goal-" + secrets.token_hex(4),
+        "revision": 1,
+        "status": "active",
+        "objective": objective_text,
+        "definition_of_done": _plan_text(definition_of_done, 4000),
+        "constraints": _plan_list(constraints, GOAL_ITEM_LIMIT),
+        "summary": "",
+        "milestones": [],
+        "acceptance_commands": _plan_list(acceptance_commands, GOAL_CHECK_LIMIT),
+        "acceptance_timeout_seconds": _plan_timeout(acceptance_timeout_seconds),
+        "completion": {},
+        "block": {},
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def format_goal_record(record: dict[str, Any]) -> str:
+    status_value = goal_status(record) or "unknown"
+    lines = [
+        f"Goal {record.get('id') or '?'}（修订 {record.get('revision', 1)}）",
+        f"状态：{status_value}",
+        f"目标：{record.get('objective') or ''}",
+    ]
+    definition = record.get("definition_of_done")
+    if definition:
+        lines.append("完成标准：" + str(definition))
+    summary = record.get("summary")
+    if summary:
+        lines.append("当前进度：" + str(summary))
+    constraints = record.get("constraints")
+    if isinstance(constraints, list) and constraints:
+        lines.append("约束：" + "; ".join(str(item) for item in constraints))
+    milestones = record.get("milestones")
+    if isinstance(milestones, list) and milestones:
+        lines.append("里程碑：")
+        for item in milestones:
+            if not isinstance(item, dict):
+                continue
+            line = f"- [{item.get('status', 'pending')}] {item.get('title', '')}"
+            if item.get("note"):
+                line += f" | {item.get('note')}"
+            if item.get("evidence"):
+                line += f" | 证据: {item.get('evidence')}"
+            lines.append(line)
+    commands = record.get("acceptance_commands")
+    if isinstance(commands, list) and commands:
+        lines.append("验收命令：" + "; ".join(str(item) for item in commands))
+    completion = record.get("completion")
+    if isinstance(completion, dict) and completion:
+        if completion.get("evidence"):
+            lines.append("完成证据：" + str(completion.get("evidence")))
+        checks = completion.get("check_results")
+        if isinstance(checks, list):
+            for check in checks:
+                if isinstance(check, dict):
+                    lines.append(
+                        f"- {'ok' if check.get('ok') else 'failed'} "
+                        f"(exit {check.get('returncode', '?')}): "
+                        f"{check.get('command', '')}"
+                    )
+        if completion.get("confirmed_at"):
+            lines.append("用户确认：" + str(completion.get("confirmed_at")))
+    block = record.get("block")
+    if isinstance(block, dict) and block:
+        if block.get("reason"):
+            lines.append("阻塞原因：" + str(block.get("reason")))
+        if block.get("needs"):
+            lines.append("需要用户：" + str(block.get("needs")))
+    return "\n".join(lines)
+
+
+def _goal_file_path(session_uuid: str | None) -> str:
+    value = str(session_uuid or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}", value):
+        return ""
+    return os.path.join(GOALS_DIR, f"{value}.json")
+
+
+def _load_goal_file(session_uuid: str | None) -> dict[str, Any] | None:
+    path = _goal_file_path(session_uuid)
+    if not path:
+        return None
+    try:
+        if os.path.getsize(path) > GOAL_FILE_MAX:
+            return None
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    goal = payload.get("goal")
+    if goal is not None and not isinstance(goal, dict):
+        goal = None
+    if isinstance(goal, dict) and not goal_status(goal):
+        goal["status"] = "cancelled"
+    return {
+        "version": int(payload.get("version") or 1),
+        "goal": goal,
+    }
+
+
+def _delete_goal_file(session_uuid: str | None) -> None:
+    path = _goal_file_path(session_uuid)
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _persist_goal_file(session_uuid: str | None, state: dict[str, Any]) -> None:
+    path = _goal_file_path(session_uuid)
+    if not path:
+        return
+    goal = state.get("goal")
+    if not isinstance(goal, dict):
+        _delete_goal_file(session_uuid)
+        return
+    payload = {"version": 1, "goal": goal}
+    try:
+        payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):
+        return
+    if len(payload_text.encode("utf-8")) > GOAL_FILE_MAX:
+        return
+    directory = os.path.dirname(path)
+    temp_path = ""
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        fd, temp_path = tempfile.mkstemp(prefix=".goal-", dir=directory, text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload_text)
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, path)
+            temp_path = ""
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    except OSError:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _move_goal_file(old_uuid: str | None, new_uuid: str | None) -> None:
+    old_path = _goal_file_path(old_uuid)
+    new_path = _goal_file_path(new_uuid)
+    if not old_path or not new_path or old_path == new_path:
+        return
+    if not os.path.isfile(old_path):
+        return
+    try:
+        os.makedirs(os.path.dirname(new_path), mode=0o700, exist_ok=True)
+        os.replace(old_path, new_path)
+    except OSError:
+        pass
+
+
+def _copy_goal_file(source_uuid: str | None, target_uuid: str | None) -> None:
+    state = _load_goal_file(source_uuid)
+    if state is not None:
+        _persist_goal_file(target_uuid, state)
+
+
+def remove_session_goal(session_uuid: str | None) -> None:
+    _delete_goal_file(session_uuid)
+
+
 class PlanToolsMixin:
     """Plan submission, approval and per-session plan state."""
 
@@ -25847,6 +26412,408 @@ class PlanToolsMixin:
         if session_uuid:
             self.plan_sessions.pop(session_uuid, None)
             _delete_plan_file(session_uuid)
+
+
+class GoalToolsMixin:
+    """Goal-mode state, user controls and model-facing tools."""
+
+
+    def _goal_session_uuid(self) -> str | None:
+        owner = self._plan_owner
+        value = getattr(owner, "uuid", None) if owner is not None else None
+        return str(value or self.session_uuid or "").strip() or None
+
+    def _goal_state_payload(self) -> dict[str, Any]:
+        return {"goal": copy.deepcopy(self.goal_result)}
+
+    def _goal_plan_conflict(self) -> str:
+        if self.plan_mode:
+            return "plan mode is active; finish or leave plan mode first"
+        plan_record = self.plan_result
+        if plan_status(plan_record) in ("submitted", "approved", "failed"):
+            return "a plan is pending or executing; finish it first"
+        return ""
+
+    def start_goal(
+        self,
+        objective: Any,
+        definition_of_done: Any = "",
+        constraints: Any = None,
+        acceptance_commands: Any = None,
+        acceptance_timeout_seconds: Any = None,
+        milestones: Any = None,
+    ) -> dict[str, Any]:
+        """Create a session goal. User entry points and create_goal call this."""
+        conflict = self._goal_plan_conflict()
+        if conflict:
+            raise ToolError(conflict)
+        current = self.goal_result
+        if isinstance(current, dict) and not goal_is_terminal(current):
+            raise ToolError("a goal is already active; pause or cancel it first")
+        record = normalize_goal_start(
+            objective,
+            definition_of_done,
+            constraints,
+            acceptance_commands,
+            acceptance_timeout_seconds,
+        )
+        if milestones is not None:
+            record["milestones"] = _normalize_goal_milestones(milestones)
+        self.goal_result = record
+        self.save_goal_state(self._goal_session_uuid())
+        self.invalidate_tool_schemas()
+        return copy.deepcopy(record)
+
+    def create_goal(
+        self,
+        objective: Any,
+        definition_of_done: Any = "",
+        constraints: Any = None,
+        acceptance_commands: Any = None,
+        acceptance_timeout_seconds: Any = None,
+        milestones: Any = None,
+    ) -> str:
+        """Model-facing entry point for setting up a goal from natural language."""
+        if self.scheduled_run:
+            raise ToolError("goals cannot be created inside a scheduled run")
+        if session_read_only(self):
+            raise ToolError("a read-only session cannot create a goal")
+        record = self.start_goal(
+            objective,
+            definition_of_done=definition_of_done,
+            constraints=constraints,
+            acceptance_commands=acceptance_commands,
+            acceptance_timeout_seconds=acceptance_timeout_seconds,
+            milestones=milestones,
+        )
+        return (
+            "goal created; continue working toward it. Use update_goal_progress "
+            "to record progress, complete_goal only after verification, and "
+            "block_goal when user input is needed.\n"
+            + format_goal_record(record)
+        )
+
+    def _goal_record_for_write(
+        self,
+        goal_id: str = "",
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        wanted_id = str(goal_id or "").strip()
+        if wanted_id and wanted_id != str(record.get("id") or ""):
+            raise ToolError("the goal changed; refresh and try again")
+        if revision is not None:
+            try:
+                wanted_revision = int(revision)
+            except (TypeError, ValueError):
+                raise ToolError("revision must be an integer") from None
+            if wanted_revision != int(record.get("revision") or 0):
+                raise ToolError("the goal changed; refresh and try again")
+        return copy.deepcopy(record)
+
+    def _commit_goal(self, record: dict[str, Any]) -> None:
+        record["revision"] = max(0, int(record.get("revision") or 0)) + 1
+        record["updated_at"] = _goal_now()
+        self.goal_result = record
+        self.save_goal_state(self._goal_session_uuid())
+        self.invalidate_tool_schemas()
+
+    def pause_goal(self, reason: str = "paused by user") -> dict[str, Any]:
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        if goal_status(record) == "active":
+            record = copy.deepcopy(record)
+            record["status"] = "paused"
+            record["block"] = {"reason": _plan_text(reason, 2000), "needs": ""}
+            self._commit_goal(record)
+            return copy.deepcopy(record)
+        return copy.deepcopy(record)
+
+    def resume_goal(self) -> dict[str, Any]:
+        conflict = self._goal_plan_conflict()
+        if conflict:
+            raise ToolError(conflict)
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        if goal_is_terminal(record):
+            raise ToolError("the goal is already closed; start a new goal")
+        if goal_status(record) == "reviewing":
+            raise ToolError("the goal is waiting for completion confirmation; use continue_goal")
+        if goal_status(record) not in ("paused", "blocked"):
+            return copy.deepcopy(record)
+        record = copy.deepcopy(record)
+        record["status"] = "active"
+        record["block"] = {}
+        record["completion"] = {}
+        self._commit_goal(record)
+        return copy.deepcopy(record)
+
+    def continue_goal(self, feedback: str = "") -> dict[str, Any]:
+        conflict = self._goal_plan_conflict()
+        if conflict:
+            raise ToolError(conflict)
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        if goal_is_terminal(record):
+            raise ToolError("the goal is already closed; start a new goal")
+        record = copy.deepcopy(record)
+        feedback_text = _plan_text(feedback, 2000)
+        if feedback_text:
+            steering = record.get("steering")
+            if not isinstance(steering, list):
+                steering = []
+            steering.append({"text": feedback_text, "at": _goal_now()})
+            record["steering"] = steering[-20:]
+        record["status"] = "active"
+        record["block"] = {}
+        completion = record.get("completion")
+        if isinstance(completion, dict):
+            completion["confirmed_at"] = ""
+        self._commit_goal(record)
+        return copy.deepcopy(record)
+
+    def confirm_goal(self) -> dict[str, Any]:
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        if goal_status(record) != "reviewing":
+            raise ToolError("the goal is not waiting for completion confirmation")
+        record = copy.deepcopy(record)
+        completion = record.get("completion")
+        if not isinstance(completion, dict):
+            completion = {}
+        completion["confirmed_at"] = _goal_now()
+        record["completion"] = completion
+        record["status"] = "completed"
+        self._commit_goal(record)
+        return copy.deepcopy(record)
+
+    def cancel_goal(self, reason: str = "cancelled by user") -> dict[str, Any]:
+        record = self.goal_result
+        if not isinstance(record, dict):
+            raise ToolError("no goal is available")
+        if goal_is_terminal(record):
+            return copy.deepcopy(record)
+        record = copy.deepcopy(record)
+        record["status"] = "cancelled"
+        record["block"] = {"reason": _plan_text(reason, 2000), "needs": ""}
+        self._commit_goal(record)
+        return copy.deepcopy(record)
+
+    def get_goal(self) -> str:
+        record = self.goal_result
+        if not isinstance(record, dict):
+            return "no goal is available"
+        return format_goal_record(record)
+
+    def update_goal_progress(
+        self,
+        summary: Any = None,
+        milestone: Any = None,
+        remove_milestone: str = "",
+        definition_of_done: Any = None,
+        constraints: Any = None,
+        acceptance_commands: Any = None,
+        goal_id: str = "",
+        revision: int | None = None,
+    ) -> str:
+        record = self._goal_record_for_write(goal_id, revision)
+        if goal_status(record) != "active":
+            raise ToolError("goal progress can only be updated while the goal is active")
+        changed = False
+        if summary is not None:
+            record["summary"] = _plan_text(summary, GOAL_TEXT_LIMIT)
+            changed = True
+        if definition_of_done is not None:
+            definition_text = _plan_text(definition_of_done, GOAL_TEXT_LIMIT)
+            if not definition_text:
+                raise ToolError("definition_of_done must not be empty")
+            record["definition_of_done"] = definition_text
+            changed = True
+        if constraints is not None:
+            record["constraints"] = _plan_list(constraints, GOAL_ITEM_LIMIT)
+            changed = True
+        if acceptance_commands is not None:
+            record["acceptance_commands"] = _plan_list(
+                acceptance_commands, GOAL_CHECK_LIMIT
+            )
+            changed = True
+        milestones = record.get("milestones")
+        if not isinstance(milestones, list):
+            milestones = []
+            record["milestones"] = milestones
+        remove_value = str(remove_milestone or "").strip()
+        if remove_value:
+            found = [
+                item for item in milestones
+                if isinstance(item, dict) and str(item.get("id") or "") == remove_value
+            ]
+            if not found:
+                raise ToolError(f"unknown goal milestone: {remove_value}")
+            milestones.remove(found[0])
+            changed = True
+        if milestone is not None:
+            wanted = str(
+                milestone.get("id") if isinstance(milestone, dict) else ""
+            ).strip()
+            existing = None
+            if wanted:
+                for old in milestones:
+                    if isinstance(old, dict) and str(old.get("id") or "") == wanted:
+                        existing = old
+                        break
+            if existing is not None:
+                raw = milestone if isinstance(milestone, dict) else {}
+                if "title" in raw:
+                    title = _plan_text(raw.get("title"), 1000)
+                    if not title:
+                        raise ToolError("milestone title must not be empty")
+                    existing["title"] = title
+                if "status" in raw:
+                    state = str(raw.get("status") or "").strip().lower()
+                    if state not in GOAL_MILESTONE_STATUSES:
+                        raise ToolError(
+                            "milestone status must be pending, running, done or blocked"
+                        )
+                    existing["status"] = state
+                if "note" in raw:
+                    existing["note"] = _plan_text(raw.get("note"))
+                if "evidence" in raw:
+                    existing["evidence"] = _plan_text(raw.get("evidence"))
+                existing["updated_at"] = _goal_now()
+            else:
+                normalized = _normalize_goal_milestones([milestone])
+                if not normalized:
+                    raise ToolError("new milestone must contain a title")
+                item = normalized[0]
+                used = {
+                    str(old.get("id") or "") for old in milestones
+                    if isinstance(old, dict)
+                }
+                item["id"] = _plan_unique_id(
+                    wanted or item["id"], "m", len(milestones), used
+                )
+                item["updated_at"] = _goal_now()
+                if len(milestones) >= GOAL_MILESTONE_LIMIT:
+                    raise ToolError(f"goal already has {GOAL_MILESTONE_LIMIT} milestones")
+                milestones.append(item)
+            changed = True
+        if not changed:
+            raise ToolError("nothing to update")
+        self._commit_goal(record)
+        return format_goal_record(record)
+
+    def complete_goal(
+        self,
+        evidence: Any,
+        goal_id: str = "",
+        revision: int | None = None,
+    ) -> str:
+        record = self._goal_record_for_write(goal_id, revision)
+        if goal_status(record) != "active":
+            raise ToolError("only an active goal can be submitted for completion")
+        evidence_text = _plan_text(evidence, 4000)
+        if not evidence_text:
+            raise ToolError("completion evidence must not be empty")
+        commands = record.get("acceptance_commands")
+        if isinstance(commands, list) and commands and session_read_only(self):
+            raise ToolError("acceptance commands cannot run in a read-only session")
+        previous_plan_check = self.plan_check
+        self.plan_check = True
+        try:
+            checks, ok = self._run_plan_checks(record, commands)
+        finally:
+            self.plan_check = previous_plan_check
+        completion = {
+            "evidence": evidence_text,
+            "claimed_at": _goal_now(),
+            "check_results": checks,
+            "confirmed_at": "",
+        }
+        if not ok:
+            record["completion"] = completion
+            record["status"] = "active"
+            self._commit_goal(record)
+            details = "\n".join(
+                f"- {'ok' if item.get('ok') else 'failed'} "
+                f"(exit {item.get('returncode', '?')}): {item.get('command', '')}"
+                for item in checks if isinstance(item, dict)
+            )
+            raise ToolError(
+                "goal acceptance failed; keep working and retry complete_goal"
+                + ("\n" + details if details else "")
+            )
+        record["completion"] = completion
+        record["status"] = "reviewing"
+        record["block"] = {}
+        self._commit_goal(record)
+        lines = [
+            "goal submitted for user confirmation",
+            format_goal_record(record),
+        ]
+        if checks:
+            lines.append(
+                "\n".join(
+                    f"- {'ok' if item.get('ok') else 'failed'} "
+                    f"(exit {item.get('returncode', '?')}): {item.get('command', '')}"
+                    for item in checks if isinstance(item, dict)
+                )
+            )
+        return "\n".join(lines)
+
+    def block_goal(
+        self,
+        reason: Any,
+        needs: Any = "",
+        goal_id: str = "",
+        revision: int | None = None,
+    ) -> str:
+        record = self._goal_record_for_write(goal_id, revision)
+        if goal_status(record) != "active":
+            raise ToolError("only an active goal can be blocked")
+        reason_text = _plan_text(reason, 2000)
+        if not reason_text:
+            raise ToolError("block reason must not be empty")
+        record["status"] = "blocked"
+        record["block"] = {
+            "reason": reason_text,
+            "needs": _plan_text(needs, 2000),
+        }
+        self._commit_goal(record)
+        return "goal blocked; waiting for the user\n" + format_goal_record(record)
+
+    def _pause_goal_for_plan(self) -> None:
+        record = self.goal_result
+        if not isinstance(record, dict) or goal_status(record) not in ("active", "reviewing"):
+            return
+        record["status"] = "paused"
+        record["block"] = {"reason": "plan mode is active", "needs": ""}
+        self._commit_goal(record)
+
+    def save_goal_state(self, session_uuid: str | None) -> None:
+        if not session_uuid:
+            return
+        self.goal_sessions[session_uuid] = self._goal_state_payload()
+        _persist_goal_file(session_uuid, self._goal_state_payload())
+
+    def restore_goal_state(self, session_uuid: str | None) -> None:
+        saved = self.goal_sessions.get(session_uuid or "")
+        if saved is None and session_uuid:
+            saved = _load_goal_file(session_uuid)
+        saved = saved if isinstance(saved, dict) else {}
+        self.goal_result = copy.deepcopy(saved.get("goal"))
+        if session_uuid and saved:
+            self.goal_sessions[session_uuid] = self._goal_state_payload()
+
+    def drop_goal_state(self, session_uuid: str | None) -> None:
+        if session_uuid:
+            self.goal_sessions.pop(session_uuid, None)
+            _delete_goal_file(session_uuid)
 
 
 class SkillToolsMixin:
@@ -28186,7 +29153,7 @@ class MemoryToolsMixin:
         return self._memory_service().generate_daily_episode(date)
 
 
-class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, ShellToolsMixin, HttpToolsMixin, ImageToolsMixin, SubagentToolsMixin, SshToolsMixin, GuiToolsMixin, ScheduleToolsMixin, MemoryToolsMixin):
+class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin, BotToolsMixin, ShellToolsMixin, HttpToolsMixin, ImageToolsMixin, SubagentToolsMixin, SshToolsMixin, GuiToolsMixin, ScheduleToolsMixin, MemoryToolsMixin):
     """Tool runtime facade composed from the tool mixins."""
 
 
@@ -28271,6 +29238,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         self._plan_guard_default = "deny"
         self._plan_result_default: dict[str, Any] | None = None
         self.plan_sessions: dict[str, dict[str, Any]] = {}
+        self._goal_result_default: dict[str, Any] | None = None
+        self.goal_sessions: dict[str, dict[str, Any]] = {}
         # 当前处理的会话 id。Web 是多会话并发的，所以真值在 TurnContext
         # （_SessionScope 按请求绑定）；CLI 是单会话单线程，由入口在这里赋值。
         # 两处都靠 _offload_namespace 读，否则 CLI 落盘会落到共享桶里，
@@ -28409,6 +29378,21 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         else:
             self._plan_result_default = value
 
+    @property
+    def goal_result(self) -> dict[str, Any] | None:
+        owner = self._plan_owner
+        if owner is not None and hasattr(owner, "goal_taken"):
+            return owner.goal_taken()
+        return self._goal_result_default
+
+    @goal_result.setter
+    def goal_result(self, value: dict[str, Any] | None) -> None:
+        owner = self._plan_owner
+        if owner is not None and hasattr(owner, "set_goal_result"):
+            owner.set_goal_result(value)
+        else:
+            self._goal_result_default = value
+
     def set_plan_mode(
         self,
         enabled: bool,
@@ -28421,6 +29405,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         if owner is not None:
             owner.set_plan(enabled, guard, clear_result=clear_result)
             return
+        if enabled:
+            self._pause_goal_for_plan()
         self._plan_mode_default = bool(enabled)
         if guard is not None:
             self._plan_guard_default = str(guard)
@@ -28432,6 +29418,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
         skills = self.skills or {}
         mcp = self.mcp
         plan_record = self.plan_result
+        goal_record = self.goal_result
         plan_tool_sig = (
             plan_status(plan_record),
             plan_execution_status(plan_record),
@@ -28439,6 +29426,10 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             plan_can_update_steps(plan_record),
             int(plan_record.get("revision") or 0) if isinstance(plan_record, dict) else 0,
             tuple(plan_approval_step_ids(plan_record)),
+        )
+        goal_tool_sig = (
+            goal_status(goal_record),
+            int(goal_record.get("revision") or 0) if isinstance(goal_record, dict) else 0,
         )
         return (
             self.memory_only,
@@ -28452,6 +29443,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             self.plan_mode,
             self.plan_guard,
             plan_tool_sig,
+            goal_tool_sig,
             self.ssh_enabled,
             self.ssh is not None,
             self.memory is not None,
@@ -28834,6 +29826,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             allowed_read |= MEMORY_READ_TOOL_NAMES
         if self.skills or self.skills_enabled:
             allowed_read.update({"load_skill", "read_skill_resource"})
+        if goal_is_active(self.goal_result):
+            allowed_read.update(GOAL_STATE_TOOL_NAMES)
         mcp_call = bool(self.mcp is not None and name.startswith("mcp__"))
         resource_call = bool(
             self.mcp is not None
@@ -28863,6 +29857,11 @@ class Workspace(FileToolsMixin, PlanToolsMixin, SkillToolsMixin, BotToolsMixin, 
             raise ToolError(
                 "an approved plan is executing: mark a current approved step "
                 "running before changing schedules, memory or managed resources"
+            )
+        if self.plan_mode and name in GOAL_STATE_TOOL_NAMES:
+            raise ToolError(
+                "goal tools are unavailable while plan mode is active; "
+                "resume the goal after leaving plan mode"
             )
         if self.plan_mode and (name in PLAN_GUARDED_TOOL_NAMES or mcp_call):
             self._plan_guard(name, json.dumps(arguments, ensure_ascii=False)[:200])
@@ -31286,8 +32285,26 @@ def _run_turn_impl(
         )
     budget_exceeded = {"reason": ""}
     plan_reminders = 0
+    goal_stalls = 0
+    goal_handoff = False
+    goal_created_this_turn = False
+
+    def stop_goal_for_limit(reason: str) -> None:
+        record = workspace.goal_result
+        if goal_is_active(record):
+            blocked = workspace.block_goal(
+                reason=reason,
+                needs="resume the goal when you are ready to continue",
+            )
+            record = workspace.goal_result
+            report(
+                "goal_blocked",
+                "goal blocked",
+                {"goal": copy.deepcopy(record), "status": "blocked"},
+            )
 
     def stop_plan_for_limit(reason: str) -> None:
+        stop_goal_for_limit(reason)
         if plan_execution_pending(workspace.plan_result):
             stalled = workspace.mark_plan_stalled(reason)
             report(
@@ -31671,6 +32688,37 @@ def _run_turn_impl(
 
             tool_calls = reply.get("tool_calls") or []
             if not tool_calls:
+                goal_record = workspace.goal_result
+                if goal_is_active(goal_record):
+                    goal_stalls += 1
+                    if goal_stalls < 2:
+                        conversation.append(Message(
+                            role="user",
+                            content=(
+                                f"[goal] 目标 {goal_record.get('id')} "
+                                f"r{goal_record.get('revision')} 仍在进行中。"
+                                "请继续推进下一步，并把进展写入 update_goal_progress；"
+                                "只有验证完成后再调用 complete_goal，确实受阻就调用 block_goal。"
+                            ),
+                        ))
+                        continue
+                    blocked = workspace.block_goal(
+                        reason="model stopped twice without goal progress",
+                        needs="provide guidance or resume the goal",
+                    )
+                    goal_record = workspace.goal_result
+                    report(
+                        "goal_blocked",
+                        "goal blocked",
+                        {"goal": copy.deepcopy(goal_record), "status": "blocked"},
+                    )
+                    report(
+                        "warning",
+                        "目标连续两轮没有进展，已暂停并标记为 blocked；"
+                        "可在 Goal 面板或 /goal resume 继续。",
+                        {"goal": copy.deepcopy(goal_record)},
+                    )
+                    return True
                 plan_record = workspace.plan_result
                 if plan_execution_pending(plan_record):
                     if plan_reminders < 2:
@@ -31703,6 +32751,7 @@ def _run_turn_impl(
                     )
                 return True
 
+            goal_stalls = 0
             # 先把 tool_calls 规范化，保持模型给出的顺序（OpenAI 要求 tool
             # 消息和 tool_call 一一对应且顺序一致）。
             calls: list[tuple[str, str, str]] = []
@@ -31728,6 +32777,7 @@ def _run_turn_impl(
 
             def execute_tool(name: str, raw_arguments: str) -> tuple[Any, ToolImage | None]:
                 """Run one tool; returns (text result, optional image)."""
+                nonlocal goal_handoff, goal_created_this_turn
                 exhausted = turn_budget.check_tools(1)
                 if exhausted:
                     budget_exceeded["reason"] = exhausted
@@ -31788,6 +32838,41 @@ def _run_turn_impl(
                             format_plan_record(record),
                             {"plan": copy.deepcopy(record)},
                         )
+                if name == "create_goal" and outcome.ok:
+                    record = workspace.goal_result
+                    if isinstance(record, dict):
+                        goal_created_this_turn = True
+                        report(
+                            "goal",
+                            format_goal_record(record),
+                            {"goal": copy.deepcopy(record)},
+                        )
+                if name == "update_goal_progress" and outcome.ok:
+                    record = workspace.goal_result
+                    if isinstance(record, dict):
+                        report(
+                            "goal_progress",
+                            "goal progress updated",
+                            {"goal": copy.deepcopy(record)},
+                        )
+                if name == "complete_goal" and outcome.ok:
+                    record = workspace.goal_result
+                    if isinstance(record, dict):
+                        report(
+                            "goal_review",
+                            "goal submitted for completion review",
+                            {"goal": copy.deepcopy(record)},
+                        )
+                    goal_handoff = True
+                if name == "block_goal" and outcome.ok:
+                    record = workspace.goal_result
+                    if isinstance(record, dict):
+                        report(
+                            "goal_blocked",
+                            "goal blocked",
+                            {"goal": copy.deepcopy(record)},
+                        )
+                    goal_handoff = True
                 return outcome.text, tool_image
 
             # 同一回合里模型经常重复请求同一个文件/搜索（尤其是并行调用时），
@@ -31957,6 +33042,24 @@ def _run_turn_impl(
                 conversation.append(Message.from_wire(shot))
             pending_images.clear()
 
+            if goal_created_this_turn:
+                goal_created_this_turn = False
+                tools = tool_schemas(workspace)
+                record = workspace.goal_result
+                if isinstance(record, dict):
+                    conversation.append(Message(
+                        role="user",
+                        content=(
+                            f"[goal] 已创建目标 {record.get('id')} "
+                            f"r{record.get('revision')}。请继续执行：用 "
+                            "update_goal_progress 记录进展和里程碑；验证完成后调用 "
+                            "complete_goal；确实受阻时调用 block_goal。"
+                        ),
+                    ))
+
+            if goal_handoff:
+                return True
+
             if budget_exceeded["reason"]:
                 stop_plan_for_limit(f"budget exhausted: {budget_exceeded['reason']}")
                 report("warning", f"[budget] {budget_exceeded['reason']}; stopping this turn")
@@ -31986,7 +33089,7 @@ def _run_turn_impl(
                     return False
 
         stop_plan_for_limit(
-            f"reached max_steps={max_steps} before completing the plan"
+            f"reached max_steps={max_steps} before completing the goal or plan"
         )
         report(
             "warning",
@@ -34934,6 +36037,11 @@ class CliTurnSink:
                 print(_style(f"  {line}", DIM, supports_color()), flush=True)
         elif kind in ("plan_step", "plan_answer"):
             print(_style(f"  [plan] {text}", DIM, supports_color()), flush=True)
+        elif kind in ("goal", "goal_progress", "goal_review", "goal_blocked"):
+            for line in (text or "").splitlines():
+                print(_style(f"  {line}", DIM, supports_color()), flush=True)
+        elif kind in ("goal_completed", "goal_cancelled"):
+            print(_style(f"  [goal] {text}", DIM, supports_color()), flush=True)
         elif kind == "warning":
             print(
                 _style(f"  {text}", YELLOW, supports_color()),
@@ -35784,6 +36892,10 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
             _lit("limit", "设置字符上限", children=[_free("chars")]),
             _lit("test", "预览一段文本的压缩效果", children=[_free("text", repeat=True)]),
         ],
+    ),
+    SlashCommand(
+        "goal", "目标模式：持续自主推进直到完成或受阻", scopes=BOTH,
+        freeform="start <目标>|show|pause|resume|continue|done|cancel",
     ),
     SlashCommand(
         "plan", "计划模式：先调查出计划，批准后再动手", scopes=BOTH,
@@ -37656,6 +38768,37 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    藏起来就没人想得起来。守卫是它下面的细节，仍旧留在"高级"里。 */
 .plan-inline { font-size: var(--fs-sm); height: 30px; padding: 0 8px; border-radius: var(--r-sm); }
 .plan-inline:hover { background: var(--hover-2); }
+/* Goal 入口和计划模式同一行，但目标需要一个 objective，所以是按钮+浮层。 */
+.goal-quick { position: relative; display: inline-flex; }
+.goal-inline { height: 30px; padding: 0 8px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-body); font: inherit; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap; }
+.goal-inline:hover { background: var(--hover-2); }
+.goal-inline.active { color: var(--ok-2); background: var(--accent-bg); }
+.goal-inline.reviewing { color: var(--warn); background: var(--warn-bg); }
+.goal-inline.blocked { color: var(--danger); background: var(--danger-bg); }
+.goal-popover { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 50; width: min(340px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); box-shadow: 0 8px 28px -8px rgba(0,0,0,0.28), 0 2px 6px -2px rgba(0,0,0,0.16); }
+.goal-popover h4 { margin: 0 0 8px; font-size: var(--fs-sm); color: var(--text-strong); }
+.goal-popover textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 58px; margin: 0 0 8px; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.goal-popover textarea[hidden] { display: none; }
+.goal-popover .goal-more { margin: 0 0 8px; color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; user-select: none; }
+.goal-popover-actions { display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+.goal-popover-actions button { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.goal-popover-actions button.primary { border-color: var(--accent-border); background: var(--accent); color: var(--surface); }
+.goal-popover-actions button:disabled { opacity: 0.55; cursor: default; }
+.goal-dock { margin: 0 0 8px; padding: 9px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-sm); }
+.goal-dock[hidden] { display: none; }
+.goal-dock .goal-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.goal-dock .goal-head strong { font-size: var(--fs-md); }
+.goal-dock .goal-badge { padding: 1px 6px; border-radius: 999px; font-size: var(--fs-xs); border: 1px solid var(--border); color: var(--text-dim); }
+.goal-dock .goal-badge.active { color: var(--ok-2); border-color: var(--accent-border); background: var(--accent-bg); }
+.goal-dock .goal-badge.reviewing { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); }
+.goal-dock .goal-badge.blocked { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+.goal-dock .goal-objective { margin: 5px 0 0; color: var(--text-body); }
+.goal-dock .goal-meta { margin: 4px 0 0; color: var(--text-dim); font-size: var(--fs-xs); white-space: pre-wrap; max-height: 96px; overflow: auto; }
+.goal-dock .goal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.goal-dock .goal-actions button { padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+.goal-dock .goal-actions button.primary { border-color: var(--accent-border); background: var(--accent); color: var(--surface); }
+.goal-dock .goal-actions button[hidden] { display: none; }
+.goal-dock .goal-actions button:disabled { opacity: 0.55; cursor: default; }
 .toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--text-body); font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; }
 .toggle input { margin: 0; }
 /* 带下拉的行：文字贴左，下拉贴右，两行对齐得整齐。 */
@@ -38910,6 +40053,7 @@ option { background: var(--surface); color: var(--text); }
     <div id="status"></div>
     <div id="composer">
       <span id="ctx-meter" class="ctx-meter" hidden></span>
+      <div id="goal-dock" class="goal-dock" hidden></div>
       <div class="composer-box">
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
         <ul id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令候选" hidden></ul>
@@ -38930,6 +40074,22 @@ option { background: var(--surface); color: var(--text); }
           <label class="toggle plan-inline" title="计划模式：先出方案，确认后再动手">
             <input type="checkbox" id="plan-toggle"> 计划模式
           </label>
+          <div class="goal-quick" id="goal-quick-wrap">
+            <button type="button" id="goal-quick" class="goal-inline" title="Goal 模式：设定目标，自主推进直到完成或受阻">🎯 目标</button>
+            <div id="goal-popover" class="goal-popover" hidden>
+              <h4>设定 Goal</h4>
+              <textarea id="goal-objective" placeholder="要达成什么目标？必填" rows="3"></textarea>
+              <span class="goal-more" id="goal-more-toggle">更多选项（完成标准 / 验收命令）</span>
+              <div id="goal-more-fields" hidden>
+                <textarea id="goal-definition" placeholder="完成标准（可选）" rows="2"></textarea>
+                <textarea id="goal-checks" placeholder="验收命令，每行一个（可选）" rows="2"></textarea>
+              </div>
+              <div class="goal-popover-actions">
+                <button type="button" id="goal-cancel">取消</button>
+                <button type="button" id="goal-start" class="primary">开始目标</button>
+              </div>
+            </div>
+          </div>
           <details class="composer-more" id="composer-more">
             <summary title="流式输出、思考等级等低频选项">⚙ 高级</summary>
             <div class="composer-more-body">
@@ -39668,6 +40828,10 @@ option { background: var(--surface); color: var(--text); }
           <input id="set-plan-days" type="number" min="0" max="3650">
         </div>
         <div class="form-row">
+          <label for="set-goal-days">Goal 保留天数</label>
+          <input id="set-goal-days" type="number" min="0" max="3650">
+        </div>
+        <div class="form-row">
           <label for="set-audit-days">审计保留天数</label>
           <input id="set-audit-days" type="number" min="0" max="3650">
         </div>
@@ -40136,6 +41300,18 @@ option { background: var(--surface); color: var(--text); }
               计划模式本身是严格只读，不会触发工具审批。审批只在 --confirm --web 下出现。
             </div>
 
+            <h3>Goal 模式</h3>
+            <table class="help-table">
+              <tr><td>🎯 目标</td><td>输入框上方快捷入口：设定目标并开始自主推进</td></tr>
+              <tr><td>/goal start <目标></td><td>创建 Goal，模型持续执行直到完成或受阻</td></tr>
+              <tr><td>/goal show</td><td>查看目标、进度、里程碑和完成证据</td></tr>
+              <tr><td>/goal pause|resume</td><td>暂停或恢复目标</td></tr>
+              <tr><td>/goal continue [说明]</td><td>从受阻或待确认状态继续</td></tr>
+              <tr><td>/goal done</td><td>确认目标完成</td></tr>
+              <tr><td>/goal cancel</td><td>取消目标</td></tr>
+            </table>
+            <div class="help-note">Goal 与计划模式互斥：进入计划模式会暂停 Goal；Goal 完成需要用户确认。</div>
+
             <h3>计划模式</h3>
             <table class="help-table">
               <tr><td>/plan</td><td>查看当前模式和计划状态</td></tr>
@@ -40406,6 +41582,7 @@ const logWrapEl = document.getElementById("log-wrap");
 const emptyStateEl = document.getElementById("empty-state");
 const sessionPanes = new Map();   // key -> pane 状态快照
 const sessionPlans = new Map();   // session uuid -> latest plan record
+const sessionGoals = new Map();    // session uuid -> latest goal record
 
 // 这些渲染状态原本是进程级的一份，现在跟着会话走。切换时先把当前值存回
 // 旧会话，再把新会话的值装回来，所以所有渲染函数都不用改。
@@ -41383,6 +42560,18 @@ if (composerMoreEl) {
 }
 const streamToggleEl = document.getElementById("stream-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
+const goalQuickEl = document.getElementById("goal-quick");
+const goalQuickWrapEl = document.getElementById("goal-quick-wrap");
+const goalPopoverEl = document.getElementById("goal-popover");
+const goalObjectiveEl = document.getElementById("goal-objective");
+const goalDefinitionEl = document.getElementById("goal-definition");
+const goalChecksEl = document.getElementById("goal-checks");
+const goalMoreToggleEl = document.getElementById("goal-more-toggle");
+const goalMoreFieldsEl = document.getElementById("goal-more-fields");
+const goalStartEl = document.getElementById("goal-start");
+const goalCancelEl = document.getElementById("goal-cancel");
+const goalDockEl = document.getElementById("goal-dock");
+let currentGoal = null;
 // 底部的折叠组换成了横向工具条，这里只保留 Tab 切换需要的节点。
 const settingsModelInfoEl = document.getElementById("model-info");
 const reasoningEl = document.getElementById("reasoning");
@@ -41861,7 +43050,7 @@ previewsEl.addEventListener("dblclick", (event) => {
 // 集中在这里处理，免得每个调用点都记得带，漏一个就会 400。
 const SESSION_SCOPED_PATHS = new Set([
   "/api/chat", "/api/chat/stream", "/api/chat/stop",
-  "/api/model", "/api/stream", "/api/thinking", "/api/plan",
+  "/api/model", "/api/stream", "/api/thinking", "/api/plan", "/api/goal",
   "/api/plan/approve", "/api/plan/reject",
   "/api/plan/answer", "/api/plan/rollback",
   "/api/compact", "/api/approvals/respond",
@@ -42846,6 +44035,7 @@ async function approvePlanRecord(record, mode, stepIds) {
     step_ids: stepIds || [],
   });
   planToggleEl.checked = !!data.plan_mode;
+  setGoalQuickAvailability(true);
   const sid = activeSessionId();
   if (sid && data.plan) sessionPlans.set(sid, data.plan);
   if (data.plan) addPlanBlock("", data.plan);
@@ -45282,6 +46472,7 @@ function populateSettings(defaults) {
   settingsSet("checkpoint-days", retention.checkpoint_days);
   settingsSet("notification-days", retention.notification_days);
   settingsSet("plan-days", retention.plan_days);
+  settingsSet("goal-days", retention.goal_days);
   settingsSet("audit-days", retention.audit_days);
 }
 
@@ -45369,6 +46560,7 @@ function collectSettings() {
       checkpoint_days: settingsNumber("checkpoint-days"),
       notification_days: settingsNumber("notification-days"),
       plan_days: settingsNumber("plan-days"),
+      goal_days: settingsNumber("goal-days"),
       audit_days: settingsNumber("audit-days"),
     },
   };
@@ -46292,6 +47484,16 @@ function applyRuntimeSettings(data) {
   if (typeof data.plan_mode === "boolean") {
     planToggleEl.checked = data.plan_mode;
   }
+  const planBlocked = Boolean(
+    data.plan_mode
+    || (data.plan && (
+      data.plan.status === "approved"
+      || data.plan.status === "failed"
+      || (data.plan.execution && data.plan.execution.status === "running")
+    ))
+  );
+  setGoalQuickAvailability(planBlocked);
+  if (data.goal !== undefined) applyGoalState(data.goal, activeSessionId());
   const reasoning = data.reasoning || {};
   const label = reasoning.label || "";
   const apiFormat = data.api_format || "openai-chat-completions";
@@ -46331,6 +47533,16 @@ streamToggleEl.onchange = async () => {
 async function setPlanMode(enabled) {
   const data = await api("/api/plan", { enabled: enabled });
   planToggleEl.checked = data.plan_mode;
+  if (data.goal !== undefined) applyGoalState(data.goal, activeSessionId());
+  const planBlocked = Boolean(
+    data.plan_mode
+    || (data.plan && (
+      data.plan.status === "approved"
+      || data.plan.status === "failed"
+      || (data.plan.execution && data.plan.execution.status === "running")
+    ))
+  );
+  setGoalQuickAvailability(planBlocked);
   statusEl.textContent = "计划模式: " + (data.plan_mode ? "on（严格只读）" : "off");
   return data;
 }
@@ -46357,6 +47569,321 @@ async function getActivePlan() {
     return null;
   }
 }
+
+function goalStatusLabel(status) {
+  if (status === "active") return "进行中";
+  if (status === "paused") return "已暂停";
+  if (status === "blocked") return "受阻";
+  if (status === "reviewing") return "待确认完成";
+  if (status === "completed") return "已完成";
+  if (status === "cancelled") return "已取消";
+  return "无目标";
+}
+
+function setGoalQuickAvailability(planBlocked) {
+  if (!goalQuickEl) return;
+  goalQuickEl.disabled = Boolean(planBlocked);
+  goalQuickEl.title = planBlocked
+    ? "计划模式或计划执行中，先结束计划再启动 Goal"
+    : "Goal 模式：设定目标，自主推进直到完成或受阻";
+}
+
+function updateGoalQuick(goal) {
+  currentGoal = goal || null;
+  if (!goalQuickEl) return;
+  const status = goal && goal.status ? goal.status : "";
+  goalQuickEl.textContent = status && status !== "completed" && status !== "cancelled"
+    ? "🎯 " + goalStatusLabel(status)
+    : "🎯 目标";
+  goalQuickEl.classList.toggle("active", status === "active");
+  goalQuickEl.classList.toggle("reviewing", status === "reviewing");
+  goalQuickEl.classList.toggle("blocked", status === "blocked" || status === "paused");
+}
+
+function goalMilestoneText(goal) {
+  const milestones = (goal && Array.isArray(goal.milestones)) ? goal.milestones : [];
+  if (!milestones.length) return "";
+  return milestones.map((item) => {
+    const status = item && item.status ? item.status : "pending";
+    const title = item && item.title ? item.title : "(未命名)";
+    const note = item && item.note ? " | " + item.note : "";
+    return "[" + status + "] " + title + note;
+  }).join("\n");
+}
+
+function addGoalButton(actions, label, action, primary) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  if (primary) button.className = "primary";
+  button.onclick = async () => {
+    try {
+      await goalAction(action, "");
+    } catch (err) {
+      statusEl.textContent = String(err);
+    }
+  };
+  actions.appendChild(button);
+  return button;
+}
+
+function renderGoalDock(goal) {
+  updateGoalQuick(goal);
+  if (!goalDockEl) return;
+  goalDockEl.textContent = "";
+  if (!goal) {
+    goalDockEl.hidden = true;
+    return;
+  }
+  const status = goal.status || "";
+  goalDockEl.hidden = false;
+  const head = document.createElement("div");
+  head.className = "goal-head";
+  const title = document.createElement("strong");
+  title.textContent = "🎯 Goal";
+  head.appendChild(title);
+  const badge = document.createElement("span");
+  badge.className = "goal-badge " + status;
+  badge.textContent = goalStatusLabel(status);
+  head.appendChild(badge);
+  if (goal.revision) {
+    const rev = document.createElement("span");
+    rev.className = "goal-badge";
+    rev.textContent = "r" + goal.revision;
+    head.appendChild(rev);
+  }
+  goalDockEl.appendChild(head);
+  const objective = document.createElement("div");
+  objective.className = "goal-objective";
+  objective.textContent = "目标：" + (goal.objective || "");
+  goalDockEl.appendChild(objective);
+  const parts = [];
+  if (goal.summary) parts.push("进度：" + goal.summary);
+  if (goal.definition_of_done) parts.push("完成标准：" + goal.definition_of_done);
+  const milestoneText = goalMilestoneText(goal);
+  if (milestoneText) parts.push("里程碑：\n" + milestoneText);
+  const completion = goal.completion || {};
+  if (completion.evidence) parts.push("完成证据：" + completion.evidence);
+  if (Array.isArray(completion.check_results) && completion.check_results.length) {
+    parts.push("验收：" + completion.check_results.map((item) =>
+      (item.ok ? "✓ " : "✗ ") + item.command + " (exit " + item.returncode + ")"
+    ).join("\n"));
+  }
+  const block = goal.block || {};
+  if (block.reason) parts.push("受阻：" + block.reason);
+  if (block.needs) parts.push("需要：" + block.needs);
+  if (parts.length) {
+    const meta = document.createElement("div");
+    meta.className = "goal-meta";
+    meta.textContent = parts.join("\n");
+    goalDockEl.appendChild(meta);
+  }
+  const actions = document.createElement("div");
+  actions.className = "goal-actions";
+  if (status === "active") {
+    addGoalButton(actions, "暂停", "pause");
+    addGoalButton(actions, "取消", "cancel");
+  } else if (status === "paused") {
+    addGoalButton(actions, "继续", "resume", true);
+    addGoalButton(actions, "取消", "cancel");
+  } else if (status === "blocked") {
+    addGoalButton(actions, "继续", "continue", true);
+    addGoalButton(actions, "取消", "cancel");
+  } else if (status === "reviewing") {
+    addGoalButton(actions, "确认完成", "confirm", true);
+    addGoalButton(actions, "继续工作", "continue");
+    addGoalButton(actions, "取消", "cancel");
+  } else {
+    const fresh = document.createElement("button");
+    fresh.type = "button";
+    fresh.textContent = "开始新目标";
+    fresh.onclick = () => openGoalPopover();
+    actions.appendChild(fresh);
+  }
+  goalDockEl.appendChild(actions);
+}
+
+function applyGoalState(goal, sessionId) {
+  const sid = sessionId || activeSessionId();
+  if (sid) {
+    if (goal && typeof goal === "object") sessionGoals.set(sid, goal);
+    else sessionGoals.delete(sid);
+  }
+  if (sid && sid !== activeSessionId()) return;
+  if (goal && typeof goal === "object") {
+    renderGoalDock(goal);
+  } else {
+    updateGoalQuick(null);
+    if (goalDockEl) goalDockEl.hidden = true;
+  }
+}
+
+function openGoalPopover() {
+  if (!goalPopoverEl) return;
+  if (goalObjectiveEl && !goalObjectiveEl.value) {
+    goalObjectiveEl.value = inputEl ? inputEl.value.trim() : "";
+  }
+  goalPopoverEl.hidden = false;
+  if (goalObjectiveEl) goalObjectiveEl.focus();
+}
+
+function closeGoalPopover() {
+  if (goalPopoverEl) goalPopoverEl.hidden = true;
+}
+
+async function startGoalWith(objective, definition, checks) {
+  if (!activeSessionId()) {
+    const created = await newSession();
+    if (!created || !activeSessionId()) throw new Error("无法创建会话");
+  }
+  const data = await api("/api/goal", {
+    action: "start",
+    objective: objective,
+    definition_of_done: definition || "",
+    acceptance_commands: checks || [],
+    constraints: [],
+  });
+  applyGoalState(data.goal, activeSessionId());
+  if (typeof data.plan_mode === "boolean") planToggleEl.checked = data.plan_mode;
+  closeGoalPopover();
+  return data;
+}
+
+async function startGoalFromPopover() {
+  const objective = goalObjectiveEl ? goalObjectiveEl.value.trim() : "";
+  if (!objective) {
+    statusEl.textContent = "Goal 目标不能为空";
+    return;
+  }
+  const checks = goalChecksEl
+    ? goalChecksEl.value.split("\n").map((line) => line.trim()).filter(Boolean)
+    : [];
+  goalStartEl.disabled = true;
+  try {
+    await startGoalWith(objective, goalDefinitionEl ? goalDefinitionEl.value.trim() : "", checks);
+    if (goalObjectiveEl) goalObjectiveEl.value = "";
+    if (goalDefinitionEl) goalDefinitionEl.value = "";
+    if (goalChecksEl) goalChecksEl.value = "";
+    if (inputEl && inputEl.value.trim() === objective) clearInput();
+    statusEl.textContent = "Goal 已启动";
+    await send(objective);
+  } catch (err) {
+    statusEl.textContent = String(err);
+  } finally {
+    goalStartEl.disabled = false;
+  }
+}
+
+async function goalAction(action, feedback) {
+  const data = await api("/api/goal", {
+    action: action,
+    feedback: feedback || "",
+  });
+  applyGoalState(data.goal, activeSessionId());
+  if (typeof data.plan_mode === "boolean") planToggleEl.checked = data.plan_mode;
+  const status = goalStatusLabel((data.goal || {}).status);
+  statusEl.textContent = "Goal: " + status;
+  if (action === "continue" || action === "resume") {
+    if (inputEl) inputEl.focus();
+  }
+  return data;
+}
+
+async function getActiveGoal() {
+  const sid = activeSessionId();
+  if (!sid) return null;
+  try {
+    const data = await api("/api/runtime");
+    if (data.goal !== undefined) applyGoalState(data.goal, sid);
+    return data.goal || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function handleGoalCommand(argument) {
+  const parts = String(argument || "").split(/\s+/).filter(Boolean);
+  const action = (parts[0] || "").toLowerCase();
+  if (!action) {
+    openGoalPopover();
+    return;
+  }
+  try {
+    if (action === "start" || action === "on" || action === "set") {
+      const objective = parts.slice(1).join(" ").trim();
+      if (!objective) {
+        openGoalPopover();
+        return;
+      }
+      await startGoalWith(objective, "", []);
+      statusEl.textContent = "Goal 已启动";
+      await send(objective);
+      return;
+    }
+    if (action === "show" || action === "status") {
+      const goal = await getActiveGoal();
+      if (goal) statusEl.textContent = "Goal 状态: " + goalStatusLabel(goal.status);
+      else statusEl.textContent = "没有目标记录";
+      return;
+    }
+    if (action === "pause" || action === "stop") {
+      await goalAction("pause", "");
+      return;
+    }
+    if (action === "resume") {
+      await goalAction("resume", "");
+      return;
+    }
+    if (action === "continue" || action === "next") {
+      const feedback = parts.slice(1).join(" ").trim();
+      await goalAction("continue", feedback);
+      await send(feedback || "请继续推进当前目标。");
+      return;
+    }
+    if (action === "done" || action === "confirm") {
+      await goalAction("confirm", "");
+      return;
+    }
+    if (action === "cancel" || action === "off" || action === "clear") {
+      await goalAction("cancel", "");
+      return;
+    }
+    statusEl.textContent = "usage: /goal start <目标> | /goal show | /goal pause | /goal resume | /goal continue [说明] | /goal done | /goal cancel";
+  } catch (err) {
+    statusEl.textContent = String(err);
+  }
+}
+
+if (goalQuickEl) {
+  goalQuickEl.onclick = () => {
+    if (currentGoal && !["completed", "cancelled"].includes(currentGoal.status)) {
+      renderGoalDock(currentGoal);
+      if (goalDockEl) goalDockEl.hidden = false;
+      return;
+    }
+    openGoalPopover();
+  };
+}
+if (goalStartEl) goalStartEl.onclick = () => startGoalFromPopover();
+if (goalCancelEl) goalCancelEl.onclick = () => closeGoalPopover();
+if (goalMoreToggleEl && goalMoreFieldsEl) {
+  goalMoreToggleEl.onclick = () => {
+    goalMoreFieldsEl.hidden = !goalMoreFieldsEl.hidden;
+    goalMoreToggleEl.textContent = goalMoreFieldsEl.hidden
+      ? "更多选项（完成标准 / 验收命令）"
+      : "收起更多选项";
+  };
+}
+document.addEventListener("click", (event) => {
+  if (!goalPopoverEl || goalPopoverEl.hidden) return;
+  if (goalQuickWrapEl && goalQuickWrapEl.contains(event.target)) return;
+  closeGoalPopover();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && goalPopoverEl && !goalPopoverEl.hidden) {
+    closeGoalPopover();
+  }
+});
 
 function resolvePlanTokens(record, text) {
   const available = ((record && record.steps) || []).map((step) => step.id);
@@ -47004,6 +48531,16 @@ async function openSession(uuid) {
     currentSession = data.session || uuid;
     rememberSession(currentSession);
     if (data.workspace) currentWorkspace = data.workspace;
+    if (typeof data.plan_mode === "boolean") planToggleEl.checked = data.plan_mode;
+    if (data.goal !== undefined) applyGoalState(data.goal, currentSession);
+    setGoalQuickAvailability(Boolean(
+      data.plan_mode
+      || (data.plan && (
+        data.plan.status === "approved"
+        || data.plan.status === "failed"
+        || (data.plan.execution && data.plan.execution.status === "running")
+      ))
+    ));
     // 会话的目录不在了：说清楚是哪一条，别让用户以为消息丢了。
     if (data.workspace_missing) {
       statusEl.textContent = "⚠ 工作区已不存在：" + currentWorkspace;
@@ -49401,7 +50938,7 @@ async function handleStreamCommand(argument) {
 // 抽成函数是为了能把它放进"发送它的那一格会话"的上下文里执行：两条流
 // 可能交错到达（A 在跑，用户切到 B 又发一条），不能依赖"当前显示的是谁"。
 // 返回 true 表示这条事件代表失败。
-function dispatchStreamEvent(event) {
+function dispatchStreamEvent(event, sessionId) {
   let failed = false;
   if (event.type === "content_start") beginStreamBubble();
   else if (event.type === "content_delta") appendStreamDelta(event.text);
@@ -49443,6 +50980,21 @@ function dispatchStreamEvent(event) {
     addPlanBlock(event.text, planRecord);
   }
   else if (
+    event.type === "goal" ||
+    event.type === "goal_progress" ||
+    event.type === "goal_review" ||
+    event.type === "goal_blocked" ||
+    event.type === "goal_completed" ||
+    event.type === "goal_cancelled"
+  ) {
+    const goalRecord = event.data && event.data.goal ? event.data.goal : null;
+    applyGoalState(goalRecord, sessionId);
+    if (event.type === "goal_completed") statusEl.textContent = "Goal 已完成";
+    else if (event.type === "goal_blocked") statusEl.textContent = "Goal 受阻，等待用户";
+    else if (event.type === "goal_review") statusEl.textContent = "Goal 等待确认完成";
+    else if (event.type === "goal_progress") statusEl.textContent = "Goal 进度已更新";
+  }
+  else if (
     event.type === "plan_approved" ||
     event.type === "plan_rejected" ||
     event.type === "plan_step" ||
@@ -49452,7 +51004,7 @@ function dispatchStreamEvent(event) {
     endStreamThinking();
     const planRecord = event.data && event.data.plan ? event.data.plan : null;
     if (planRecord) {
-      const sid = activeSessionId();
+      const sid = sessionId || activeSessionId();
       if (sid) sessionPlans.set(sid, planRecord);
       addPlanBlock("", planRecord);
       if (event.type === "plan_approved") statusEl.textContent = "计划已批准";
@@ -49573,6 +51125,7 @@ async function attachToTurn(sessionId) {
       // 拉一次最新历史，把跑完的内容补上来。
       try {
         const data = await api("/api/open", { session: sessionId });
+        if (data.goal !== undefined) applyGoalState(data.goal, sessionId);
         withPane(() => renderHistory(data.messages, true, data.plan));
       } catch (err) { /* 打不开就维持现状 */ }
       return;
@@ -49611,11 +51164,12 @@ async function attachToTurn(sessionId) {
           // （attached: false），那种也是拉历史就对了。
           try {
             const data = await api("/api/open", { session: sessionId });
+            if (data.goal !== undefined) applyGoalState(data.goal, sessionId);
             withPane(() => renderHistory(data.messages, true, data.plan));
           } catch (err) { /* 忽略 */ }
           return;
         }
-        withPane(() => dispatchStreamEvent(event));
+        withPane(() => dispatchStreamEvent(event, sessionId));
       }
     }
   } catch (err) {
@@ -49687,6 +51241,12 @@ async function send(explicitText) {
   if (shellMatch) {
     clearInput();
     handleShellCommand(shellMatch[1] || "");
+    return;
+  }
+  const goalMatch = auto ? null : text.match(/^\/goal(?:\s+(.*))?$/);
+  if (goalMatch) {
+    clearInput();
+    handleGoalCommand(goalMatch[1] || "");
     return;
   }
   const planMatch = auto ? null : text.match(/^\/plan(?:\s+(.*))?$/);
@@ -49866,7 +51426,7 @@ async function send(explicitText) {
           doneEvent = event;
           continue;
         }
-        if (withPane(() => dispatchStreamEvent(event))) failed = true;
+        if (withPane(() => dispatchStreamEvent(event, runKey))) failed = true;
       }
     }
     if (doneEvent) {
@@ -50335,6 +51895,7 @@ class WebSession:
         "_plan_mode",
         "_plan_guard",
         "_plan_result",
+        "_goal_result",
         "_bot",
         "_bot_read_only",
         "_bot_resolver",
@@ -50421,6 +51982,7 @@ class WebSession:
         self._bot_resolver = bot_resolver
         self._system_builder = system_builder
         self._plan_result: dict[str, Any] | None = None
+        self._goal_result: dict[str, Any] | None = None
         self._conn_resolver = conn_resolver
         self._conn_factory = client_factory
         self._timeout_applier = timeout_applier
@@ -50595,6 +52157,8 @@ class WebSession:
                 "plan_guard": self._plan_guard,
                 "plan_pending": plan_is_pending(self._plan_result),
                 "plan": copy.deepcopy(self._plan_result),
+                "goal_status": goal_status(self._goal_result),
+                "goal": copy.deepcopy(self._goal_result),
             }
 
     def message_list(self) -> list[dict[str, Any]]:
@@ -50691,6 +52255,10 @@ class WebSession:
                 self._plan_guard = str(saved_plan.get("plan_guard") or self._plan_guard)
                 result = saved_plan.get("plan_result")
                 self._plan_result = copy.deepcopy(result) if isinstance(result, dict) else None
+            saved_goal = _load_goal_file(self.uuid)
+            if isinstance(saved_goal, dict):
+                result = saved_goal.get("goal")
+                self._goal_result = copy.deepcopy(result) if isinstance(result, dict) else None
             # The transcript may belong to another bot than the one this slot
             # was created for, so the prompt is rebuilt for the bot it names.
             if self._system_builder is not None:
@@ -50731,6 +52299,8 @@ class WebSession:
             last_activity = self._last_activity
         if self._plan_mode or self._plan_result is not None:
             self._persist_current_plan()
+        if self._goal_result is not None:
+            self._persist_current_goal()
         idle_stats = maybe_idle_compact(
             client,
             messages,
@@ -50931,6 +52501,8 @@ class WebSession:
                 "plan_guard": self._plan_guard,
                 "plan_pending": plan_is_pending(self._plan_result),
                 "plan": copy.deepcopy(self._plan_result),
+                "goal_status": goal_status(self._goal_result),
+                "goal": copy.deepcopy(self._goal_result),
             }
 
     def set_plan(
@@ -50942,6 +52514,17 @@ class WebSession:
     ) -> dict[str, Any]:
         with self._lock:
             self._plan_mode = bool(enabled)
+            if enabled and isinstance(self._goal_result, dict):
+                if goal_status(self._goal_result) in ("active", "reviewing"):
+                    goal = copy.deepcopy(self._goal_result)
+                    goal["status"] = "paused"
+                    goal["block"] = {
+                        "reason": "plan mode is active",
+                        "needs": "",
+                    }
+                    goal["revision"] = max(0, int(goal.get("revision") or 0)) + 1
+                    goal["updated_at"] = _goal_now()
+                    self._goal_result = goal
             if clear_result:
                 # Switching modes manually drops an unapproved plan: it was
                 # produced for the old mode and approving it later would be
@@ -50951,6 +52534,7 @@ class WebSession:
             if guard is not None:
                 self._plan_guard = str(guard)
         self._persist_current_plan()
+        self._persist_current_goal()
         return self.plan_state()
 
     def plan_taken(self) -> dict[str, Any] | None:
@@ -50975,6 +52559,29 @@ class WebSession:
         _persist_plan_file(self.uuid, {
             "plan_mode": self._plan_mode,
             "plan_result": copy.deepcopy(self._plan_result),
+        })
+
+    def goal_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "goal_status": goal_status(self._goal_result),
+                "goal": copy.deepcopy(self._goal_result),
+            }
+
+    def goal_taken(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._goal_result
+
+    def set_goal_result(self, result: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._goal_result = copy.deepcopy(result) if isinstance(result, dict) else result
+        self._persist_current_goal()
+
+    def _persist_current_goal(self) -> None:
+        if self._disk_session is None:
+            return
+        _persist_goal_file(self.uuid, {
+            "goal": copy.deepcopy(self._goal_result),
         })
 
     def set_title(self, title: str) -> str:
@@ -51614,6 +53221,11 @@ class WebApp:
                         else ""
                     ),
                     plan_mode=plan_on,
+                    goal=(
+                        session.goal_state()["goal"]
+                        if session is not None
+                        else workspace.goal_result
+                    ),
                     skills_enabled=workspace.skills_enabled,
                     gui_enabled=bool(workspace.allow_gui),
                     ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
@@ -52413,6 +54025,7 @@ class Handler(BaseHTTPRequestHandler):
             session.uuid = turn_session.uuid
             registry.rekey(old_uuid, turn_session.uuid)
             _move_plan_file(old_uuid, turn_session.uuid)
+            _move_goal_file(old_uuid, turn_session.uuid)
         turn_show_thinking, turn_stream_enabled = session.turn_flags()
         # Nothing below holds the session lock until the final bookkeeping.
         if stream and not self._sse_start():
@@ -53406,6 +55019,8 @@ def route_get_api_state(self, request):
             "plan_mode": snapshot["plan_mode"],
                 "plan_pending": snapshot["plan_pending"],
             "plan": copy.deepcopy(snapshot.get("plan")),
+            "goal_status": snapshot.get("goal_status", ""),
+            "goal": copy.deepcopy(snapshot.get("goal")),
             "show_thinking": snapshot["show_thinking"],
             "stream": snapshot["stream"],
             "reasoning": {
@@ -53546,6 +55161,8 @@ def route_get_api_runtime(self, request):
             "plan_mode": bool(workspace._plan_mode_default),
                 "plan_pending": False,
             "plan": None,
+            "goal_status": "",
+            "goal": None,
             "bot": DEFAULT_BOT_ID,
             "read_only": bool(workspace.read_only),
             "confirm": bool(workspace.confirm),
@@ -53580,6 +55197,8 @@ def route_get_api_runtime(self, request):
             "plan_mode": snapshot["plan_mode"],
                 "plan_pending": snapshot["plan_pending"],
             "plan": copy.deepcopy(snapshot.get("plan")),
+            "goal_status": snapshot.get("goal_status", ""),
+            "goal": copy.deepcopy(snapshot.get("goal")),
             "bot": session.bot_id,
             "read_only": session.read_only,
             "confirm": bool(workspace.confirm),
@@ -55034,6 +56653,8 @@ def route_post_api_open(self, request):
         "plan_mode": snapshot["plan_mode"],
         "plan_pending": snapshot["plan_pending"],
         "plan": copy.deepcopy(snapshot.get("plan")),
+        "goal_status": snapshot.get("goal_status", ""),
+        "goal": copy.deepcopy(snapshot.get("goal")),
         # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
         # 前端两处写法就得分叉，容易一处漏改。
         "running": (
@@ -55278,6 +56899,8 @@ def route_post_api_plan(self, request):
         "plan_mode": state_now["plan_mode"],
         "plan_pending": state_now["plan_pending"],
         "plan": state_now.get("plan"),
+        "goal_status": state_now.get("goal_status", ""),
+        "goal": copy.deepcopy(state_now.get("goal")),
     })
     return
 
@@ -55523,6 +57146,105 @@ def route_post_api_plan_rollback(self, request):
         "plan_mode": session.plan_state()["plan_mode"],
         "plan_pending": session.plan_state()["plan_pending"],
         "plan": record,
+    })
+    return
+
+def route_post_api_goal(self, request):
+    app = self.app
+    refresh_web_system_message = app.refresh_web_system_message
+    registry = app.registry
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    action = payload.get("action")
+    if not isinstance(action, str) or not action.strip():
+        self._error(400, "action is required")
+        return
+    action = action.strip().lower()
+    if action not in ("start", "pause", "resume", "continue", "confirm", "cancel"):
+        self._error(400, "action must be start, pause, resume, continue, confirm or cancel")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    if not self.require_idle(session, "change the goal"):
+        return
+    objective = payload.get("objective") or ""
+    definition_of_done = payload.get("definition_of_done") or ""
+    constraints = payload.get("constraints") or []
+    acceptance_commands = payload.get("acceptance_commands") or []
+    acceptance_timeout_seconds = payload.get("acceptance_timeout_seconds")
+    feedback = payload.get("feedback") or ""
+    if not isinstance(objective, str):
+        self._error(400, "objective must be a string")
+        return
+    if not isinstance(definition_of_done, str):
+        self._error(400, "definition_of_done must be a string")
+        return
+    if not isinstance(constraints, list) or not all(isinstance(item, str) for item in constraints):
+        self._error(400, "constraints must be an array of strings")
+        return
+    if not isinstance(acceptance_commands, list) or not all(
+        isinstance(item, str) for item in acceptance_commands
+    ):
+        self._error(400, "acceptance_commands must be an array of strings")
+        return
+    if not isinstance(feedback, str):
+        self._error(400, "feedback must be a string")
+        return
+    event_type = "goal"
+    try:
+        with _SessionScope(session):
+            if action == "start":
+                record = workspace.start_goal(
+                    objective,
+                    definition_of_done=definition_of_done,
+                    constraints=constraints,
+                    acceptance_commands=acceptance_commands,
+                    acceptance_timeout_seconds=acceptance_timeout_seconds,
+                )
+            elif action == "pause":
+                record = workspace.pause_goal()
+            elif action == "resume":
+                record = workspace.resume_goal()
+            elif action == "continue":
+                record = workspace.continue_goal(feedback)
+            elif action == "confirm":
+                record = workspace.confirm_goal()
+                event_type = "goal_completed"
+            else:
+                record = workspace.cancel_goal()
+                event_type = "goal_cancelled"
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    refresh_web_system_message()
+    goal_record = session.goal_state()["goal"]
+    workspace.events.emit(
+        event_type,
+        {"goal": copy.deepcopy(goal_record)},
+        turn_id=session.uuid or "",
+    )
+    session.publish({
+        "type": event_type,
+        "text": format_goal_record(goal_record) if isinstance(goal_record, dict) else "",
+        "data": {"goal": copy.deepcopy(goal_record)},
+    })
+    session.touch()
+    state_now = session.plan_state()
+    self._json(200, {
+        "ok": True,
+        "action": action,
+        "goal_status": goal_status(goal_record),
+        "goal": goal_record,
+        "plan_mode": state_now["plan_mode"],
+        "plan_pending": state_now["plan_pending"],
+        "plan": state_now.get("plan"),
     })
     return
 
@@ -56977,9 +58699,9 @@ def _tui_row_token(role: str, line: str) -> str:
         return "tool"
     if role == "tool_result":
         return "tool"
-    if role in ("plan", "plan_block"):
+    if role in ("plan", "plan_block", "goal", "goal_block"):
         return "plan"
-    if role == "plan_label":
+    if role in ("plan_label", "goal_label"):
         return "plan_label"
     if role in ("warning",):
         return "warning"
@@ -56994,7 +58716,7 @@ _TUI_COMMANDS = (
     "/help", "/status", "/clear", "/new", "/model", "/permissions",
     "/sandbox", "/trace", "/notifications", "/commands", "/context",
     "/session", "/config", "/mcp", "/ssh", "/skill", "/memory",
-    "/schedule", "/compress", "/bot", "/confirm", "/plan", "/stream",
+    "/schedule", "/compress", "/bot", "/confirm", "/goal", "/plan", "/stream",
     "/save", "/fork", "/rewind", "/copy", "/expand", "/exit",
 )
 
@@ -57108,6 +58830,7 @@ def run_tui(
                 write_enabled=not workspace.read_only,
                 read_only=bool(workspace.read_only),
                 plan_mode=workspace.plan_mode,
+                goal=workspace.goal_result,
                 skills_enabled=workspace.skills_enabled,
                 gui_enabled=bool(workspace.allow_gui),
                 ssh_enabled=bool(workspace.ssh_enabled),
@@ -57128,6 +58851,15 @@ def run_tui(
                     transcript[index] = ("plan_block", text)
                     return
             transcript.append(("plan_block", text))
+
+    def set_goal_block(value: Any) -> None:
+        text = format_goal_record(value) if isinstance(value, dict) else str(value or "")
+        with state_lock:
+            for index, (role, _old) in enumerate(transcript):
+                if role == "goal_block":
+                    transcript[index] = ("goal_block", text)
+                    return
+            transcript.append(("goal_block", text))
 
     resumed_session: "Session | None" = None
     if target_uuid:
@@ -57190,6 +58922,7 @@ def run_tui(
             startup_plan_mode,
             "deny",
         )
+        workspace.restore_goal_state(resumed_session.uuid)
         messages[0] = tui_system_message()
         tools = tool_schemas(workspace)
         history_entries = _tui_history_entries(messages, max(0, int(history_turns)))
@@ -57202,6 +58935,9 @@ def run_tui(
         pending_plan = workspace.plan_result
         if isinstance(pending_plan, dict):
             set_plan_block(pending_plan)
+        goal_value = workspace.goal_result
+        if isinstance(goal_value, dict):
+            set_goal_block(goal_value)
 
     def add(role: str, text: str) -> None:
         with state_lock:
@@ -57224,6 +58960,11 @@ def run_tui(
 
     def save_tui_plan() -> None:
         workspace.save_plan_state(
+            getattr(session["value"], "uuid", None)
+        )
+
+    def save_tui_goal() -> None:
+        workspace.save_goal_state(
             getattr(session["value"], "uuid", None)
         )
 
@@ -57320,6 +59061,12 @@ def run_tui(
             return
         if kind in ("plan_step", "plan_answer"):
             set_plan_block(data.get("plan") if isinstance(data, dict) else text)
+            return
+        if kind in (
+            "goal", "goal_progress", "goal_review", "goal_blocked",
+            "goal_completed", "goal_cancelled",
+        ):
+            set_goal_block(data.get("goal") if isinstance(data, dict) else text)
             return
         if kind == "tool":
             add("tool", "\u2699 " + text)
@@ -57758,6 +59505,7 @@ def run_tui(
                         elif role in (
                             "tool", "tool_result", "warning", "error", "thinking",
                             "thinking_label", "plan", "plan_label", "plan_block",
+                            "goal", "goal_label", "goal_block",
                         ):
                             first_prefix = next_prefix = "  "
                             shown = text
@@ -58401,6 +60149,77 @@ def run_tui(
                         continue
                     add("system", f"confirmation is {'on' if workspace.confirm else 'off'}")
                     continue
+                if line == "/goal" or line.startswith("/goal "):
+                    parts = line.split(maxsplit=2)
+                    argument = parts[1].lower() if len(parts) > 1 else ""
+                    rest = parts[2].strip() if len(parts) > 2 else ""
+                    try:
+                        if argument in ("start", "on", "set"):
+                            if not rest:
+                                add("warning", "usage: /goal start <目标>")
+                                continue
+                            workspace.start_goal(rest)
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已创建，开始执行。")
+                            start_turn(rest)
+                        elif argument in ("pause", "stop"):
+                            workspace.pause_goal()
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已暂停；可用 /goal resume 继续。")
+                        elif argument == "resume":
+                            workspace.resume_goal()
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已恢复；发送消息即可继续。")
+                        elif argument in ("continue", "next"):
+                            if turn["running"]:
+                                add("warning", "当前回合仍在运行，先停止它")
+                                continue
+                            workspace.continue_goal(rest)
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已恢复，继续推进。")
+                            start_turn(rest or "请继续推进当前目标。")
+                        elif argument in ("done", "confirm"):
+                            workspace.confirm_goal()
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已完成。")
+                        elif argument in ("cancel", "off", "clear"):
+                            workspace.cancel_goal()
+                            save_tui_goal()
+                            refresh_tui_prompt()
+                            set_goal_block(workspace.goal_result)
+                            add("system", "目标已取消。")
+                        elif argument in ("show", "status"):
+                            goal_value = workspace.goal_result
+                            if isinstance(goal_value, dict):
+                                set_goal_block(goal_value)
+                            else:
+                                add("system", "没有目标记录")
+                        elif argument:
+                            add("warning", (
+                                "usage: /goal start <目标> | /goal show | "
+                                "/goal pause | /goal resume | /goal continue [说明] | "
+                                "/goal done | /goal cancel"
+                            ))
+                        else:
+                            goal_value = workspace.goal_result
+                            if isinstance(goal_value, dict):
+                                set_goal_block(goal_value)
+                                add("system", "目标状态: " + (goal_status(goal_value) or "unknown"))
+                            else:
+                                add("system", "没有目标记录；使用 /goal start <目标>")
+                    except ToolError as exc:
+                        add("error", str(exc))
+                    continue
                 if line == "/plan" or line.startswith("/plan "):
                     parts = line.split(maxsplit=2)
                     argument = parts[1].lower() if len(parts) > 1 else ""
@@ -58411,7 +60230,11 @@ def run_tui(
                             clear_result=True,
                         )
                         save_tui_plan()
+                        save_tui_goal()
                         refresh_tui_prompt()
+                        goal_value = workspace.goal_result
+                        if isinstance(goal_value, dict):
+                            set_goal_block(goal_value)
                     elif argument in ("approve", "ok"):
                         pending = workspace.plan_result
                         if not plan_is_pending(pending):
@@ -58931,6 +60754,7 @@ def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
                 write_enabled=not workspace.read_only,
                 read_only=bool(workspace.read_only),
                 plan_mode=workspace.plan_mode,
+                goal=workspace.goal_result,
                 skills_enabled=workspace.skills_enabled,
                 gui_enabled=bool(workspace.allow_gui),
                 ssh_enabled=bool(workspace.ssh_enabled),
@@ -59213,6 +61037,7 @@ def run_web(
     router.add("POST", "/api/plan/reject", route_post_api_plan_reject, auth="header", body=True)
     router.add("POST", "/api/plan/answer", route_post_api_plan_answer, auth="header", body=True)
     router.add("POST", "/api/plan/rollback", route_post_api_plan_rollback, auth="header", body=True)
+    router.add("POST", "/api/goal", route_post_api_goal, auth="header", body=True)
     router.add("POST", "/api/reasoning", route_post_api_reasoning, auth="header", body=True)
     router.add("POST", "/api/shell", route_post_api_shell, auth="header", body=True)
     router.add("POST", "/api/connections/models", route_post_api_connections_models, auth="header", body=True)
@@ -60613,6 +62438,7 @@ def main(argv: list[str] | None = None) -> int:
                     memory.prompt_digest() if memory is not None else ""
                 ),
                 plan_mode=workspace.plan_mode,
+                goal=workspace.goal_result,
                 skills_enabled=workspace.skills_enabled,
                 gui_enabled=bool(workspace.allow_gui),
                 ssh_enabled=bool(workspace.ssh_enabled and workspace.ssh is not None),
@@ -60675,15 +62501,23 @@ def main(argv: list[str] | None = None) -> int:
     def apply_plan_mode(enabled: bool) -> None:
         """Switch plan mode and refresh the system prompt and the tool list."""
         plan.apply(enabled)
+        save_current_goal_state()
 
     def save_current_plan_state() -> None:
         plan.save_current()
 
+    def save_current_goal_state() -> None:
+        workspace.save_goal_state(
+            session.uuid if session is not None else None
+        )
+
     def restore_session_plan(uuid: str | None = None) -> None:
         plan.restore(uuid)
+        workspace.restore_goal_state(uuid)
 
     if resume_uuid is not None and session is not None:
         plan.restore(session.uuid)
+        workspace.restore_goal_state(session.uuid)
 
     def make_turn_sink(show_thinking_flag: bool) -> "CliTurnSink":
         return CliTurnSink(
@@ -62013,6 +63847,91 @@ def main(argv: list[str] | None = None) -> int:
                     print("usage: /thinking on|off")
                     continue
                 print(f"thinking is {'on' if show_thinking else 'off'}")
+                continue
+            if user_input == "/goal" or user_input.startswith("/goal "):
+                parts = user_input.split(maxsplit=2)
+                argument = parts[1].lower() if len(parts) > 1 else ""
+                rest = parts[2].strip() if len(parts) > 2 else ""
+                try:
+                    if argument in ("start", "on", "set"):
+                        if not rest:
+                            print("usage: /goal start <目标>")
+                            continue
+                        workspace.start_goal(rest)
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        messages.append(build_user_message(rest))
+                        print("目标已创建，开始执行。", flush=True)
+                        try:
+                            run_current_turn()
+                        except ChatError as exc:
+                            print(f"error: {exc}", file=sys.stderr)
+                        except KeyboardInterrupt:
+                            repair_interrupted_turn(messages)
+                            if session is not None:
+                                try:
+                                    session.log(messages)
+                                except SessionError as exc:
+                                    print(f"[session] {exc}", file=sys.stderr)
+                    elif argument in ("pause", "stop"):
+                        workspace.pause_goal()
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        print("目标已暂停；可用 /goal resume 继续。")
+                    elif argument == "resume":
+                        workspace.resume_goal()
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        print("目标已恢复；发送消息即可继续。")
+                    elif argument in ("continue", "next"):
+                        workspace.continue_goal(rest)
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        messages.append(build_user_message(
+                            rest or "请继续推进当前目标。"
+                        ))
+                        print("目标已恢复，继续推进。", flush=True)
+                        try:
+                            run_current_turn()
+                        except ChatError as exc:
+                            print(f"error: {exc}", file=sys.stderr)
+                        except KeyboardInterrupt:
+                            repair_interrupted_turn(messages)
+                            if session is not None:
+                                try:
+                                    session.log(messages)
+                                except SessionError as exc:
+                                    print(f"[session] {exc}", file=sys.stderr)
+                    elif argument in ("done", "confirm"):
+                        workspace.confirm_goal()
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        print("目标已完成。")
+                    elif argument in ("cancel", "off", "clear"):
+                        workspace.cancel_goal()
+                        save_current_goal_state()
+                        refresh_system_prompt()
+                        print("目标已取消。")
+                    elif argument in ("show", "status"):
+                        goal_value = workspace.goal_result
+                        if isinstance(goal_value, dict):
+                            print(format_goal_record(goal_value))
+                        else:
+                            print("没有目标记录")
+                    elif argument:
+                        print(
+                            "usage: /goal start <目标> | /goal show | /goal pause | "
+                            "/goal resume | /goal continue [说明] | /goal done | "
+                            "/goal cancel"
+                        )
+                    else:
+                        goal_value = workspace.goal_result
+                        if isinstance(goal_value, dict):
+                            print(format_goal_record(goal_value))
+                        else:
+                            print("没有目标记录；使用 /goal start <目标>")
+                except ToolError as exc:
+                    print(f"error: {exc}", file=sys.stderr)
                 continue
             if user_input == "/plan" or user_input.startswith("/plan "):
                 parts = user_input.split(maxsplit=2)

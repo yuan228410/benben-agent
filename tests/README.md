@@ -71,6 +71,8 @@ python3 tests/test_approval_diff.py
 python3 tests/test_settings_web.py
 python3 tests/test_plan_sessions_web.py
 python3 tests/test_plan_structured.py
+python3 tests/test_goal_mode.py
+python3 tests/test_goal_web.py
 python3 tests/test_tool_cache_isolation.py
 python3 tests/test_context_meter.py
 python3 tests/test_outline_cache.py
@@ -137,6 +139,8 @@ python3 tests/test_bots.py
 | `test_approval_diff.py` | 审批框里看得到改了什么：`edit_file` 给带上下文行的 unified diff（`---`/`+++`/`@@`/被删行/新增行/相邻未改行）、`multi_edit` 每个文件各一份、`write_file` 覆盖已有文件时给 diff（能看到被覆盖的原文）、新建文件退回内容预览、内容未变时不显示空 diff 头、拒绝审批时 diff 只作展示而文件保持原样 |
 | `test_settings_web.py` | Web 默认设置：读取/保存、立即生效、重启项、校验、密钥隐藏、对话中 409 |
 | `test_plan_sessions_web.py` | 计划状态按会话隔离、切换后不串计划、删除后计划清理、恢复会话不还原已删计划；Web 批准/退回 API 记录选中步骤、退回原因并保留计划模式；问题回答、重新提交后的历史、回滚 API、未落盘会话不产生孤儿计划文件 |
+| `test_goal_mode.py` | Goal 模式状态机：用户启动和模型 `create_goal`、自动刷新 Goal 工具、暂停/恢复/继续/取消、Progress 工具、里程碑增删改、完成证据与验收命令、失败保持 active、用户确认完成、Plan/Goal 互斥、自动续跑与两轮无进展 blocked、complete_goal handoff、文件持久化/恢复/删除、系统提示词注入 |
+| `test_goal_web.py` | Web Goal API 与快捷入口：🎯 按钮/浮层/Goal 条、`/api/goal` 六种动作、runtime/open 返回 goal、Plan 暂停 Goal、空目标与非法 action 拒绝 |
 | `test_plan_structured.py` | 结构化计划数据模型：字段归一化/去重/兼容旧格式、严格只读工具列表（含只读 MCP）、`get_plan`、`update_plan_draft`、`request_side_effect` 审批、全部/选中步骤批准、退回原因、执行步骤状态、未回答问题阻止批准、未 running 步骤时写操作硬拦截、步骤/计划级自动验收、模型不更新步骤时强制失败、失败后 replan、历史回滚、问题回答、计划文件持久化/恢复/删除、错误 plan id 和空步骤选择 |
 | `test_compact.py` | 会话压缩、compact 标记、恢复 |
 | `test_compact_stats_web.py` | 压缩统计要送到浏览器：`compact_history` 的 stats 字段齐全且方向正确、`WebSession.compact` 返回 `(stats, view)` 而不是只回 view、`/api/compact` 回包里六个统计字段都是数字而非 null（走真实 HTTP 对话 + 本地假模型全链路）、前端格式化在字段缺失/为 null 时不输出 undefined |
@@ -194,11 +198,11 @@ python3 tests/test_bots.py
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
-| `test_retention.py` | trace/checkpoint/notification/plan/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
+| `test_retention.py` | trace/checkpoint/notification/plan/goal/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
 | `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
 | `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量 |
 | `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |
-| `test_core_features.py` | 0.65 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
+| `test_core_features.py` | 0.66 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰；计划状态写入独立目录 |
 | `test_parallel_sessions.py` | 多会话并行隔离：占位 id 落成真实 id 后历史仍在、同一会话第二轮沿用同一份记录、新会话不继承旧历史、计划模式不串会话、并行请求互不干扰且服务端无异常栈 |
 | `test_session_workspace.py` | 会话级工作区（`SessionWorkspace`）：`Workspace.root`/`shell_state`/`skills` 按上下文变量解析、无绑定时回落进程默认、两个工作区交替绑定互不污染、`read_file` 的相对路径基准随会话、`ShellState` 不共享（一个会话切 shell 不影响另一个）、会话的目录一旦定下不可重绑、记忆条目标注的工作区随会话、系统提示描述的是本会话目录、后台任务按会话归属（看不到/停不掉别人的，报错不泄露别人的 job id）、归属标识不随 uuid 重编而变 |

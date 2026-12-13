@@ -136,6 +136,8 @@ check("third level offers literal subcommands", set(deep) == {"delete", "empty"}
 
 # 固定枚举。
 check("plan choices", {"on", "off", "show", "approve", "reject", "rollback"} <= set(labels("/plan ")), labels("/plan "))
+check("goal command listed", "goal" in {cmd.name for cmd in agent.SLASH_COMMANDS}, [cmd.name for cmd in agent.SLASH_COMMANDS])
+check("goal is freeform", labels("/goal start ") == [], labels("/goal start "))
 check("stream choices", set(labels("/stream ")) == {"on", "off", "auto", "status"}, labels("/stream "))
 
 # 自由输入的位置不给候选：硬补会覆盖用户想打的字。
@@ -321,6 +323,7 @@ complete_cases = [
     ("/session", True),
     ("/model", True),
     ("/plan", True),
+    ("/goal", True),
     ("/help", True),
     ("/session ", False),      # 接了空格 = 想填参数
     ("/session list", False),  # 已经有参数

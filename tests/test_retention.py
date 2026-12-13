@@ -54,6 +54,8 @@ for path, label in ((notifications, "notification"), (audit, "audit")):
 
 plans = os.path.join(root, "plans")
 os.makedirs(plans, exist_ok=True)
+goals = os.path.join(root, "goals")
+os.makedirs(goals, exist_ok=True)
 old_plan = os.path.join(plans, "aabbccdd.json")
 old_pending_plan = os.path.join(plans, "11223344.json")
 new_plan = os.path.join(plans, "55667788.json")
@@ -67,15 +69,28 @@ for path, status, stamp in (
                    "plan_result": {"status": status, "execution": None}}, handle)
     os.utime(path, (stamp, stamp))
 
+old_goal = os.path.join(goals, "aabbccdd.json")
+old_active_goal = os.path.join(goals, "11223344.json")
+new_goal = os.path.join(goals, "55667788.json")
+for path, status, stamp in (
+    (old_goal, "completed", old),
+    (old_active_goal, "active", old),
+    (new_goal, "cancelled", new),
+):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "goal": {"status": status, "objective": "x"}}, handle)
+    os.utime(path, (stamp, stamp))
+
 result = agent.prune_data_retention(
     {"trace_days": days, "checkpoint_days": days, "notification_days": days,
-     "plan_days": days, "audit_days": days},
+     "plan_days": days, "goal_days": days, "audit_days": days},
     now=now,
     trace_dir=traces,
     checkpoint_dir=checkpoints,
     notifications_path=notifications,
     audit_path=audit,
     plans_dir=plans,
+    goals_dir=goals,
 )
 check("old trace removed", not os.path.exists(old_trace), result)
 check("new trace kept", os.path.exists(new_trace), result)
@@ -84,26 +99,30 @@ check("new checkpoint kept", os.path.exists(new_cp), result)
 check("old checkpoint group cleaned", not os.path.isdir(os.path.join(checkpoints, "session-a")), result)
 check("notification line pruned", "kind\": \"old" not in Path(notifications).read_text(encoding="utf-8") and "kind\": \"new" in Path(notifications).read_text(encoding="utf-8"), result)
 check("audit line pruned", "kind\": \"old" not in Path(audit).read_text(encoding="utf-8") and "kind\": \"new" in Path(audit).read_text(encoding="utf-8"), result)
-check("retention counts", result["traces"] == 1 and result["checkpoints"] == 1 and result["notifications"] == 1 and result["audit"] == 1 and result["plans"] == 1, result)
+check("retention counts", result["traces"] == 1 and result["checkpoints"] == 1 and result["notifications"] == 1 and result["audit"] == 1 and result["plans"] == 1 and result["goals"] == 1, result)
 check("old terminal plan removed", not os.path.exists(old_plan), result)
 check("old pending plan kept", os.path.exists(old_pending_plan), result)
 check("new terminal plan kept", os.path.exists(new_plan), result)
+check("old completed goal removed", not os.path.exists(old_goal), result)
+check("old active goal kept", os.path.exists(old_active_goal), result)
+check("new terminal goal kept", os.path.exists(new_goal), result)
 
 zero = agent.prune_data_retention(
     {"trace_days": 0, "checkpoint_days": 0, "notification_days": 0,
-     "plan_days": 0, "audit_days": 0},
+     "plan_days": 0, "goal_days": 0, "audit_days": 0},
     now=now,
     trace_dir=traces,
     checkpoint_dir=checkpoints,
     notifications_path=notifications,
     audit_path=audit,
     plans_dir=plans,
+    goals_dir=goals,
 )
 check("zero days disables cleanup", all(value == 0 for value in zero.values()), zero)
 
 errors = []
-defaults = agent._normalize_defaults({"retention": {"trace_days": 7, "audit_days": 3650}}, errors)
-check("retention config normalized", defaults["retention"]["trace_days"] == 7 and defaults["retention"]["audit_days"] == 3650 and not errors, defaults)
+defaults = agent._normalize_defaults({"retention": {"trace_days": 7, "goal_days": 3650, "audit_days": 3650}}, errors)
+check("retention config normalized", defaults["retention"]["trace_days"] == 7 and defaults["retention"]["goal_days"] == 3650 and defaults["retention"]["audit_days"] == 3650 and not errors, defaults)
 invalid = []
 agent._normalize_defaults({"retention": {"trace_days": -1, "audit_days": "x"}}, invalid)
 check("invalid retention warned", len(invalid) == 2, invalid)

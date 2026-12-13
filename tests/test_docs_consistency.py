@@ -69,7 +69,9 @@ mod.gui_capabilities = lambda: {
     "accessibility": True, "ocr": True,
 }
 all_tools = {schema["function"]["name"] for schema in mod.tool_schemas(ws)}
-documented_tools = all_tools | {"submit_plan"}
+documented_tools = all_tools | {
+    "submit_plan", "create_goal", "get_goal", "update_goal_progress", "complete_goal", "block_goal",
+}
 
 # README 的工具表：以 "| `tool_name` |" 开头的行，且该行剩余部分像描述
 tool_table = set()

@@ -28,6 +28,7 @@ you> /confirm on      # 需要时开启确认；只读命令不会询问
 you> /thinking on     # 显示模型的思考内容（默认关闭）
 you> /plan on         # 计划模式：先调查出计划，批准后再动手
 you> /plan                  # 计划模式永远严格只读
+you> /goal start 修复全部测试  # Goal 模式：自主推进，完成后需你确认
 you> /image shot.png  # 附带图片，随下一条消息发送
 you> /skill            # 列出 Agent Skills（启动时加 --skill）
 you> /skill log-triage 排查 502  # 强制用指定技能回答问题
@@ -342,7 +343,7 @@ Windows 乱码处理：
 
 ### 只放配置文件的参数
 
-下面这些参数主要是 `config.json` 的 `defaults` 段设置；0.65 起其中一部分也提供 CLI 开关（见各行说明）。它们是装一次就不动、或者只在个别机器上要改的细节值。
+下面这些参数主要是 `config.json` 的 `defaults` 段设置；0.65 起其中一部分也提供 CLI 开关（见各行说明），Goal 的保留天数在 0.66 加入。它们是装一次就不动、或者只在个别机器上要改的细节值。
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -383,7 +384,7 @@ Windows 乱码处理：
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
 | `notifications` | `{enabled:true, desktop:false, min_seconds:30}` | 长任务完成通知；仅配置文件/Web |
-| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, audit_days:90}` | trace/checkpoint/通知/计划/审计保留天数，`0` 不自动清理；仅配置文件/Web |
+| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90}` | trace/checkpoint/通知/计划/Goal/审计保留天数，`0` 不自动清理；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
@@ -395,7 +396,7 @@ Windows 乱码处理：
 
 ```json
 {
-  "version": 6,
+  "version": 7,
   "active": "deepseek",
   "connections": {},
   "mcpServers": {},
@@ -1028,7 +1029,7 @@ python3 benben-agent.py --mcp
 - 提示词只填入输入框，不自动发送
 - 工具带 `readOnlyHint=true` 时可被只读任务使用
 - 定时任务可以使用 MCP 工具；只读任务只暴露只读工具
-- 计划模式默认严格只读（`deny`），MCP 写工具不进入计划工具列表
+- 计划模式永远严格只读，MCP 写工具不进入计划工具列表
 - 服务启动失败只打印 warning，不影响主程序
 - 退出时关闭 HTTP session 和 stdio 子进程
 - `/config save` 会保留 `mcpServers`
@@ -1115,7 +1116,7 @@ CLI 命令：
 - 流式：`content_start`、`content_delta`、`content`
 - 思考：`thinking_delta`、`thinking`、`thinking_end`
 - 工具：`tool_start`、`tool`、`tool_end`、`tool_result`
-- 计划/命令/用量：`plan`、`plan_approved`、`plan_rejected`、`plan_step`、`plan_answer`、`command_output`、`command_tick`、`usage_live`、`usage`
+- 计划/Goal/命令/用量：`plan`、`plan_approved`、`plan_rejected`、`plan_step`、`plan_answer`、`goal`、`goal_progress`、`goal_review`、`goal_blocked`、`goal_completed`、`goal_cancelled`、`command_output`、`command_tick`、`usage_live`、`usage`
 - 诊断/审批：`warning`、`error`、`permission`、`hook`、`approval`
 
 CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
@@ -1844,7 +1845,7 @@ python3 benben-agent.py --plan   # 计划模式永远严格只读
 /plan rollback <修订号>        回滚到历史修订，重新进入批准流程
 ```
 
-Web 端：输入框下方有「计划模式」开关，聊天框输入 `/plan` 也能操作。
+Web 端：输入框下方有「计划模式」开关，旁边是 `🎯 目标` 快捷入口；聊天框输入 `/plan` 或 `/goal` 也能操作。
 计划提交后显示步骤清单、验收方式和待确认问题，可以直接「批准全部」「批准选中」或「继续规划」。
 
 ### 结构化计划
@@ -1863,10 +1864,8 @@ Web 端：输入框下方有「计划模式」开关，聊天框输入 `/plan` �
 
 ### 严格只读（默认）
 
-`deny` 档不是只靠提示词：写文件、改状态工具直接从工具列表移除，`run_command` 只允许只读命令。
-计划模式不会给子代理、定时任务、MCP 写工具或后台任务开后门。
-
-`approve` 档保留完整工具列表，但改状态的操作会逐次请求批准。`off` 档仅用于兼容旧行为。
+严格只读不是只靠提示词：写文件、改状态工具直接从工具列表移除，`run_command` 只允许只读命令。
+计划模式不会给子代理、定时任务、MCP 写工具或后台任务开后门。需要一次性副作用时，用 `request_side_effect` 明确申请批准。
 
 ### 执行追踪与自动验收
 
@@ -1932,6 +1931,59 @@ Web API：
 - 计划模式下模型不能改 objective / steps 之外的用户验收标准；批准后模型只按批准范围执行
 - 计划文件按 `retention.plan_days`（默认 30 天）清理终态计划；待批准/执行中的计划不会自动删除
 - 定时任务不受影响：定时运行永远按任务自己的 `read_only` 设置执行
+
+## Goal 模式（Goal Mode）
+
+Goal 是会话级的长期目标。和 Plan 不同，Goal 不需要先批准一份完整的实现步骤；它让模型在正常执行权限下持续自主推进，直到完成、受阻或被你暂停。
+
+```text
+/goal start <目标>            创建并开始一个 Goal
+/goal                         查看当前 Goal
+/goal show                    查看目标、进度、里程碑、验收和证据
+/goal pause                   暂停自动推进
+/goal resume                  从暂停恢复
+/goal continue [说明]         从受阻/待确认状态继续，可附带方向修正
+/goal done                    确认 Goal 完成
+/goal cancel                  取消 Goal
+```
+
+Web 端快捷入口：
+
+- 输入框底部工具条上有 `🎯 目标` 按钮，和「计划模式」开关同一行。
+- 点开后填写目标；「更多选项」里可填完成标准和验收命令，点「开始目标」后立即以目标作为首条消息开始执行。
+- 有 Goal 时会显示常驻 Goal 条，展示状态、进度摘要、里程碑、完成证据或阻塞原因。
+- Goal 条上的按钮可暂停、继续、确认完成或取消；所有操作和 `/goal` 命令共享同一份状态。
+
+### 工具与执行
+
+Goal 模式新增五个工具：
+
+- `create_goal`：模型把用户明确提出的长期目标整理成 Goal，可生成 objective、完成标准、约束、验收命令和初始里程碑；普通一次性任务不应调用。
+- `get_goal`：读取当前 Goal。
+- `update_goal_progress`：记录 summary，新增/更新/删除一个里程碑，也可补充完成标准和验收命令。
+- `complete_goal`：提交完成证据；有验收命令时自动执行，失败则 Goal 保持 active。
+- `block_goal`：说明原因和需要用户提供的信息，Goal 进入 blocked。
+
+用户可以直接说“帮我把测试修到全绿，直到完成”这类自然语言；模型在用户明确要求长期目标时调用 `create_goal` 自己整理目标、完成标准和初始里程碑。模型可以在正常权限、确认和沙箱规则下使用常规工具推进 Goal，不会因为 Goal 模式获得任何额外旁路。Goal 与 Plan 互斥：进入 Plan 模式会暂停 Goal；Plan 执行中不能启动或恢复 Goal；退出 Plan 后需要显式 `/goal resume`。
+
+### 自动续跑与完成确认
+
+- 模型停止但 Goal 仍 active 时，控制器会注入一次继续指令，要求更新进度并继续推进。
+- 连续两轮没有工具调用和进度更新时，Goal 自动进入 blocked，不会无限空转。
+- 达到 `max_steps`、工具/模型预算或回合限制时，Goal 进入 blocked，而不是丢目标。
+- `complete_goal` 只进入 reviewing；验收命令失败不会让 Goal 完成。
+- 用户 `/goal done` 或 Web「确认完成」后才进入 completed。没有可交互确认方的定时任务不能启动 Goal；一次性运行进入 reviewing 后会停下并打印证据。
+
+### 持久化与 API
+
+Goal 和 Plan 一样按会话隔离，保存在 `~/.benben-agent/goals/<session_uuid>.json`：
+
+- 状态、目标、完成标准、里程碑、进度、验收命令、完成证据和 steering 会随会话恢复。
+- fork 会复制 Goal；删除会话会删除 Goal 文件。
+- 终态 Goal 按 `retention.goal_days`（默认 30 天）清理；active/paused/blocked/reviewing 不自动删除。
+- `POST /api/goal` 统一接受 `action`：`start`、`pause`、`resume`、`continue`、`confirm`、`cancel`；`start` 需要 `objective`，可选 `definition_of_done`、`acceptance_commands`、`constraints`。
+- `/api/runtime`、`/api/state`、`/api/open` 返回 `goal` 和 `goal_status`。
+- Goal 事件：`goal`、`goal_progress`、`goal_review`、`goal_blocked`、`goal_completed`、`goal_cancelled`。
 
 ## 流式输出
 
@@ -2149,7 +2201,7 @@ python3 benben-agent.py --web --web-token
 - 启用 `--schedule` 后「设置 → 默认设置」里显示「定时任务」分组，可查看/运行/启停/删除任务和查看运行记录，后台每 5 秒轮询一次并提示新结果；
 - 工具调用显示为可展开块，默认折叠；展开后可查看完整参数和工具结果，历史会话也会回放；
 - 输入框下方有「流式输出」「显示思考」开关和「思考等级」选择，旁边是「压缩」按钮；思考等级按协议显示 DeepSeek/Kimi/MiniMax/OpenAI/Anthropic 选项；
-- 输入框下方还有「计划模式」开关；计划提交后渲染为带步骤勾选、「批准全部」「批准选中」「继续规划」的计划块，聊天框输入 `/plan` 也能操作；
+- 输入框下方有「计划模式」开关和 `🎯 目标` 快捷入口；计划提交后渲染为带步骤勾选、「批准全部」「批准选中」「继续规划」的计划块，Goal 则显示常驻进度条；聊天框输入 `/plan` 或 `/goal` 也能操作；
 - 生成过程中显示「停止」按钮，点击后立即中断浏览器端等待，并请求服务端停止后续模型调用和工具执行；
 - 在输入框直接输入 `/compact` 或 `/compact 3` 也会被前端拦截；
 - 压缩摘要渲染为对话末尾的虚线可展开块，标题显示保留回合数（如「上下文已压缩 · 保留最近 2 轮」）；点完「压缩」会自动展开并滚到可视区域，加载历史时默认折叠；
@@ -2210,6 +2262,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `/workspace ...` | 查看或切换工作空间 |
 | `/mcp ...` | MCP 服务状态、工具列表、重启服务 |
 | `/plan ...` | 计划模式开关、查看/批准/退回/回答/回滚计划 |
+| `/goal ...` | Goal 模式：启动、查看、暂停/恢复、继续、确认完成、取消 |
 | `/skill` | 打开技能管理；`/skill create`、`/skill install` 直达表单 |
 | `/stream ...` | 流式输出开关 |
 | `/compact` `/compact N` | 压缩上下文 |
@@ -2262,6 +2315,11 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `ssh_exec` | 在远程主机执行命令（需 `--ssh`） | 只读命令不问；否则 `--confirm` 时询问 |
 | `sftp` | 远程文件 list/stat/upload/download/mkdir/remove/rename/chmod（需 `--ssh`） | list/stat 不问；其它 `--confirm` 时询问 |
 | `submit_plan` | 提交结构化计划（目标、步骤、验收、问题）并等待批准（仅计划模式下提供） | 无 |
+| `create_goal` | 把用户明确描述的长期目标整理成 Goal（目标、完成标准、约束、验收命令、初始里程碑），仅在没有活动 Goal 时提供 | 无 |
+| `get_goal` | 读取当前 Goal 的状态、进度、里程碑、验收和完成证据 | 无 |
+| `update_goal_progress` | 更新进度、完成标准或一个里程碑（仅 active Goal 提供） | 无 |
+| `complete_goal` | 提交完成证据，自动跑验收命令，然后等待用户确认（仅 active Goal 提供） | 无 |
+| `block_goal` | 说明阻塞原因和需要用户做什么（仅 active Goal 提供） | 无 |
 | `load_skill` | 加载技能的完整 SKILL.md（仅启用技能时提供） | 无 |
 | `read_skill_resource` | 读取技能目录内的参考文件（仅存在资源时提供） | 无 |
 | `run_skill_script` | 执行技能 `scripts/` 下的脚本（仅在启用脚本且存在脚本时提供） | `--confirm` 时询问 |
@@ -2285,7 +2343,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `search_tools` | 按名称/描述搜索当前工具列表，可选返回完整 JSON schema；工具很多时用于定位正确的工具 | 无 |
 | `manage_task_profile` | 在对话里创建/列出/删除 `spawn_task` 的预设（内置预设不可改不可删；只读会话与定时任务不提供） | 无 |
 
-全部功能开启时共 59 个工具（不含 MCP 动态注入的工具）。
+全部功能开启时共 64 个工具（不含 MCP 动态注入的工具）。
 
 审批列的含义：
 
@@ -2491,7 +2549,7 @@ python3 tests/run_all.py
 - 网页使用 SSE 传输，流式关闭时会在完整响应后一次性返回；只适合本机单用户使用，不做多用户隔离。
 - 网页里 assistant 输出的远程 `https` 图片会直接加载，会向图片服务器暴露本机 IP；上传的图片以 base64 写入会话文件，带图会话会明显变大。
 - `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成，`/shell` 切换后不会刷新；需要实时列表时调用 `list_shells`。
-- 计划模式默认 `deny` 严格只读：写工具不暴露，非只读命令在 dispatch 层拒绝；`approve` 会逐次询问，`off` 仅为旧行为兼容。
+- 计划模式永远严格只读：写工具不暴露，非只读命令在 dispatch 层拒绝；需要一次性副作用时用 `request_side_effect` 明确申请。
 - 切换计划模式会重建系统提示词和工具列表，击穿一次 prompt 缓存。
 - 机器人的人设和行为准则是**纯文本注入**，Markdown 语法不会渲染成结构化指令给模型——模型看到的是原文，这一点是刻意的（渲染反而丢信息）。
 - 机器人正文的标题会被降级，所以它伪造不出系统段落；但提示词层面的隔离只有「末尾声明 + 平台事实由代码强制」这两道，计划模式现在由工具裁剪和 active-step 约束强制，不再依赖提示词。
