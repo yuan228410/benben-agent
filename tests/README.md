@@ -75,6 +75,7 @@ python3 tests/test_goal_mode.py
 python3 tests/test_goal_web.py
 python3 tests/test_tool_cache_isolation.py
 python3 tests/test_context_meter.py
+python3 tests/test_context_inspect.py
 python3 tests/test_outline_cache.py
 python3 tests/test_read_files_diff.py
 python3 tests/test_web_hardening.py
@@ -196,6 +197,7 @@ python3 tests/test_bots.py
 | `test_theme_contrast.py` | 主题 token 对比度：所有主题的 muted/dim/faint-2/accent-strong 和状态色对背景达到 4.5:1；自动深色与手动深色 token 完全一致；主题预览 dim 与实际 text-muted 对齐 |
 | `test_web_token.py` | Web token 开关：默认不需要 token（且忽略传来的 X-Token）、`--web-token` 后页面/API 均拦截错误或缺失的 token、`healthz` 始终免 token、配置 `defaults.web.token` 生效、`--no-web-token` 能覆盖配置 |
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
+| `test_context_inspect.py` | 上下文查看器：只读快照、summary/system/tools/body/raw/all、图片 base64 脱敏、本地私有字段不进原始请求、CLI/TUI/Web 接线、`/context` 子命令与右键弹窗 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |

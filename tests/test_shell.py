@@ -276,7 +276,7 @@ check("prompt static note", "系统提示只在启动时生成" in prompt)
 # 启动日期已删除：它记的是进程启动那天的日期，跨天就成了过期锚点，
 # 而"用只读时间命令查当前时间"那条规则已经覆盖了这个需求。
 check("prompt drops the startup date", "启动日期" not in prompt)
-check("prompt posix commands", "grep/awk/sed" in prompt)
+check("prompt posix shell kind", "posix" in prompt.lower())
 check("prompt no fabrication", "不要编造" in prompt)
 check("prompt online lookup", "curl" in prompt and "Invoke-WebRequest" in prompt)
 check("prompt timeliness", "易变信息" in prompt and "发布日期" in prompt)
@@ -300,11 +300,11 @@ check(
     ),
 )
 web_prompt = agent.build_system_prompt(root, {}, posix_state, "web")
-check("prompt web no approval", "网页模式没有工具审批" in web_prompt)
+check("prompt web has no redundant mode note", "网页对话" not in web_prompt)
 check(
-    "prompt web with confirm drops the no-approval claim",
-    "网页模式没有工具审批"
-    not in agent.build_system_prompt(
+    "prompt web with confirm describes approval",
+    "审批框"
+    in agent.build_system_prompt(
         root, {}, posix_state, "web", confirm=True
     ),
 )
@@ -314,12 +314,12 @@ check("prompt network privacy", "不可信 URL" in web_prompt)
 
 powershell_state = agent.ShellState(powershell_info, [powershell_info])
 ps_prompt = agent.build_system_prompt(root, {}, powershell_state)
-check("prompt powershell commands", "Get-ChildItem" in ps_prompt)
+check("prompt powershell kind", "powershell" in ps_prompt.lower())
 check("prompt powershell no posix commands", "优先使用 grep/awk/sed" not in ps_prompt)
 
 cmd_state = agent.ShellState(cmd_info, [cmd_info])
 cmd_prompt = agent.build_system_prompt(root, {}, cmd_state)
-check("prompt cmd commands", "findstr" in cmd_prompt)
+check("prompt cmd powershell bridge", "powershell -Command" in cmd_prompt)
 
 # ---------- Workspace and tools ----------
 ws_root = tempfile.mkdtemp(prefix="shell-ws-")

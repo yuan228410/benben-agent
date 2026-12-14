@@ -216,7 +216,7 @@ try:
     check("web html modal", 'id="connect-modal"' in html)
     check("web html preset select", 'id="conn-provider"' in html)
     check("web html slash connect", "openConnectModal()" in html)
-    check("web html slash shell", "handleShellCommand" in html)
+    check("web html no shell slash command", "handleShellCommand" not in html)
     check("web html slash status", "handleStatusCommand" in html)
     check("web html slash session", "handleSessionCommand" in html)
     check(

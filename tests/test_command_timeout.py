@@ -32,24 +32,28 @@ check(
 )
 check(
     "timeout description",
-    "build/test/install"
+    "estimate from the actual task"
     in schema["function"]["parameters"]["properties"]["timeout_seconds"]["description"],
     schema["function"]["parameters"]["properties"]["timeout_seconds"],
 )
 check(
-    "prompt timeout rule",
-    "timeout_seconds" in agent.SHELL_PROMPT_SECTION
-    and "tail -f" in agent.SHELL_PROMPT_SECTION,
+    "foreground rule lives in the tool description",
+    "tail -f" in schema["function"]["description"],
+)
+check(
+    "timeout behavior lives in the tool description",
+    "report elapsed time and next step"
+    in schema["function"]["parameters"]["properties"]["timeout_seconds"]["description"],
 )
 check(
     "command guidance is injected when the shell is on",
-    "timeout_seconds" in agent.build_system_prompt(
+    "宿主机已有环境" in agent.build_system_prompt(
         tempfile.mkdtemp(prefix="timeout-prompt-"), {}, None, "web"
     ),
 )
 check(
     "command guidance is dropped when the shell is off",
-    "timeout_seconds"
+    "宿主机已有环境"
     not in agent.build_system_prompt(
         tempfile.mkdtemp(prefix="timeout-prompt-"),
         {},

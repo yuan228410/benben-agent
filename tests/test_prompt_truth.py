@@ -64,13 +64,12 @@ for mode in ("web", "one_shot"):
     off = agent.build_system_prompt(root, {}, None, mode, confirm=False)
     on = agent.build_system_prompt(root, {}, None, mode, confirm=True)
     check(f"{mode}: confirm off and on differ", off != on)
-    check(
-        f"{mode}: no-approval wording only when confirm is off",
-        ("没有工具审批" in off or "无法等待后续确认" in off)
-        and "没有工具审批" not in on
-        and "无法等待后续确认" not in on,
-        "off/on wording collided",
-    )
+    if mode == "one_shot":
+        check(
+            f"{mode}: no-approval wording only when confirm is off",
+            "无法等待后续确认" in off and "无法等待后续确认" not in on,
+            "off/on wording collided",
+        )
 
 scheduled = agent.build_system_prompt(root, {}, None, "scheduled", confirm=True)
 check(
@@ -78,10 +77,10 @@ check(
     "无法等待确认" in scheduled and "会先弹出确认" not in scheduled,
 )
 
-# web 默认（不传 confirm）仍然是原来那句"没有工具审批"，前端行为不变
+# web 默认不再单独宣称审批状态；工具描述已说明当前是否审批。
 check(
-    "web default keeps the no-approval note",
-    "网页模式没有工具审批" in agent.build_system_prompt(root, {}, None, "web"),
+    "web default does not claim an approval prompt",
+    "审批框" not in agent.build_system_prompt(root, {}, None, "web"),
 )
 
 # ---------- 2. 提示词里的计划模式与工具列表一致 ----------
@@ -164,7 +163,7 @@ check(
 )
 
 # 默认工作区不重复 shell 规则：同一句只能出现一次，且 shell off 时为 0
-repeat = "命令语法由 shell 决定：POSIX 用 grep/awk/sed/find/tail/head"
+repeat = "命令语法由 shell 决定：按当前 shell 的类型写。"
 check(
     "shell syntax rule appears once with a shell",
     shell_on.count(repeat) == 1,

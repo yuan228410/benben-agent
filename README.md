@@ -45,8 +45,6 @@ you> /model list      # 按名称排序列出网关可用模型（带编号，* 
 you> /model 2         # 按编号切换
 you> /model deepseek-v4-pro    # 或直接写模型名
 you> /model           # 查看当前模型
-you> /shell           # 查看当前和可用 shell
-you> /shell zsh       # 切换 shell
 you> /status          # 查看连接、模型、shell、会话和工作区
 you> /session         # 列出最近会话
 you> /session use 1   # 切换到第 1 个会话，并恢复其工作空间
@@ -200,15 +198,11 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 交互模式：
 
 ```text
-/shell                 查看当前和可用 shell
-/shell list            同上
-/shell zsh             切换
-/shell auto            重新自动检测
 ```
 
-模型也能回答“有哪些 shell”“当前用哪个”。切换默认 shell 是人的设置，走 `/shell`（CLI 与 Web 聊天框都支持）：模型没有这个工具，它按命令语法自己选 `run_command` 的 `shell` 参数。
+模型也能回答“有哪些 shell”“当前用哪个”。默认 shell 在启动时自动检测；模型按命令语法自己选 `run_command` 的 `shell` 参数，没有交互式切换命令。
 
-系统提示词只在启动时生成一次，切换 shell 后不会重写，避免破坏 prompt 缓存。模型通过 `list_shells` 和 `run_command` 返回的 `shell:` 行获取当前 shell。注意 `run_command` 工具描述里嵌入的可用 shell 列表是启动时的快照，`/shell` 切换后不会刷新，需要最新列表时调用 `list_shells`。
+系统提示词只在启动时生成一次。模型通过 `list_shells` 和 `run_command` 返回的 `shell:` 行获取当前 shell。注意 `run_command` 工具描述里嵌入的可用 shell 列表是启动时的快照，需要最新列表时调用 `list_shells`。
 
 ### 提示词按开关分段注入
 
@@ -239,7 +233,7 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 - 命令要按所选 shell 的语法写：POSIX 用 `grep`/`sed`/`awk`，PowerShell 用 `Get-ChildItem`/`Select-String`，cmd 用 `dir`/`findstr`。
 - 只读判定按所选 shell 的语法计算：在 Git Bash 里 `cat` 属于只读命令，不需要批准；在 PowerShell 里所有命令都按可能修改状态处理。
 - shell 名不存在时直接报错，并附上当前可用 shell 列表。
-- 需要持久改变默认 shell 时用 `/shell`（模型的 `run_command` 只能按次指定）。
+- 需要改变默认 shell 时用启动参数 `--shell`；模型的 `run_command` 只能按次指定。
 
 `run_command` 的工具描述里会动态注入当前默认 shell 和可用 shell 列表，模型据此自行选择：用哪个 shell 是模型自己的判断，不必每次问用户。
 
@@ -268,7 +262,7 @@ Windows 乱码处理：
 行为：
 
 - 按当前可用 shell 的顺序尝试，成功时在结果里标注 `[fallback]`。
-- 回退只对本次命令生效，不改变当前 shell；需要持久切换用 `/shell`。
+- 回退只对本次命令生效，不改变当前 shell；需要换默认 shell 用启动参数 `--shell`。
 - 所有 shell 都不认识时，结果会给出 `[fallback] reason`、每个 shell 的简短错误，以及安装工具/更换命令的建议。
 - 普通失败（权限、文件不存在、语法错误等）不会触发回退，避免重复执行。
 - 显式指定了 `shell` 的命令不做回退；失败时提示换一个 shell 或改写成该 shell 的语法。
@@ -656,7 +650,8 @@ python3 benben-agent.py --memory --thinking
 /model use <连接> [模型]    切换连接，可同时切换模型
 /model use --save <连接> [模型]
                            切换并写入 active 连接
-/context                   查看当前上下文用量（优先用真实 token 推算）
+/context [summary|system|tools|body|raw|all]
+                           查看实际发送的上下文：用量、系统提示词、工具定义、正文或原始请求
 /status                    显示模型能力和上下文
 ```
 
@@ -2220,7 +2215,7 @@ python3 benben-agent.py --web --web-token
 - 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：设置 / MCP / SSH / 技能；
 - 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题、帮助）。模型名也显示在输入框上方的上下文指示器最前面；
 - 帮助是「设置 → 帮助」Tab 的内容，列出 Web 支持的斜杠命令和常用操作；输入 `/help` 直接跳过去；
-- 会话列表支持右键置顶、归档、修改名称、导出 Markdown、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
+- 会话列表支持右键置顶、归档、修改名称、导出 Markdown、上下文信息、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
 - 归档会话默认隐藏，勾选会话标题旁的「归档」后显示；多个标签页切换会话或工作空间时会提示刷新；
 - 会话区顶部有「回收站」按钮，可查看已删除会话、恢复、永久删除单个会话或清空回收站；
 - 启用 `--schedule` 后「设置 → 默认设置」里显示「定时任务」分组，可查看/运行/启停/删除任务和查看运行记录，后台每 5 秒轮询一次并提示新结果；
@@ -2278,12 +2273,12 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | --- | --- |
 | `/help` | 打开帮助弹窗 |
 | `/status` | 查看连接、模型、上下文、shell 和会话 |
+| `/context [summary\|system\|tools\|body\|raw\|all]` | 打开上下文查看器：用量汇总、系统提示词、工具 schema、正文或原始请求（右键会话 →「上下文信息…」相同） |
 | `/connect` | 打开连接设置 |
 | `/model` | 查看当前模型和能力 |
 | `/model 名称` | 切换当前连接的模型 |
 | `/model list all` | 列出所有已保存连接和模型 |
 | `/model use 连接 [模型]` | 切换连接，可同时切换模型 |
-| `/shell` `/shell 名称` | 查看或切换 shell |
 | `/session ...` | 会话列表、切换、重命名、导出、删除 |
 | `/workspace ...` | 查看或切换工作空间 |
 | `/mcp ...` | MCP 服务状态、工具列表、重启服务 |
@@ -2296,6 +2291,8 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `/compress ...` | 工具输出压缩：查看状态、开关、字符上限、效果预览 |
 
 `/model info`、`/model config`、`/memory`、`/schedule`、`/config`、`/confirm`、`/thinking`、`/reasoning`、`/save`、`/image`、`/exit` 是 CLI 专属，Web 用对应按钮或设置项代替。
+
+上下文查看器是只读快照：不调用模型、不写会话，原始请求里的 API key 不会出现，内联图片 base64 用占位符代替。运行中的会话仍可查看，但会提示内容可能继续变化。接口为 `GET /api/context?session=<uuid>&part=summary|system|tools|body|raw|all`，Web 弹窗按 Tab 懒加载，CLI/TUI 使用同样的 `/context` 子命令，TUI 里显示成可点击展开/收起的上下文块。
 
 页面全部内嵌在 `benben-agent.py` 里，无 CDN、无前端构建，离线可用。assistant 回复在流式开启时以纯文本逐块出现，结束后再重绘常用 Markdown（标题、粗体、行内代码、代码块、列表、引用、链接、分隔线和表格），`![](...)` 图片也会直接显示；用户上传的图片在发送后显示缩略图，重新打开历史会话时图片以「点击加载」占位显示。网页通过 `/api/chat/stream` 做 token 级流式：思考、正文、工具调用和每个步骤的中间回答都会逐步出现；关闭流式后事件在完成后一次性返回。旧的 `/api/chat` JSON 接口保留。
 
@@ -2543,7 +2540,7 @@ Markdown 支持范围贴近 GFM：
 - 工具列表（`tool_schemas`）按输入签名缓存：每个模型调用都要带一份工具 schema，而构造它要复制 `run_command` 的描述（含 shell 提示）并探测 GUI 能力。签名覆盖所有影响输出的开关（shell、skills、MCP、计划模式等），任一变化即重算。
 - 系统提示词与工具列表从同一组开关派生：`build_system_message` 按会话取计划模式，`tool_schemas` 也按会话取，两者不会各说各的。以前提示词读的是 workspace 的启动默认值，导致工具列表里有 `submit_plan` 而提示词说不在计划模式（反之亦然）。
 - 缓存挂在**当前会话**上，不是共享的 workspace：签名里的计划模式是会话级的，挂在 workspace 上只有一份，两个会话会互相挤掉对方的缓存，甚至读到对方的工具列表（计划模式的会话看不到 `submit_plan`）。没有会话绑定时（CLI）才回落 workspace。
-- 因此 `/shell` 这类全局改动会让签名变化，但缓存按会话各存一份，各会话在下次调用 `tool_schemas()` 时按新签名重建；它不保证别的会话已经打开的回合立刻看到新描述。
+- 因此启动参数 `--shell` 这类全局改动会让签名变化，但缓存按会话各存一份，各会话在下次调用 `tool_schemas()` 时按新签名重建；它不保证别的会话已经打开的回合立刻看到新描述。
 - 同一个 assistant 回合里的多个 `tool_calls` 按「连续读取段」调度：读取类工具（`read_file`/`read_files`/`search`/`glob`/`list_dir`/`read_file_outline`/`job_output`/`job_list`）连续的若干条用最多 4 个线程并发执行，结果仍按模型给出的顺序回填；遇到任何写类或 GUI 工具就切断，段与段之间严格按模型给的顺序串行。以前只要回合里有一个写操作，整回合就退化成串行，前面那些互相独立的读取白等——而混合回合（读几个文件再改一个）恰恰是最常见的形态。同一回合里重复的 `(工具, 参数)` 只执行一次，后续重复项收到一句指向首个结果的提示而不是完整副本；去重不跨越写操作，写完之后的读取一定重新执行。取消和 `submit_plan` 拦截在每段执行前逐条检查，未执行的调用也以占位符回填，不会出现 `tool_call` 缺项被网关拒绝。
 - 模型写错的工具名和参数名会被规范化而不是直接报错（历史会话里每次写错都白费一轮模型调用）：`read_command` 按 `run_command` 处理，`cmd`/`timeout`/`timeout_ms` 按 `command`/`timeout_seconds` 处理，文件工具的 `file`/`file_path` 按 `path`、`write_file` 的 `text` 按 `content`、搜索的 `query`/`regex`/`dir` 按 `pattern`/`path` 处理。只映射语义完全相同的名字，模型自己拼对的参数不会被覆盖；映射后仍走原工具的审批和只读检查。
 - 文件工具不再限制在工作区内：`write_file`、`edit_file` 可以写任意可写路径。默认 `--confirm` 关闭，Web 模式默认也不审批；需要写操作确认时请加 `--confirm`（Web 用 `--confirm --web`），不要让不可信的网页或文件内容驱动写系统配置。
@@ -2574,7 +2571,7 @@ python3 tests/run_all.py
 - 交互模式下网络/API 错误只打印原因并保留历史，不会退出；可以直接重试，或 `/exit` 后用 `-c` 恢复。
 - 网页使用 SSE 传输，流式关闭时会在完整响应后一次性返回；只适合本机单用户使用，不做多用户隔离。
 - 网页里 assistant 输出的远程 `https` 图片会直接加载，会向图片服务器暴露本机 IP；上传的图片以 base64 写入会话文件，带图会话会明显变大。
-- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成，`/shell` 切换后不会刷新；需要实时列表时调用 `list_shells`。
+- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成；需要实时列表时调用 `list_shells`。
 - 计划模式永远严格只读：写工具不暴露，非只读命令在 dispatch 层拒绝；需要一次性副作用时用 `request_side_effect` 明确申请。
 - 切换计划模式会重建系统提示词和工具列表，击穿一次 prompt 缓存。
 - 机器人的人设和行为准则是**纯文本注入**，Markdown 语法不会渲染成结构化指令给模型——模型看到的是原文，这一点是刻意的（渲染反而丢信息）。
