@@ -7435,6 +7435,23 @@ def normalize_usage(usage: Any) -> dict[str, int]:
     return out
 
 
+def _message_timestamp(value: "float | None" = None) -> str:
+    stamp = time.time() if value is None else float(value)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(stamp))
+
+
+def _format_message_time(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        stamp = datetime.fromisoformat(value.strip())
+    except (TypeError, ValueError):
+        return ""
+    if stamp.date() == datetime.now().date():
+        return stamp.strftime("%H:%M")
+    return stamp.strftime("%m-%d %H:%M")
+
+
 def _format_latency_ms(value: Any) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return ""
@@ -7664,6 +7681,9 @@ def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     latency = message.get("_latency")
     if isinstance(latency, dict) and latency:
         cleaned["_latency"] = latency
+    timestamp = message.get("_ts")
+    if isinstance(timestamp, str) and timestamp:
+        cleaned["_ts"] = timestamp
     # 生成的图不能被这套"只留请求字段"的清洗丢掉：它本来就以 _ 开头、
     # 不会被发回模型，但落盘和界面都靠它。不带上就等于模型出的图白出。
     generated = message.get("_generated_images")
@@ -11308,6 +11328,8 @@ def history_view(
                     "text": _clip_tool_text(text),
                     "tool_call_id": message.get("tool_call_id"),
                     "message_index": message_index,
+                    "ts": message.get("_ts"),
+                    "duration_ms": message.get("_duration_ms"),
                 })
             continue
         if role not in ("user", "assistant"):
@@ -11432,6 +11454,7 @@ def history_view(
             item: dict[str, Any] = {
                 "role": role, "text": text,
                 "message_index": message_index,
+                "ts": message.get("_ts"),
             }
             if images:
                 item["images"] = images
@@ -32342,6 +32365,12 @@ def _run_turn_impl(
 
     wire_mode = not messages or isinstance(messages[0], dict)
     conversation = as_messages(messages)
+    if (
+        conversation
+        and conversation[-1].role == "user"
+        and not conversation[-1].extra.get("_ts")
+    ):
+        conversation[-1].extra["_ts"] = _message_timestamp()
 
     def wire_messages() -> "list[dict[str, Any]]":
         return [message.to_wire() for message in conversation]
@@ -32405,7 +32434,9 @@ def _run_turn_impl(
         {"turn": turn_id, "workspace": workspace.root, "max_steps": max_steps},
     )
 
-    def tool_payload(name: str, raw_arguments: Any) -> dict[str, Any] | None:
+    def tool_payload(
+        name: str, raw_arguments: Any, call_id: str = "", ts: str = "",
+    ) -> dict[str, Any] | None:
         """Structured fields for a tool event, so the web UI does not have to
         re-parse the display text to find the tool name and its arguments."""
         if emit_data is None:
@@ -32418,7 +32449,12 @@ def _run_turn_impl(
                 args = None
         elif isinstance(raw_arguments, dict):
             args = raw_arguments
-        return {"name": name, "arguments": args if isinstance(args, dict) else None}
+        return {
+            "name": name,
+            "arguments": args if isinstance(args, dict) else None,
+            "call_id": call_id,
+            "ts": ts,
+        }
 
     def report(kind: str, text: str, data: dict[str, Any] | None = None) -> None:
         if kind not in (
@@ -32653,6 +32689,8 @@ def _run_turn_impl(
             stream_state["thinking"] = False
             delta_state = {"content": False}
             call_started = time.monotonic()
+            call_wall_started = time.time()
+            response_state = {"first": None}
             call_latency: dict[str, Any] = {
                 "request_ms": None,
                 "thinking_ttft_ms": None,
@@ -32703,6 +32741,8 @@ def _run_turn_impl(
                 index: int = reply_index,
             ) -> None:
                 if kind == "content":
+                    if response_state["first"] is None:
+                        response_state["first"] = time.time()
                     stream_state["content"] = True
                     finish_thinking()
                     now = time.monotonic()
@@ -32715,6 +32755,8 @@ def _run_turn_impl(
                         report("content_start", str(index), latency_payload())
                     report("content_delta", text)
                 elif kind == "thinking":
+                    if response_state["first"] is None:
+                        response_state["first"] = time.time()
                     stream_state["thinking"] = True
                     was_active = thinking_state["active"]
                     now = time.monotonic()
@@ -32835,6 +32877,9 @@ def _run_turn_impl(
                     )
             if isinstance(reasoning, str) and reasoning.strip():
                 reply["_thinking"] = reasoning
+            reply["_ts"] = _message_timestamp(
+                response_state["first"] or call_wall_started
+            )
             if last_call_latency:
                 reply["_latency"] = dict(last_call_latency)
             last_reply = reply
@@ -32880,10 +32925,10 @@ def _run_turn_impl(
             if image_refs:
                 messages[:] = wire_messages() if wire_mode else conversation
             if content:
+                content_data = {"ts": reply.get("_ts")}
                 if image_refs:
-                    report("content", content, {"images": image_refs})
-                else:
-                    report("content", content)
+                    content_data["images"] = image_refs
+                report("content", content, content_data)
 
             tool_calls = reply.get("tool_calls") or []
             if not tool_calls:
@@ -32974,7 +33019,11 @@ def _run_turn_impl(
                     call_id = f"call_{index}"
                 calls.append((name, call_id, raw_arguments))
 
-            def execute_tool(name: str, raw_arguments: str) -> tuple[Any, ToolImage | None]:
+            tool_meta: dict[str, dict[str, Any]] = {}
+
+            def execute_tool(
+                name: str, raw_arguments: str, call_id: str,
+            ) -> tuple[Any, ToolImage | None]:
                 """Run one tool; returns (text result, optional image)."""
                 nonlocal goal_handoff, goal_created_this_turn
                 exhausted = turn_budget.check_tools(1)
@@ -32992,8 +33041,13 @@ def _run_turn_impl(
                         {"name": name, "ok": False, "error": str(exc)},
                         turn_id,
                     )
+                    tool_meta[call_id] = {
+                        "ts": _message_timestamp(),
+                        "duration_ms": 0.0,
+                    }
                     return f"error: {exc}", None
                 started = time.monotonic()
+                started_wall = time.time()
                 workspace.events.emit(
                     "tool_start",
                     {"name": name, "arguments": arguments},
@@ -33001,16 +33055,20 @@ def _run_turn_impl(
                 )
                 outcome = workspace.run_tool(name, arguments)
                 elapsed_ms = (time.monotonic() - started) * 1000
-                workspace.events.emit(
-                    "tool_end",
-                    {
-                        "name": name,
-                        "ok": outcome.ok,
-                        "error": outcome.error,
-                        "duration_ms": round(elapsed_ms, 3),
-                    },
-                    turn_id,
-                )
+                tool_meta[call_id] = {
+                    "ts": _message_timestamp(started_wall),
+                    "duration_ms": round(elapsed_ms, 3),
+                }
+                tool_end_payload = {
+                    "name": name,
+                    "ok": outcome.ok,
+                    "error": outcome.error,
+                    "call_id": call_id,
+                    "duration_ms": round(elapsed_ms, 3),
+                }
+                workspace.events.emit("tool_end", tool_end_payload, turn_id)
+                if not verbose_tools and emit_data is not None:
+                    emit_data("tool_end", "", tool_end_payload)
                 tool_image: ToolImage | None = (
                     outcome.image if isinstance(outcome.image, ToolImage) else None
                 )
@@ -33080,11 +33138,13 @@ def _run_turn_impl(
             seen_calls: dict[tuple[str, str], str] = {}
             results: list[tuple[str, str, Any, ToolImage | None]] = []
 
-            def report_call(name: str, raw_arguments: str) -> None:
+            def report_call(name: str, raw_arguments: str, call_id: str) -> None:
                 report("tool",
                        f"[{name}] {_clip_tool_text(raw_arguments)}" if verbose_tools
                        else f"[{name}] {_one_line(raw_arguments, 120)}",
-                       tool_payload(name, raw_arguments))
+                       tool_payload(
+                           name, raw_arguments, call_id, _message_timestamp()
+                       ))
 
             # 混合回合：模型经常一个回合里同时发读取和写入（比如
             # read_file + read_file + edit_file + read_file）。以前只要有一个
@@ -33122,7 +33182,7 @@ def _run_turn_impl(
                 )
                 if not parallel:
                     for name, call_id, raw_arguments in segment:
-                        report_call(name, raw_arguments)
+                        report_call(name, raw_arguments, call_id)
                         key = (name, raw_arguments)
                         if name in PARALLEL_SAFE_TOOL_NAMES:
                             if key in seen_calls:
@@ -33132,7 +33192,7 @@ def _run_turn_impl(
                                     None,
                                 ))
                                 continue
-                        result_text, image = execute_tool(name, raw_arguments)
+                        result_text, image = execute_tool(name, raw_arguments, call_id)
                         if name in PARALLEL_SAFE_TOOL_NAMES:
                             seen_calls[key] = call_id
                         else:
@@ -33148,13 +33208,13 @@ def _run_turn_impl(
                 for name, call_id, raw_arguments in segment:
                     key = (name, raw_arguments)
                     unique.setdefault(key, call_id)
-                    report_call(name, raw_arguments)
+                    report_call(name, raw_arguments, call_id)
                 with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
                     future_map = {}
                     for key in unique:
                         ctx = copy_context()
                         future_map[
-                            pool.submit(ctx.run, execute_tool, key[0], key[1])
+                            pool.submit(ctx.run, execute_tool, key[0], key[1], unique[key])
                         ] = key
                     executed: dict[tuple[str, str], tuple[Any, ToolImage | None]] = {}
                     for future, key in future_map.items():
@@ -33214,14 +33274,31 @@ def _run_turn_impl(
                         plan_submitted_this_turn = True
                 if verbose_tools:
                     for _name, _call_id, result_text, _image in fresh:
-                        report("tool_result", _clip_tool_text(result_text))
+                        meta = tool_meta.get(_call_id, {})
+                        report(
+                            "tool_result",
+                            _clip_tool_text(result_text),
+                            {
+                                "name": _name,
+                                "call_id": _call_id,
+                                "ts": meta.get("ts"),
+                                "duration_ms": meta.get("duration_ms", 0.0),
+                            },
+                        )
 
             pending_images: list[tuple[str, ToolImage]] = []
 
             for _name, call_id, result_text, tool_image in results:
+                meta = tool_meta.get(call_id, {})
                 conversation.append(
                     Message(
-                        role="tool", content=result_text, tool_call_id=call_id
+                        role="tool",
+                        content=result_text,
+                        tool_call_id=call_id,
+                        extra={
+                            "_ts": meta.get("ts") or _message_timestamp(),
+                            "_duration_ms": meta.get("duration_ms", 0.0),
+                        },
                     )
                 )
                 if tool_image is not None:
@@ -36271,6 +36348,25 @@ class CliTurnSink:
             self.live.tick(float(text or 0))
 
     def emit_data(self, kind: str, text: str, data: dict[str, Any]) -> None:
+        if kind == "content_start":
+            self.emit(kind, text)
+            return
+        if kind == "tool":
+            if self.printer is not None:
+                self.printer.finish_reply()
+            print(_style(f"  ⚙ {text}", DIM, supports_color()), flush=True)
+            return
+        if kind == "tool_result":
+            if self.printer is not None:
+                self.printer.finish_reply()
+            indented = (text or "(empty)").replace("\n", "\n  ")
+            print(
+                _style(f"  [result] {indented}", DIM, supports_color()),
+                flush=True,
+            )
+            return
+        if kind == "tool_end":
+            return
         self.emit(kind, text)
 
     def finish(self) -> None:
@@ -38150,14 +38246,14 @@ def _replay_block(prefix: str, text: str, color: bool) -> str:
 def _tui_history_entries(
     messages: list[dict[str, Any]],
     turns: int,
-) -> "tuple[list[tuple[str, str]], dict[int, dict[str, Any]]]":
+) -> "tuple[list[tuple[str, str]], dict[int, dict[str, Any]], dict[int, dict[str, Any]]]":
     """Rebuild TUI transcript entries for the last N user turns.
 
     Unlike the CLI replay, the TUI keeps tool calls and tool results as
     separate rows so they can be expanded and collapsed individually.
     """
     if turns <= 0 or not messages:
-        return [], {}
+        return [], {}, {}
     starts = [
         index for index, message in enumerate(messages)
         if message.get("role") == "user"
@@ -38165,10 +38261,12 @@ def _tui_history_entries(
         and not message.get("_tool_image")
     ]
     if not starts:
-        return [], {}
+        return [], {}, {}
     start = starts[-turns] if len(starts) >= turns else starts[0]
     entries: list[tuple[str, str]] = []
     thinking_meta: dict[int, dict[str, Any]] = {}
+    message_meta: dict[int, dict[str, Any]] = {}
+    tool_entry_by_call: dict[str, int] = {}
     for message in messages[start:]:
         if message.get("_tool_image"):
             continue
@@ -38182,7 +38280,9 @@ def _tui_history_entries(
         if role == "user":
             text = _replay_text(message.get("content")).strip()
             if text:
+                index = len(entries)
                 entries.append(("user", text))
+                message_meta[index] = {"ts": message.get("_ts")}
             continue
         if role == "assistant":
             thinking = message.get("_thinking")
@@ -38200,19 +38300,36 @@ def _tui_history_entries(
                 }
             text = _replay_text(message.get("content")).strip()
             if text:
+                index = len(entries)
                 entries.append(("assistant", text))
+                message_meta[index] = {"ts": message.get("_ts")}
             for call in message.get("tool_calls") or []:
                 function = call.get("function") or {}
                 name = str(function.get("name") or "tool")
                 arguments = str(function.get("arguments") or "")
                 arguments = arguments.replace("\n", " ")[:500]
+                index = len(entries)
                 entries.append(("tool", f"\u2699 [{name}] {arguments}".rstrip()))
+                message_meta[index] = {"ts": message.get("_ts")}
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id:
+                    tool_entry_by_call[call_id] = index
             continue
         if role == "tool":
             text = _replay_text(message.get("content")).strip()
             if text:
+                index = len(entries)
                 entries.append(("tool_result", text))
-    return entries, thinking_meta
+                result_meta = {
+                    "ts": message.get("_ts"),
+                    "duration_ms": message.get("_duration_ms"),
+                }
+                message_meta[index] = result_meta
+                call_id = message.get("tool_call_id")
+                tool_index = tool_entry_by_call.get(str(call_id or ""))
+                if tool_index is not None:
+                    message_meta[tool_index] = {"ts": message.get("_ts")}
+    return entries, thinking_meta, message_meta
 
 
 def replay_history(
@@ -38254,7 +38371,8 @@ def replay_history(
         question = _replay_text(messages[start].get("content")).strip()
         if not question:
             question = "(无文字)" if not messages[start].get("_images") else "(图片)"
-        lines = [_replay_block(_style("you> ", BOLD + CYAN, color), question, color)]
+        question_prefix = _style("you> ", BOLD + CYAN, color)
+        lines = [_replay_block(question_prefix, question, color)]
 
         answers: list[str] = []
         tool_calls = 0
@@ -38270,16 +38388,10 @@ def replay_history(
                 text = _replay_text(message.get("content")).strip()
                 if text:
                     answers.append(text)
-        if answers:
-            # A turn can end with tool calls, so keep every assistant text
-            # block rather than only the last one.
-            lines.append(
-                _replay_block(
-                    _style("agent> ", BOLD + MAGENTA, color),
-                    "\n\n".join(answers),
-                    color,
-                )
-            )
+        for answer in answers:
+            lines.append(_replay_block(
+                _style("agent> ", BOLD + MAGENTA, color), answer, color
+            ))
         if tool_calls:
             names = "、".join(tools_used[:3])
             if len(tools_used) > 3:
@@ -38663,7 +38775,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 18px 18px 0; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 12px 0; display: flex; flex-direction: column; }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -38695,9 +38807,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .empty-hints button { padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .empty-hints button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 .empty-tip { margin-top: 12px; font-size: var(--fs-xs); color: var(--text-faint); }
-.msg { max-width: 92%; margin-bottom: 12px; padding: 10px 12px; border-radius: var(--r-sm); white-space: pre-wrap; word-break: break-word; }
-.msg.user { align-self: flex-end; background: var(--user-bubble); }
+.msg { max-width: 92%; margin-bottom: 8px; padding: 8px 10px; border-radius: var(--r-sm); white-space: pre-wrap; word-break: break-word; }
+.msg.user { align-self: flex-end; background: var(--user-bubble); padding: 6px 10px; margin-bottom: 8px; }
+.msg.user .msg-time { margin-top: 1px; line-height: 1.1; }
 .msg.assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); white-space: normal; }
+.msg-time { display: block; margin-top: 1px; color: var(--text-dim); font-size: 10px; line-height: 1.1; font-variant-numeric: tabular-nums; text-align: right; user-select: none; }
 /* 斜杠指令的输出。以前是 12px 淡灰无边框的一行，还带负的上边距，和上下
    对话糊在一起、分不出是「命令结果」还是「模型正文」。现在做成一张独立卡片：
    浅底 + 边框 + 圆角，和模型回答（白底卡片）分开；等宽字体是因为很多指令
@@ -38705,8 +38819,8 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .tool {
   align-self: flex-start;
   max-width: 92%;
-  margin: 0 0 12px;
-  padding: 9px 12px;
+  margin: 0 0 8px;
+  padding: 7px 10px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-left: 3px solid var(--border-strong);
@@ -38724,9 +38838,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   overflow: visible;
 }
 /* 工具块：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。 */
-.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 10px; color: var(--text-muted); font-size: var(--fs-sm); border-left: 2px solid var(--divider-soft); padding-left: 10px; }
+.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 6px; color: var(--text-muted); font-size: var(--fs-sm); border-left: 2px solid var(--divider-soft); padding-left: 8px; }
 .tool-detail[data-state="error"] { border-left-color: var(--danger); }
-.tool-detail > summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; }
+.tool-detail > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; }
 .tool-detail > summary::-webkit-details-marker { display: none; }
 .tool-detail > summary::before { content: "▸"; color: var(--text-faint); flex: none; font-size: 10px; }
 .tool-detail[open] > summary::before { content: "▾"; }
@@ -38735,27 +38849,27 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .tool-status { flex: none; color: var(--text-muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tool-detail[data-state="ok"] .tool-status { color: var(--ok); }
 .tool-detail[data-state="error"] .tool-status { color: var(--danger); }
-.tool-detail pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px; margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: var(--fs-sm); }
+.tool-detail pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 6px; margin: 4px 0 0; max-height: 300px; overflow: auto; font-size: var(--fs-sm); }
 /* 思考块：和工具块共用一个折叠形状，但用虚线竖线 + 紫色 + ◇ 区分，
    一眼能看出这是模型的推理过程而不是它做了什么。 */
-.thinking-block { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 10px; font-size: var(--fs-sm); border-left: 2px dashed var(--thinking-line); padding-left: 10px; }
-.thinking-block > summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; color: var(--thinking); }
+.thinking-block { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 6px; font-size: var(--fs-sm); border-left: 2px dashed var(--thinking-line); padding-left: 8px; }
+.thinking-block > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; color: var(--thinking); }
 .thinking-block > summary::-webkit-details-marker { display: none; }
 .thinking-block > summary::before { content: "◇"; flex: none; font-size: 10px; }
 .thinking-block[open] > summary::before { content: "◆"; }
-.thinking-body { margin-top: 6px; padding: 8px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font-style: italic; }
+.thinking-body { margin-top: 4px; padding: 6px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; font-style: italic; }
 .tool-detail pre.tool-result { background: var(--surface); }
 .tool-detail pre.tool-live { background: var(--surface-4); color: var(--text-muted); border-style: dashed; max-height: 200px; }
-.warning { align-self: flex-start; max-width: 92%; color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; margin: -6px 0 10px; }
-.compact { align-self: stretch; max-width: 92%; margin: -2px 0 12px; padding: 8px 12px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-sm); white-space: normal; }
+.warning { align-self: flex-start; max-width: 92%; color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; margin: -4px 0 8px; }
+.compact { align-self: stretch; max-width: 92%; margin: -2px 0 8px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-sm); white-space: normal; }
 .compact summary { cursor: pointer; }
-.compact-body { margin-top: 8px; color: var(--text-strong); font-size: var(--fs-md); }
+.compact-body { margin-top: 6px; color: var(--text-strong); font-size: var(--fs-md); }
 .compact-body p { margin: 6px 0; }
 .compact-body h1, .compact-body h2, .compact-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .compact-body ul, .compact-body ol { margin: 6px 0; padding-left: 22px; }
 .compact-body code { background: var(--hover-2); padding: 1px 4px; border-radius: var(--r-sm); }
-.plan { align-self: stretch; margin: -2px 0 12px; padding: 10px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-md); white-space: normal; }
-.plan-title { font-weight: 600; color: var(--accent-strong); margin-bottom: 6px; }
+.plan { align-self: stretch; margin: -2px 0 8px; padding: 8px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-md); white-space: normal; }
+.plan-title { font-weight: 600; color: var(--accent-strong); margin-bottom: 4px; }
 .plan-body h1, .plan-body h2, .plan-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .plan-body ul, .plan-body ol { margin: 6px 0; padding-left: 22px; }
 .plan-body code { background: var(--accent-bg-2); padding: 1px 4px; border-radius: var(--r-sm); }
@@ -38802,7 +38916,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 实时上下文指示器：单独占一行放在输入框上方，跟着每次模型调用的
    usage_live 事件更新，而不是等整轮结束。放在 composer 里而不是 #status 里，
    因为页面有 90 多处会直接赋值 statusEl.textContent，会把子元素一起清掉。 */
-.ctx-meter { display: block; margin: 0 0 6px; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
+.ctx-meter { display: block; margin: 0 0 4px; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
@@ -38835,7 +38949,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   .empty-title { font-size: var(--fs-lg); }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 12px 18px 12px 0; position: relative; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 8px 18px 8px 0; position: relative; }
 /* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
    而不是只亮 textarea 自己那圈。 */
 .composer-box {
@@ -38844,7 +38958,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   /* 输入区用纯白底，和页面的浅灰底形成层次：以前用 --surface-2 是灰底，
      在浅色主题下和周围几乎同色，输入区看起来塌进去了。白色配边框更清楚。 */
   background: var(--surface);
-  padding: 4px 4px 2px;
+  padding: 2px 3px 1px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer-box:focus-within {
@@ -38853,10 +38967,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 #input {
   width: 100%;
-  min-height: 46px;
+  min-height: 40px;
   max-height: 40vh;
   resize: none;
-  padding: 8px 10px;
+  padding: 6px 10px;
   border: 0;
   background: transparent;
   font: inherit;
@@ -39016,7 +39130,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .goal-popover-actions button { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
 .goal-popover-actions button.primary { border-color: var(--accent-border); background: var(--accent); color: var(--surface); }
 .goal-popover-actions button:disabled { opacity: 0.55; cursor: default; }
-.goal-dock { margin: 0 0 8px; padding: 9px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-sm); }
+.goal-dock { margin: 0 0 6px; padding: 7px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-sm); }
 .goal-dock[hidden] { display: none; }
 .goal-dock .goal-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .goal-dock .goal-head strong { font-size: var(--fs-md); }
@@ -43453,7 +43567,7 @@ function addToolDetail(text, callId, toolName, toolArgs) {
   lastToolDetail = details;
 }
 
-function addToolResult(text, callId) {
+function addToolResult(text, callId, durationMs, ts) {
   let target = callId ? (toolDetailIndex.get(callId) || null) : null;
   if (!target) target = lastToolDetail;
   if (!target) {
@@ -43473,7 +43587,15 @@ function addToolResult(text, callId) {
   const isError = /^error[:\s]/i.test(body.trim());
   target.dataset.state = isError ? "error" : "ok";
   const statusEl = target.querySelector(":scope > summary > .tool-status");
-  if (statusEl) statusEl.textContent = isError ? "✗ 失败" : "✓";
+  if (statusEl) {
+    const parts = [];
+    const stamp = formatMessageTime(ts);
+    if (stamp) parts.push(stamp);
+    const duration = formatLatencyValue(durationMs);
+    if (duration) parts.push((isError ? "✗ " : "✓ ") + duration);
+    else parts.push(isError ? "✗ 失败" : "✓");
+    statusEl.textContent = parts.join(" · ");
+  }
   if (!historyFragment) scrollLog();
 }
 
@@ -43775,6 +43897,7 @@ function beginStreamBubble() {
   streamRenderedText = null;
   const div = document.createElement("div");
   div.className = "msg assistant";
+  div.dataset.ts = new Date().toISOString();
   logEl.appendChild(div);
   streamBubble = div;
   scrollLog();
@@ -43828,27 +43951,29 @@ function appendStreamDelta(text) {
   }
 }
 
-function finishStreamBubble(fullText, images) {
+function finishStreamBubble(fullText, images, ts) {
   if (streamRenderTimer !== null) {
     clearTimeout(streamRenderTimer);
     streamRenderTimer = null;
   }
   if (!streamBubble) {
     if (typeof fullText === "string" && fullText.length) {
-      addMarkdown(fullText, images || []);
+      addMarkdown(fullText, images || [], ts || new Date().toISOString());
     } else if (images && images.length) {
       // 没有正文但有图（模型直接出图不说话）：仍然要建一条消息装图。
-      addMarkdown("", images);
+      addMarkdown("", images, ts || new Date().toISOString());
     }
     return;
   }
   const value = typeof fullText === "string" ? fullText : streamText;
   const bubble = streamBubble;
+  const stamp = bubble.dataset.ts || ts || new Date().toISOString();
   bubble.innerHTML = renderMarkdown(value);
   // 图挂在刚收尾的这条气泡里，而不是另起一块：视觉上它属于这句回复。
   if (images && images.length) {
     addAssistantImages(images, bubble);
   }
+  appendMessageTime(bubble, stamp);
   streamBubble = null;
   streamText = "";
   streamRenderedText = null;
@@ -43983,7 +44108,7 @@ function addThinkingBlock(text, durationMs, ttftMs) {
   if (!historyFragment) scrollLog();
 }
 
-function addMarkdown(text, images) {
+function addMarkdown(text, images, ts) {
   const div = document.createElement("div");
   div.className = "msg assistant";
   div.innerHTML = renderMarkdown(text);
@@ -43992,6 +44117,8 @@ function addMarkdown(text, images) {
   if (images && images.length) {
     addAssistantImages(images, div);
   }
+  if (ts === undefined) ts = new Date().toISOString();
+  appendMessageTime(div, ts);
   (historyFragment || logEl).appendChild(div);
   if (!historyFragment) scrollLog();
 }
@@ -44422,7 +44549,7 @@ async function rollbackPlan(record, revision) {
   return data;
 }
 
-function addUserMessage(text, images, lazy) {
+function addUserMessage(text, images, lazy, ts) {
   const div = document.createElement("div");
   div.className = "msg user";
   if (text) {
@@ -44447,6 +44574,8 @@ function addUserMessage(text, images, lazy) {
     element.title = image.name;
     div.appendChild(element);
   }
+  if (ts === undefined) ts = new Date().toISOString();
+  appendMessageTime(div, ts);
   (historyFragment || logEl).appendChild(div);
   if (!historyFragment) scrollLog();
 }
@@ -44525,12 +44654,15 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null) {
       } else if (message.role === "tool_call") {
         addToolDetail(formatToolCall(message), message.call_id, message.name, message.arguments);
       } else if (message.role === "tool_result") {
-        addToolResult(message.text || "", message.tool_call_id);
+        addToolResult(
+          message.text || "", message.tool_call_id,
+          message.duration_ms, message.ts
+        );
       } else if (message.role === "thinking") {
         addThinkingBlock(message.text, message.duration_ms, message.ttft_ms);
       } else if (message.role === "assistant") {
         // 图和文字一起交给 addMarkdown，保证它们在同一条消息里。
-        addMarkdown(message.text, message.images || []);
+        addMarkdown(message.text, message.images || [], message.ts || null);
       } else {
         const images = (message.images || []).map((item, index) => {
           if (typeof item === "string") {
@@ -44538,7 +44670,7 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null) {
           }
           return item;
         });
-        addUserMessage(message.text, images, true);
+        addUserMessage(message.text, images, true, message.ts || null);
       }
     }
     for (const message of notices) {
@@ -46244,6 +46376,45 @@ function formatContextSize(value) {
   if (number >= 1000000) return (number / 1000000).toFixed(1) + "M";
   if (number >= 1000) return Math.round(number / 1000) + "k";
   return String(number);
+}
+
+function parseMessageDate(value) {
+  if (!value || typeof value !== "string") return null;
+  const date = new Date(value);
+  return isNaN(date.getTime()) ? null : date;
+}
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function formatMessageTime(value) {
+  const date = parseMessageDate(value);
+  if (!date) return "";
+  const now = new Date();
+  const today = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  const clock = pad2(date.getHours()) + ":" + pad2(date.getMinutes());
+  return today ? clock : (pad2(date.getMonth() + 1) + "-" + pad2(date.getDate()) + " " + clock);
+}
+
+function formatMessageFullTime(value) {
+  const date = parseMessageDate(value);
+  if (!date) return "";
+  return date.getFullYear() + "-" + pad2(date.getMonth() + 1) + "-" + pad2(date.getDate())
+    + " " + pad2(date.getHours()) + ":" + pad2(date.getMinutes()) + ":" + pad2(date.getSeconds());
+}
+
+function appendMessageTime(container, value) {
+  const label = formatMessageTime(value);
+  if (!label || !container) return;
+  const time = document.createElement("time");
+  time.className = "msg-time";
+  time.dateTime = value;
+  time.title = formatMessageFullTime(value);
+  time.textContent = label;
+  container.appendChild(time);
 }
 
 function formatLatencyValue(value) {
@@ -51408,13 +51579,13 @@ function dispatchStreamEvent(event, sessionId) {
     // 一起传给 finishStreamBubble，让图和这句回复待在同一条消息里。
     const payload = event.data || {};
     const images = Array.isArray(payload.images) ? payload.images : [];
-    finishStreamBubble(event.text, images);
+    finishStreamBubble(event.text, images, payload.ts);
   }
   else if (event.type === "tool") {
     finishStreamBubble();
     endStreamThinking();
     const info = event.data || {};
-    addToolDetail(event.text, null, info.name, info.arguments);
+    addToolDetail(event.text, info.call_id, info.name, info.arguments);
   }
   else if (event.type === "command_output") {
     renderLiveOutput(event.text);
@@ -51430,7 +51601,10 @@ function dispatchStreamEvent(event, sessionId) {
     // 命令结束：把标题恢复成工具名和参数，不再显示运行中。
     if (liveOut.summary) liveOut.summary.textContent = liveOut.base;
     resetLiveOutput();
-    addToolResult(event.text);
+    const info = event.data || {};
+    addToolResult(
+      event.text, info.call_id, info.duration_ms, info.ts
+    );
   }
   else if (event.type === "plan") {
     finishStreamBubble();
@@ -59789,6 +59963,7 @@ def run_tui(
     tool_overrides: dict[int, bool] = {}
     thinking_overrides: dict[int, bool] = {}
     thinking_meta: dict[int, dict[str, Any]] = {}
+    message_meta: dict[int, dict[str, Any]] = {}
 
     def set_session(value: Any) -> None:
         session["value"] = value
@@ -59808,8 +59983,8 @@ def run_tui(
         workspace.restore_goal_state(resumed_session.uuid)
         messages[0] = tui_system_message()
         tools = tool_schemas(workspace)
-        history_entries, history_thinking_meta = _tui_history_entries(
-            messages, max(0, int(history_turns))
+        history_entries, history_thinking_meta, history_message_meta = (
+            _tui_history_entries(messages, max(0, int(history_turns)))
         )
         transcript.append((
             "system",
@@ -59820,6 +59995,8 @@ def run_tui(
         history_base = len(transcript) - len(history_entries)
         for history_index, meta in history_thinking_meta.items():
             thinking_meta[history_base + history_index] = meta
+        for history_index, meta in history_message_meta.items():
+            message_meta[history_base + history_index] = meta
         pending_plan = workspace.plan_result
         if isinstance(pending_plan, dict):
             set_plan_block(pending_plan)
@@ -59832,7 +60009,7 @@ def run_tui(
             transcript.append((role, text))
             if len(transcript) > 5000:
                 del transcript[:1000]
-                for mapping in (tool_overrides, thinking_overrides, thinking_meta):
+                for mapping in (tool_overrides, thinking_overrides, thinking_meta, message_meta):
                     shifted = {}
                     for key, value in mapping.items():
                         if key >= 1000:
@@ -59942,6 +60119,7 @@ def run_tui(
                 if not streaming["active"]:
                     transcript.append(("assistant", ""))
                     streaming["index"] = len(transcript) - 1
+                    message_meta[streaming["index"]] = {"ts": _message_timestamp()}
                     streaming["active"] = True
                 index = streaming["index"]
                 role, old = transcript[index]
@@ -59953,6 +60131,7 @@ def run_tui(
                     transcript[streaming["index"]] = ("assistant", text)
                 else:
                     transcript.append(("assistant", text))
+                    message_meta[len(transcript) - 1] = {"ts": _message_timestamp()}
                 streaming["active"] = False
                 streaming["index"] = -1
                 thinking_stream["active"] = False
@@ -60053,9 +60232,21 @@ def run_tui(
                 thinking_stream["index"] = -1
                 turn["thinking_active"] = False
             add("tool", "\u2699 " + text)
+            with state_lock:
+                meta = message_meta.setdefault(len(transcript) - 1, {})
+                meta["ts"] = (
+                    data.get("ts") if isinstance(data, dict) else None
+                ) or _message_timestamp()
             return
         if kind == "tool_result":
             add("tool_result", text)
+            with state_lock:
+                meta = message_meta.setdefault(len(transcript) - 1, {})
+                if isinstance(data, dict):
+                    if data.get("ts"):
+                        meta["ts"] = data.get("ts")
+                    if isinstance(data.get("duration_ms"), (int, float)):
+                        meta["duration_ms"] = float(data["duration_ms"])
             return
         if kind == "warning":
             add("warning", "! " + text)
@@ -60088,6 +60279,7 @@ def run_tui(
                 status_note = "turn is still running; Ctrl+C cancels it"
                 return
             add("user", user_text)
+            message_meta[len(transcript) - 1] = {"ts": _message_timestamp()}
             messages.append(build_user_message(user_text))
             if session["value"] is None:
                 try:
@@ -60556,8 +60748,11 @@ def run_tui(
                         elif role == "user":
                             first_prefix, next_prefix = "you> ", "  "
                             shown = text
+                        elif role == "tool":
+                            first_prefix = next_prefix = "  "
+                            shown = text
                         elif role in (
-                            "tool", "tool_result", "warning", "error", "thinking",
+                            "tool_result", "warning", "error", "thinking",
                             "thinking_label", "plan", "plan_label", "plan_block",
                             "goal", "goal_label", "goal_block",
                         ):
@@ -60947,6 +61142,7 @@ def run_tui(
                         transcript[:] = []
                         messages[:] = messages[:1]
                         thinking_meta.clear()
+                        message_meta.clear()
                         tool_overrides.clear()
                         thinking_overrides.clear()
                     usage_text = ""
@@ -61217,6 +61413,7 @@ def run_tui(
                             messages[:] = messages[:1]
                             transcript[:] = []
                             thinking_meta.clear()
+                            message_meta.clear()
                             tool_overrides.clear()
                             thinking_overrides.clear()
                         add("system", "new conversation")
@@ -61235,18 +61432,21 @@ def run_tui(
                                     messages[:] = new_messages
                                     set_session(loaded)
                                     transcript[:] = [("system", f"── resumed {loaded.uuid} ──")]
-                                    history_entries, history_thinking_meta = (
+                                    history_entries, history_thinking_meta, history_message_meta = (
                                         _tui_history_entries(
                                             messages, max(0, int(history_turns))
                                         )
                                     )
                                     transcript.extend(history_entries)
                                     thinking_meta.clear()
+                                    message_meta.clear()
                                     tool_overrides.clear()
                                     thinking_overrides.clear()
                                     history_base = len(transcript) - len(history_entries)
                                     for history_index, meta in history_thinking_meta.items():
                                         thinking_meta[history_base + history_index] = meta
+                                    for history_index, meta in history_message_meta.items():
+                                        message_meta[history_base + history_index] = meta
                                     usage_text = ""
                                 add("system", f"resumed {loaded.uuid}")
                     else:
@@ -63965,7 +64165,9 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             print_schedule_notifications(scheduler)
             try:
-                user_input = read_user_line(_input_prompt("you> ", BOLD + CYAN)).strip()
+                user_input = read_user_line(
+                    _input_prompt("you> ", BOLD + CYAN)
+                ).strip()
             except EOFError:
                 print()
                 return 0

@@ -53,6 +53,11 @@ wanted_funcs = [
     "appendStreamDelta",
     "finishStreamBubble",
     "addMarkdown",
+    "parseMessageDate",
+    "pad2",
+    "formatMessageTime",
+    "formatMessageFullTime",
+    "appendMessageTime",
     "endStreamThinking",
 ]
 wanted_consts = [
@@ -104,21 +109,25 @@ const logEl = {
 };
 let autoScroll = true;
 const bubbles = [];
-function makeBubble() {
-  const b = { className: "", _html: "", children: [],
+function makeBubble(tag) {
+  const b = { className: "", _html: "", children: [], dataset: {},
     set innerHTML(v) { this._html = v; },
     get innerHTML() { return this._html; },
     set textContent(v) { this._html = "TEXT:" + v; },
     get textContent() { return this._html; },
     appendChild(c) { this.children.push(c); return c; } };
-  bubbles.push(b);
+  if (tag !== "time") bubbles.push(b);
   return b;
 }
-const document = { createElement: () => makeBubble() };
+const document = { createElement: (tag) => makeBubble(tag) };
 
 // 可控时钟
 let fakeNow = 0;
-const Date = { now: () => fakeNow };
+const RealDate = globalThis.Date;
+function Date(...args) {
+  return args.length ? new RealDate(...args) : new RealDate(fakeNow);
+}
+Date.now = () => fakeNow;
 const timers = [];
 const setTimeout = (fn, ms) => { const id = timers.length; timers.push({ fn, at: fakeNow + ms, id }); return id; };
 const clearTimeout = (id) => { const t = timers.find((x) => x.id === id); if (t) t.cancelled = true; };

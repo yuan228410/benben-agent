@@ -592,7 +592,7 @@ check(
 )
 check(
     "content 事件把图交给 finishStreamBubble",
-    "finishStreamBubble(event.text, images)" in source,
+    "finishStreamBubble(event.text, images, payload.ts)" in source,
 )
 check(
     "history 渲染 assistant 时把图一起交给 addMarkdown",

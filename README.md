@@ -1093,6 +1093,7 @@ CLI 命令：
 - TUI 使用语义色：顶栏青色反色、`you>` 青色、`agent>` 洋红、工具灰暗且工具名加粗、思考暗淡斜体、计划框青色、警告黄色、错误红色、成功绿色；`NO_COLOR=1` 时只保留加粗/暗色/反色。
 - TUI 输入支持多行（Alt+Enter / Ctrl+O）、左右/Home/End、Ctrl+A/E/U/K/W/Z、多行内上下移动、bracketed paste、审批 diff 滚动；历史消息支持鼠标滚轮/PgUp/PgDn。用 `-c` 恢复历史时会显示工具调用和工具结果行，结果默认折叠，可点击行、Ctrl+T 全部、Ctrl+G 最后一个，或 `/expand [n|all]` 展开。思考过程也会显示：短内容默认展开，超过 600 字符默认折叠，点击可展开/收起。代码块做轻量关键字/字符串/注释着色。
 - TUI 支持鼠标左键拖选正文或输入框文本，松开后复制到系统剪贴板（Linux 依次尝试 xclip/xsel/wl-copy、Tk，最后 OSC52；Windows 用 Win32 剪贴板）。拖选期间有反色高亮。单击仍是展开/折叠。也可按住 Shift 拖选使用终端原生复制。Windows 下 Ctrl+V 若没有产生终端粘贴，TUI 会直接读取系统剪贴板插入。
+- CLI/TUI 不显示消息时间或工具耗时；这些只在 Web 显示。`_ts` / `_duration_ms` 仍会落盘，但不会发给模型。
 - `--acp` 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/load`。每个 prompt 仍走 `run_turn`，工具、审批、预算与 CLI/Web 共用。
 - MCP HTTP 服务可用 `oauth` 配置启用 OAuth 2.1：优先发现 protected-resource / authorization-server 元数据，支持 RFC 7591 动态客户端注册、PKCE + localhost 回调、refresh token 和 device code 兜底；`/mcp auth <服务>` 手动触发。Token 存在 `~/.benben-agent/mcp_tokens.json`（0600，不进日志/trace）。
 
@@ -1124,6 +1125,8 @@ CLI 命令：
 CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
 
 首字/思考耗时是附加 data 字段，不新增事件类型：首个 `thinking_delta` 带 `thinking_ttft_ms` / `thinking_active`，`thinking_end` 带 `thinking_duration_ms` / `thinking_complete`，`content_start`、`usage_live`、`usage`、`turn_end` 带 `thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`。
+
+消息时间与工具耗时使用本地私有字段：消息 `_ts`、工具消息 `_duration_ms`。它们以 `_` 开头，构造模型请求时会被过滤，不会发给模型。
 
 ## 会话持久化
 
@@ -2222,6 +2225,7 @@ python3 benben-agent.py --web --web-token
 - 会话区顶部有「回收站」按钮，可查看已删除会话、恢复、永久删除单个会话或清空回收站；
 - 启用 `--schedule` 后「设置 → 默认设置」里显示「定时任务」分组，可查看/运行/启停/删除任务和查看运行记录，后台每 5 秒轮询一次并提示新结果；
 - 工具调用显示为可展开块，默认折叠；展开后可查看完整参数和工具结果，历史会话也会回放；
+- 用户/助手消息气泡右下角显示小时间标签（今天 `HH:MM`，旧消息 `MM-DD HH:MM`，悬浮显示完整时间）；工具块标题右侧显示开始时间和执行耗时；
 - 输入框下方有「流式输出」「显示思考」开关和「思考等级」选择，旁边是「压缩」按钮；思考等级按协议显示 DeepSeek/Kimi/MiniMax/OpenAI/Anthropic 选项；
 - 输入框下方有「计划模式」开关和 `🎯 目标` 快捷入口；计划提交后渲染为带步骤勾选、「批准全部」「批准选中」「继续规划」的计划块，Goal 则显示常驻进度条；聊天框输入 `/plan` 或 `/goal` 也能操作；
 - 生成过程中显示「停止」按钮，点击后立即中断浏览器端等待，并请求服务端停止后续模型调用和工具执行；

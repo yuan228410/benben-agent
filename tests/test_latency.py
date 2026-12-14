@@ -116,6 +116,7 @@ check("usage text has think and ttft", usage and "think:" in usage[-1][0] and "t
 check("usage data has thinking duration", usage and "thinking_duration_ms" in usage[-1][1], usage[-1:])
 assistant = next((m for m in messages if m.get("role") == "assistant"), {})
 check("assistant persisted thinking", assistant.get("_thinking") == "想一下", assistant)
+check("assistant persisted timestamp", isinstance(assistant.get("_ts"), str) and bool(assistant["_ts"]), assistant)
 check("assistant persisted latency", isinstance(assistant.get("_latency"), dict) and "thinking_duration_ms" in assistant["_latency"], assistant)
 check("session file has latency", any(r.get("_latency") for r in records if r.get("role") == "assistant"), records)
 check("turn_end has latency", any(e.name == "turn_end" and e.data.get("latency") for e in end_events), [e.name for e in end_events])
@@ -129,14 +130,28 @@ check("history default omits thinking", not any(item.get("role") == "thinking" f
 check("history items carry source index",
       all(isinstance(item.get("message_index"), int) for item in view),
       view)
+check("history user/assistant carry timestamp",
+      all(item.get("ts") for item in view if item.get("role") in ("user", "assistant")),
+      view)
 
-entries, meta = agent._tui_history_entries(messages, 1)
+entries, meta, entry_meta = agent._tui_history_entries(messages, 1)
 check("tui history has thinking row", any(role == "thinking" for role, _ in entries), entries)
 check("tui history thinking meta has duration", meta and isinstance(next(iter(meta.values())).get("duration_ms"), (int, float)), meta)
+check("tui history has message timestamp",
+      any(isinstance(item.get("ts"), str) and item["ts"] for item in entry_meta.values()),
+      entry_meta)
 
 clean = agent.clean_assistant_message({"role": "assistant", "content": "x", "_latency": {"request_ms": 1}})
 check("clean keeps latency", clean.get("_latency") == {"request_ms": 1}, clean)
+check("clean keeps timestamp",
+      agent.clean_assistant_message({
+          "role": "assistant", "content": "x", "_ts": "2026-12-14T10:00:00",
+      }).get("_ts") == "2026-12-14T10:00:00")
 check("latency label formats", agent._thinking_latency_label(False, 1200, 200, 5) == "thinking · done · 1.2s · first 200ms · 5 chars", agent._thinking_latency_label(False, 1200, 200, 5))
+check("message time old day",
+      agent._format_message_time("2020-01-02T03:04:05") == "01-02 03:04",
+      agent._format_message_time("2020-01-02T03:04:05"))
+check("message time invalid", agent._format_message_time("bad") == "")
 
 print("== non-stream latency ==")
 ok2, events2, _, messages2, _ = run_once(NonStreamClient(), stream=False)

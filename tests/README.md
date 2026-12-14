@@ -220,7 +220,7 @@ python3 tests/test_bots.py
 | `test_background_and_http.py` | 后台任务与 HTTP 工具：`background=true` 起任务、`job_output` 读尾部、`job_cancel` 杀进程树、数量上限与自动超时、`http_request` 的 GET/POST/4xx/重定向/非法 URL |
 | `test_compact_prompt.py` | 压缩摘要模板：8 个小节齐全、规则要点（省略系统指令/路径原样保留/不调用工具）、散文回复也照收且不额外发请求、滚动压缩的合并说明且不重复旧摘要 |
 | `test_usage_protocol.py` | 前后端 usage 协议：跑一次真实回合拿到后端发出的 usage_live 文本和结构化 data，再喂给页面真实函数——结构化 data 能直接渲染，文本兜底能解出上下文百分比且与快照一致。防止两边字段名再次静默脱节 |
-| `test_latency.py` | 首字和思考耗时：流式 thinking/content TTFT、thinking_end 耗时、usage 的 think/ttft、turn_end 与 `_latency` 持久化、history_view 可选回放思考、TUI 历史元数据、非流式只记 req、CLI 完成提示 |
+| `test_latency.py` | 首字、思考耗时和消息时间：流式 thinking/content TTFT、thinking_end 耗时、usage 的 think/ttft、turn_end 与 `_latency` 持久化、`_ts` 消息时间与旧日期格式、history_view 可选回放思考、TUI 历史元数据、非流式只记 req、CLI 完成提示 |
 | `test_latency_ui.py` | Web 首字/思考状态：延迟指示器实时刷新与清理、思考块 `thinking active/done` 计时、历史思考块的耗时和首字提示 |
 | `test_gui_tools.py` | 屏幕工具：默认关闭且 `dispatch` 拒绝执行、`--gui-use` 才暴露、无显示时不给工具、`view_screen` 返回 `ToolImage`、截图作为 tool 结果之后的独立 user 消息发回模型（tool 消息保持纯文本、本地标记不上线）、确认开关控制 `click` 等写操作、只读与定时任务下的工具裁剪、参数校验、PNG/JPEG 尺寸解析、压缩切分不把图片消息当用户回合 |
 | `test_gui_backends.py` | GUI 后端与安全：X11/Wayland 检测、新工具 schema、dispatch 参数白名单、`move_mouse`/`clipboard` 审批、窗口相对坐标、敏感窗口拒绝、截图清理、OCR 行分组、`find_text`/`click_text`、稳定等待 |
