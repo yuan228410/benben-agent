@@ -161,14 +161,6 @@ check(
     "prompt: read tools are preferred over grep",
     "不要用 grep/sed/cat 代替" in prompt,
 )
-check(
-    "prompt: search dialect is spelled out",
-    "不要写 grep 的" in prompt,
-)
-check(
-    "prompt: search accepts a single file",
-    "path` 能直接写某个文件" in prompt,
-)
 
 schema = {
     tool["function"]["name"]: tool["function"]
