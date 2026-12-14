@@ -193,6 +193,7 @@ python3 tests/test_bots.py
 | `test_web_compress.py` | Web 工具输出压缩设置、GET/POST、范围校验、持久化 |
 | `test_web_markdown.py` | Web Markdown 渲染：基础语法、行内代码跨边界的强调/链接、引用块内列表、HTML 转义 |
 | `test_web_stream_render.py` | 流式增量渲染：中途出现标题/加粗/列表/表格/代码块、节流、结束时内容完整、取消清理 |
+| `test_theme_contrast.py` | 主题 token 对比度：所有主题的 muted/dim/faint-2/accent-strong 和状态色对背景达到 4.5:1；自动深色与手动深色 token 完全一致；主题预览 dim 与实际 text-muted 对齐 |
 | `test_web_token.py` | Web token 开关：默认不需要 token（且忽略传来的 X-Token）、`--web-token` 后页面/API 均拦截错误或缺失的 token、`healthz` 始终免 token、配置 `defaults.web.token` 生效、`--no-web-token` 能覆盖配置 |
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
@@ -200,7 +201,7 @@ python3 tests/test_bots.py
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_retention.py` | trace/checkpoint/notification/plan/goal/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
 | `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
-| `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量 |
+| `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量、鼠标拖选文本按显示列切片（含宽字符/反向拖选） |
 | `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |
 | `test_core_features.py` | 0.66 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰；计划状态写入独立目录 |
@@ -219,6 +220,8 @@ python3 tests/test_bots.py
 | `test_background_and_http.py` | 后台任务与 HTTP 工具：`background=true` 起任务、`job_output` 读尾部、`job_cancel` 杀进程树、数量上限与自动超时、`http_request` 的 GET/POST/4xx/重定向/非法 URL |
 | `test_compact_prompt.py` | 压缩摘要模板：8 个小节齐全、规则要点（省略系统指令/路径原样保留/不调用工具）、散文回复也照收且不额外发请求、滚动压缩的合并说明且不重复旧摘要 |
 | `test_usage_protocol.py` | 前后端 usage 协议：跑一次真实回合拿到后端发出的 usage_live 文本和结构化 data，再喂给页面真实函数——结构化 data 能直接渲染，文本兜底能解出上下文百分比且与快照一致。防止两边字段名再次静默脱节 |
+| `test_latency.py` | 首字和思考耗时：流式 thinking/content TTFT、thinking_end 耗时、usage 的 think/ttft、turn_end 与 `_latency` 持久化、history_view 可选回放思考、TUI 历史元数据、非流式只记 req、CLI 完成提示 |
+| `test_latency_ui.py` | Web 首字/思考状态：延迟指示器实时刷新与清理、思考块 `thinking active/done` 计时、历史思考块的耗时和首字提示 |
 | `test_gui_tools.py` | 屏幕工具：默认关闭且 `dispatch` 拒绝执行、`--gui-use` 才暴露、无显示时不给工具、`view_screen` 返回 `ToolImage`、截图作为 tool 结果之后的独立 user 消息发回模型（tool 消息保持纯文本、本地标记不上线）、确认开关控制 `click` 等写操作、只读与定时任务下的工具裁剪、参数校验、PNG/JPEG 尺寸解析、压缩切分不把图片消息当用户回合 |
 | `test_gui_backends.py` | GUI 后端与安全：X11/Wayland 检测、新工具 schema、dispatch 参数白名单、`move_mouse`/`clipboard` 审批、窗口相对坐标、敏感窗口拒绝、截图清理、OCR 行分组、`find_text`/`click_text`、稳定等待 |
 | `test_ssh.py` | SSH/SFTP：多主机与默认主机、密钥/sshpass 密码、密码不进 argv、host key 策略、连接复用、只读/审批、SFTP 上传下载与原子替换、路径注入、工具暴露 |

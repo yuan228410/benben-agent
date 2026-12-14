@@ -551,7 +551,7 @@ try:
     )
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
-AGENT_VERSION = "0.66.1"
+AGENT_VERSION = "0.67.0"
 CONFIG_VERSION = 7
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
@@ -7435,6 +7435,57 @@ def normalize_usage(usage: Any) -> dict[str, int]:
     return out
 
 
+def _format_latency_ms(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    number = max(0.0, float(value))
+    if number >= 1000:
+        return f"{number / 1000:.1f}s"
+    return f"{int(round(number))}ms"
+
+
+def _latency_text(latency: Any) -> str:
+    if not isinstance(latency, dict):
+        return ""
+    thinking_ttft = _format_latency_ms(latency.get("thinking_ttft_ms"))
+    thinking_total = _format_latency_ms(latency.get("thinking_duration_ms"))
+    content_ttft = _format_latency_ms(latency.get("content_ttft_ms"))
+    request_ms = _format_latency_ms(latency.get("request_ms"))
+    if thinking_ttft and thinking_total:
+        bits = [f"think:{thinking_ttft}/{thinking_total}"]
+    elif thinking_total:
+        bits = [f"think:{thinking_total}"]
+    elif thinking_ttft:
+        bits = [f"think:{thinking_ttft}"]
+    else:
+        bits = []
+    if content_ttft:
+        bits.append(f"ttft:{content_ttft}")
+    if bits:
+        return " ".join(bits)
+    if request_ms:
+        return f"req:{request_ms}"
+    return ""
+
+
+def _thinking_latency_label(
+    active: bool,
+    duration_ms: Any,
+    ttft_ms: Any,
+    chars: int,
+) -> str:
+    state = "active" if active else "done"
+    bits = [f"thinking · {state}"]
+    duration = _format_latency_ms(duration_ms)
+    if duration:
+        bits.append(duration)
+    ttft = _format_latency_ms(ttft_ms)
+    if ttft:
+        bits.append(f"first {ttft}")
+    bits.append(f"{max(0, int(chars))} chars")
+    return " · ".join(bits)
+
+
 def _repair_tool_arguments(text: str) -> str | None:
     """Close the brackets of a JSON payload that was cut short.
 
@@ -7610,6 +7661,9 @@ def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     if isinstance(thinking_blocks, list) and thinking_blocks:
         # Anthropic requires signed thinking blocks to be sent back with tool results.
         cleaned["_thinking_blocks"] = thinking_blocks
+    latency = message.get("_latency")
+    if isinstance(latency, dict) and latency:
+        cleaned["_latency"] = latency
     # 生成的图不能被这套"只留请求字段"的清洗丢掉：它本来就以 _ 开头、
     # 不会被发回模型，但落盘和界面都靠它。不带上就等于模型出的图白出。
     generated = message.get("_generated_images")
@@ -11216,6 +11270,7 @@ def history_view(
     messages: list[dict[str, Any]],
     lazy_images: bool = False,
     include_tools: bool = False,
+    include_thinking: bool = False,
 ) -> list[dict[str, Any]]:
     view = []
     for message_index, message in enumerate(messages):
@@ -11238,7 +11293,10 @@ def history_view(
             label = "上下文已压缩"
             if isinstance(keep, int) and not isinstance(keep, bool):
                 label += " · 仅保留摘要" if keep == 0 else f" · 保留最近 {keep} 轮"
-            view.append({"role": "notice", "text": label, "summary": summary})
+            view.append({
+                "role": "notice", "text": label, "summary": summary,
+                "message_index": message_index,
+            })
             continue
         role = message.get("role")
         if role == "tool":
@@ -11249,6 +11307,7 @@ def history_view(
                     "role": "tool_result",
                     "text": _clip_tool_text(text),
                     "tool_call_id": message.get("tool_call_id"),
+                    "message_index": message_index,
                 })
             continue
         if role not in ("user", "assistant"):
@@ -11352,10 +11411,28 @@ def history_view(
         tool_calls = message.get("tool_calls") if role == "assistant" else None
         if not isinstance(tool_calls, list):
             tool_calls = []
-        if not text and not images and not (include_tools and tool_calls):
+        thinking = message.get("_thinking") if include_thinking and role == "assistant" else ""
+        if not isinstance(thinking, str):
+            thinking = ""
+        thinking = thinking.strip()
+        if not text and not images and not thinking and not (include_tools and tool_calls):
             continue
+        if thinking:
+            latency = message.get("_latency")
+            if not isinstance(latency, dict):
+                latency = {}
+            view.append({
+                "role": "thinking",
+                "text": thinking,
+                "duration_ms": latency.get("thinking_duration_ms"),
+                "ttft_ms": latency.get("thinking_ttft_ms"),
+                "message_index": message_index,
+            })
         if text or images:
-            item: dict[str, Any] = {"role": role, "text": text}
+            item: dict[str, Any] = {
+                "role": role, "text": text,
+                "message_index": message_index,
+            }
             if images:
                 item["images"] = images
             view.append(item)
@@ -11374,6 +11451,7 @@ def history_view(
                     "name": function.get("name") or "unknown",
                     "arguments": _clip_tool_text(arguments),
                     "call_id": call.get("id"),
+                    "message_index": message_index,
                 })
     return view
 
@@ -32380,6 +32458,7 @@ def _run_turn_impl(
     workspace.command_tick = lambda secs: report("command_tick", f"{secs:.0f}")
     usage_total: dict[str, int] = {}
     last_call_usage: dict[str, int] = {}
+    last_call_latency: dict[str, Any] = {}
     last_reply: dict[str, Any] | None = None
     call_count = 0
     truncated = False
@@ -32444,6 +32523,13 @@ def _run_turn_impl(
                 "remaining": max(0, window - context_tokens),
                 "estimated": is_estimate,
             })
+        for key in (
+            "thinking_ttft_ms", "thinking_duration_ms",
+            "content_ttft_ms", "request_ms",
+        ):
+            value = last_call_latency.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                snapshot[key] = round(float(value), 3)
         return snapshot
 
     def context_size() -> "tuple[int, bool]":
@@ -32504,6 +32590,9 @@ def _run_turn_impl(
                 f"in:{last_input} cached:{last_cached} "
                 f"new:{max(0, last_input - last_cached)} hit:{last_hit}%"
             )
+        latency_text = _latency_text(last_call_latency)
+        if latency_text:
+            parts.append(latency_text)
         if context_window:
             window = max(1, int(context_window))
             context_tokens, is_estimate = context_size()
@@ -32563,6 +32652,50 @@ def _run_turn_impl(
             stream_state["content"] = False
             stream_state["thinking"] = False
             delta_state = {"content": False}
+            call_started = time.monotonic()
+            call_latency: dict[str, Any] = {
+                "request_ms": None,
+                "thinking_ttft_ms": None,
+                "thinking_duration_ms": None,
+                "content_ttft_ms": None,
+            }
+            thinking_state = {
+                "started": None,
+                "last": None,
+                "active": False,
+                "streamed": False,
+                "finished": False,
+                "accum_ms": 0.0,
+            }
+
+            def latency_payload() -> dict[str, Any]:
+                data: dict[str, Any] = {}
+                for key, value in call_latency.items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        data[key] = round(float(value), 3)
+                if thinking_state["active"]:
+                    data["thinking_active"] = True
+                elif thinking_state["streamed"]:
+                    data["thinking_active"] = False
+                    data["thinking_complete"] = True
+                return data
+
+            def finish_thinking() -> None:
+                if not thinking_state["active"]:
+                    return
+                now = time.monotonic()
+                if thinking_state["started"] is not None:
+                    segment = (
+                        now - float(thinking_state["started"])
+                    ) * 1000
+                    thinking_state["accum_ms"] += segment
+                    call_latency["thinking_duration_ms"] = (
+                        thinking_state["accum_ms"]
+                    )
+                    thinking_state["started"] = None
+                thinking_state["active"] = False
+                thinking_state["finished"] = True
+                report("thinking_end", "", latency_payload())
 
             def on_delta(
                 kind: str,
@@ -32571,14 +32704,40 @@ def _run_turn_impl(
             ) -> None:
                 if kind == "content":
                     stream_state["content"] = True
+                    finish_thinking()
+                    now = time.monotonic()
                     if not delta_state["content"]:
                         delta_state["content"] = True
-                        report("content_start", str(index))
+                        if call_latency["content_ttft_ms"] is None:
+                            call_latency["content_ttft_ms"] = (
+                                now - call_started
+                            ) * 1000
+                        report("content_start", str(index), latency_payload())
                     report("content_delta", text)
                 elif kind == "thinking":
                     stream_state["thinking"] = True
+                    was_active = thinking_state["active"]
+                    now = time.monotonic()
+                    if thinking_state["started"] is None:
+                        thinking_state["started"] = now
+                        if call_latency["thinking_ttft_ms"] is None:
+                            call_latency["thinking_ttft_ms"] = (
+                                now - call_started
+                            ) * 1000
+                    thinking_state["last"] = now
+                    thinking_state["streamed"] = True
+                    thinking_state["active"] = True
+                    thinking_state["finished"] = False
+                    if thinking_state["started"] is not None:
+                        call_latency["thinking_duration_ms"] = (
+                            thinking_state["accum_ms"]
+                            + (now - float(thinking_state["started"])) * 1000
+                        )
                     if show_thinking:
-                        report("thinking_delta", text)
+                        if was_active:
+                            report("thinking_delta", text)
+                        else:
+                            report("thinking_delta", text, latency_payload())
 
             try:
                 if stream:
@@ -32601,8 +32760,37 @@ def _run_turn_impl(
                             tools if tools is not None else tool_schemas(workspace),
                         )
             except ChatCancelled:
+                call_latency["request_ms"] = (
+                    time.monotonic() - call_started
+                ) * 1000
+                finish_thinking()
+                last_call_latency = {
+                    key: float(value)
+                    for key, value in call_latency.items()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)
+                }
                 report("warning", "已停止")
                 return False
+            except BaseException:
+                call_latency["request_ms"] = (
+                    time.monotonic() - call_started
+                ) * 1000
+                finish_thinking()
+                last_call_latency = {
+                    key: float(value)
+                    for key, value in call_latency.items()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)
+                }
+                raise
+            call_latency["request_ms"] = (
+                time.monotonic() - call_started
+            ) * 1000
+            finish_thinking()
+            last_call_latency = {
+                key: float(value)
+                for key, value in call_latency.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            }
             if cancel_event is not None and cancel_event.is_set():
                 report("warning", "已停止")
                 return False
@@ -32623,8 +32811,7 @@ def _run_turn_impl(
                 )
             add_usage(client.last_usage)
             turn_usage = normalize_usage(client.last_usage)
-            if turn_usage:
-                last_call_usage = turn_usage
+            last_call_usage = turn_usage
             # 记录真实值与本地估算的基线，供下次调用前推算上下文占用
             client.last_prompt_tokens = turn_usage.get("prompt_tokens")
             client.last_prompt_estimate = context_tokens_now()
@@ -32648,18 +32835,28 @@ def _run_turn_impl(
                     )
             if isinstance(reasoning, str) and reasoning.strip():
                 reply["_thinking"] = reasoning
+            if last_call_latency:
+                reply["_latency"] = dict(last_call_latency)
             last_reply = reply
             conversation.append(Message.from_wire(reply))
 
             # 实时用量：每次模型调用后立刻推一条精简版（last + context），
             # 供网页端右上角状态条刷新。整轮结束时的完整版（含 total）在
             # finally 里再发一次，CLI 只认那个，不受这里影响。
-            if last_call_usage or context_window:
+            if last_call_usage or context_window or last_call_latency:
                 report("usage_live", format_usage(include_total=False),
                        usage_snapshot())
 
-            if show_thinking and isinstance(reasoning, str) and reasoning.strip():
-                report("thinking", reasoning)
+            if (
+                show_thinking
+                and isinstance(reasoning, str)
+                and reasoning.strip()
+                and not thinking_state["streamed"]
+            ):
+                thinking_payload = latency_payload()
+                thinking_payload["thinking_active"] = False
+                thinking_payload["thinking_complete"] = True
+                report("thinking", reasoning, thinking_payload)
 
             content = reply.get("content")
             # 生成的图不在正文里（正文只有一句占位），所以要单独告诉前端。
@@ -32680,6 +32877,8 @@ def _run_turn_impl(
                             else f"生成的图片 {offset + 1}"
                         ),
                     })
+            if image_refs:
+                messages[:] = wire_messages() if wire_mode else conversation
             if content:
                 if image_refs:
                     report("content", content, {"images": image_refs})
@@ -33102,6 +33301,7 @@ def _run_turn_impl(
             "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
             "budget": turn_budget.snapshot(),
             "usage": dict(usage_total),
+            "latency": dict(last_call_latency),
             "truncated": truncated,
         }
         workspace.events.emit("turn_end", end_payload, turn_id)
@@ -33136,7 +33336,7 @@ def _run_turn_impl(
         workspace.command_tick = None
         client.last_turn_usage = dict(usage_total)
         client.last_turn_truncated = truncated
-        if usage_total or last_call_usage or context_window:
+        if usage_total or last_call_usage or context_window or last_call_latency:
             report("usage", format_usage(include_total=True), usage_snapshot())
         if truncated:
             report("warning", "输出被 max_tokens 截断，回答可能不完整")
@@ -35882,6 +36082,7 @@ class _CliStreamPrinter:
         self.last_write = 0.0
         self.started = False
         self.in_thinking = False
+        self.thinking_started_at: float | None = None
         self.content_carry = _AnsiCarry()
         self.thinking_carry = _AnsiCarry()
         self.last_char = ""
@@ -35939,6 +36140,7 @@ class _CliStreamPrinter:
         if self.started:
             self.finish_reply()
         if not self.in_thinking:
+            self.thinking_started_at = time.monotonic()
             self._write(
                 _style("  [thinking] ", DIM, supports_color()), force=True
             )
@@ -35953,6 +36155,21 @@ class _CliStreamPrinter:
             self._write("\n", force=True)
         else:
             self.flush()
+        if self.thinking_started_at is not None:
+            duration = _format_latency_ms(
+                (time.monotonic() - self.thinking_started_at) * 1000
+            )
+            suffix = f" {duration}" if duration else ""
+            self._write(
+                _style(
+                    f"  [thinking · done{suffix}]",
+                    DIM,
+                    supports_color(),
+                ),
+                force=True,
+            )
+            self._write("\n", force=True)
+        self.thinking_started_at = None
         self.in_thinking = False
 
     def finish_reply(self) -> None:
@@ -36638,6 +36855,7 @@ def _print_thinking(text: str) -> None:
     print(_style("  [thinking]", DIM, color), flush=True)
     for line in lines:
         print(_style(f"    {line}", DIM, color), flush=True)
+    print(_style("  [thinking · done]", DIM, color), flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -37932,14 +38150,14 @@ def _replay_block(prefix: str, text: str, color: bool) -> str:
 def _tui_history_entries(
     messages: list[dict[str, Any]],
     turns: int,
-) -> list[tuple[str, str]]:
+) -> "tuple[list[tuple[str, str]], dict[int, dict[str, Any]]]":
     """Rebuild TUI transcript entries for the last N user turns.
 
     Unlike the CLI replay, the TUI keeps tool calls and tool results as
     separate rows so they can be expanded and collapsed individually.
     """
     if turns <= 0 or not messages:
-        return []
+        return [], {}
     starts = [
         index for index, message in enumerate(messages)
         if message.get("role") == "user"
@@ -37947,9 +38165,10 @@ def _tui_history_entries(
         and not message.get("_tool_image")
     ]
     if not starts:
-        return []
+        return [], {}
     start = starts[-turns] if len(starts) >= turns else starts[0]
     entries: list[tuple[str, str]] = []
+    thinking_meta: dict[int, dict[str, Any]] = {}
     for message in messages[start:]:
         if message.get("_tool_image"):
             continue
@@ -37968,7 +38187,17 @@ def _tui_history_entries(
         if role == "assistant":
             thinking = message.get("_thinking")
             if isinstance(thinking, str) and thinking.strip():
+                index = len(entries)
                 entries.append(("thinking", thinking.strip()))
+                latency = message.get("_latency")
+                if not isinstance(latency, dict):
+                    latency = {}
+                thinking_meta[index] = {
+                    "started": None,
+                    "active": False,
+                    "ttft_ms": latency.get("thinking_ttft_ms"),
+                    "duration_ms": latency.get("thinking_duration_ms"),
+                }
             text = _replay_text(message.get("content")).strip()
             if text:
                 entries.append(("assistant", text))
@@ -37983,7 +38212,7 @@ def _tui_history_entries(
             text = _replay_text(message.get("content")).strip()
             if text:
                 entries.append(("tool_result", text))
-    return entries
+    return entries, thinking_meta
 
 
 def replay_history(
@@ -38147,10 +38376,10 @@ try {
   --text: #18181b;
   --text-strong: #27272a;
   --text-body: #3f3f46;
-  --text-muted: #71717a;
-  --text-dim: #8b8b93;
+  --text-muted: #6f6f70;
+  --text-dim: #76767c;
   --text-faint: #8b8b93;
-  --text-faint-2: #7d7d85;
+  --text-faint-2: #76767b;
   --accent: #4f46e5;
   --accent-strong: #4338ca;
   --accent-strong-2: #4338ca;
@@ -38172,7 +38401,7 @@ try {
   --warn-text: #a16207;
   --warn-bg: #fefce8;
   --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok-2: #0b7f75;
   --thinking: #7c3aed;
   --thinking-line: #ddd6fe;
 }
@@ -38347,7 +38576,10 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .modal-card.settings-card .settings-tabs { flex: 1; min-height: 0; }
 .settings-tabs { display: flex; gap: 18px; flex: 1; min-height: 0; }
 .settings-tabbar { flex: none; width: 138px; display: flex; flex-direction: column; gap: 2px; border-right: 1px solid var(--border); padding-right: 12px; }
-.settings-tab { text-align: left; padding: 8px 10px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-md); }
+.settings-tab-group { margin: 10px 0 2px; padding: 0 4px; color: var(--text-muted); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.settings-tab-group:first-child { margin-top: 0; }
+.settings-tab-group:not(:first-child) { padding-top: 10px; border-top: 1px solid var(--border); }
+.settings-tab { text-align: left; padding: 8px 10px 8px 16px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-md); }
 .settings-tab:hover { background: var(--hover); color: var(--text-body); }
 .settings-tab.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
 .settings-panels { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; }
@@ -38838,14 +39070,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
 :root { color-scheme: light; }
-:root[data-theme="dark"] { color-scheme: dark; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
-input, select, textarea, button { color: var(--text); font-family: inherit; }
-input:not([type="checkbox"]):not([type="radio"]), select, textarea {
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-}
+
 input::placeholder, textarea::placeholder { color: var(--text-faint); }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 input:focus-visible, select:focus-visible, textarea:focus-visible {
@@ -39083,100 +39308,53 @@ option { background: var(--surface); color: var(--text); }
 .skill-toolbar input[type="search"] { flex: 1; min-width: 180px; }
 
 /* 手动切换：data-theme="dark" 强制深色，"light" 强制浅色，不设则跟随系统。 */
-:root[data-theme="dark"] {
-    --bg: #0f0f11;
-    --surface: #18181b;
-    --surface-2: #212124;
-    --surface-3: #2a2a2e;
-    --surface-4: #1c1c1f;
-    --hover: #26262a;
-    --hover-2: #2c2c31;
-    --divider-soft: #26262a;
-    --badge-bg: #2a2a2e;
-    --border: #2e2e33;
-    --border-strong: #3f3f46;
-    --border-input: #38383e;
-    --border-mid: #3f3f46;
-    --border-muted: #52525b;
-    --text: #fafafa;
-    --text-strong: #e4e4e7;
-    --text-body: #d4d4d8;
-    --text-muted: #a1a1aa;
-    --text-dim: #71717a;
-    --text-faint: #71717a;
-    --text-faint-2: #63636b;
-    --accent: #818cf8;
-    --accent-strong: #a5b4fc;
-    --accent-strong-2: #a5b4fc;
-    --accent-soft-2: #3730a3;
-    --accent-bg: #1e1b4b;
-    --accent-bg-2: #1e1b4b;
-    --accent-bg-3: #1a1836;
-    --accent-border: #3730a3;
-    --user-bubble: #1e1b4b;
-    --danger: #f87171;
-    --danger-strong: #fca5a5;
-    --danger-border: #7f1d1d;
-    --danger-bg: #2a1414;
-    --danger-bg-2: #241111;
-    --danger-border-2: #5b2020;
-    --danger-border-3: #5b2020;
-    --danger-text: #fca5a5;
-    --warn: #facc15;
-    --warn-text: #fde047;
-    --warn-bg: #2a2410;
-    --ok: #4ade80;
-    --ok-2: #2dd4bf;
-    --thinking: #c4b5fd;
-    --thinking-line: #372f52;
-}
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]):not([data-theme="dark"]) {
-    --bg: #0f0f11;
-    --surface: #18181b;
-    --surface-2: #212124;
-    --surface-3: #2a2a2e;
-    --surface-4: #1c1c1f;
-    --hover: #26262a;
-    --hover-2: #2c2c31;
-    --divider-soft: #26262a;
-    --badge-bg: #2a2a2e;
-    --border: #2e2e33;
-    --border-strong: #3f3f46;
-    --border-input: #38383e;
-    --border-mid: #3f3f46;
-    --border-muted: #52525b;
-    --text: #fafafa;
-    --text-strong: #e4e4e7;
-    --text-body: #d4d4d8;
-    --text-muted: #a1a1aa;
-    --text-dim: #71717a;
-    --text-faint: #71717a;
-    --text-faint-2: #63636b;
+    --bg: #101014;
+    --surface: #191a1f;
+    --surface-2: #23242b;
+    --surface-3: #2e2f38;
+    --surface-4: #14151a;
+    --hover: #282a32;
+    --hover-2: #2e2f38;
+    --divider-soft: #272830;
+    --badge-bg: #2e2f38;
+    --border: #43444c;
+    --border-strong: #585960;
+    --border-input: #4f5058;
+    --border-mid: #585960;
+    --border-muted: #717278;
+    --text: #f4f4f6;
+    --text-strong: #cbcbcd;
+    --text-body: #a6a6a9;
+    --text-muted: #8a8a8d;
+    --text-dim: #82828e;
+    --text-faint: #7f7f8c;
+    --text-faint-2: #82828d;
     --accent: #818cf8;
-    --accent-strong: #a5b4fc;
-    --accent-strong-2: #a5b4fc;
-    --accent-soft-2: #3730a3;
-    --accent-bg: #1e1b4b;
-    --accent-bg-2: #1e1b4b;
-    --accent-bg-3: #1a1836;
-    --accent-border: #3730a3;
-    --user-bubble: #1e1b4b;
+    --accent-strong: #878dcf;
+    --accent-strong-2: #878dcf;
+    --accent-soft-2: #43487b;
+    --accent-bg: #3a3f70;
+    --accent-bg-2: #3a3f70;
+    --accent-bg-3: #292c4b;
+    --accent-border: #3a3f70;
+    --user-bubble: #3a3f70;
     --danger: #f87171;
     --danger-strong: #fca5a5;
     --danger-border: #7f1d1d;
-    --danger-bg: #2a1414;
-    --danger-bg-2: #241111;
-    --danger-border-2: #5b2020;
-    --danger-border-3: #5b2020;
+    --danger-bg: #2d1317;
+    --danger-bg-2: #201215;
+    --danger-border-2: #6c1a1c;
+    --danger-border-3: #6c1a1c;
     --danger-text: #fca5a5;
     --warn: #facc15;
     --warn-text: #fde047;
-    --warn-bg: #2a2410;
+    --warn-bg: #2f2712;
     --ok: #4ade80;
     --ok-2: #2dd4bf;
-    --thinking: #c4b5fd;
-    --thinking-line: #372f52;
+    --thinking: #6e77d3;
+    --thinking-line: #2c2f4d;
   }
 }
 
@@ -39199,13 +39377,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #18181b;
   --text-strong: #424244;
   --text-body: #676769;
-  --text-muted: #909092;
-  --text-dim: #78787f;
+  --text-muted: #6f6f70;
+  --text-dim: #76767c;
   --text-faint: #78787f;
-  --text-faint-2: #86868c;
+  --text-faint-2: #76767b;
   --accent: #4f46e5;
-  --accent-strong: #766feb;
-  --accent-strong-2: #766feb;
+  --accent-strong: #615bc1;
+  --accent-strong-2: #615bc1;
   --accent-soft-2: #b0acf3;
   --accent-bg: #edecfc;
   --accent-bg-2: #edecfc;
@@ -39224,7 +39402,7 @@ option { background: var(--surface); color: var(--text); }
   --warn-text: #a16207;
   --warn-bg: #fefce8;
   --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok-2: #0b7f75;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39246,20 +39424,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #221a10;
   --text-strong: #494137;
   --text-body: #6b6459;
-  --text-muted: #928b80;
+  --text-muted: #6e6860;
   --text-dim: #7d6e56;
   --text-faint: #7d6e56;
-  --text-faint-2: #8a7b65;
+  --text-faint-2: #7b6d5a;
   --accent: #b45309;
-  --accent-strong: #c4793f;
-  --accent-strong-2: #c4793f;
+  --accent-strong: #8b562d;
+  --accent-strong-2: #8b562d;
   --accent-soft-2: #daac84;
   --accent-bg: #f8eee6;
   --accent-bg-2: #f8eee6;
   --accent-bg-3: #f9f0e7;
   --accent-border: #eed9c9;
   --user-bubble: #f8eee6;
-  --danger: #dc2626;
+  --danger: #d12424;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39267,11 +39445,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #9b5e07;
+  --warn-text: #9b5e07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147c3b;
+  --ok-2: #0b786e;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39293,20 +39471,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #0a1f2e;
   --text-strong: #324553;
   --text-body: #566774;
-  --text-muted: #7e8d99;
-  --text-dim: #5b7a91;
+  --text-muted: #5d6871;
+  --text-dim: #557187;
   --text-faint: #5b7a91;
-  --text-faint-2: #69869c;
+  --text-faint-2: #587183;
   --accent: #0369a1;
-  --accent-strong: #3a8ab6;
-  --accent-strong-2: #3a8ab6;
+  --accent-strong: #2b6687;
+  --accent-strong-2: #2b6687;
   --accent-soft-2: #82b5d2;
   --accent-bg: #e6f0f6;
   --accent-bg-2: #e6f0f6;
   --accent-bg-3: #e8f1f8;
   --accent-border: #c8deea;
   --user-bubble: #e6f0f6;
-  --danger: #dc2626;
+  --danger: #cd2323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39314,11 +39492,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #975c07;
+  --warn-text: #975c07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147a3a;
+  --ok-2: #0a766d;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39340,20 +39518,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #2b0f16;
   --text-strong: #51383e;
   --text-body: #725c61;
-  --text-muted: #988489;
+  --text-muted: #746468;
   --text-dim: #8a5d68;
   --text-faint: #8a5d68;
-  --text-faint-2: #966c76;
+  --text-faint-2: #8b646e;
   --accent: #be123c;
-  --accent-strong: #cc4667;
-  --accent-strong-2: #cc4667;
+  --accent-strong: #a93a55;
+  --accent-strong-2: #a93a55;
   --accent-soft-2: #e18ca1;
   --accent-bg: #f8e7ec;
   --accent-bg-2: #f8e7ec;
   --accent-bg-3: #faebef;
   --accent-border: #f1cbd4;
   --user-bubble: #f8e7ec;
-  --danger: #dc2626;
+  --danger: #cf2424;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39361,11 +39539,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #995d07;
+  --warn-text: #995d07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147b3b;
+  --ok-2: #0b786e;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39387,20 +39565,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #0d1f12;
   --text-strong: #36463a;
   --text-body: #5a685d;
-  --text-muted: #828f84;
-  --text-dim: #5f7a64;
+  --text-muted: #626b63;
+  --text-dim: #5b7560;
   --text-faint: #5f7a64;
-  --text-faint-2: #6d8672;
+  --text-faint-2: #5f7563;
   --accent: #15803d;
-  --accent-strong: #489c68;
-  --accent-strong-2: #489c68;
+  --accent-strong: #326d49;
+  --accent-strong-2: #326d49;
   --accent-soft-2: #8cc19e;
   --accent-bg: #e8f2ec;
   --accent-bg-2: #e8f2ec;
   --accent-bg-3: #eaf4ed;
   --accent-border: #cce3d4;
   --user-bubble: #e8f2ec;
-  --danger: #dc2626;
+  --danger: #cf2424;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39408,11 +39586,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #995d07;
+  --warn-text: #995d07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147b3b;
+  --ok-2: #0b786e;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39434,20 +39612,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #0f1424;
   --text-strong: #373b49;
   --text-body: #5a5e6b;
-  --text-muted: #828590;
+  --text-muted: #63656d;
   --text-dim: #5f6879;
   --text-faint: #5f6879;
-  --text-faint-2: #6d7585;
+  --text-faint-2: #646c7a;
   --accent: #4338ca;
-  --accent-strong: #6c64d6;
-  --accent-strong-2: #6c64d6;
+  --accent-strong: #5952af;
+  --accent-strong-2: #5952af;
   --accent-soft-2: #a09ce1;
   --accent-bg: #ecebfa;
   --accent-bg-2: #ecebfa;
   --accent-bg-3: #ececf8;
   --accent-border: #d6d3f3;
   --user-bubble: #ecebfa;
-  --danger: #dc2626;
+  --danger: #c82323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39455,11 +39633,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #945a06;
+  --warn-text: #945a06;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147739;
+  --ok-2: #0a756b;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39481,20 +39659,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #1a1a17;
   --text-strong: #42413e;
   --text-body: #656460;
-  --text-muted: #8d8c87;
-  --text-dim: #78766b;
+  --text-muted: #6a6965;
+  --text-dim: #727066;
   --text-faint: #78766b;
-  --text-faint-2: #858378;
+  --text-faint-2: #727167;
   --accent: #3f3f46;
-  --accent-strong: #69696f;
-  --accent-strong-2: #69696f;
+  --accent-strong: #626267;
+  --accent-strong-2: #626267;
   --accent-soft-2: #a4a3a2;
   --accent-bg: #ececec;
   --accent-bg-2: #ececec;
   --accent-bg-3: #f0f0ed;
   --accent-border: #d5d5d6;
   --user-bubble: #ececec;
-  --danger: #dc2626;
+  --danger: #d12424;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39502,11 +39680,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #9b5e07;
+  --warn-text: #9b5e07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147c3b;
+  --ok-2: #0b7970;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39528,20 +39706,20 @@ option { background: var(--surface); color: var(--text); }
   --text: #1c1330;
   --text-strong: #433b55;
   --text-body: #655e75;
-  --text-muted: #8c869a;
+  --text-muted: #696573;
   --text-dim: #6f6288;
   --text-faint: #6f6288;
-  --text-faint-2: #7c7094;
+  --text-faint-2: #75698b;
   --accent: #7c3aed;
-  --accent-strong: #9965f1;
-  --accent-strong-2: #9965f1;
+  --accent-strong: #734cb5;
+  --accent-strong-2: #734cb5;
   --accent-soft-2: #be9ff5;
   --accent-bg: #f2ebfd;
   --accent-bg-2: #f2ebfd;
   --accent-bg-3: #f3edfc;
   --accent-border: #e2d4fb;
   --user-bubble: #f2ebfd;
-  --danger: #dc2626;
+  --danger: #cd2323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
   --danger-bg: #fef2f2;
@@ -39549,11 +39727,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
-  --warn-text: #a16207;
+  --warn: #975c07;
+  --warn-text: #975c07;
   --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0d9488;
+  --ok: #147b3b;
+  --ok-2: #0b786e;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -39578,13 +39756,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #f4f4f6;
   --text-strong: #cbcbcd;
   --text-body: #a6a6a9;
-  --text-muted: #7d7d80;
-  --text-dim: #7f7f8c;
+  --text-muted: #8a8a8d;
+  --text-dim: #82828e;
   --text-faint: #7f7f8c;
-  --text-faint-2: #747480;
+  --text-faint-2: #82828d;
   --accent: #818cf8;
-  --accent-strong: #656dc1;
-  --accent-strong-2: #656dc1;
+  --accent-strong: #878dcf;
+  --accent-strong-2: #878dcf;
   --accent-soft-2: #43487b;
   --accent-bg: #3a3f70;
   --accent-bg-2: #3a3f70;
@@ -39626,13 +39804,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #e3ecfa;
   --text-strong: #bcc4d3;
   --text-body: #99a1b0;
-  --text-muted: #727a89;
+  --text-muted: #848b98;
   --text-dim: #6a86a8;
   --text-faint: #6a86a8;
-  --text-faint-2: #607a9a;
+  --text-faint-2: #6d85a2;
   --accent: #3b82f6;
-  --accent-strong: #2e65c0;
-  --accent-strong-2: #2e65c0;
+  --accent-strong: #6d93d3;
+  --accent-strong-2: #6d93d3;
   --accent-soft-2: #204380;
   --accent-bg: #1b3a6f;
   --accent-bg-2: #1b3a6f;
@@ -39674,13 +39852,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #dff2e8;
   --text-strong: #b8cac1;
   --text-body: #96a69e;
-  --text-muted: #6f7e76;
-  --text-dim: #5f8a74;
+  --text-muted: #828f88;
+  --text-dim: #628c77;
   --text-faint: #5f8a74;
-  --text-faint-2: #567e6a;
+  --text-faint-2: #678b79;
   --accent: #10b981;
-  --accent-strong: #0c9065;
-  --accent-strong-2: #0c9065;
+  --accent-strong: #38a481;
+  --accent-strong-2: #38a481;
   --accent-soft-2: #0c5d41;
   --accent-bg: #07533a;
   --accent-bg-2: #07533a;
@@ -39722,13 +39900,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #f0e6fa;
   --text-strong: #c8bfd2;
   --text-body: #a59caf;
-  --text-muted: #7e7587;
-  --text-dim: #8a6ba8;
+  --text-muted: #8d8695;
+  --text-dim: #9275ae;
   --text-faint: #8a6ba8;
-  --text-faint-2: #7e629a;
+  --text-faint-2: #8f76a7;
   --accent: #a855f7;
-  --accent-strong: #8342c1;
-  --accent-strong-2: #8342c1;
+  --accent-strong: #a97dd4;
+  --accent-strong-2: #a97dd4;
   --accent-soft-2: #572d7f;
   --accent-bg: #4c266f;
   --accent-bg-2: #4c266f;
@@ -39770,13 +39948,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #faeee1;
   --text-strong: #d1c6ba;
   --text-body: #aca297;
-  --text-muted: #837a70;
+  --text-muted: #918980;
   --text-dim: #a08060;
   --text-faint: #a08060;
-  --text-faint-2: #927557;
+  --text-faint-2: #997d61;
   --accent: #f97316;
-  --accent-strong: #c25a11;
-  --accent-strong-2: #c25a11;
+  --accent-strong: #cf7d43;
+  --accent-strong-2: #cf7d43;
   --accent-soft-2: #7c3c0e;
   --accent-bg: #70340a;
   --accent-bg-2: #70340a;
@@ -39818,10 +39996,10 @@ option { background: var(--surface); color: var(--text); }
   --text: #fafafa;
   --text-strong: #cecece;
   --text-body: #a7a7a7;
-  --text-muted: #7b7b7b;
-  --text-dim: #7a7a80;
+  --text-muted: #838383;
+  --text-dim: #7b7b81;
   --text-faint: #7a7a80;
-  --text-faint-2: #6e6e74;
+  --text-faint-2: #7b7b81;
   --accent: #d4d4d8;
   --accent-strong: #a5a5a8;
   --accent-strong-2: #a5a5a8;
@@ -39866,10 +40044,10 @@ option { background: var(--surface); color: var(--text); }
   --text: #dbe7f5;
   --text-strong: #b6c1d0;
   --text-body: #96a0af;
-  --text-muted: #717a89;
-  --text-dim: #6b87a8;
+  --text-muted: #888f9c;
+  --text-dim: #6e89aa;
   --text-faint: #6b87a8;
-  --text-faint-2: #627c9b;
+  --text-faint-2: #7289a5;
   --accent: #7dd3fc;
   --accent-strong: #62a5c5;
   --accent-strong-2: #62a5c5;
@@ -39914,13 +40092,13 @@ option { background: var(--surface); color: var(--text); }
   --text: #f7e9ee;
   --text-strong: #cec1c6;
   --text-body: #aa9da2;
-  --text-muted: #81757a;
+  --text-muted: #8f8489;
   --text-dim: #a67d8b;
   --text-faint: #a67d8b;
-  --text-faint-2: #98727e;
+  --text-faint-2: #9a7581;
   --accent: #fb7185;
-  --accent-strong: #c45868;
-  --accent-strong-2: #c45868;
+  --accent-strong: #cd7380;
+  --accent-strong-2: #cd7380;
   --accent-soft-2: #7c3844;
   --accent-bg: #71333c;
   --accent-bg-2: #71333c;
@@ -40603,13 +40781,16 @@ option { background: var(--surface); color: var(--text); }
     </div>
     <div class="settings-tabs">
       <nav class="settings-tabbar" role="tablist">
+        <div class="settings-tab-group" role="presentation">基础</div>
         <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="compact">上下文与压缩</button>
+        <div class="settings-tab-group" role="presentation">能力</div>
         <button class="settings-tab" type="button" role="tab" data-tab="bots">机器人</button>
         <button class="settings-tab" type="button" role="tab" data-tab="image-tools">图片工具</button>
-        <button class="settings-tab" type="button" role="tab" data-tab="tasks">任务子代理</button>
-        <button class="settings-tab" type="button" role="tab" data-tab="compact">压缩</button>
-        <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="tasks">子代理</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH/SFTP</button>
+        <div class="settings-tab-group" role="presentation">其他</div>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
         <button class="settings-tab" type="button" role="tab" data-tab="help">帮助</button>
       </nav>
@@ -41567,6 +41748,10 @@ let streamLastRender = 0;
 let streamRenderedText = null;
 let streamThinkingEl = null;
 let streamThinkingBody = null;
+let streamThinkingSummary = null;
+let streamThinkingStartedAt = null;
+let streamThinkingActive = false;
+let streamThinkingTimer = null;
 let autoScroll = true;
 let modelInfoProvider = "";
 let modelInfoModel = "";
@@ -41599,6 +41784,14 @@ function newPane(el, key) {
     streamRenderTimer: null,
     streamThinkingEl: null,
     streamThinkingBody: null,
+    streamThinkingSummary: null,
+    streamThinkingStartedAt: null,
+    streamThinkingActive: false,
+    streamThinkingTimer: null,
+    latencyState: {},
+    latencyThinkingStartedAt: null,
+    latencyThinkingActive: false,
+    latencyTimer: null,
     toolDetailIndex: new Map(),
     lastToolDetail: null,
     // 实时命令输出窗口：它持有 DOM 引用，必须跟着会话走，
@@ -41640,6 +41833,18 @@ function collectGlobals(pane) {
   pane.streamRenderTimer = streamRenderTimer;
   pane.streamThinkingEl = streamThinkingEl;
   pane.streamThinkingBody = streamThinkingBody;
+  pane.streamThinkingSummary = streamThinkingSummary;
+  pane.streamThinkingStartedAt = streamThinkingStartedAt;
+  pane.streamThinkingActive = streamThinkingActive;
+  pane.streamThinkingTimer = streamThinkingTimer;
+  if (latencyTimer !== null) {
+    clearInterval(latencyTimer);
+    latencyTimer = null;
+  }
+  pane.latencyState = latencyState;
+  pane.latencyThinkingStartedAt = latencyThinkingStartedAt;
+  pane.latencyThinkingActive = latencyThinkingActive;
+  pane.latencyTimer = null;
   pane.toolDetailIndex = toolDetailIndex;
   pane.lastToolDetail = lastToolDetail;
   pane.liveOut = liveOut;
@@ -41654,6 +41859,14 @@ function applyGlobals(pane) {
   streamRenderTimer = pane.streamRenderTimer;
   streamThinkingEl = pane.streamThinkingEl;
   streamThinkingBody = pane.streamThinkingBody;
+  streamThinkingSummary = pane.streamThinkingSummary;
+  streamThinkingStartedAt = pane.streamThinkingStartedAt;
+  streamThinkingActive = pane.streamThinkingActive;
+  streamThinkingTimer = pane.streamThinkingTimer;
+  latencyState = pane.latencyState || {};
+  latencyThinkingStartedAt = pane.latencyThinkingStartedAt;
+  latencyThinkingActive = pane.latencyThinkingActive;
+  latencyTimer = null;
   toolDetailIndex = pane.toolDetailIndex;
   lastToolDetail = pane.lastToolDetail;
   liveOut = pane.liveOut;
@@ -41722,8 +41935,19 @@ function switchToPane(key, options) {
     pane.streamBubble = null;
     pane.streamText = "";
     pane.streamRenderedText = null;
+    if (pane.streamThinkingTimer !== null) {
+      clearInterval(pane.streamThinkingTimer);
+    }
     pane.streamThinkingEl = null;
     pane.streamThinkingBody = null;
+    pane.streamThinkingSummary = null;
+    pane.streamThinkingStartedAt = null;
+    pane.streamThinkingActive = false;
+    pane.streamThinkingTimer = null;
+    pane.latencyState = {};
+    pane.latencyThinkingStartedAt = null;
+    pane.latencyThinkingActive = false;
+    pane.latencyTimer = null;
     pane.toolDetailIndex = new Map();
     pane.lastToolDetail = null;
     pane.liveOut = { lines: [], pre: null, detail: null, summary: null, base: "" };
@@ -41741,6 +41965,8 @@ function switchToPane(key, options) {
   curPaneKey = key;
   logEl = pane.el;
   applyGlobals(pane);
+  ensureLatencyTimer();
+  renderLatencyMeter();
   // 状态栏是全局的一行，但它上面的提示常常是"这一格会话"的（处理中、
   // 已停止、请求失败）。切过去要换成那一格自己的，否则上一格的信息会
   // 留在下面显示。与具体会话无关的提示（设置已保存之类）保持不动。
@@ -41917,24 +42143,24 @@ const THEME_CATALOG = [
     { id: "auto", label: "跟随系统", auto: true },
   ]},
   { group: "浅色", items: [
-    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#78787f", accent: "#4f46e5", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "sand", label: "沙丘", bg: "#faf4e8", border: "#d1c6b0", text: "#221a10", dim: "#7d6e56", accent: "#b45309", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "ocean", label: "海雾", bg: "#eaf3fb", border: "#b3c7d8", text: "#0a1f2e", dim: "#5b7a91", accent: "#0369a1", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#8a5d68", accent: "#be123c", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "forest", label: "林间", bg: "#eef6ee", border: "#b7ccb7", text: "#0d1f12", dim: "#5f7a64", accent: "#15803d", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#5f6879", accent: "#4338ca", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "paper", label: "米黄", bg: "#f7f5ee", border: "#cac5b7", text: "#1a1a17", dim: "#78766b", accent: "#3f3f46", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "lilac", label: "薰衣草", bg: "#f4f1fb", border: "#c8bfd8", text: "#1c1330", dim: "#6f6288", accent: "#7c3aed", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#6f6f70", accent: "#4f46e5", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "sand", label: "沙丘", bg: "#faf4e8", border: "#d1c6b0", text: "#221a10", dim: "#6e6860", accent: "#b45309", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
+    { id: "ocean", label: "海雾", bg: "#eaf3fb", border: "#b3c7d8", text: "#0a1f2e", dim: "#5d6871", accent: "#0369a1", ok: "#147a3a", warn: "#975c07", danger: "#cd2323" },
+    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#746468", accent: "#be123c", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
+    { id: "forest", label: "林间", bg: "#eef6ee", border: "#b7ccb7", text: "#0d1f12", dim: "#626b63", accent: "#15803d", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
+    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#63656d", accent: "#4338ca", ok: "#147739", warn: "#945a06", danger: "#c82323" },
+    { id: "paper", label: "米黄", bg: "#f7f5ee", border: "#cac5b7", text: "#1a1a17", dim: "#6a6965", accent: "#3f3f46", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
+    { id: "lilac", label: "薰衣草", bg: "#f4f1fb", border: "#c8bfd8", text: "#1c1330", dim: "#696573", accent: "#7c3aed", ok: "#147b3b", warn: "#975c07", danger: "#cd2323" },
   ]},
   { group: "深色", items: [
-    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#7f7f8c", accent: "#818cf8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#6a86a8", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#5f8a74", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "plum", label: "梅紫", bg: "#140c1c", border: "#4b395d", text: "#f0e6fa", dim: "#8a6ba8", accent: "#a855f7", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#a08060", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#7a7a80", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#6b87a8", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "wine", label: "酒红", bg: "#150a0e", border: "#503541", text: "#f7e9ee", dim: "#a67d8b", accent: "#fb7185", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#8a8a8d", accent: "#818cf8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#848b98", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#828f88", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "plum", label: "梅紫", bg: "#140c1c", border: "#4b395d", text: "#f0e6fa", dim: "#8d8695", accent: "#a855f7", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#918980", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#838383", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#888f9c", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "wine", label: "酒红", bg: "#150a0e", border: "#503541", text: "#f7e9ee", dim: "#8f8489", accent: "#fb7185", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
   ]},
 ];
 
@@ -41955,7 +42181,7 @@ function themeCard(item) {
   preview.className = "preview";
   if (item.auto) {
     // 跟随系统：左半深、右半浅，一眼看出是"两套都跟系统"。
-    preview.style.background = "linear-gradient(90deg, #0f0f11 0 50%, #f7f7f8 50% 100%)";
+    preview.style.background = "linear-gradient(90deg, #101014 0 50%, #f7f7f8 50% 100%)";
     preview.style.borderBottomColor = "var(--border)";
     for (const cls of ["pv-line", "pv-line", "pv-line"]) {
       const line = document.createElement("div");
@@ -42150,6 +42376,11 @@ const ctxMeterEl = document.getElementById("ctx-meter");
 let ctxMeterLastLabel = "";
 let ctxMeterLastPercent = null;
 let ctxMeterLastEstimated = false;
+const latencyMeterEl = document.getElementById("latency-meter");
+let latencyState = {};
+let latencyThinkingStartedAt = null;
+let latencyThinkingActive = false;
+let latencyTimer = null;
 const inputEl = document.getElementById("input");
 const sendEl = document.getElementById("send");
 const stopEl = document.getElementById("stop");
@@ -43624,15 +43855,57 @@ function finishStreamBubble(fullText, images) {
   scrollLog();
 }
 
+function updateThinkingSummary(durationMs) {
+  if (!streamThinkingSummary) return;
+  let duration = durationMs;
+  if (typeof duration !== "number") {
+    if (streamThinkingEl && typeof streamThinkingEl.__durationMs === "number") {
+      duration = streamThinkingEl.__durationMs;
+    } else if (streamThinkingStartedAt !== null) {
+      duration = Date.now() - streamThinkingStartedAt;
+    }
+  }
+  const value = formatLatencyValue(duration);
+  if (streamThinkingActive) {
+    streamThinkingSummary.textContent = "thinking… " + (value || "0ms");
+  } else {
+    streamThinkingSummary.textContent = "thinking done" + (value ? " · " + value : "");
+  }
+}
+
+function stopThinkingTimer() {
+  if (streamThinkingTimer !== null) {
+    clearInterval(streamThinkingTimer);
+    streamThinkingTimer = null;
+  }
+}
+
 function beginStreamThinking() {
-  if (streamThinkingEl) return;
+  if (streamThinkingEl) {
+    streamThinkingActive = true;
+    if (typeof latencyState.thinking_duration_ms === "number" && isFinite(latencyState.thinking_duration_ms)) {
+      streamThinkingStartedAt = Date.now() - latencyState.thinking_duration_ms;
+    } else if (streamThinkingStartedAt === null) {
+      streamThinkingStartedAt = Date.now();
+    }
+    if (streamThinkingEl.__durationMs !== undefined) {
+      streamThinkingEl.__durationMs = undefined;
+    }
+    updateThinkingSummary();
+    if (streamThinkingTimer === null) {
+      streamThinkingTimer = setInterval(() => {
+        if (streamThinkingActive) updateThinkingSummary();
+      }, 200);
+    }
+    return;
+  }
   // 同理：开始思考时不收尾正文气泡。交错流下反复收尾会把同一段正文
   // 拆成多个气泡；真正收尾交给 thinking_end / content 事件。
   // 思考内容用可折叠块：默认收起来，不占用对话区，想看的点开即可。
   const details = document.createElement("details");
   details.className = "thinking-block";
   const summary = document.createElement("summary");
-  summary.textContent = "思考";
+  summary.textContent = "thinking… 0ms";
   details.appendChild(summary);
   const body = document.createElement("div");
   body.className = "thinking-body";
@@ -43640,6 +43913,19 @@ function beginStreamThinking() {
   logEl.appendChild(details);
   streamThinkingEl = details;
   streamThinkingBody = body;
+  streamThinkingSummary = summary;
+  streamThinkingStartedAt = (
+    typeof latencyState.thinking_duration_ms === "number" && isFinite(latencyState.thinking_duration_ms)
+      ? Date.now() - latencyState.thinking_duration_ms
+      : Date.now()
+  );
+  streamThinkingActive = true;
+  updateThinkingSummary();
+  if (streamThinkingTimer === null) {
+    streamThinkingTimer = setInterval(() => {
+      if (streamThinkingActive) updateThinkingSummary();
+    }, 200);
+  }
   scrollLog();
 }
 
@@ -43649,12 +43935,52 @@ function appendStreamThinking(text) {
     // 思考是逐段追加的纯文本，不做 Markdown 渲染（它本身也不是回答）。
     streamThinkingBody.textContent += text;
   }
+  updateThinkingSummary();
   scrollLog();
 }
 
+function finishStreamThinking(durationMs) {
+  if (!streamThinkingEl) return;
+  streamThinkingActive = false;
+  let duration = durationMs;
+  if (typeof duration !== "number" && typeof streamThinkingEl.__durationMs === "number") {
+    duration = streamThinkingEl.__durationMs;
+  }
+  if (typeof duration !== "number" && streamThinkingStartedAt !== null) {
+    duration = Date.now() - streamThinkingStartedAt;
+  }
+  if (typeof duration === "number") {
+    streamThinkingEl.__durationMs = duration;
+  }
+  stopThinkingTimer();
+  updateThinkingSummary(duration);
+}
+
 function endStreamThinking() {
+  finishStreamThinking();
+  stopThinkingTimer();
   streamThinkingEl = null;
   streamThinkingBody = null;
+  streamThinkingSummary = null;
+  streamThinkingStartedAt = null;
+  streamThinkingActive = false;
+}
+
+function addThinkingBlock(text, durationMs, ttftMs) {
+  const details = document.createElement("details");
+  details.className = "thinking-block";
+  const summary = document.createElement("summary");
+  const duration = formatLatencyValue(durationMs);
+  summary.textContent = "thinking done" + (duration ? " · " + duration : "");
+  const ttft = formatLatencyValue(ttftMs);
+  if (ttft) summary.title = "thinking first " + ttft;
+  details.appendChild(summary);
+  const body = document.createElement("div");
+  body.className = "thinking-body";
+  body.textContent = text || "";
+  details.appendChild(body);
+  (historyFragment || logEl).appendChild(details);
+  if (!historyFragment) scrollLog();
 }
 
 function addMarkdown(text, images) {
@@ -44153,7 +44479,13 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null) {
   cancelStreamRender();
   streamBubble = null;
   streamText = "";
+  stopThinkingTimer();
   streamThinkingEl = null;
+  streamThinkingBody = null;
+  streamThinkingSummary = null;
+  streamThinkingStartedAt = null;
+  streamThinkingActive = false;
+  clearLatencyMeter();
   // 清空容器也把实时输出窗口和工具块的引用一起断开：它们指着刚被移除的节点，
   // 不断开的话后续命令输出会继续写进一个不在文档里的 <pre>，界面上一个字都
   // 看不到，像是"命令在跑但没有任何输出"。下一次 addToolDetail 会重新建。
@@ -44176,11 +44508,14 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null) {
       ? Math.max(0, Number(planRecord.anchor) || 0)
       : -1;
     for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
-      if (!planInserted && planRecord && planAnchor <= messageIndex) {
+      const message = messages[messageIndex];
+      const sourceIndex = typeof message.message_index === "number"
+        ? message.message_index
+        : messageIndex;
+      if (!planInserted && planRecord && planAnchor <= sourceIndex) {
         addPlanBlock("", planRecord);
         planInserted = true;
       }
-      const message = messages[messageIndex];
       if (message.role === "notice") {
         if (inplaceCompact) {
           appendCompactBlock(message, fragment);
@@ -44191,6 +44526,8 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null) {
         addToolDetail(formatToolCall(message), message.call_id, message.name, message.arguments);
       } else if (message.role === "tool_result") {
         addToolResult(message.text || "", message.tool_call_id);
+      } else if (message.role === "thinking") {
+        addThinkingBlock(message.text, message.duration_ms, message.ttft_ms);
       } else if (message.role === "assistant") {
         // 图和文字一起交给 addMarkdown，保证它们在同一条消息里。
         addMarkdown(message.text, message.images || []);
@@ -45907,6 +46244,114 @@ function formatContextSize(value) {
   if (number >= 1000000) return (number / 1000000).toFixed(1) + "M";
   if (number >= 1000) return Math.round(number / 1000) + "k";
   return String(number);
+}
+
+function formatLatencyValue(value) {
+  const number = Number(value);
+  if (!isFinite(number) || number < 0) return "";
+  if (number >= 1000) return (number / 1000).toFixed(1) + "s";
+  return Math.round(number) + "ms";
+}
+
+function stopLatencyTimer() {
+  if (latencyTimer !== null) {
+    clearInterval(latencyTimer);
+    latencyTimer = null;
+  }
+}
+
+function clearLatencyMeter() {
+  stopLatencyTimer();
+  latencyState = {};
+  latencyThinkingStartedAt = null;
+  latencyThinkingActive = false;
+  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
+  if (pane) {
+    pane.latencyState = {};
+    pane.latencyThinkingStartedAt = null;
+    pane.latencyThinkingActive = false;
+    pane.latencyTimer = null;
+  }
+  if (latencyMeterEl) {
+    latencyMeterEl.hidden = true;
+    latencyMeterEl.textContent = "";
+    latencyMeterEl.classList.remove("active");
+  }
+}
+
+function renderLatencyMeter() {
+  if (!latencyMeterEl) return;
+  const bits = [];
+  const thinkingTtft = formatLatencyValue(latencyState.thinking_ttft_ms);
+  if (thinkingTtft) bits.push("think first " + thinkingTtft);
+  let thinkingDuration = latencyState.thinking_duration_ms;
+  if (latencyThinkingActive && latencyThinkingStartedAt !== null) {
+    thinkingDuration = Date.now() - latencyThinkingStartedAt;
+  }
+  const thinkingText = formatLatencyValue(thinkingDuration);
+  if (thinkingText) {
+    bits.push((latencyThinkingActive ? "thinking active " : "thinking done ") + thinkingText);
+  }
+  const contentTtft = formatLatencyValue(latencyState.content_ttft_ms);
+  if (contentTtft) bits.push("ttft " + contentTtft);
+  const request = formatLatencyValue(latencyState.request_ms);
+  if (!bits.length && request) bits.push("request " + request);
+  latencyMeterEl.hidden = bits.length === 0;
+  latencyMeterEl.textContent = bits.join(" · ");
+  latencyMeterEl.classList.toggle("active", latencyThinkingActive);
+}
+
+function applyLatencyData(data) {
+  if (!data || typeof data !== "object") return;
+  for (const key of [
+    "thinking_ttft_ms", "thinking_duration_ms",
+    "content_ttft_ms", "request_ms",
+  ]) {
+    if (typeof data[key] === "number" && isFinite(data[key])) {
+      latencyState[key] = data[key];
+    }
+  }
+  if (data.thinking_active === true) {
+    latencyThinkingActive = true;
+    if (typeof data.thinking_duration_ms === "number" && isFinite(data.thinking_duration_ms)) {
+      latencyThinkingStartedAt = Date.now() - data.thinking_duration_ms;
+    } else if (latencyThinkingStartedAt === null) {
+      latencyThinkingStartedAt = Date.now();
+    }
+  } else if (data.thinking_complete === true || data.thinking_active === false) {
+    latencyThinkingActive = false;
+  }
+}
+
+function ensureLatencyTimer() {
+  if (!latencyMeterEl) {
+    stopLatencyTimer();
+    return;
+  }
+  if (latencyThinkingActive) {
+    if (latencyTimer === null) {
+      latencyTimer = setInterval(() => {
+        if (latencyThinkingActive) renderLatencyMeter();
+      }, 200);
+    }
+  } else {
+    stopLatencyTimer();
+  }
+}
+
+function updateLatencyFromEvent(data) {
+  applyLatencyData(data);
+  ensureLatencyTimer();
+  renderLatencyMeter();
+}
+
+function finishLatencyMeter() {
+  if (latencyThinkingActive && latencyThinkingStartedAt !== null) {
+    latencyState.thinking_duration_ms = Date.now() - latencyThinkingStartedAt;
+  }
+  latencyThinkingActive = false;
+  stopLatencyTimer();
+  renderLatencyMeter();
 }
 
 // 实时用量/上下文指示器。数据来源有两个：
@@ -50934,16 +51379,30 @@ async function handleStreamCommand(argument) {
   }
 }
 
+function updateLatencyForPane(sessionId, data) {
+  applyLatencyData(data);
+  if (sessionId && sessionId !== curPaneKey) return;
+  ensureLatencyTimer();
+  renderLatencyMeter();
+}
+
 // 单个流式事件的渲染（done 由调用方处理，它要回填 doneEvent）。
 // 抽成函数是为了能把它放进"发送它的那一格会话"的上下文里执行：两条流
 // 可能交错到达（A 在跑，用户切到 B 又发一条），不能依赖"当前显示的是谁"。
 // 返回 true 表示这条事件代表失败。
 function dispatchStreamEvent(event, sessionId) {
   let failed = false;
-  if (event.type === "content_start") beginStreamBubble();
+  if (event.type === "content_start") {
+    updateLatencyForPane(sessionId, event.data);
+    beginStreamBubble();
+  }
   else if (event.type === "content_delta") appendStreamDelta(event.text);
-  else if (event.type === "thinking_delta") appendStreamThinking(event.text);
+  else if (event.type === "thinking_delta") {
+    updateLatencyForPane(sessionId, event.data);
+    appendStreamThinking(event.text);
+  }
   else if (event.type === "content") {
+    updateLatencyForPane(sessionId, event.data);
     endStreamThinking();
     // 生成的图：后端在 content 事件的 data.images 里带上 {id, name}。
     // 一起传给 finishStreamBubble，让图和这句回复待在同一条消息里。
@@ -51015,20 +51474,31 @@ function dispatchStreamEvent(event, sessionId) {
   }
   else if (event.type === "thinking") {
     finishStreamBubble();
-    // 没走流式（或没开 thinking_delta）时，这里才需要整段显示思考。
-    if (!streamThinkingEl) {
-      addLine("tool", "思考: " + event.text);
+    updateLatencyForPane(sessionId, event.data);
+    const payload = event.data || {};
+    if (streamThinkingEl) {
+      if (streamThinkingBody) streamThinkingBody.textContent = event.text;
+      finishStreamThinking(payload.thinking_duration_ms);
+    } else {
+      addThinkingBlock(
+        event.text,
+        payload.thinking_duration_ms,
+        payload.thinking_ttft_ms
+      );
     }
     endStreamThinking();
   }
   else if (event.type === "thinking_end") {
     // 思考流式结束：内容已经在 thinking_delta 里逐段显示过了，
     // 这里只收尾，不再追加任何文字。
-    endStreamThinking();
+    updateLatencyForPane(sessionId, event.data);
+    const payload = event.data || {};
+    finishStreamThinking(payload.thinking_duration_ms);
   }
   else if (event.type === "usage_live") {
     // 每次模型调用后到达的精简用量。优先用事件里的结构化 data；
     // 老服务端只给 text，此时回退到解文本。
+    updateLatencyForPane(sessionId, event.data);
     if (event.data && typeof event.data.window === "number") {
       renderContextMeter(event.data);
     } else {
@@ -51038,6 +51508,7 @@ function dispatchStreamEvent(event, sessionId) {
   else if (event.type === "usage") {
     finishStreamBubble();
     endStreamThinking();
+    updateLatencyForPane(sessionId, event.data);
     // 整轮结束时的完整用量（含 total）：状态条和对话流都更新。
     if (event.data && typeof event.data.window === "number") {
       renderContextMeter(event.data);
@@ -51122,6 +51593,11 @@ async function attachToTurn(sessionId) {
     // 已经跑完了：服务端回的是普通 JSON，没有流可挂。
     if (!response.ok || !(response.headers.get("content-type") || "").includes("event-stream")) {
       pane.attached = false;
+      pane.busy = false;
+      pane.waiting = false;
+      clearSessionStatus(sessionId);
+      closeApprovalModal();
+      syncSessionControls();
       // 拉一次最新历史，把跑完的内容补上来。
       try {
         const data = await api("/api/open", { session: sessionId });
@@ -51153,6 +51629,7 @@ async function attachToTurn(sessionId) {
           withPane(() => {
             finishStreamBubble();
             endStreamThinking();
+            if (!sessionId || sessionId === curPaneKey) finishLatencyMeter();
             closeApprovalModal();
           });
           pane.attached = false;
@@ -51174,6 +51651,12 @@ async function attachToTurn(sessionId) {
     }
   } catch (err) {
     // 断线/取消：不要留一个“已挂”标记卡住下次重试。
+    const busy = await reconcileBusy(sessionId);
+    if (busy === false) {
+      clearSessionStatus(sessionId);
+      closeApprovalModal();
+      syncSessionControls();
+    }
   } finally {
     pane.attached = false;
   }
@@ -51330,8 +51813,15 @@ async function send(explicitText) {
   runPane.streamBubble = null;
   runPane.streamText = "";
   runPane.streamRenderedText = null;
+  if (runPane.streamThinkingTimer !== null) {
+    clearInterval(runPane.streamThinkingTimer);
+  }
   runPane.streamThinkingEl = null;
   runPane.streamThinkingBody = null;
+  runPane.streamThinkingSummary = null;
+  runPane.streamThinkingStartedAt = null;
+  runPane.streamThinkingActive = false;
+  runPane.streamThinkingTimer = null;
   runPane.toolDetailIndex = new Map();
   runPane.autoScroll = true;
   const controller = new AbortController();
@@ -51347,6 +51837,13 @@ async function send(explicitText) {
     streamText = "";
     streamThinkingEl = null;
     streamThinkingBody = null;
+    streamThinkingSummary = null;
+    streamThinkingStartedAt = null;
+    streamThinkingActive = false;
+    if (streamThinkingTimer !== null) {
+      clearInterval(streamThinkingTimer);
+      streamThinkingTimer = null;
+    }
     autoScroll = true;
     chatController = controller;
     scrollLog(true);
@@ -51383,11 +51880,14 @@ async function send(explicitText) {
         if (back) applyGlobals(back);
         logEl = back ? back.el : logRootEl;
         curPaneKey = previous;
+        ensureLatencyTimer();
+        renderLatencyMeter();
       }
     }
     return result;
   };
   // 这两个要放在 try 外面：finally 里要读它们判断这一轮是否正常收尾。
+  clearLatencyMeter();
   let doneEvent = null;
   let failed = false;
   try {
@@ -51421,6 +51921,7 @@ async function send(explicitText) {
           withPane(() => {
             finishStreamBubble();
             endStreamThinking();
+            if (runKey === curPaneKey) finishLatencyMeter();
             closeApprovalModal();
           });
           doneEvent = event;
@@ -51475,6 +51976,7 @@ async function send(explicitText) {
     withPane(() => {
       finishStreamBubble();
       endStreamThinking();
+      if (runKey === curPaneKey) finishLatencyMeter();
     });
     const aborted = controller.signal.aborted;
     if (runPane.controller === controller) runPane.controller = null;
@@ -52177,7 +52679,7 @@ class WebSession:
             if self._history_cache_key == key and self._history_cache_value is not None:
                 return self._history_cache_value
             messages = list(self._messages)
-        view = history_view(messages, lazy_images=True, include_tools=True)
+        view = history_view(messages, lazy_images=True, include_tools=True, include_thinking=True)
         with self._lock:
             if (
                 len(self._messages) == key[0]
@@ -52372,7 +52874,7 @@ class WebSession:
         with self._lock:
             self._messages_revision += 1
             self._last_activity = time.monotonic()
-            return stats, history_view(messages, lazy_images=True, include_tools=True)
+            return stats, history_view(messages, lazy_images=True, include_tools=True, include_thinking=True)
 
     def reset(self) -> None:
         """Turn this slot back into an empty, not-yet-saved conversation."""
@@ -57996,6 +58498,7 @@ class _WinVtInput:
             target=self._read_loop, name="win-vt-input", daemon=True
         )
         self._reader.start()
+        self._thread_id = getattr(self._reader, "native_id", None)
         # Kept for callers that look at mouse coordinates.
         self.last_mouse_row = -1
         self.last_mouse_col = -1
@@ -58029,11 +58532,35 @@ class _WinVtInput:
 
     def close(self) -> None:
         self._stop.set()
+        thread_id = self._thread_id
+        if thread_id:
+            try:
+                from ctypes import wintypes
+                handle_type = self.ctypes.c_void_p
+                self.kernel32.OpenThread.argtypes = [
+                    wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+                ]
+                self.kernel32.OpenThread.restype = handle_type
+                self.kernel32.CancelSynchronousIo.argtypes = [handle_type]
+                self.kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+                self.kernel32.CloseHandle.argtypes = [handle_type]
+                handle = self.kernel32.OpenThread(0x0001, False, thread_id)
+                if handle:
+                    try:
+                        self.kernel32.CancelSynchronousIo(handle)
+                    finally:
+                        self.kernel32.CloseHandle(handle)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
         if self.old_mode is not None:
             try:
                 self.kernel32.SetConsoleMode(self.handle, self.old_mode)
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            self._reader.join(timeout=0.2)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class _WinConsoleInput:
@@ -58151,9 +58678,17 @@ class _WinConsoleInput:
                     delta = ctypes.c_short(event.dwButtonState >> 16).value
                     self._debug(f"wheel delta={delta} y={self.last_mouse_row}")
                     return 2003 if delta > 0 else 2004
-                if event.dwEventFlags == 0 and (event.dwButtonState & 0x0001):
-                    self._debug(f"click y={self.last_mouse_row} x={self.last_mouse_col}")
-                    return 2005
+                if event.dwEventFlags & 0x0001:
+                    if event.dwButtonState & 0x0001:
+                        self._debug(f"drag y={self.last_mouse_row} x={self.last_mouse_col}")
+                        return 2006
+                    continue
+                if event.dwEventFlags == 0:
+                    if event.dwButtonState & 0x0001:
+                        self._debug(f"click y={self.last_mouse_row} x={self.last_mouse_col}")
+                        return 2008
+                    self._debug(f"release y={self.last_mouse_row} x={self.last_mouse_col}")
+                    return 2007
                 continue
             if record.EventType != KEY_EVENT:
                 self._debug(f"event type={record.EventType}")
@@ -58810,18 +59345,189 @@ _TUI_COMMANDS = (
     "/sandbox", "/trace", "/notifications", "/commands", "/context",
     "/session", "/config", "/mcp", "/ssh", "/skill", "/memory",
     "/schedule", "/compress", "/bot", "/confirm", "/goal", "/plan", "/stream",
-    "/save", "/fork", "/rewind", "/copy", "/expand", "/exit",
+    "/save", "/fork", "/rewind", "/expand", "/exit",
 )
+
+
+def _windows_clipboard_write(text: str) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle_type = ctypes.c_void_p
+        user32.GetConsoleWindow.restype = handle_type
+        owner = user32.GetConsoleWindow()
+        user32.OpenClipboard.argtypes = [handle_type]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, handle_type]
+        user32.SetClipboardData.restype = handle_type
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = handle_type
+        kernel32.GlobalLock.argtypes = [handle_type]
+        kernel32.GlobalLock.restype = handle_type
+        kernel32.GlobalUnlock.argtypes = [handle_type]
+        kernel32.GlobalFree.argtypes = [handle_type]
+        kernel32.GlobalFree.restype = handle_type
+        data = (str(text) + "\0").encode("utf-16-le")
+        opened = False
+        for _ in range(10):
+            if user32.OpenClipboard(owner):
+                opened = True
+                break
+            time.sleep(0.01)
+        if not opened:
+            return False
+        handle = None
+        try:
+            if not user32.EmptyClipboard():
+                return False
+            handle = kernel32.GlobalAlloc(0x0002, len(data))
+            if not handle:
+                return False
+            pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                return False
+            ctypes.memmove(pointer, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(13, handle):
+                return False
+            handle = None
+            return True
+        finally:
+            user32.CloseClipboard()
+            if handle:
+                kernel32.GlobalFree(handle)
+    except Exception:  # noqa: BLE001 - clipboard is best effort
+        return False
+
+
+def _windows_clipboard_read() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle_type = ctypes.c_void_p
+        user32.GetConsoleWindow.restype = handle_type
+        owner = user32.GetConsoleWindow()
+        user32.OpenClipboard.argtypes = [handle_type]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = handle_type
+        user32.CloseClipboard.restype = wintypes.BOOL
+        kernel32.GlobalLock.argtypes = [handle_type]
+        kernel32.GlobalLock.restype = handle_type
+        kernel32.GlobalUnlock.argtypes = [handle_type]
+        opened = False
+        for _ in range(10):
+            if user32.OpenClipboard(owner):
+                opened = True
+                break
+            time.sleep(0.01)
+        if not opened:
+            return ""
+        try:
+            handle = user32.GetClipboardData(13)
+            if not handle:
+                return ""
+            pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                return ""
+            try:
+                return ctypes.wstring_at(pointer)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception:  # noqa: BLE001 - clipboard is best effort
+        return ""
+
+
+_TUI_CLIPBOARD: dict[str, Any] = {"root": None, "text": ""}
+
+
+def _tui_clipboard_write(text: str) -> bool:
+    try:
+        import tkinter as tk
+    except Exception:  # noqa: BLE001 - optional tkinter
+        return False
+    root = _TUI_CLIPBOARD.get("root")
+    try:
+        if root is None:
+            root = tk.Tk()
+            root.withdraw()
+            _TUI_CLIPBOARD["root"] = root
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        root.update()
+        _TUI_CLIPBOARD["text"] = text
+        return True
+    except Exception:  # noqa: BLE001 - no display or Tk failure
+        return False
+
+
+def _tui_clipboard_pump() -> None:
+    root = _TUI_CLIPBOARD.get("root")
+    if root is not None:
+        try:
+            root.update()
+        except Exception:  # noqa: BLE001 - clipboard is best effort
+            pass
+
+
+def _tui_clipboard_close() -> None:
+    root = _TUI_CLIPBOARD.get("root")
+    text = str(_TUI_CLIPBOARD.get("text") or "")
+    _TUI_CLIPBOARD["root"] = None
+    _TUI_CLIPBOARD["text"] = ""
+    if root is not None and text:
+        try:
+            helper = (
+                "import sys,time,tkinter as tk\n"
+                "text=sys.stdin.buffer.read().decode('utf-8')\n"
+                "r=tk.Tk(); r.withdraw(); r.clipboard_clear(); r.clipboard_append(text)\n"
+                "end=time.monotonic()+300\n"
+                "while time.monotonic()<end:\n"
+                "    r.update(); time.sleep(0.05)\n"
+                "r.destroy()\n"
+            )
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name != "nt":
+                kwargs["start_new_session"] = True
+            proc = subprocess.Popen([sys.executable, "-c", helper], **kwargs)
+            if proc.stdin is not None:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+        except Exception:  # noqa: BLE001 - clipboard is best effort
+            pass
+    if root is not None:
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _tui_set_mouse(enabled: bool) -> None:
     """Turn on/off SGR mouse reporting and bracketed paste."""
     if enabled:
-        sequence = "\x1b[?1000h\x1b[?1006h\x1b[?2004h"
+        sequence = "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h"
         if os.name == "nt":
             sequence += "\x1b[?9001h"
     else:
-        sequence = "\x1b[?1000l\x1b[?1006l\x1b[?2004l"
+        sequence = "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l"
         if os.name == "nt":
             sequence += "\x1b[?9001l"
     try:
@@ -58865,17 +59571,63 @@ def _tui_visible_rows(
     return rows[start:end], offset
 
 
+def _tui_line_slice(text: str, start_col: int, end_col: int) -> str:
+    """Slice a rendered line by terminal display columns (end exclusive)."""
+    start_col = max(0, int(start_col))
+    end_col = max(start_col, int(end_col))
+    picked: list[str] = []
+    column = 0
+    for char in str(text):
+        width = _char_width(char)
+        next_column = column + width
+        if next_column > start_col and column < end_col:
+            picked.append(char)
+        column = next_column
+        if column >= end_col:
+            break
+    return "".join(picked)
+
+
+def _tui_selection_text(
+    rows: dict[int, str],
+    start_row: int,
+    start_col: int,
+    end_row: int,
+    end_col: int,
+) -> str:
+    if start_row > end_row or (start_row == end_row and start_col > end_col):
+        start_row, end_row = end_row, start_row
+        start_col, end_col = end_col, start_col
+    parts: list[str] = []
+    for row in range(start_row, end_row + 1):
+        line = rows.get(row)
+        if line is None:
+            continue
+        left = start_col if row == start_row else 0
+        right = end_col if row == end_row else 10 ** 9
+        parts.append(_tui_line_slice(line, left, right).rstrip())
+    while parts and not parts[0]:
+        parts.pop(0)
+    while parts and not parts[-1]:
+        parts.pop()
+    return "\n".join(parts)
+
+
 def _tui_wrap(text: str, width: int) -> list[str]:
     if width <= 4:
         return [text[:width]]
     lines: list[str] = []
     for raw in str(text or "").splitlines() or [""]:
         current = ""
+        current_width = 0
         for char in raw:
-            if len(current) >= width:
+            char_width = _char_width(char)
+            if current and current_width + char_width > width:
                 lines.append(current)
                 current = ""
+                current_width = 0
             current += char
+            current_width += char_width
         lines.append(current)
     return lines or [""]
 
@@ -59011,6 +59763,9 @@ def run_tui(
         "result": None,
         "error": "",
         "cancel": None,
+        "latency": {},
+        "thinking_started": None,
+        "thinking_active": False,
     }
     approval_queue: "queue.Queue[tuple[str, str, queue.Queue]]" = queue.Queue()
     render_cache: "OrderedDict[tuple[Any, ...], list[str]]" = OrderedDict()
@@ -59033,6 +59788,7 @@ def run_tui(
     expand_all_tools = bool(getattr(args, "verbose_tools", False))
     tool_overrides: dict[int, bool] = {}
     thinking_overrides: dict[int, bool] = {}
+    thinking_meta: dict[int, dict[str, Any]] = {}
 
     def set_session(value: Any) -> None:
         session["value"] = value
@@ -59052,13 +59808,18 @@ def run_tui(
         workspace.restore_goal_state(resumed_session.uuid)
         messages[0] = tui_system_message()
         tools = tool_schemas(workspace)
-        history_entries = _tui_history_entries(messages, max(0, int(history_turns)))
+        history_entries, history_thinking_meta = _tui_history_entries(
+            messages, max(0, int(history_turns))
+        )
         transcript.append((
             "system",
             f"── resumed {resumed_session.uuid}{resume_note}; "
             f"showing the last {max(1, int(history_turns))} turn(s) ──",
         ))
         transcript.extend(history_entries)
+        history_base = len(transcript) - len(history_entries)
+        for history_index, meta in history_thinking_meta.items():
+            thinking_meta[history_base + history_index] = meta
         pending_plan = workspace.plan_result
         if isinstance(pending_plan, dict):
             set_plan_block(pending_plan)
@@ -59071,7 +59832,7 @@ def run_tui(
             transcript.append((role, text))
             if len(transcript) > 5000:
                 del transcript[:1000]
-                for mapping in (tool_overrides, thinking_overrides):
+                for mapping in (tool_overrides, thinking_overrides, thinking_meta):
                     shifted = {}
                     for key, value in mapping.items():
                         if key >= 1000:
@@ -59108,6 +59869,22 @@ def run_tui(
     def copy_to_clipboard(text: str) -> bool:
         if not text:
             return False
+        if os.name == "nt":
+            if _windows_clipboard_write(text):
+                return True
+            try:
+                gui_clipboard_write(text)
+                return True
+            except Exception:  # noqa: BLE001 - fall back to OSC52
+                pass
+        else:
+            try:
+                gui_clipboard_write(text)
+                return True
+            except Exception:  # noqa: BLE001 - try Tk/OSC52 next
+                pass
+            if _tui_clipboard_write(text):
+                return True
         try:
             payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
             sys.stdout.write(f"\x1b]52;c;{payload}\x07")
@@ -59119,10 +59896,18 @@ def run_tui(
     def approval_request(action: str, detail: str) -> bool:
         waiter: queue.Queue = queue.Queue(maxsize=1)
         approval_queue.put((action, detail, waiter))
-        try:
-            return bool(waiter.get(timeout=WEB_APPROVAL_TIMEOUT))
-        except queue.Empty:
-            return False
+        deadline = time.monotonic() + WEB_APPROVAL_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            cancel = turn.get("cancel")
+            if cancel is not None and cancel.is_set():
+                return False
+            try:
+                return bool(waiter.get(timeout=min(0.2, remaining)))
+            except queue.Empty:
+                continue
 
     workspace.approval_handler = approval_request
 
@@ -59133,12 +59918,24 @@ def run_tui(
         # and streaming looks disabled.
         emit_data(kind, text, {})
 
+    def remember_latency(data: dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        for key in (
+            "thinking_ttft_ms", "thinking_duration_ms",
+            "content_ttft_ms", "request_ms",
+        ):
+            value = data.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                turn["latency"][key] = float(value)
+
     def emit_data(kind: str, text: str, data: dict[str, Any]) -> None:
         nonlocal status_note, usage_text
         if kind == "content_start":
             with state_lock:
                 streaming["active"] = False
                 streaming["index"] = -1
+                remember_latency(data)
             return
         if kind == "content_delta":
             with state_lock:
@@ -59158,30 +59955,85 @@ def run_tui(
                     transcript.append(("assistant", text))
                 streaming["active"] = False
                 streaming["index"] = -1
+                thinking_stream["active"] = False
+                thinking_stream["index"] = -1
             return
         if kind == "thinking_delta":
             with state_lock:
-                if not thinking_stream["active"]:
-                    transcript.append(("thinking", ""))
-                    thinking_stream["index"] = len(transcript) - 1
-                    thinking_stream["active"] = True
+                remember_latency(data)
                 index = thinking_stream["index"]
+                if (
+                    index < 0
+                    or index >= len(transcript)
+                    or transcript[index][0] != "thinking"
+                ):
+                    transcript.append(("thinking", ""))
+                    index = len(transcript) - 1
+                    thinking_stream["index"] = index
+                    thinking_meta[index] = {
+                        "started": time.monotonic(),
+                        "active": True,
+                        "ttft_ms": None,
+                        "duration_ms": None,
+                    }
+                meta = thinking_meta.setdefault(index, {
+                    "started": time.monotonic(),
+                    "active": True,
+                    "ttft_ms": None,
+                    "duration_ms": None,
+                })
+                ttft = data.get("thinking_ttft_ms") if isinstance(data, dict) else None
+                if isinstance(ttft, (int, float)) and not isinstance(ttft, bool):
+                    meta["ttft_ms"] = float(ttft)
+                duration = data.get("thinking_duration_ms") if isinstance(data, dict) else None
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                    meta["duration_ms"] = float(duration)
+                    meta["started"] = time.monotonic() - float(duration) / 1000
+                meta["active"] = True
+                thinking_stream["active"] = True
+                turn["thinking_active"] = True
+                turn["thinking_started"] = meta.get("started")
                 role, old_text = transcript[index]
                 transcript[index] = (role, old_text + text)
             return
         if kind == "thinking_end":
             with state_lock:
+                remember_latency(data)
+                index = thinking_stream["index"]
+                if 0 <= index < len(transcript) and transcript[index][0] == "thinking":
+                    meta = thinking_meta.setdefault(index, {
+                        "started": None,
+                        "active": False,
+                        "ttft_ms": None,
+                        "duration_ms": None,
+                    })
+                    meta["active"] = False
+                    duration = data.get("thinking_duration_ms") if isinstance(data, dict) else None
+                    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                        meta["duration_ms"] = float(duration)
                 thinking_stream["active"] = False
-                thinking_stream["index"] = -1
+                turn["thinking_active"] = False
             return
         if kind == "thinking":
             with state_lock:
-                if thinking_stream["active"] and thinking_stream["index"] >= 0:
-                    transcript[thinking_stream["index"]] = ("thinking", text)
-                else:
-                    transcript.append(("thinking", text))
+                remember_latency(data)
                 thinking_stream["active"] = False
                 thinking_stream["index"] = -1
+                transcript.append(("thinking", text))
+                index = len(transcript) - 1
+                thinking_meta[index] = {
+                    "started": None,
+                    "active": False,
+                    "ttft_ms": (
+                        data.get("thinking_ttft_ms")
+                        if isinstance(data, dict) else None
+                    ),
+                    "duration_ms": (
+                        data.get("thinking_duration_ms")
+                        if isinstance(data, dict) else None
+                    ),
+                }
+                turn["thinking_active"] = False
             return
         if kind == "plan":
             set_plan_block(data.get("plan") if isinstance(data, dict) else text)
@@ -59196,6 +60048,10 @@ def run_tui(
             set_goal_block(data.get("goal") if isinstance(data, dict) else text)
             return
         if kind == "tool":
+            with state_lock:
+                thinking_stream["active"] = False
+                thinking_stream["index"] = -1
+                turn["thinking_active"] = False
             add("tool", "\u2699 " + text)
             return
         if kind == "tool_result":
@@ -59208,7 +60064,9 @@ def run_tui(
             add("error", "\u2717 " + text)
             return
         if kind == "usage":
-            usage_text = text
+            with state_lock:
+                remember_latency(data)
+                usage_text = text
             return
         if kind == "command_output":
             lines = [line for line in str(text).splitlines() if line.strip()]
@@ -59219,7 +60077,9 @@ def run_tui(
             status_note = f"command running {text}s"
             return
         if kind == "usage_live":
-            usage_text = text
+            with state_lock:
+                remember_latency(data)
+                usage_text = text
 
     def start_turn(user_text: str) -> None:
         nonlocal status_note, scroll_offset
@@ -59245,7 +60105,12 @@ def run_tui(
                 "error": "",
                 "cancel": cancel,
                 "started": time.monotonic(),
+                "latency": {},
+                "thinking_started": None,
+                "thinking_active": False,
             })
+            thinking_stream["active"] = False
+            thinking_stream["index"] = -1
             status_note = "running..."
             scroll_offset = 0
             current_session = session["value"]
@@ -59381,6 +60246,9 @@ def run_tui(
         WHEEL_UP_KEY = 2003
         WHEEL_DOWN_KEY = 2004
         MOUSE_CLICK_KEY = 2005
+        MOUSE_DRAG_KEY = 2006
+        MOUSE_RELEASE_KEY = 2007
+        MOUSE_PRESS_KEY = 2008
         escape_sequences = {
             "\x1b[A": curses.KEY_UP, "\x1bOA": curses.KEY_UP,
             "\x1b[B": curses.KEY_DOWN, "\x1bOB": curses.KEY_DOWN,
@@ -59398,6 +60266,15 @@ def run_tui(
         escape_at = 0.0
         paste_mode = False
         mouse_click = {"row": -1, "col": -1}
+        mouse_drag = {
+            "active": False,
+            "dragging": False,
+            "start_row": -1,
+            "start_col": -1,
+            "row": -1,
+            "col": -1,
+        }
+        copy_rows: dict[int, str] = {}
         click_targets: dict[int, int] = {}
         tab_cycle = None
 
@@ -59566,7 +60443,26 @@ def run_tui(
                 elapsed = max(0.0, time.monotonic() - float(turn.get("started") or time.monotonic()))
                 spinner = "◐◓◑◒"[int(elapsed * 4) % 4]
                 if not footer_state or footer_state == "running...":
-                    footer_state = f"{spinner} running {elapsed:.0f}s"
+                    latency = turn.get("latency") if isinstance(turn.get("latency"), dict) else {}
+                    latency_bits: list[str] = []
+                    thinking_ttft = _format_latency_ms(latency.get("thinking_ttft_ms"))
+                    if thinking_ttft:
+                        latency_bits.append(f"think first {thinking_ttft}")
+                    if turn.get("thinking_active") and turn.get("thinking_started"):
+                        thinking_duration = _format_latency_ms(
+                            (time.monotonic() - float(turn["thinking_started"])) * 1000
+                        )
+                    else:
+                        thinking_duration = _format_latency_ms(
+                            latency.get("thinking_duration_ms")
+                        )
+                    if thinking_duration:
+                        latency_bits.append(f"think {thinking_duration}")
+                    content_ttft = _format_latency_ms(latency.get("content_ttft_ms"))
+                    if content_ttft:
+                        latency_bits.append(f"ttft {content_ttft}")
+                    suffix = (" · " + " · ".join(latency_bits)) if latency_bits else ""
+                    footer_state = f"{spinner} running {elapsed:.0f}s{suffix}"
             footer = suggestion or footer_state or (
                 "Enter=send  Alt/Ctrl+O=newline  /help  Up/Down=history  "
                 "Left/Right=move  wheel/PgUp/PgDn=scroll  Ctrl+T=all tools  "
@@ -59603,6 +60499,7 @@ def run_tui(
                 screen.addnstr(
                     row, 5, shown_line, available, palette["body"]
                 )
+                copy_rows[row] = prefix + shown_line
                 if absolute_line == cursor_line:
                     cursor_x = min(max(0, width - 1), 5 + shown_cursor_col)
             body_top = 1
@@ -59617,7 +60514,22 @@ def run_tui(
                         else effective_thinking_expanded(transcript_index, text)
                         if role == "thinking" else False
                     )
-                    key = (role, text, body_width, expanded)
+                    thinking_label = ""
+                    if role == "thinking":
+                        meta = thinking_meta.get(transcript_index, {})
+                        active = bool(meta.get("active"))
+                        duration = meta.get("duration_ms")
+                        if active and meta.get("started") is not None:
+                            duration = (
+                                time.monotonic() - float(meta["started"])
+                            ) * 1000
+                        thinking_label = _thinking_latency_label(
+                            active,
+                            duration,
+                            meta.get("ttft_ms"),
+                            len(str(text)),
+                        )
+                    key = (role, text, body_width, expanded, thinking_label)
                     cached = render_cache.get(key)
                     if cached is None:
                         if role == "tool_result":
@@ -59635,12 +60547,9 @@ def run_tui(
                         elif role == "thinking":
                             first_prefix = next_prefix = "  "
                             if expanded:
-                                shown = "\u25be thinking\n" + str(text)
+                                shown = f"\u25be {thinking_label}\n{text}"
                             else:
-                                shown = (
-                                    "\u25b8 thinking "
-                                    f"({len(str(text))} chars, click to expand)"
-                                )
+                                shown = f"\u25b8 {thinking_label} (click to expand)"
                         elif role == "assistant":
                             first_prefix, next_prefix = "agent> ", "  "
                             shown = render_markdown(text, color=False).strip("\n")
@@ -59678,10 +60587,12 @@ def run_tui(
                     rows, viewport, scroll_offset
                 )
             click_targets = {}
+            copy_rows = {}
             y = body_top
             for role, line, target_index in visible:
                 if y > body_bottom:
                     break
+                copy_rows[y] = line
                 if target_index >= 0:
                     click_targets[y] = target_index
                 if line.startswith("you> "):
@@ -59718,6 +60629,26 @@ def run_tui(
                         draw_code_line(y, line, body_width)
                     else:
                         screen.addnstr(y, 0, line, body_width, palette[token])
+                if mouse_drag["active"]:
+                    start_row = int(mouse_drag["start_row"])
+                    start_col = int(mouse_drag["start_col"])
+                    end_row = int(mouse_drag["row"])
+                    end_col = int(mouse_drag["col"])
+                    if start_row > end_row or (
+                        start_row == end_row and start_col > end_col
+                    ):
+                        start_row, end_row = end_row, start_row
+                        start_col, end_col = end_col, start_col
+                    if start_row <= y <= end_row:
+                        left = start_col if y == start_row else 0
+                        right = (end_col + 1) if y == end_row else body_width
+                        selected = _tui_line_slice(line, left, right)
+                        if selected:
+                            screen.addnstr(
+                                y, left, selected,
+                                max(1, body_width - left),
+                                curses.A_REVERSE,
+                            )
                 y += 1
             if scroll_offset:
                 screen.addnstr(
@@ -59737,6 +60668,7 @@ def run_tui(
             except curses.error:
                 pass
             screen.refresh()
+            _tui_clipboard_pump()
 
             try:
                 key = screen.get_wch()
@@ -59787,7 +60719,13 @@ def run_tui(
                     and len(escape_buffer) > 2
                     and escape_buffer[2].isdigit()
                 ):
-                    if not escape_buffer.endswith("_"):
+                    if not (
+                        escape_buffer.endswith("_")
+                        and escape_buffer.count(";") >= 3
+                    ):
+                        if escape_buffer[-1] in "~ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                            escape_buffer = ""
+                            key = None
                         continue
                     try:
                         fields = escape_buffer[2:-1].split(";")
@@ -59826,15 +60764,65 @@ def run_tui(
                         except (ValueError, IndexError):
                             button = -1
                             mouse_x = mouse_y = -1
+                        escape_buffer = ""
                         if button & 64:
                             key = WHEEL_UP_KEY if (button & 1) == 0 else WHEEL_DOWN_KEY
-                        elif key == "M" and (button & 3) == 0 and not (button & 32):
-                            mouse_click["row"] = mouse_y
-                            mouse_click["col"] = mouse_x
-                            key = MOUSE_CLICK_KEY
+                        elif key == "M" and (button & 3) == 0:
+                            if button & 32:
+                                if mouse_drag["active"]:
+                                    mouse_drag["row"] = mouse_y
+                                    mouse_drag["col"] = mouse_x
+                                    if (
+                                        mouse_y != mouse_drag["start_row"]
+                                        or mouse_x != mouse_drag["start_col"]
+                                    ):
+                                        mouse_drag["dragging"] = True
+                                key = None
+                            else:
+                                mouse_drag.update({
+                                    "active": True,
+                                    "dragging": False,
+                                    "start_row": mouse_y,
+                                    "start_col": mouse_x,
+                                    "row": mouse_y,
+                                    "col": mouse_x,
+                                })
+                                mouse_click["row"] = mouse_y
+                                mouse_click["col"] = mouse_x
+                                key = None
+                        elif key == "m" and mouse_drag["active"]:
+                            mouse_drag["row"] = mouse_y
+                            mouse_drag["col"] = mouse_x
+                            if mouse_drag["dragging"]:
+                                start_row = int(mouse_drag["start_row"])
+                                start_col = int(mouse_drag["start_col"])
+                                if (mouse_y, mouse_x) < (start_row, start_col):
+                                    selected = _tui_selection_text(
+                                        copy_rows,
+                                        mouse_y, mouse_x,
+                                        start_row, start_col + 1,
+                                    )
+                                else:
+                                    selected = _tui_selection_text(
+                                        copy_rows,
+                                        start_row, start_col,
+                                        mouse_y, mouse_x + 1,
+                                    )
+                                if selected:
+                                    if copy_to_clipboard(selected):
+                                        status_note = "selected text copied"
+                                    else:
+                                        status_note = "selection copy failed"
+                                else:
+                                    status_note = "nothing selected"
+                                mouse_drag["active"] = False
+                                mouse_drag["dragging"] = False
+                                key = None
+                            else:
+                                mouse_drag["active"] = False
+                                key = MOUSE_CLICK_KEY
                         else:
                             key = None
-                        escape_buffer = ""
                         if key is None:
                             continue
                     else:
@@ -59847,6 +60835,65 @@ def run_tui(
                 escape_at = time.monotonic()
                 continue
 
+            if key == MOUSE_PRESS_KEY:
+                mouse_x = getattr(screen, "last_mouse_col", -1)
+                mouse_y = getattr(screen, "last_mouse_row", -1)
+                mouse_drag.update({
+                    "active": True,
+                    "dragging": False,
+                    "start_row": mouse_y,
+                    "start_col": mouse_x,
+                    "row": mouse_y,
+                    "col": mouse_x,
+                })
+                mouse_click["row"] = mouse_y
+                mouse_click["col"] = mouse_x
+                continue
+            if key == MOUSE_DRAG_KEY:
+                mouse_x = getattr(screen, "last_mouse_col", -1)
+                mouse_y = getattr(screen, "last_mouse_row", -1)
+                if mouse_drag["active"]:
+                    mouse_drag["row"] = mouse_y
+                    mouse_drag["col"] = mouse_x
+                    if (
+                        mouse_y != mouse_drag["start_row"]
+                        or mouse_x != mouse_drag["start_col"]
+                    ):
+                        mouse_drag["dragging"] = True
+                continue
+            if key == MOUSE_RELEASE_KEY:
+                mouse_x = getattr(screen, "last_mouse_col", -1)
+                mouse_y = getattr(screen, "last_mouse_row", -1)
+                if mouse_drag["active"]:
+                    mouse_drag["row"] = mouse_y
+                    mouse_drag["col"] = mouse_x
+                    if mouse_drag["dragging"]:
+                        start_row = int(mouse_drag["start_row"])
+                        start_col = int(mouse_drag["start_col"])
+                        if (mouse_y, mouse_x) < (start_row, start_col):
+                            selected = _tui_selection_text(
+                                copy_rows, mouse_y, mouse_x,
+                                start_row, start_col + 1,
+                            )
+                        else:
+                            selected = _tui_selection_text(
+                                copy_rows, start_row, start_col,
+                                mouse_y, mouse_x + 1,
+                            )
+                        if selected:
+                            if copy_to_clipboard(selected):
+                                status_note = "selected text copied"
+                            else:
+                                status_note = "selection copy failed"
+                        else:
+                            status_note = "nothing selected"
+                        mouse_drag["active"] = False
+                        mouse_drag["dragging"] = False
+                        continue
+                    mouse_drag["active"] = False
+                    key = MOUSE_CLICK_KEY
+                else:
+                    continue
             if key == MOUSE_CLICK_KEY:
                 click_row = mouse_click.get("row", -1)
                 if click_row < 0:
@@ -59899,6 +60946,9 @@ def run_tui(
                     with state_lock:
                         transcript[:] = []
                         messages[:] = messages[:1]
+                        thinking_meta.clear()
+                        tool_overrides.clear()
+                        thinking_overrides.clear()
                     usage_text = ""
                     continue
                 if line == "/status":
@@ -60166,6 +61216,9 @@ def run_tui(
                             set_session(None)
                             messages[:] = messages[:1]
                             transcript[:] = []
+                            thinking_meta.clear()
+                            tool_overrides.clear()
+                            thinking_overrides.clear()
                         add("system", "new conversation")
                     elif action == "use":
                         if not rest:
@@ -60182,11 +61235,18 @@ def run_tui(
                                     messages[:] = new_messages
                                     set_session(loaded)
                                     transcript[:] = [("system", f"── resumed {loaded.uuid} ──")]
-                                    transcript.extend(
+                                    history_entries, history_thinking_meta = (
                                         _tui_history_entries(
                                             messages, max(0, int(history_turns))
                                         )
                                     )
+                                    transcript.extend(history_entries)
+                                    thinking_meta.clear()
+                                    tool_overrides.clear()
+                                    thinking_overrides.clear()
+                                    history_base = len(transcript) - len(history_entries)
+                                    for history_index, meta in history_thinking_meta.items():
+                                        thinking_meta[history_base + history_index] = meta
                                     usage_text = ""
                                 add("system", f"resumed {loaded.uuid}")
                     else:
@@ -60595,18 +61655,6 @@ def run_tui(
                     else:
                         add("warning", "usage: /expand [n|all]")
                     continue
-                if line == "/copy":
-                    copied = ""
-                    with state_lock:
-                        for role, item in reversed(transcript):
-                            if role == "assistant" and item.strip():
-                                copied = item
-                                break
-                    if copy_to_clipboard(copied):
-                        add("system", "last assistant message copied via OSC52")
-                    else:
-                        add("warning", "nothing to copy" if not copied else "clipboard copy failed")
-                    continue
                 if line == "/save":
                     filename = time.strftime("chat-%Y%m%d-%H%M%S.md")
                     try:
@@ -60655,7 +61703,10 @@ def run_tui(
                 input_cursor = 0
                 continue
             if key in (curses.KEY_END,):
-                input_cursor = len(input_chars)
+                if scroll_offset:
+                    scroll_offset = 0
+                else:
+                    input_cursor = len(input_chars)
                 continue
             if key in (curses.KEY_DC,):
                 if input_cursor < len(input_chars):
@@ -60727,9 +61778,6 @@ def run_tui(
             if key in (curses.KEY_NPAGE,):
                 scroll_offset = max(0, scroll_offset - max(1, height - 4))
                 continue
-            if key == curses.KEY_END:
-                scroll_offset = 0
-                continue
             if key in ("\x03", 3):
                 cancel = turn.get("cancel")
                 if turn["running"] and cancel is not None:
@@ -60779,14 +61827,14 @@ def run_tui(
                 else:
                     status_note = "no tool results"
                 continue
-            if key in ("\x19", 25):
-                copied = ""
-                with state_lock:
-                    for role, item in reversed(transcript):
-                        if role == "assistant" and item.strip():
-                            copied = item
-                            break
-                status_note = "copied last reply" if copy_to_clipboard(copied) else "nothing to copy"
+            if os.name == "nt" and key in ("\x16", 22):
+                pasted = _windows_clipboard_read()
+                if pasted:
+                    insert_input(pasted.replace("\r\n", "\n").replace("\r", "\n"))
+                    current = input_text()
+                    if current.startswith("/") and " " not in current:
+                        matches = [c for c in _TUI_COMMANDS if c.startswith(current)]
+                        suggestion = "  ".join(matches[:8])
                 continue
             if key in ("\t", 9):
                 current = "".join(input_chars)
@@ -60832,6 +61880,7 @@ def run_tui(
         return curses.wrapper(run_curses)
     finally:
         _tui_set_mouse(False)
+        _tui_clipboard_close()
         if old_sigint is not None:
             try:
                 signal.signal(signal.SIGINT, old_sigint)
@@ -60843,7 +61892,7 @@ def run_tui(
             cancel.set()
         thread = turn.get("thread")
         if isinstance(thread, threading.Thread) and thread.is_alive():
-            thread.join(timeout=2)
+            thread.join(timeout=0.5)
 
 
 def _acp_prompt_text(prompt: Any) -> str:

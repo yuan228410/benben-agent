@@ -1089,8 +1089,10 @@ CLI 命令：
 终端与协议：
 
 - `--tui` 启动全屏终端界面：Linux/macOS 用 curses；Windows 优先走 ConPTY/VT 输入并启用 win32-input-mode，中文 IME 提交按 Unicode 字符进入，启动时自动把控制台输入/输出代码页切到 UTF-8（退出恢复），老控制台再回退到 ReadConsoleInputW/msvcrt。无法启用 VT 时回落到普通 REPL。和 CLI 一样，默认新建会话；只有 `-c` 才恢复最近保存的会话。每次模型调用后在输入框上方显示 usage、模型名和上下文占用，回合结束后保留最后一次数据；CLI 使用同一格式。
+- TUI 运行时 footer 会显示 `think first`、`think` 和 `ttft`；思考块标题区分 `thinking active` 与 `thinking done`，实时更新时间，完成后显示总耗时。恢复历史时读取 assistant 消息里的 `_latency`，仍显示 `thinking done · 耗时`。
 - TUI 使用语义色：顶栏青色反色、`you>` 青色、`agent>` 洋红、工具灰暗且工具名加粗、思考暗淡斜体、计划框青色、警告黄色、错误红色、成功绿色；`NO_COLOR=1` 时只保留加粗/暗色/反色。
-- TUI 输入支持多行（Alt+Enter / Ctrl+O）、左右/Home/End、Ctrl+A/E/U/K/W/Z、多行内上下移动、bracketed paste、审批 diff 滚动；历史消息支持鼠标滚轮/PgUp/PgDn。用 `-c` 恢复历史时会显示工具调用和工具结果行，结果默认折叠，可点击行、Ctrl+T 全部、Ctrl+G 最后一个，或 `/expand [n|all]` 展开。思考过程也会显示：短内容默认展开，超过 600 字符默认折叠，点击可展开/收起。代码块做轻量关键字/字符串/注释着色，`/copy` 用 OSC52 复制最近回复。
+- TUI 输入支持多行（Alt+Enter / Ctrl+O）、左右/Home/End、Ctrl+A/E/U/K/W/Z、多行内上下移动、bracketed paste、审批 diff 滚动；历史消息支持鼠标滚轮/PgUp/PgDn。用 `-c` 恢复历史时会显示工具调用和工具结果行，结果默认折叠，可点击行、Ctrl+T 全部、Ctrl+G 最后一个，或 `/expand [n|all]` 展开。思考过程也会显示：短内容默认展开，超过 600 字符默认折叠，点击可展开/收起。代码块做轻量关键字/字符串/注释着色。
+- TUI 支持鼠标左键拖选正文或输入框文本，松开后复制到系统剪贴板（Linux 依次尝试 xclip/xsel/wl-copy、Tk，最后 OSC52；Windows 用 Win32 剪贴板）。拖选期间有反色高亮。单击仍是展开/折叠。也可按住 Shift 拖选使用终端原生复制。Windows 下 Ctrl+V 若没有产生终端粘贴，TUI 会直接读取系统剪贴板插入。
 - `--acp` 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/load`。每个 prompt 仍走 `run_turn`，工具、审批、预算与 CLI/Web 共用。
 - MCP HTTP 服务可用 `oauth` 配置启用 OAuth 2.1：优先发现 protected-resource / authorization-server 元数据，支持 RFC 7591 动态客户端注册、PKCE + localhost 回调、refresh token 和 device code 兜底；`/mcp auth <服务>` 手动触发。Token 存在 `~/.benben-agent/mcp_tokens.json`（0600，不进日志/trace）。
 
@@ -1120,6 +1122,8 @@ CLI 命令：
 - 诊断/审批：`warning`、`error`、`permission`、`hook`、`approval`
 
 CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
+
+首字/思考耗时是附加 data 字段，不新增事件类型：首个 `thinking_delta` 带 `thinking_ttft_ms` / `thinking_active`，`thinking_end` 带 `thinking_duration_ms` / `thinking_complete`，`content_start`、`usage_live`、`usage`、`turn_end` 带 `thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`。
 
 ## 会话持久化
 
@@ -1293,15 +1297,30 @@ Web 端点击「+ 新建」会打开工作空间对话框，默认填当前全�
 [usage] in:2757 cached:2656 new:101 hit:96% | ctx:0%(2848/1000000)
 ```
 
+流式调用还会带上首字和思考耗时：
+
+```text
+[usage] in:2757 cached:2656 new:101 hit:96% | think:0.9s/1.4s ttft:1.2s | ctx:0%(2848/1000000)
+```
+
+非流式请求没有 token 级首字，只显示请求总耗时：
+
+```text
+[usage] in:2757 cached:2656 new:101 hit:96% | req:1.2s | ctx:0%(2848/1000000)
+```
+
 调用过工具、一轮内发生多次模型调用时，末尾多一段累计：
 
 ```text
-[usage] in:2757 cached:2656 new:101 hit:96% | ctx:0%(2848/1000000) | total: 2x in:5413 hit:52% out:91 tokens:5504
+[usage] in:2757 cached:2656 new:101 hit:96% | think:0.9s/1.4s ttft:1.2s | ctx:0%(2848/1000000) | total: 2x in:5413 hit:52% out:91 tokens:5504
 ```
 
 | 段 | 字段 | 含义 |
 | --- | --- | --- |
 | 第一段 | `in` / `cached` / `new` / `hit` | 最后一次模型调用的用量；`new = in - cached` 是实际新读入，`hit` 是缓存命中率 |
+| `think:` | `首字/总耗时` | 最后一次流式调用中，思考首字延迟 / 从首个到最后一个 thinking token 的耗时 |
+| `ttft:` | 时间 | 最后一次流式调用从请求开始到首个正文 token 的延迟 |
+| `req:` | 时间 | 非流式请求总耗时；没有 token 级首字，不伪装成 `ttft` |
 | `ctx:` | `percent%(tokens/window)` | 下一轮上下文占用；以最后一次真实 prompt token 为锚点，加上本轮输出和本地估算增量。没有可用基线时才回退到字符估算并带 `~`，如 `ctx:5%(~50000/1000000)` |
 | `total:` | `Nx` / `in` / `hit` / `out` / [`reasoning`] / `tokens` | 本次回答内所有模型调用的累计；`Nx` 是调用次数，`tokens = in + out` |
 
@@ -1311,7 +1330,9 @@ Web 端点击「+ 新建」会打开工作空间对话框，默认填当前全�
 - `reasoning` 为 `0` 时省略，非零时才出现在 `total` 段；
 - `reasoning` 是 `out` 的子集，不会再次计入 `tokens`；
 - 数值均为精确 token 数（不压缩成 `k`/`M`）；
-- `/context` 命令同样优先用真实值推算；压缩会重置基线并回退到估算。
+- `/context` 命令同样优先用真实值推算；压缩会重置基线并回退到估算；
+- 首字延迟和思考耗时按每次模型调用统计，重试和建连计入，工具执行不计入；
+- assistant 消息会持久化私有字段 `_latency`（`thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`），重开会话后 TUI/Web 历史仍显示 `thinking done · 耗时`。
 
 ### 压缩上下文
 
@@ -1994,7 +2015,7 @@ Goal 和 Plan 一样按会话隔离，保存在 `~/.benben-agent/goals/<session_
 - `--stream` 强制流式，`--no-stream` 强制非流式
 - `--plain` / `--no-plain` 同时控制流式和非流式的终端渲染
 - Web 默认流式，可在输入框底部取消「流式输出」或执行 `/stream off`
-- 思考内容开启 `--thinking` 时同样流式显示
+- 思考内容开启 `--thinking` 时同样流式显示；CLI 在思考结束时打印 `[thinking · done 1.4s]`
 - 工具参数在完整后显示，不实时打印半截 JSON
 
 运行时可切换：
@@ -2192,8 +2213,9 @@ python3 benben-agent.py --web --web-token
 - `GET /healthz` 始终免 token，返回 `ok`；`GET /api/health` 返回版本、运行时间和状态；
 - `--version` 输出当前版本；`--check` / `--doctor` 用于部署前后自检；
 - 输入框上方有一行上下文指示器，显示 `in:267k cache:262k new:5k·hit:98%·ctx:26%(267k/1.0M)`：灰段是输入构成、青绿是缓存命中率、蓝段是上下文占用（≥70% 转橙、≥90% 转红加粗）。它跟着每次模型调用的 `usage_live` 事件实时刷新，不用等整轮结束；窗口宽度小于 900px 时自动隐去灰段，只留 `hit` 和 `ctx`；
+- Web 的思考块标题显示 `thinking… 0.8s` 或 `thinking done · 1.4s`，重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；
 - 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：设置 / MCP / SSH / 技能；
-- 「设置」弹窗用左侧 Tab 分组：连接与模型、默认设置、压缩、主题、帮助。模型名也显示在输入框上方的上下文指示器最前面；
+- 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题、帮助）。模型名也显示在输入框上方的上下文指示器最前面；
 - 帮助是「设置 → 帮助」Tab 的内容，列出 Web 支持的斜杠命令和常用操作；输入 `/help` 直接跳过去；
 - 会话列表支持右键置顶、归档、修改名称、导出 Markdown、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
 - 归档会话默认隐藏，勾选会话标题旁的「归档」后显示；多个标签页切换会话或工作空间时会提示刷新；

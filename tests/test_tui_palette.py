@@ -1,6 +1,7 @@
 """TUI semantic palette, ANSI backend helpers and row classification."""
 from pathlib import Path
 import importlib.util
+import contextlib
 import io
 import os
 import sys
@@ -75,6 +76,18 @@ check("code highlighter finds string", "'yes'" in code_tokens, code_tokens)
 check("code highlighter finds comment", "# note" in code_tokens, code_tokens)
 check("windows VT helper exists", callable(agent._enable_windows_vt))
 check("ANSI key constants are distinct", len({ansi.KEY_UP, ansi.KEY_DOWN, ansi.KEY_PPAGE, ansi.KEY_NPAGE}) == 4)
+mouse_on = io.StringIO()
+with contextlib.redirect_stdout(mouse_on):
+    agent._tui_set_mouse(True)
+check("mouse drag motion reporting enabled", "\x1b[?1002h" in mouse_on.getvalue(), mouse_on.getvalue())
+mouse_off = io.StringIO()
+with contextlib.redirect_stdout(mouse_off):
+    agent._tui_set_mouse(False)
+check("mouse drag motion reporting disabled", "\x1b[?1002l" in mouse_off.getvalue(), mouse_off.getvalue())
+check("windows clipboard write is inert on posix",
+      agent._windows_clipboard_write("x") is False)
+check("windows clipboard read is inert on posix",
+      agent._windows_clipboard_read() == "")
 
 # Expanding/collapsing a tool changes the row count. A stale scroll offset
 # used to make the body slice empty, which looked like the whole transcript
@@ -108,6 +121,25 @@ visible, offset = agent._tui_visible_rows([], 20, 999)
 check("empty transcript has no visible rows", visible == [] and offset == 0, (visible, offset))
 visible, offset = agent._tui_visible_rows(["only"], 20, 999)
 check("single row stays visible", visible == ["only"] and offset == 0, (visible, offset))
+
+check("selection slices by display columns",
+      agent._tui_line_slice("abcdef", 1, 4) == "bcd",
+      agent._tui_line_slice("abcdef", 1, 4))
+check("selection keeps wide chars intact",
+      agent._tui_line_slice("你好abc", 0, 4) == "你好",
+      agent._tui_line_slice("你好abc", 0, 4))
+check("selection joins rows",
+      agent._tui_selection_text({3: "line1", 4: "line2"}, 3, 1, 4, 3) == "ine1\nlin",
+      agent._tui_selection_text({3: "line1", 4: "line2"}, 3, 1, 4, 3))
+check("selection normalizes reverse drag",
+      agent._tui_selection_text({3: "line1", 4: "line2"}, 4, 3, 3, 1) == "ine1\nlin",
+      agent._tui_selection_text({3: "line1", 4: "line2"}, 4, 3, 3, 1))
+check("selection strips trailing blanks",
+      agent._tui_selection_text({1: "text   "}, 1, 0, 1, 7) == "text",
+      agent._tui_selection_text({1: "text   "}, 1, 0, 1, 7))
+check("wrap counts wide characters",
+      agent._tui_wrap("你好世界", 5) == ["你好", "世界"],
+      agent._tui_wrap("你好世界", 5))
 
 
 class _DummyOut:
