@@ -326,7 +326,7 @@ Windows 乱码处理：
 | `--web` | 关 | 启动浏览器界面；默认免确认，加 `--confirm` 后启用审批弹窗 |
 | `--host` | `127.0.0.1` | 网页监听地址 |
 | `--port` | `8765` | 网页端口，`0` 表示由系统分配 |
-| `--web-token` / `--no-web-token` | 开 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。默认开启并打印带 token 的 URL；只有本机可信环境才建议 `--no-web-token`。非回环 `--host` 没有 token 会拒绝启动 |
+| `--web-token` / `--no-web-token` | 开 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。默认开启并打印带 token 的 URL；只有可信环境才建议 `--no-web-token`，关闭后非回环地址也会放行，只打印警告 |
 | `--connect` | 关 | 打开连接配置向导；没有 prompt/`--web` 时配置完退出 |
 | `--profile NAME` | 无 | 使用指定保存连接，不修改配置里的 active |
 | `--config PATH` | `$BENBEN_CONFIG` 或 `~/.benben-agent/config.json` | 配置文件路径；文件不存在时写入完整默认值 |
@@ -2193,19 +2193,22 @@ python3 benben-agent.py --memory
 
 ```bash
 python3 benben-agent.py --web
-# web ui: http://127.0.0.1:8765/
-
-python3 benben-agent.py --web --web-token
 # web ui: http://127.0.0.1:8765/?token=...
+
+python3 benben-agent.py --web --no-web-token
+# web ui: http://127.0.0.1:8765/
 ```
 
 - 默认只监听 `127.0.0.1`，`--host` / `--port` 可改，`--port 0` 由系统分配；
-- **token 默认不启用**，直接用打印出的地址打开即可。加 `--web-token` 后启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。绑到非回环 `--host`（例如 `0.0.0.0`）又没有 token 时，启动会打一条警告：任何能访问该端口的人都能以你的身份执行命令；
+- **token 默认启用**：启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。显式加 `--no-web-token` 才关闭，适合可信环境；关闭后绑到非回环 `--host`（例如 `0.0.0.0`）也会正常启动，只打印无鉴权警告；
 - `GET /healthz` 始终免 token，返回 `ok`；`GET /api/health` 返回版本、运行时间和状态；
 - `--version` 输出当前版本；`--check` / `--doctor` 用于部署前后自检；
 - 输入框上方有一行上下文指示器，显示 `in:267k cache:262k new:5k·hit:98%·ctx:26%(267k/1.0M)`：灰段是输入构成、青绿是缓存命中率、蓝段是上下文占用（≥70% 转橙、≥90% 转红加粗）。它跟着每次模型调用的 `usage_live` 事件实时刷新，不用等整轮结束；窗口宽度小于 900px 时自动隐去灰段，只留 `hit` 和 `ctx`；
 - Web 的思考块标题显示 `thinking… 0.8s` 或 `thinking done · 1.4s`，重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；
-- 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：设置 / MCP / SSH / 技能；
+- 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：终端 / 设置 / MCP / 技能；会话列表下方固定「添加工作区 / 显示归档 / 回收站」；
+- 侧边栏「终端」打开主区底部抽屉，可新建本地终端或 WebSSH，多标签切换、拖动调高度、`Ctrl/Cmd + 反引号` 开关；xterm.js 5.5.0 + FitAddon 0.10.0（MIT）压缩后内嵌在单文件里，离线可用；
+- WebSSH 标签顶部有「SFTP」：右侧打开远端文件面板，可输入路径、进入目录、上传/下载、新建目录和删除；面板宽度可拖动调整。上传按 8MB 分片、下载走二进制流，不设文件大小上限（实际受磁盘和网络限制）；只读主机只能浏览，不能写；
+- 终端不强制 token：`--web-token` 开启时和普通 API 一样校验 `X-Token`，`--no-web-token` 时本机可直接使用。本地终端使用当前会话工作区的目录和 shell，只在 shell 工具开启且工作区非只读时可用；WebSSH 只列出 `sshHosts` 里已配置的主机，`read_only` 主机不能开交互终端。终端直接执行命令，不走模型审批；Linux/macOS 使用 POSIX PTY，Windows 使用系统 ConPTY（Windows 10 1809+），版本过旧时入口会提示不支持；
 - 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题）。设置弹窗铺满整个主界面；模型名也显示在输入框上方的上下文指示器最前面；
 - 「设置 → 连接与模型」的模型能力表格按 provider 分组，区分「已设置」和「未设置」；未设置模型需要点「加入到已配置」才会进入待保存状态，支持多选批量设置和移除，保存时只写入已配置/已修改的模型（`models.json`）；
 - 会话列表支持右键置顶、归档、修改名称、导出 Markdown、上下文信息、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
@@ -2286,7 +2289,24 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 
 上下文查看器是只读快照：不调用模型、不写会话，原始请求里的 API key 不会出现，内联图片 base64 用占位符代替。运行中的会话仍可查看，但会提示内容可能继续变化。接口为 `GET /api/context?session=<uuid>&part=summary|system|tools|body|raw|all`，Web 弹窗按 Tab 懒加载，CLI/TUI 使用同样的 `/context` 子命令，TUI 里显示成可点击展开/收起的上下文块。
 
-页面全部内嵌在 `benben-agent.py` 里，无 CDN、无前端构建，离线可用。assistant 回复在流式开启时以纯文本逐块出现，结束后再重绘常用 Markdown（标题、粗体、行内代码、代码块、列表、引用、链接、分隔线和表格），`![](...)` 图片也会直接显示；用户上传的图片在发送后显示缩略图，重新打开历史会话时图片以「点击加载」占位显示。网页通过 `/api/chat/stream` 做 token 级流式：思考、正文、工具调用和每个步骤的中间回答都会逐步出现；关闭流式后事件在完成后一次性返回。旧的 `/api/chat` JSON 接口保留。
+页面全部内嵌在 `benben-agent.py` 里，无 CDN、无前端构建，离线可用（终端使用的 xterm.js 以 gzip + base64 内嵌，首次打开终端时在浏览器解压）。assistant 回复在流式开启时以纯文本逐块出现，结束后再重绘常用 Markdown（标题、粗体、行内代码、代码块、列表、引用、链接、分隔线和表格），`![](...)` 图片也会直接显示；用户上传的图片在发送后显示缩略图，重新打开历史会话时图片以「点击加载」占位显示。网页通过 `/api/chat/stream` 做 token 级流式：思考、正文、工具调用和每个步骤的中间回答都会逐步出现；关闭流式后事件在完成后一次性返回。旧的 `/api/chat` JSON 接口保留。
+
+终端接口在 `--web-token` 模式下需要 `X-Token`；`--no-web-token` 时和其他本机 API 一样直接开放：
+
+```text
+GET  /api/terminal                      可用性、SSH 主机和已打开终端
+POST /api/terminal/open                 {kind:"local"|"ssh", host?, cols, rows, session?}
+GET  /api/terminal/stream?id=…&after=… SSE：output(base64) / reset / exit / ping
+POST /api/terminal/input                {id, data}
+POST /api/terminal/resize               {id, cols, rows}
+POST /api/terminal/close                {id}
+GET  /api/terminal/sftp/list?host=…&path=…
+GET  /api/terminal/sftp/download?host=…&path=…   二进制流下载
+POST /api/terminal/sftp/upload          {host, path, name, data, offset, final, upload_id?}
+POST /api/terminal/sftp/download        {host, path}（JSON/base64，兼容旧接口）
+POST /api/terminal/sftp/mkdir           {host, path}
+POST /api/terminal/sftp/remove          {host, path, recursive}
+```
 
 ## 内置工具
 

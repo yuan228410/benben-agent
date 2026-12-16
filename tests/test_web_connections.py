@@ -1,4 +1,5 @@
 from pathlib import Path
+import base64
 import json
 import os
 import re
@@ -1114,6 +1115,71 @@ try:
         check("shell restored", restored["current"]["name"] == current_name, restored)
     code, text = api("/api/shell", {"name": "definitely-not-a-shell"}, expect_error=True)
     check("bad shell rejected", code == 400, code)
+
+    check(
+        "web html terminal entry",
+        'id="terminal-open"' in html
+        and 'id="terminal-dock"' in html
+        and 'id="terminal-sftp"' in html
+        and "terminalSftpLoad" in html
+        and "XTERM_JS_GZ" in html
+        and "new window.Terminal" in html,
+    )
+    terminal_status = api_json("/api/terminal")
+    check(
+        "terminal status lists local shell",
+        terminal_status.get("local_available") is True
+        and isinstance(terminal_status.get("local_shell"), str)
+        and terminal_status.get("sessions") == [],
+        terminal_status,
+    )
+    if os.name == "posix" and shutil.which("sh"):
+        opened = api_json("/api/terminal/open", {
+            "kind": "local", "cols": 80, "rows": 24,
+        })
+        terminal = opened.get("terminal") or {}
+        terminal_id = terminal.get("id")
+        check("terminal opens local pty", bool(terminal_id), opened)
+        token = url.rsplit("token=", 1)[1]
+        base = url.split("?", 1)[0].rstrip("/")
+        stream_request = urllib.request.Request(
+            base + "/api/terminal/stream?id=" + str(terminal_id) + "&after=0",
+            headers={"X-Token": token},
+        )
+        with urllib.request.urlopen(stream_request, timeout=15) as stream_response:
+            seen = b""
+            deadline = time.time() + 8
+            while b'"ready"' not in seen and time.time() < deadline:
+                seen += stream_response.readline()
+            check("terminal stream attaches", b'"ready"' in seen, seen[-500:])
+            api_json("/api/terminal/input", {
+                "id": terminal_id,
+                "data": "printf 'TERM_OK\\n'\n",
+            })
+            output = b""
+            decoded = b""
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                line = stream_response.readline()
+                if not line:
+                    break
+                output += line
+                decoded = b""
+                for raw_line in output.splitlines():
+                    if raw_line.startswith(b"data: "):
+                        try:
+                            event = json.loads(raw_line[6:])
+                            if event.get("type") == "output":
+                                decoded += base64.b64decode(event.get("data") or "")
+                        except Exception:
+                            pass
+                if b"TERM_OK" in decoded:
+                    break
+            check("terminal input reaches local shell", b"TERM_OK" in decoded, output[-1000:])
+        closed = api_json("/api/terminal/close", {"id": terminal_id})
+        check("terminal closes", closed.get("ok") is True, closed)
+    else:
+        print("skip local terminal pty (POSIX sh not available)")
 finally:
     web.terminate()
     try:

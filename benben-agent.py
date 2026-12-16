@@ -304,8 +304,12 @@ from typing import Any, Callable, NamedTuple, Protocol
 from urllib.parse import parse_qs, quote, urlparse
 
 try:
+    import fcntl
+    import pty
     import termios
 except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
     termios = None  # type: ignore[assignment]
 
 # ``sre_parse`` is deprecated since 3.11 -- its code lives on as ``re._parser``
@@ -540,6 +544,11 @@ WEB_MAX_BODY = 60 * 1024 * 1024
 # 一个请求体最多允许多久读完。Content-Length 撒谎（声明很大却不发）
 # 或客户端半途断掉时，靠它把 handler 线程放出来，避免线程泄漏。
 WEB_BODY_TIMEOUT = float(os.environ.get("BENBEN_WEB_BODY_TIMEOUT", "30"))
+TERMINAL_MAX_SESSIONS = 8
+TERMINAL_BUFFER_BYTES = 256 * 1024
+TERMINAL_IDLE_SECONDS = 30 * 60
+TERMINAL_INPUT_LIMIT = 64 * 1024
+TERMINAL_SFTP_UPLOAD_TTL = 3600
 try:
     WEB_APPROVAL_TIMEOUT = max(
         1.0,
@@ -24246,6 +24255,28 @@ class SshManager:
         env.update(auth_env)
         return argv, env
 
+    def interactive_argv(
+        self, host: dict[str, Any], *, command: str | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        """Build an ``ssh`` invocation for an interactive PTY.
+
+        The normal ``_argv`` always appends a command argument, which turns an
+        empty string into a remote no-op instead of a login shell. A terminal
+        wants the plain login shell unless a remote_dir/command wrapper was
+        explicitly requested, so this variant leaves the trailing argument out.
+        """
+        prefix, auth_env, password = self._auth(host)
+        options = self._base_options(host, sftp=False, password=password)
+        argv = prefix + [shutil.which("ssh") or "ssh", "-tt"]
+        argv.extend(options)
+        argv.append(self._target(host))
+        if command:
+            argv.append(command)
+        env = os.environ.copy()
+        env.update(auth_env)
+        env["TERM"] = env.get("TERM") or "xterm-256color"
+        return argv, env
+
     def _run(
         self,
         argv: list[str],
@@ -24425,6 +24456,7 @@ class SshManager:
         timeout_seconds: float | None = None,
         cancel_event: "threading.Event | None" = None,
         resolved: dict[str, Any] | None = None,
+        enforce_max_bytes: bool = True,
     ) -> str:
         action = str(action or "").strip().lower()
         host = resolved if resolved is not None else self.resolve_host(target)
@@ -24454,7 +24486,11 @@ class SshManager:
                 raise ToolError(f"local path not found: {local_path}")
             if os.path.isdir(source) and not recursive:
                 raise ToolError("source is a directory; set recursive=true")
-            if os.path.isfile(source) and os.path.getsize(source) > self.max_bytes:
+            if (
+                enforce_max_bytes
+                and os.path.isfile(source)
+                and os.path.getsize(source) > self.max_bytes
+            ):
                 raise ToolError("local file exceeds ssh_max_bytes")
             if recursive:
                 lines.append("put -r " + self._sftp_local_quote(source) + " " + self._sftp_quote(remote))
@@ -24711,6 +24747,928 @@ def _required_literal(pattern: str) -> str | None:
             run = []
     flush()
     return best if len(best) >= 3 else None
+
+
+_WINDOWS_CONPTY_SUPPORT: "bool | None" = None
+
+
+def _windows_conpty_available() -> bool:
+    """True when this Windows build has the ConPTY APIs we need."""
+    global _WINDOWS_CONPTY_SUPPORT
+    if os.name != "nt":
+        return False
+    if _WINDOWS_CONPTY_SUPPORT is not None:
+        return _WINDOWS_CONPTY_SUPPORT
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _WINDOWS_CONPTY_SUPPORT = bool(
+            hasattr(k32, "CreatePseudoConsole")
+            and hasattr(k32, "ResizePseudoConsole")
+            and hasattr(k32, "ClosePseudoConsole")
+        )
+    except Exception:
+        _WINDOWS_CONPTY_SUPPORT = False
+    return bool(_WINDOWS_CONPTY_SUPPORT)
+
+
+class _WinConPty:
+    """Minimal ctypes wrapper around Windows ConPTY.
+
+    The rest of the terminal layer speaks in bytes: read_available() returns
+    output from the pseudoconsole, write() sends input to it, resize() changes
+    the console dimensions, and close_handles() releases everything. No
+    third-party package is needed; this is the same API Windows Terminal uses.
+    """
+
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None,
+        env: dict[str, str] | None,
+        cols: int,
+        rows: int,
+    ) -> None:
+        if not _windows_conpty_available():
+            raise ToolError(
+                "Windows ConPTY is unavailable; Windows 10 1809 or newer is required"
+            )
+        import ctypes
+
+        self.ctypes = ctypes
+        self._closed = False
+        self._attr_buffer: Any = None
+        self._attr_list: Any = None
+        self._hpc: Any = None
+        self._input_write: Any = None
+        self._output_read: Any = None
+        self._process: Any = None
+        self.pid = 0
+        self._exit_code: int | None = None
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k32 = k32
+
+        HANDLE = ctypes.c_void_p
+        DWORD = ctypes.c_uint32
+        WORD = ctypes.c_uint16
+        BOOL = ctypes.c_int
+        UINT = ctypes.c_uint
+        SIZE_T = ctypes.c_size_t
+        LPVOID = ctypes.c_void_p
+        LPCWSTR = ctypes.c_wchar_p
+        LPWSTR = ctypes.c_wchar_p
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", DWORD),
+                ("lpReserved", LPWSTR),
+                ("lpDesktop", LPWSTR),
+                ("lpTitle", LPWSTR),
+                ("dwX", DWORD),
+                ("dwY", DWORD),
+                ("dwXSize", DWORD),
+                ("dwYSize", DWORD),
+                ("dwXCountChars", DWORD),
+                ("dwYCountChars", DWORD),
+                ("dwFillAttribute", DWORD),
+                ("dwFlags", DWORD),
+                ("wShowWindow", WORD),
+                ("cbReserved2", WORD),
+                ("lpReserved2", LPVOID),
+                ("hStdInput", HANDLE),
+                ("hStdOutput", HANDLE),
+                ("hStdError", HANDLE),
+            ]
+
+        class STARTUPINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("StartupInfo", STARTUPINFOW),
+                ("lpAttributeList", LPVOID),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", HANDLE),
+                ("hThread", HANDLE),
+                ("dwProcessId", DWORD),
+                ("dwThreadId", DWORD),
+            ]
+
+        self._coord_type = COORD
+
+        k32.CreatePipe.argtypes = [
+            ctypes.POINTER(HANDLE), ctypes.POINTER(HANDLE), LPVOID, DWORD,
+        ]
+        k32.CreatePipe.restype = BOOL
+        k32.CreatePseudoConsole.argtypes = [
+            COORD, HANDLE, HANDLE, DWORD, ctypes.POINTER(HANDLE),
+        ]
+        k32.CreatePseudoConsole.restype = ctypes.c_long
+        k32.ResizePseudoConsole.argtypes = [HANDLE, COORD]
+        k32.ResizePseudoConsole.restype = ctypes.c_long
+        k32.ClosePseudoConsole.argtypes = [HANDLE]
+        k32.ClosePseudoConsole.restype = None
+        k32.InitializeProcThreadAttributeList.argtypes = [
+            LPVOID, DWORD, DWORD, ctypes.POINTER(SIZE_T),
+        ]
+        k32.InitializeProcThreadAttributeList.restype = BOOL
+        k32.UpdateProcThreadAttribute.argtypes = [
+            LPVOID, DWORD, SIZE_T, LPVOID, SIZE_T, LPVOID, LPVOID,
+        ]
+        k32.UpdateProcThreadAttribute.restype = BOOL
+        k32.DeleteProcThreadAttributeList.argtypes = [LPVOID]
+        k32.DeleteProcThreadAttributeList.restype = None
+        k32.CreateProcessW.argtypes = [
+            LPCWSTR, LPWSTR, LPVOID, LPVOID, BOOL, DWORD, LPVOID,
+            LPCWSTR, ctypes.POINTER(STARTUPINFOW),
+            ctypes.POINTER(PROCESS_INFORMATION),
+        ]
+        k32.CreateProcessW.restype = BOOL
+        k32.CloseHandle.argtypes = [HANDLE]
+        k32.CloseHandle.restype = BOOL
+        k32.ReadFile.argtypes = [
+            HANDLE, LPVOID, DWORD, ctypes.POINTER(DWORD), LPVOID,
+        ]
+        k32.ReadFile.restype = BOOL
+        k32.WriteFile.argtypes = [
+            HANDLE, LPVOID, DWORD, ctypes.POINTER(DWORD), LPVOID,
+        ]
+        k32.WriteFile.restype = BOOL
+        k32.PeekNamedPipe.argtypes = [
+            HANDLE, LPVOID, DWORD, ctypes.POINTER(DWORD),
+            ctypes.POINTER(DWORD), ctypes.POINTER(DWORD),
+        ]
+        k32.PeekNamedPipe.restype = BOOL
+        k32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+        k32.WaitForSingleObject.restype = DWORD
+        k32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
+        k32.GetExitCodeProcess.restype = BOOL
+        k32.TerminateProcess.argtypes = [HANDLE, UINT]
+        k32.TerminateProcess.restype = BOOL
+
+        def fail(prefix: str) -> "ToolError":
+            err = ctypes.get_last_error()
+            return ToolError(prefix + ((": " + ctypes.FormatError(err)) if err else ""))
+
+        input_read = HANDLE()
+        input_write = HANDLE()
+        output_read = HANDLE()
+        output_write = HANDLE()
+        if not k32.CreatePipe(
+            ctypes.byref(input_read), ctypes.byref(input_write), None, 0
+        ):
+            raise fail("CreatePipe failed")
+        if not k32.CreatePipe(
+            ctypes.byref(output_read), ctypes.byref(output_write), None, 0
+        ):
+            k32.CloseHandle(input_read)
+            k32.CloseHandle(input_write)
+            raise fail("CreatePipe failed")
+
+        hpc = HANDLE()
+        result = k32.CreatePseudoConsole(
+            COORD(int(cols), int(rows)),
+            input_read,
+            output_write,
+            0,
+            ctypes.byref(hpc),
+        )
+        if result != 0:
+            for handle in (input_read, input_write, output_read, output_write):
+                k32.CloseHandle(handle)
+            raise ToolError("CreatePseudoConsole failed: HRESULT 0x%08x" % (result & 0xFFFFFFFF))
+
+        # The child owns these ends through the pseudoconsole; the parent keeps
+        # only the input-write and output-read sides.
+        k32.CloseHandle(input_read)
+        k32.CloseHandle(output_write)
+        self._input_write = input_write
+        self._output_read = output_read
+        self._hpc = hpc
+
+        size = SIZE_T()
+        k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        self._attr_buffer = ctypes.create_string_buffer(size.value)
+        self._attr_list = ctypes.cast(self._attr_buffer, LPVOID)
+        if not k32.InitializeProcThreadAttributeList(
+            self._attr_list, 1, 0, ctypes.byref(size)
+        ):
+            self.close_handles()
+            raise fail("InitializeProcThreadAttributeList failed")
+        if not k32.UpdateProcThreadAttribute(
+            self._attr_list,
+            0,
+            0x00020016,  # PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+            hpc,
+            ctypes.sizeof(HANDLE),
+            None,
+            None,
+        ):
+            self.close_handles()
+            raise fail("UpdateProcThreadAttribute failed")
+
+        si = STARTUPINFOEXW()
+        si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        si.lpAttributeList = self._attr_list
+        pi = PROCESS_INFORMATION()
+
+        command = subprocess.list2cmdline([str(item) for item in argv])
+        command_buffer = ctypes.create_unicode_buffer(command)
+        environment = None
+        environment_buffer = None
+        flags = 0x00080000 | 0x00000400  # EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENV
+        if env is not None:
+            items = [
+                key + "=" + value
+                for key, value in sorted(env.items())
+                if key and "=" not in key
+            ]
+            raw_env = "\0".join(items) + "\0\0"
+            environment_buffer = ctypes.create_unicode_buffer(raw_env)
+            environment = ctypes.cast(environment_buffer, LPVOID)
+        cwd_value = ctypes.c_wchar_p(cwd) if cwd else None
+        ok = k32.CreateProcessW(
+            None,
+            command_buffer,
+            None,
+            None,
+            False,
+            flags,
+            environment,
+            cwd_value,
+            ctypes.byref(si.StartupInfo),
+            ctypes.byref(pi),
+        )
+        if not ok:
+            self.close_handles()
+            raise fail("CreateProcessW failed")
+        k32.CloseHandle(pi.hThread)
+        self._process = pi.hProcess
+        self.pid = int(pi.dwProcessId)
+        self._resize(cols, rows)
+
+    def _resize(self, cols: int, rows: int) -> None:
+        if self._hpc is None:
+            return
+        self.k32.ResizePseudoConsole(
+            self._hpc, self._coord_type(int(cols), int(rows))
+        )
+
+    def resize(self, cols: int, rows: int) -> None:
+        if self._closed:
+            raise ToolError("terminal is not running")
+        self._resize(cols, rows)
+
+    def read_available(self) -> bytes:
+        if self._closed or self._output_read is None:
+            return b""
+        ctypes = self.ctypes
+        available = ctypes.c_uint32(0)
+        if not self.k32.PeekNamedPipe(
+            self._output_read, None, 0, None,
+            ctypes.byref(available), None,
+        ):
+            return b""
+        if not available.value:
+            return b""
+        size = min(int(available.value), 65536)
+        buffer = ctypes.create_string_buffer(size)
+        read = ctypes.c_uint32(0)
+        if not self.k32.ReadFile(
+            self._output_read,
+            ctypes.cast(buffer, ctypes.c_void_p),
+            size,
+            ctypes.byref(read),
+            None,
+        ):
+            return b""
+        return buffer.raw[:read.value]
+
+    def write(self, data: bytes) -> None:
+        if self._closed or self._input_write is None:
+            raise ToolError("terminal is not running")
+        ctypes = self.ctypes
+        written = ctypes.c_uint32(0)
+        if not self.k32.WriteFile(
+            self._input_write,
+            ctypes.c_char_p(data),
+            len(data),
+            ctypes.byref(written),
+            None,
+        ):
+            raise ToolError("cannot write to terminal")
+        if written.value != len(data):
+            raise ToolError("cannot write all terminal input")
+
+    def exited(self) -> bool:
+        if self._process is None:
+            return True
+        if self._exit_code is not None:
+            return True
+        if self.k32.WaitForSingleObject(self._process, 0) != 0:
+            return False
+        code = self.ctypes.c_uint32(0)
+        self.k32.GetExitCodeProcess(self._process, self.ctypes.byref(code))
+        self._exit_code = int(code.value)
+        return True
+
+    def exit_code(self) -> int:
+        if self._exit_code is None:
+            self.exited()
+        return int(self._exit_code if self._exit_code is not None else -1)
+
+    def terminate(self) -> None:
+        if self.pid and not self.exited():
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if self._process is not None:
+            try:
+                self.k32.TerminateProcess(self._process, 1)
+            except Exception:
+                pass
+        self.close_handles()
+
+    def close_handles(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._hpc is not None:
+            try:
+                self.k32.ClosePseudoConsole(self._hpc)
+            except Exception:
+                pass
+            self._hpc = None
+        for attr in ("_input_write", "_output_read"):
+            handle = getattr(self, attr)
+            if handle is not None:
+                try:
+                    self.k32.CloseHandle(handle)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self._process is not None:
+            try:
+                self.k32.CloseHandle(self._process)
+            except Exception:
+                pass
+            self._process = None
+        if self._attr_list is not None:
+            try:
+                self.k32.DeleteProcThreadAttributeList(self._attr_list)
+            except Exception:
+                pass
+            self._attr_list = None
+            self._attr_buffer = None
+
+
+
+class _TerminalSubscriber:
+    """One SSE viewer of a terminal session."""
+
+    __slots__ = ("queue", "dropped")
+
+    def __init__(self) -> None:
+        self.queue: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=1024)
+        self.dropped = False
+
+    def put(self, payload: dict[str, Any]) -> None:
+        if self.dropped:
+            return
+        try:
+            self.queue.put_nowait(payload)
+        except queue.Full:
+            self.dropped = True
+
+
+class TerminalSession:
+    """One PTY-backed local shell or interactive SSH connection."""
+
+    def __init__(
+        self,
+        terminal_id: str,
+        kind: str,
+        label: str,
+        *,
+        host: str = "",
+        cols: int = 100,
+        rows: int = 30,
+        cwd: str = "",
+    ) -> None:
+        self.id = terminal_id
+        self.kind = kind
+        self.label = label
+        self.host = host
+        self.cols = max(2, min(int(cols), 500))
+        self.rows = max(2, min(int(rows), 300))
+        self.cwd = cwd
+        self.created_at = time.monotonic()
+        self.last_activity = self.created_at
+        self.process: "subprocess.Popen[bytes] | None" = None
+        self.master_fd: int | None = None
+        self._win_pty: _WinConPty | None = None
+        self._seq = 0
+        self._chunks: "deque[tuple[int, bytes]]" = deque()
+        self._buffer_size = 0
+        self._subscribers: list[_TerminalSubscriber] = []
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._finished = False
+        self._alive = True
+        self._returncode: int | None = None
+        self._reader: threading.Thread | None = None
+
+    def _spawn(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None,
+        env: dict[str, str],
+    ) -> None:
+        if os.name == "nt":
+            self._win_pty = _WinConPty(
+                argv,
+                cwd=cwd,
+                env=env,
+                cols=self.cols,
+                rows=self.rows,
+            )
+            self._reader = threading.Thread(
+                target=self._read_loop, name="web-terminal-" + self.id, daemon=True
+            )
+            self._reader.start()
+            return
+        if pty is None or fcntl is None or termios is None:
+            raise ToolError("interactive terminal needs a POSIX PTY")
+        master, slave = pty.openpty()
+        proc: "subprocess.Popen[bytes] | None" = None
+        try:
+            self._set_size_fd(slave, self.cols, self.rows)
+
+            def child_setup() -> None:
+                os.setsid()
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd or None,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                preexec_fn=child_setup,
+                close_fds=True,
+            )
+        except Exception:
+            os.close(master)
+            raise
+        finally:
+            try:
+                os.close(slave)
+            except OSError:
+                pass
+        self.process = proc
+        self.master_fd = master
+        os.set_blocking(master, False)
+        self._reader = threading.Thread(
+            target=self._read_loop, name="web-terminal-" + self.id, daemon=True
+        )
+        self._reader.start()
+
+    @staticmethod
+    def _set_size_fd(fd: int, cols: int, rows: int) -> None:
+        if termios is None or fcntl is None:
+            return
+        packed = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, packed)
+
+    def _read_loop(self) -> None:
+        win = self._win_pty
+        if win is not None:
+            while not self._stop.is_set():
+                try:
+                    chunk = win.read_available()
+                except Exception:
+                    break
+                if chunk:
+                    self._append_output(chunk)
+                if win.exited():
+                    # ConPTY can still have several pipe buffers queued after
+                    # the shell exits. Drain until the pipe is empty (or a
+                    # short grace period expires) so the final prompt/output is
+                    # not dropped.
+                    deadline = time.monotonic() + 0.35
+                    while time.monotonic() < deadline:
+                        try:
+                            tail = win.read_available()
+                        except Exception:
+                            tail = b""
+                        if not tail:
+                            break
+                        self._append_output(tail)
+                    break
+                time.sleep(0.02)
+            self._finish(win.exit_code())
+            return
+        assert self.master_fd is not None
+        fd = self.master_fd
+        while not self._stop.is_set():
+            try:
+                readable, _, _ = select.select([fd], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            self._append_output(chunk)
+        proc = self.process
+        code: int | None = None
+        if proc is not None:
+            try:
+                code = proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                code = proc.poll()
+        self._finish(code if code is not None else -1)
+
+    def _append_output(self, chunk: bytes) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self.last_activity = time.monotonic()
+            self._seq += 1
+            self._chunks.append((self._seq, chunk))
+            self._buffer_size += len(chunk)
+            while self._chunks and self._buffer_size > TERMINAL_BUFFER_BYTES:
+                _seq, old = self._chunks.popleft()
+                self._buffer_size -= len(old)
+            subscribers = list(self._subscribers)
+            seq = self._seq
+        event = {
+            "type": "output",
+            "seq": seq,
+            "data": base64.b64encode(chunk).decode("ascii"),
+        }
+        for subscriber in subscribers:
+            subscriber.put(event)
+
+    def _finish(self, code: int) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            self._alive = False
+            self._returncode = int(code)
+            self.last_activity = time.monotonic()
+            subscribers = list(self._subscribers)
+            self._subscribers.clear()
+            fd = self.master_fd
+            self.master_fd = None
+            win = self._win_pty
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if win is not None:
+            win.close_handles()
+        event = {"type": "exit", "code": int(code)}
+        for subscriber in subscribers:
+            subscriber.put(event)
+
+    def subscribe(
+        self, after: int = 0
+    ) -> "tuple[_TerminalSubscriber, list[tuple[int, bytes]], bool, bool, int | None]":
+        """Attach and return pending chunks plus the session's current state.
+
+        ``after`` is the last sequence number the browser already rendered.
+        When the ring buffer has already dropped older chunks, ``gap`` is true
+        and the caller should ask xterm to reset before replaying the snapshot.
+        """
+        with self._lock:
+            subscriber = _TerminalSubscriber()
+            self._subscribers.append(subscriber)
+            self.last_activity = time.monotonic()
+            chunks = list(self._chunks)
+            first_seq = chunks[0][0] if chunks else self._seq + 1
+            gap = bool(after > 0 and first_seq > after + 1)
+            selected = list(self._chunks) if gap else [
+                item for item in chunks if item[0] > after
+            ]
+            alive = self._alive
+            code = self._returncode
+        return subscriber, selected, gap, alive, code
+
+    def unsubscribe(self, subscriber: _TerminalSubscriber) -> None:
+        with self._lock:
+            if subscriber in self._subscribers:
+                self._subscribers.remove(subscriber)
+
+    def write(self, data: bytes) -> None:
+        with self._lock:
+            fd = self.master_fd
+            win = self._win_pty
+            if not self._alive or (fd is None and win is None):
+                raise ToolError("terminal is not running")
+            self.last_activity = time.monotonic()
+        if win is not None:
+            win.write(data)
+            return
+        assert fd is not None
+        try:
+            os.write(fd, data)
+        except OSError as exc:
+            raise ToolError(f"cannot write to terminal: {exc}") from exc
+
+    def resize(self, cols: int, rows: int) -> None:
+        cols = max(2, min(int(cols), 500))
+        rows = max(2, min(int(rows), 300))
+        with self._lock:
+            fd = self.master_fd
+            win = self._win_pty
+            if fd is None and win is None:
+                raise ToolError("terminal is not running")
+            self.cols = cols
+            self.rows = rows
+            self.last_activity = time.monotonic()
+        if win is not None:
+            win.resize(cols, rows)
+            return
+        assert fd is not None
+        self._set_size_fd(fd, cols, rows)
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop.set()
+            proc = self.process
+            fd = self.master_fd
+            win = self._win_pty
+            self.master_fd = None
+            self._alive = False
+            self.last_activity = time.monotonic()
+        if win is not None:
+            win.terminate()
+            self._finish(win.exit_code())
+            return
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._finish(proc.returncode if proc is not None and proc.returncode is not None else -1)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "id": self.id,
+                "kind": self.kind,
+                "label": self.label,
+                "host": self.host,
+                "cols": self.cols,
+                "rows": self.rows,
+                "alive": self._alive,
+                "exit_code": self._returncode,
+                "seq": self._seq,
+                "idle": int(max(0, time.monotonic() - self.last_activity)),
+            }
+
+
+class TerminalManager:
+    """Own all web terminals for one server process."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._sessions: "OrderedDict[str, TerminalSession]" = OrderedDict()
+        self._counter = 0
+        self._upload_lock = threading.RLock()
+        self._uploads: dict[str, dict[str, Any]] = {}
+
+    def _next_id(self) -> str:
+        self._counter += 1
+        return "term-%d" % self._counter
+
+    def reap(self) -> None:
+        now = time.monotonic()
+        stale: list[TerminalSession] = []
+        with self._lock:
+            for session in self._sessions.values():
+                if session._alive and not session._subscribers:
+                    if now - session.last_activity > TERMINAL_IDLE_SECONDS:
+                        stale.append(session)
+                elif not session._alive and now - session.last_activity > 300:
+                    stale.append(session)
+            for session in stale:
+                self._sessions.pop(session.id, None)
+        for session in stale:
+            session.close()
+
+    def list(self) -> list[dict[str, Any]]:
+        self.reap()
+        with self._lock:
+            return [session.snapshot() for session in self._sessions.values()]
+
+    def get(self, terminal_id: str) -> TerminalSession:
+        with self._lock:
+            session = self._sessions.get(terminal_id)
+        if session is None:
+            raise ToolError("terminal not found")
+        return session
+
+    def open_local(
+        self,
+        *,
+        cwd: str,
+        shell_path: str,
+        cols: int,
+        rows: int,
+    ) -> TerminalSession:
+        self.reap()
+        if not os.path.isdir(cwd):
+            raise ToolError("workspace directory does not exist: " + cwd)
+        if not shell_path:
+            raise ToolError("no shell is available")
+        label = "本地 · " + (os.path.basename(cwd.rstrip(os.sep)) or cwd)
+        with self._lock:
+            if len(self._sessions) >= TERMINAL_MAX_SESSIONS:
+                raise ToolError(
+                    "too many terminal tabs; close one first (max %d)"
+                    % TERMINAL_MAX_SESSIONS
+                )
+            session = TerminalSession(
+                self._next_id(), "local", label, cols=cols, rows=rows, cwd=cwd
+            )
+            self._sessions[session.id] = session
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = env.get("COLORTERM") or "truecolor"
+        try:
+            session._spawn([shell_path], cwd=cwd, env=env)
+        except Exception:
+            with self._lock:
+                self._sessions.pop(session.id, None)
+            raise
+        return session
+
+    def open_ssh(
+        self,
+        manager: SshManager,
+        *,
+        host_name: str,
+        cols: int,
+        rows: int,
+    ) -> TerminalSession:
+        self.reap()
+        hosts = manager.snapshot_hosts()
+        if host_name not in hosts:
+            raise ToolError("unknown SSH host: " + host_name)
+        host = manager.resolve_host(host_name)
+        if bool(host.get("read_only")):
+            raise ToolError("this SSH host is configured read-only")
+        label = host_name
+        remote = ""
+        if host.get("user"):
+            remote = str(host["user"]) + "@" + str(host.get("host") or "")
+        else:
+            remote = str(host.get("host") or host_name)
+        if remote and remote != label:
+            label = host_name + " · " + remote
+        command: str | None = None
+        remote_dir = str(host.get("remote_dir") or "")
+        shell = str(host.get("remote_shell") or "posix")
+        if remote_dir:
+            start = (
+                'exec "${SHELL:-/bin/sh}" -l'
+                if shell == "posix"
+                else ("powershell -NoLogo" if shell == "powershell" else "cmd.exe")
+            )
+            command = SshManager._remote_command(host, start, remote_dir)
+        argv, env = manager.interactive_argv(host, command=command)
+        with self._lock:
+            if len(self._sessions) >= TERMINAL_MAX_SESSIONS:
+                raise ToolError(
+                    "too many terminal tabs; close one first (max %d)"
+                    % TERMINAL_MAX_SESSIONS
+                )
+            session = TerminalSession(
+                self._next_id(),
+                "ssh",
+                label,
+                host=host_name,
+                cols=cols,
+                rows=rows,
+                cwd=manager.local_cwd,
+            )
+            self._sessions[session.id] = session
+        try:
+            session._spawn(argv, cwd=manager.local_cwd, env=env)
+        except Exception:
+            with self._lock:
+                self._sessions.pop(session.id, None)
+            raise
+        return session
+
+    def close(self, terminal_id: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(terminal_id, None)
+        if session is None:
+            raise ToolError("terminal not found")
+        session.close()
+
+    def _reap_uploads(self) -> None:
+        now = time.monotonic()
+        stale: list[dict[str, Any]] = []
+        with self._upload_lock:
+            for upload_id, state in list(self._uploads.items()):
+                if now - state["created"] > TERMINAL_SFTP_UPLOAD_TTL:
+                    stale.append(self._uploads.pop(upload_id))
+        for state in stale:
+            shutil.rmtree(state["directory"], ignore_errors=True)
+
+    def sftp_upload_start(self, host: str, remote_dir: str, name: str) -> str:
+        self._reap_uploads()
+        directory = tempfile.mkdtemp(prefix="benben-sftp-upload-")
+        local_path = os.path.join(directory, name)
+        upload_id = secrets.token_hex(12)
+        with self._upload_lock:
+            self._uploads[upload_id] = {
+                "host": host,
+                "remote_dir": remote_dir,
+                "name": name,
+                "directory": directory,
+                "local_path": local_path,
+                "size": 0,
+                "created": time.monotonic(),
+            }
+        return upload_id
+
+    def sftp_upload_size(self, upload_id: str) -> int:
+        with self._upload_lock:
+            state = self._uploads.get(upload_id)
+            if state is None:
+                raise ToolError("upload session not found")
+            return int(state["size"])
+
+    def sftp_upload_append(self, upload_id: str, data: bytes) -> int:
+        with self._upload_lock:
+            state = self._uploads.get(upload_id)
+            if state is None:
+                raise ToolError("upload session not found")
+            with open(state["local_path"], "ab") as handle:
+                handle.write(data)
+            state["size"] = int(state["size"]) + len(data)
+            state["created"] = time.monotonic()
+            return int(state["size"])
+
+    def sftp_upload_take(self, upload_id: str) -> dict[str, Any]:
+        with self._upload_lock:
+            state = self._uploads.pop(upload_id, None)
+        if state is None:
+            raise ToolError("upload session not found")
+        return state
+
+    def sftp_upload_discard(self, upload_id: str) -> None:
+        with self._upload_lock:
+            state = self._uploads.pop(upload_id, None)
+        if state is not None:
+            shutil.rmtree(state["directory"], ignore_errors=True)
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        with self._upload_lock:
+            uploads = list(self._uploads.values())
+            self._uploads.clear()
+        for state in uploads:
+            shutil.rmtree(state["directory"], ignore_errors=True)
+
 
 
 class SessionWorkspace:
@@ -39246,7 +40204,7 @@ try {
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
 #app { display: flex; height: 100vh; }
-aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: var(--sp-3) 10px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; transition: width 0.18s ease, padding 0.18s ease, border-color 0.18s ease; }
+aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: var(--sp-3) 10px 3px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; transition: width 0.18s ease, padding 0.18s ease, border-color 0.18s ease; }
 /* 收起：宽度、内边距、边框一起收到 0，里面内容不再占位。
    只把 width 设 0 的话，固定 padding 和 border 会剩一道缝。 */
 #app.sidebar-collapsed aside { width: 0; padding-left: 0; padding-right: 0; border-right-color: transparent; }
@@ -39616,13 +40574,14 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 12px 0; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 0 0; display: flex; flex-direction: column; }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #log-wrap > #log { min-height: 0; }
 .scroll-bottom { position: absolute; right: 18px; bottom: 14px; z-index: 5; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--text-body); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+#ctx-meter:not([hidden]) ~ .scroll-bottom { bottom: 30px; }
 .scroll-bottom[hidden] { display: none; }
 /* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
 /* 连接名和模型名长度差别很大：连接通常短（gwm），模型名可能很长
@@ -39754,10 +40713,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-history { margin-top: 8px; font-size: var(--fs-sm); }
 .plan-history summary { cursor: pointer; color: var(--text-muted); }
 .plan-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--border); }
-/* 实时上下文指示器：单独占一行放在输入框上方，跟着每次模型调用的
-   usage_live 事件更新，而不是等整轮结束。放在 composer 里而不是 #status 里，
-   因为页面有 90 多处会直接赋值 statusEl.textContent，会把子元素一起清掉。 */
-.ctx-meter { display: block; margin: 0 6px 4px; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
+/* 实时上下文指示器：放在消息显示区底部，跟着每次模型调用的 usage_live
+   事件更新，而不是等整轮结束。 */
+.ctx-meter { display: block; flex: none; margin: 0; padding: 0 14px 2px 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
@@ -39772,14 +40730,14 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 窄屏收起“输入构成”那一组（in/cached/new），只留 hit 和 ctx。 */
 @media (max-width: 900px) { .ctx-meter .seg-inputs { display: none; } .ctx-meter .seg-inputs + .seg-sep { display: none; } }
 @media (max-width: 760px) {
-  aside { width: 200px; padding: 10px; }
+  aside { width: 200px; padding: 10px 10px 3px; }
   #log { padding: 12px 12px 12px 0; }
   .msg { max-width: 98%; }
   .empty-hints { gap: 6px; }
   .empty-hints button { padding: 6px 10px; font-size: var(--fs-xs); }
 }
 @media (max-width: 560px) {
-  aside { width: 168px; padding: 8px; }
+  aside { width: 168px; padding: 8px 8px 3px; }
   /* 窄屏下两个按钮挤一行会换行，改成图标化的短标签并允许收缩。 */
   #new, #trash-open { padding: 3px 6px; font-size: var(--fs-xs); }
   .side-subbar { margin-top: 6px; padding-top: 6px; }
@@ -39790,7 +40748,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   .empty-title { font-size: var(--fs-lg); }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 8px 0; position: relative; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 0 0 3px; position: relative; }
 /* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
    而不是只亮 textarea 自己那圈。 */
 .composer-box {
@@ -39808,15 +40766,16 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   box-shadow: 0 0 0 3px var(--accent-bg-2);
 }
 #input {
+  display: block;
   width: 100%;
-  min-height: 40px;
+  min-height: 30px;
   max-height: 40vh;
   resize: none;
-  padding: 6px 10px;
+  padding: 4px 10px;
   border: 0;
   background: transparent;
   font: inherit;
-  line-height: 1.5;
+  line-height: 1.45;
   overflow-y: auto;
 }
 #input:focus-visible { outline: none; }
@@ -40062,6 +41021,7 @@ option { background: var(--surface); color: var(--text); }
 .missing-image { border-style: solid; color: var(--text-muted); cursor: default; }
 .missing-image:hover { background: var(--surface-3); }
 .previews { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.previews:empty { display: none; }
 .previews img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--border-strong); }
 .msg img, .previews img { cursor: zoom-in; }
 .lightbox { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 100; background: rgba(0, 0, 0, 0.82); display: flex; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out; }
@@ -41274,6 +42234,532 @@ option { background: var(--surface); color: var(--text); }
   .bot-layout { grid-template-columns: 1fr; }
   .bot-side { border-right: none; border-bottom: 1px solid var(--divider-soft); padding-right: 0; padding-bottom: var(--sp-2); }
 }
+/* xterm.js 5.5.0 — MIT; embedded unmodified CSS below. */
+/**
+ * Copyright (c) 2014 The xterm.js authors. All rights reserved.
+ * Copyright (c) 2012-2013, Christopher Jeffrey (MIT License)
+ * https://github.com/chjj/term.js
+ * @license MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ *
+ * Originally forked from (with the author's permission):
+ *   Fabrice Bellard's javascript vt100 for jslinux:
+ *   http://bellard.org/jslinux/
+ *   Copyright (c) 2011 Fabrice Bellard
+ *   The original design remains. The terminal itself
+ *   has been extended to include xterm CSI codes, among
+ *   other features.
+ */
+
+/**
+ *  Default styles for xterm.js
+ */
+
+.xterm {
+    cursor: text;
+    position: relative;
+    user-select: none;
+    -ms-user-select: none;
+    -webkit-user-select: none;
+}
+
+.xterm.focus,
+.xterm:focus {
+    outline: none;
+}
+
+.xterm .xterm-helpers {
+    position: absolute;
+    top: 0;
+    /**
+     * The z-index of the helpers must be higher than the canvases in order for
+     * IMEs to appear on top.
+     */
+    z-index: 5;
+}
+
+.xterm .xterm-helper-textarea {
+    padding: 0;
+    border: 0;
+    margin: 0;
+    /* Move textarea out of the screen to the far left, so that the cursor is not visible */
+    position: absolute;
+    opacity: 0;
+    left: -9999em;
+    top: 0;
+    width: 0;
+    height: 0;
+    z-index: -5;
+    /** Prevent wrapping so the IME appears against the textarea at the correct position */
+    white-space: nowrap;
+    overflow: hidden;
+    resize: none;
+}
+
+.xterm .composition-view {
+    /* TODO: Composition position got messed up somewhere */
+    background: #000;
+    color: #FFF;
+    display: none;
+    position: absolute;
+    white-space: nowrap;
+    z-index: 1;
+}
+
+.xterm .composition-view.active {
+    display: block;
+}
+
+.xterm .xterm-viewport {
+    /* On OS X this is required in order for the scroll bar to appear fully opaque */
+    background-color: #000;
+    overflow-y: scroll;
+    cursor: default;
+    position: absolute;
+    right: 0;
+    left: 0;
+    top: 0;
+    bottom: 0;
+}
+
+.xterm .xterm-screen {
+    position: relative;
+}
+
+.xterm .xterm-screen canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+}
+
+.xterm .xterm-scroll-area {
+    visibility: hidden;
+}
+
+.xterm-char-measure-element {
+    display: inline-block;
+    visibility: hidden;
+    position: absolute;
+    top: 0;
+    left: -9999em;
+    line-height: normal;
+}
+
+.xterm.enable-mouse-events {
+    /* When mouse events are enabled (eg. tmux), revert to the standard pointer cursor */
+    cursor: default;
+}
+
+.xterm.xterm-cursor-pointer,
+.xterm .xterm-cursor-pointer {
+    cursor: pointer;
+}
+
+.xterm.column-select.focus {
+    /* Column selection mode */
+    cursor: crosshair;
+}
+
+.xterm .xterm-accessibility:not(.debug),
+.xterm .xterm-message {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 10;
+    color: transparent;
+    pointer-events: none;
+}
+
+.xterm .xterm-accessibility-tree:not(.debug) *::selection {
+  color: transparent;
+}
+
+.xterm .xterm-accessibility-tree {
+  user-select: text;
+  white-space: pre;
+}
+
+.xterm .live-region {
+    position: absolute;
+    left: -9999px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+}
+
+.xterm-dim {
+    /* Dim should not apply to background, so the opacity of the foreground color is applied
+     * explicitly in the generated class and reset to 1 here */
+    opacity: 1 !important;
+}
+
+.xterm-underline-1 { text-decoration: underline; }
+.xterm-underline-2 { text-decoration: double underline; }
+.xterm-underline-3 { text-decoration: wavy underline; }
+.xterm-underline-4 { text-decoration: dotted underline; }
+.xterm-underline-5 { text-decoration: dashed underline; }
+
+.xterm-overline {
+    text-decoration: overline;
+}
+
+.xterm-overline.xterm-underline-1 { text-decoration: overline underline; }
+.xterm-overline.xterm-underline-2 { text-decoration: overline double underline; }
+.xterm-overline.xterm-underline-3 { text-decoration: overline wavy underline; }
+.xterm-overline.xterm-underline-4 { text-decoration: overline dotted underline; }
+.xterm-overline.xterm-underline-5 { text-decoration: overline dashed underline; }
+
+.xterm-strikethrough {
+    text-decoration: line-through;
+}
+
+.xterm-screen .xterm-decoration-container .xterm-decoration {
+	z-index: 6;
+	position: absolute;
+}
+
+.xterm-screen .xterm-decoration-container .xterm-decoration.xterm-decoration-top-layer {
+	z-index: 7;
+}
+
+.xterm-decoration-overview-ruler {
+    z-index: 8;
+    position: absolute;
+    top: 0;
+    right: 0;
+    pointer-events: none;
+}
+
+.xterm-decoration-top {
+    z-index: 2;
+    position: relative;
+}
+
+/* ===== web terminal / webssh ===== */
+#terminal-dock {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 160px;
+  height: 36vh;
+  max-height: 72vh;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  position: relative;
+}
+#terminal-dock[hidden] { display: none; }
+.terminal-resize {
+  position: absolute;
+  z-index: 5;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 8px;
+  cursor: ns-resize;
+}
+.terminal-resize::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  width: 44px;
+  height: 3px;
+  margin-left: -22px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  opacity: 0.55;
+}
+.terminal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--divider-soft);
+  background: var(--surface-2);
+}
+.terminal-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.terminal-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 220px;
+  padding: 4px 6px 4px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.terminal-tab:hover { background: var(--hover); color: var(--text-body); }
+.terminal-tab.active { background: var(--surface); border-color: var(--border); color: var(--text-strong); }
+.terminal-tab .terminal-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ok-2);
+}
+.terminal-tab.exited .terminal-dot { background: var(--text-faint); }
+.terminal-tab-label { overflow: hidden; text-overflow: ellipsis; }
+.terminal-tab-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 1px;
+}
+.terminal-tab-close:hover { color: var(--danger); }
+.terminal-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.terminal-action {
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text-body);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.terminal-action:hover { background: var(--hover-2); }
+.terminal-new-wrap { position: relative; }
+.terminal-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  width: max-content;
+  min-width: 210px;
+  max-width: min(360px, 80vw);
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: 0 10px 30px rgba(15, 15, 25, 0.18);
+}
+.terminal-menu[hidden] { display: none; }
+.terminal-menu-title {
+  padding: 5px 8px 3px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.terminal-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-body);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+}
+.terminal-menu button:hover { background: var(--hover); }
+.terminal-menu button:disabled { color: var(--text-faint); cursor: default; }
+.terminal-menu .hint { display: block; color: var(--text-dim); font-size: 10px; }
+.terminal-body { flex: 1; min-height: 0; position: relative; background: var(--surface); --sftp-width: min(640px, calc(100% - 220px)); }
+.terminal-pane { position: absolute; inset: 0; display: none; padding: 6px 8px 4px; }
+.terminal-pane.active { display: block; }
+.terminal-pane .xterm { height: 100%; }
+.terminal-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+.terminal-empty[hidden] { display: none; }
+.terminal-notice {
+  position: absolute;
+  left: 12px;
+  bottom: 8px;
+  z-index: 4;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  pointer-events: none;
+}
+.terminal-notice[hidden] { display: none; }
+.terminal-pane { transition: right 0.15s ease; }
+#terminal-body.sftp-open .terminal-pane { right: var(--sftp-width); }
+#terminal-body.sftp-open .terminal-empty { right: var(--sftp-width); }
+.terminal-sftp {
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--sftp-width);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+.terminal-sftp[hidden] { display: none; }
+.terminal-sftp-resize {
+  position: absolute;
+  z-index: 7;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+  cursor: ew-resize;
+}
+.terminal-sftp-resize::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 2px;
+  height: 36px;
+  margin-top: -18px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  opacity: 0.45;
+}
+.terminal-sftp-head, .terminal-sftp-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--divider-soft);
+  flex: none;
+}
+.terminal-sftp-head input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-body);
+  font: inherit;
+  font-size: var(--fs-xs);
+}
+.terminal-sftp-head button, .terminal-sftp-actions button, .terminal-sftp-upload {
+  flex: none;
+  padding: 3px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-body);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.terminal-sftp-head button:hover, .terminal-sftp-actions button:hover, .terminal-sftp-upload:hover {
+  background: var(--hover-2);
+}
+.terminal-sftp-upload { position: relative; }
+.terminal-sftp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 3px 0; }
+.terminal-sftp-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 3px 7px;
+  border-bottom: 1px solid var(--divider-soft);
+  color: var(--text-body);
+  font-size: var(--fs-xs);
+}
+.terminal-sftp-row:hover { background: var(--hover); }
+.terminal-sftp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  padding: 0;
+}
+.terminal-sftp-name.dir { color: var(--accent-strong); font-weight: 600; }
+.terminal-sftp-meta { flex: none; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.terminal-sftp-row button {
+  flex: none;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+.terminal-sftp-row button:hover { background: var(--hover-2); color: var(--text-body); }
+.terminal-sftp-row button.danger:hover { color: var(--danger); }
+.terminal-sftp-status {
+  flex: none;
+  min-height: 22px;
+  padding: 3px 7px;
+  border-top: 1px solid var(--divider-soft);
+  color: var(--text-dim);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 700px) {
+  .terminal-body { --sftp-width: min(520px, calc(100% - 180px)); }
+}
+@media (max-width: 560px) {
+  #terminal-dock { height: 44vh; }
+  .terminal-head { gap: 4px; padding: 3px 4px; }
+  .terminal-action { padding: 3px 5px; }
+  .terminal-tab { max-width: 130px; }
+}
 </style>
 </head>
 <body>
@@ -41300,6 +42786,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </section>
     <div class="side-toolbar">
+      <button id="terminal-open" class="toolbar-button" type="button" title="打开终端 / WebSSH" hidden>终端</button>
       <button id="settings-open" class="toolbar-button" type="button" title="连接、模型、默认值、压缩、主题、帮助">设置</button>
       <button id="mcp-open" class="toolbar-button" type="button" title="管理 MCP 服务">MCP</button>
       <button id="skill-open" class="toolbar-button" type="button" title="管理技能">技能</button>
@@ -41310,6 +42797,7 @@ option { background: var(--surface); color: var(--text); }
             aria-label="展开侧栏" hidden>›</button>
     <div id="log-wrap">
     <div id="log"></div>
+    <span id="ctx-meter" class="ctx-meter" hidden></span>
     <button id="scroll-bottom" class="scroll-bottom" type="button" hidden title="回到最新">↓ 最新</button>
     </div>
     <div id="empty-state" class="empty-state">
@@ -41325,7 +42813,6 @@ option { background: var(--surface); color: var(--text); }
     </div>
     <div id="status"></div>
     <div id="composer">
-      <span id="ctx-meter" class="ctx-meter" hidden></span>
       <div id="goal-dock" class="goal-dock" hidden></div>
       <div class="composer-box">
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
@@ -41386,6 +42873,43 @@ option { background: var(--surface); color: var(--text); }
           <button id="compact" type="button" title="把较早的对话总结成摘要，减少上下文">压缩</button>
           <button id="send">发送</button>
           <button id="stop" type="button" hidden>停止</button>
+        </div>
+      </div>
+    </div>
+    <div id="terminal-dock" hidden>
+      <div id="terminal-resize" class="terminal-resize" title="拖动调整终端高度"></div>
+      <div class="terminal-head">
+        <div id="terminal-tabs" class="terminal-tabs"></div>
+        <div class="terminal-actions">
+          <button id="terminal-sftp-toggle" class="terminal-action" type="button" title="浏览远端文件" hidden>SFTP</button>
+          <div class="terminal-new-wrap">
+            <button id="terminal-new" class="terminal-action" type="button" title="新建终端">＋</button>
+            <div id="terminal-new-menu" class="terminal-menu" hidden></div>
+          </div>
+          <button id="terminal-fold" class="terminal-action" type="button" title="收起终端">收起</button>
+          <button id="terminal-close-all" class="terminal-action" type="button" title="关闭当前终端">×</button>
+        </div>
+      </div>
+      <div id="terminal-body" class="terminal-body">
+        <div id="terminal-empty" class="terminal-empty" hidden>还没有终端</div>
+        <div id="terminal-notice" class="terminal-notice" hidden></div>
+        <div id="terminal-sftp" class="terminal-sftp" hidden>
+          <div id="terminal-sftp-resize" class="terminal-sftp-resize" title="拖动调整宽度"></div>
+          <div class="terminal-sftp-head">
+            <input id="terminal-sftp-path" autocomplete="off" spellcheck="false" placeholder="远端路径">
+            <button id="terminal-sftp-refresh" type="button" title="刷新">↻</button>
+            <button id="terminal-sftp-close" type="button" title="关闭 SFTP">×</button>
+          </div>
+          <div class="terminal-sftp-actions">
+            <button id="terminal-sftp-up" type="button" title="上一级">↑</button>
+            <label class="terminal-sftp-upload" title="上传文件">
+              上传
+              <input id="terminal-sftp-file" type="file" hidden>
+            </label>
+            <button id="terminal-sftp-mkdir" type="button">新建目录</button>
+          </div>
+          <div id="terminal-sftp-list" class="terminal-sftp-list"></div>
+          <div id="terminal-sftp-status" class="terminal-sftp-status"></div>
         </div>
       </div>
     </div>
@@ -43180,6 +44704,7 @@ function applyTheme(mode) {
   // auto 交给 prefers-color-scheme；其余主题名直接写进 data-theme。
   if (mode && mode !== "auto") root.dataset.theme = mode;
   else delete root.dataset.theme;
+  try { window.dispatchEvent(new Event("benben-theme")); } catch (err) {}
 }
 // 主题目录：色卡用它自己的配色渲染预览，所以这里带上一小撮关键色。
 const THEME_CATALOG = [
@@ -43835,6 +45360,7 @@ document.addEventListener("keydown", (event) => {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "b") return;
   const tag = (event.target && event.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA" || (event.target && event.target.isContentEditable)) return;
+  if (event.target && event.target.closest && event.target.closest("#terminal-dock")) return;
   event.preventDefault();
   setSidebarCollapsed(!appEl.classList.contains("sidebar-collapsed"), true);
 });
@@ -54153,6 +55679,934 @@ inputEl.addEventListener("keydown", (event) => {
   await refreshSchedules(false);
   setInterval(() => refreshSchedules(true), 5000);
 })();
+// ===== 终端 / WebSSH =====
+// xterm.js 5.5.0 + fit addon，gzip 后内嵌；运行时不需要网络。
+const XTERM_JS_GZ = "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";
+const FIT_ADDON_GZ = "H4sIAOYpImsC/5VUTY/TMBC98yvaIFW2SN3CsZGp+JSQ2AWxAg4IVd5ksvXi2JE9bbck+e/YSbvdpgsqOcT2zJt5b0ZjD/OVTlEaTSBGWkXm+hZSjDjHbQkmH8BdaSy60ejEU5hspWDeLWyH40joLNrnPIAzyKWG0ahbmSiyebclP3563tnfeOe7lb2X+CrLjG4J4OjYEAcqjwmh/GX7q6KVg4FDK33GZC3sAHjVJBZwZXWHCEbkkHxqaVmn5bM1JVjcEoyjxQLcRVtaFHu0WsFsOG1ojAfqtZHZYPrQkirhXCV87WuBQIBWuJSOLRBsIbVQHJpMutI4ILRqcunFV6nRDr3AFll6Bd77VhagnW+gIzSRORlCXQ+PU9W1dJfikgBLjXL0cLRm4yjtak265MiPY9kiNRaSnjEEcs67DKNRzxtYWm/Y1DVBtrCgM7BXYNcy9XYFwhLfoF5WcPI37GTGe3nNI4VWodDj6H0Zpx4GCnwonvRl72Cl8PrwXXc67gc82o/Yz0O/qOxeX9Aw9Q1AljrHUlCKbWSGy7ruWZcgb5Y9Qstb0DGpKcMVccyl1ih1LdJf86mf7LWETRj5nf21sN8DTyz5RurMbNgN4BtTlCuE7Aq3CshZDYgN9wYHHzQSGXLsh/1bmG0SdbIjSmPHLwQuWSHuyDT+Z0zbAB9CY/2f4misuBmT++z6keylyDKpb8ZoSs/x7CzstUE0RStJcHcmgd1Vfh6FgjyA6djuHpQqTPbsvmcv4nabK2MsEZP+vHhl4Qoc8M8f4tXkdJJo4z/qbxaEP6XJk8nk6cCZlU3hQpSlF/X1y0cuwgs09m8Ku3U+cfkH+PfSN9kFAAA=";
+const terminalDockEl = document.getElementById("terminal-dock");
+const terminalTabsEl = document.getElementById("terminal-tabs");
+const terminalBodyEl = document.getElementById("terminal-body");
+const terminalEmptyEl = document.getElementById("terminal-empty");
+const terminalNoticeEl = document.getElementById("terminal-notice");
+const terminalNewEl = document.getElementById("terminal-new");
+const terminalNewMenuEl = document.getElementById("terminal-new-menu");
+const terminalFoldEl = document.getElementById("terminal-fold");
+const terminalCloseAllEl = document.getElementById("terminal-close-all");
+const terminalOpenEl = document.getElementById("terminal-open");
+const terminalResizeEl = document.getElementById("terminal-resize");
+const terminalSftpToggleEl = document.getElementById("terminal-sftp-toggle");
+const terminalSftpEl = document.getElementById("terminal-sftp");
+const terminalSftpPathEl = document.getElementById("terminal-sftp-path");
+const terminalSftpListEl = document.getElementById("terminal-sftp-list");
+const terminalSftpStatusEl = document.getElementById("terminal-sftp-status");
+const terminalSftpFileEl = document.getElementById("terminal-sftp-file");
+const terminalSftpResizeEl = document.getElementById("terminal-sftp-resize");
+const terminalSftpRefreshEl = document.getElementById("terminal-sftp-refresh");
+const terminalSftpCloseEl = document.getElementById("terminal-sftp-close");
+const terminalSftpUpEl = document.getElementById("terminal-sftp-up");
+const terminalSftpMkdirEl = document.getElementById("terminal-sftp-mkdir");
+const terminalTabs = new Map();
+let terminalActiveId = "";
+let terminalSftpOpen = false;
+let terminalSftpTabId = "";
+let terminalInfo = null;
+let terminalXtermPromise = null;
+let terminalNoticeTimer = null;
+
+function terminalBase64Bytes(value) {
+  const bin = atob(String(value || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function terminalGunzipBase64(value) {
+  if (!("DecompressionStream" in window)) {
+    throw new Error("当前浏览器不支持 DecompressionStream，请升级浏览器后使用终端");
+  }
+  const compressed = terminalBase64Bytes(value);
+  const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+
+function terminalLoadScript(code) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    const script = document.createElement("script");
+    script.src = url;
+    script.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    script.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("终端组件加载失败"));
+    };
+    document.head.appendChild(script);
+  });
+}
+
+async function terminalEnsureXterm() {
+  if (window.Terminal && window.FitAddon) return;
+  if (terminalXtermPromise) return terminalXtermPromise;
+  terminalXtermPromise = (async () => {
+    const [xtermCode, fitCode] = await Promise.all([
+      terminalGunzipBase64(XTERM_JS_GZ),
+      terminalGunzipBase64(FIT_ADDON_GZ),
+    ]);
+    await terminalLoadScript(xtermCode);
+    await terminalLoadScript(fitCode);
+    if (!window.Terminal || !window.FitAddon) {
+      throw new Error("终端组件初始化失败");
+    }
+  })();
+  try {
+    await terminalXtermPromise;
+  } catch (err) {
+    terminalXtermPromise = null;
+    throw err;
+  }
+}
+
+function terminalCssVar(name, fallback) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return value || fallback;
+}
+
+function terminalTheme() {
+  return {
+    background: terminalCssVar("--surface", "#ffffff"),
+    foreground: terminalCssVar("--text", "#18181b"),
+    cursor: terminalCssVar("--accent", "#4f46e5"),
+    cursorAccent: terminalCssVar("--surface", "#ffffff"),
+    selectionBackground: terminalCssVar("--accent-bg-2", "rgba(79,70,229,.18)"),
+    black: terminalCssVar("--text-strong", "#18181b"),
+    red: terminalCssVar("--danger", "#dc2626"),
+    green: terminalCssVar("--ok-2", "#0b7f75"),
+    yellow: terminalCssVar("--warn", "#a16207"),
+    blue: terminalCssVar("--accent", "#4f46e5"),
+    magenta: "#a855f7",
+    cyan: "#0891b2",
+    white: terminalCssVar("--text-body", "#3f3f46"),
+    brightBlack: terminalCssVar("--text-dim", "#71717a"),
+    brightRed: "#ef4444",
+    brightGreen: "#22c55e",
+    brightYellow: "#eab308",
+    brightBlue: "#6366f1",
+    brightMagenta: "#c084fc",
+    brightCyan: "#06b6d4",
+    brightWhite: terminalCssVar("--text-strong", "#18181b"),
+  };
+}
+
+function terminalSetNotice(text, timeout) {
+  if (!terminalNoticeEl) return;
+  if (terminalNoticeTimer) clearTimeout(terminalNoticeTimer);
+  terminalNoticeEl.textContent = text || "";
+  terminalNoticeEl.hidden = !text;
+  if (text && timeout) {
+    terminalNoticeTimer = setTimeout(() => {
+      terminalNoticeEl.hidden = true;
+    }, timeout);
+  }
+}
+
+function terminalUpdateEmpty() {
+  if (!terminalEmptyEl) return;
+  terminalEmptyEl.hidden = terminalTabs.size > 0;
+  terminalEmptyEl.textContent = terminalTabs.size ? "" : "点右上角 ＋ 新建本地终端或 WebSSH";
+}
+
+function terminalUpdateTab(tab) {
+  if (!tab || !tab.tabEl) return;
+  tab.tabEl.classList.toggle("active", tab.id === terminalActiveId);
+  tab.tabEl.classList.toggle("exited", !tab.alive);
+  tab.paneEl.classList.toggle("active", tab.id === terminalActiveId);
+}
+
+function terminalFit(tab) {
+  if (!tab || !tab.fit || !tab.term || tab.closed) return;
+  if (!tab.paneEl || tab.paneEl.offsetParent === null) return;
+  try {
+    tab.fit.fit();
+  } catch (err) {
+    // 面板隐藏时 fit 会拿不到尺寸；下一次显示时再试即可。
+  }
+}
+
+function terminalFocusActive() {
+  const tab = terminalTabs.get(terminalActiveId);
+  if (tab && tab.term && tab.alive) {
+    setTimeout(() => { try { tab.term.focus(); } catch (err) {} }, 0);
+  }
+}
+
+function terminalActivate(id) {
+  if (!terminalTabs.has(id)) return;
+  terminalActiveId = id;
+  for (const tab of terminalTabs.values()) terminalUpdateTab(tab);
+  const tab = terminalTabs.get(id);
+  terminalSyncSftpButton();
+  requestAnimationFrame(() => {
+    terminalFit(tab);
+    terminalFocusActive();
+  });
+}
+
+function terminalActiveSshTab() {
+  const tab = terminalTabs.get(terminalActiveId);
+  return tab && tab.kind === "ssh" && !tab.closed ? tab : null;
+}
+
+function terminalSyncSftpButton() {
+  const tab = terminalActiveSshTab();
+  if (terminalSftpToggleEl) terminalSftpToggleEl.hidden = !tab;
+  if (!tab) {
+    if (terminalSftpOpen) terminalSftpHide();
+    return;
+  }
+  if (terminalSftpOpen && terminalSftpTabId !== tab.id) {
+    terminalSftpTabId = tab.id;
+    terminalSftpLoad(tab.sftpPath || "");
+  }
+}
+
+function terminalSftpSetStatus(text) {
+  if (!terminalSftpStatusEl) return;
+  terminalSftpStatusEl.textContent = text || "";
+  terminalSftpStatusEl.title = text || "";
+}
+
+function terminalSftpName(path) {
+  const text = String(path || "").replace(/\/+$/, "");
+  const index = text.lastIndexOf("/");
+  return index >= 0 ? text.slice(index + 1) : text;
+}
+
+function terminalSftpJoin(base, name) {
+  const dir = String(base || ".");
+  return dir === "." ? name : (dir.endsWith("/") ? dir + name : dir + "/" + name);
+}
+
+function terminalSftpSize(value) {
+  let size = Number(value) || 0;
+  if (size < 1024) return size + "B";
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + "K";
+  if (size < 1024 * 1024 * 1024) return (size / 1024 / 1024).toFixed(1) + "M";
+  return (size / 1024 / 1024 / 1024).toFixed(1) + "G";
+}
+
+function terminalSftpRender(tab, data) {
+  if (!terminalSftpListEl || !tab) return;
+  terminalSftpListEl.textContent = "";
+  const entries = data.entries || [];
+  if (!entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "terminal-sftp-row";
+    empty.textContent = data.raw || "空目录";
+    terminalSftpListEl.appendChild(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "terminal-sftp-row";
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "terminal-sftp-name" + (entry.kind === "dir" ? " dir" : "");
+    name.textContent = entry.name;
+    name.title = entry.link_target ? entry.name + " -> " + entry.link_target : entry.name;
+    if (entry.kind === "dir") {
+      name.onclick = () => {
+        tab.sftpPath = entry.path;
+        terminalSftpLoad(entry.path);
+      };
+    }
+    row.appendChild(name);
+    const meta = document.createElement("span");
+    meta.className = "terminal-sftp-meta";
+    meta.textContent = entry.kind === "dir" ? "" : terminalSftpSize(entry.size);
+    row.appendChild(meta);
+    if (entry.kind !== "dir") {
+      const download = document.createElement("button");
+      download.type = "button";
+      download.textContent = "↓";
+      download.title = "下载";
+      download.onclick = () => terminalSftpDownload(tab, entry);
+      row.appendChild(download);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "×";
+    remove.title = "删除";
+    remove.onclick = () => terminalSftpRemove(tab, entry);
+    row.appendChild(remove);
+    terminalSftpListEl.appendChild(row);
+  }
+}
+
+async function terminalSftpLoad(path) {
+  const tab = terminalActiveSshTab();
+  if (!tab) return;
+  terminalSftpTabId = tab.id;
+  terminalSftpSetStatus("加载中…");
+  const target = path === undefined ? (tab.sftpPath || "") : path;
+  try {
+    const data = await api(
+      "/api/terminal/sftp/list?host=" + encodeURIComponent(tab.host)
+      + "&path=" + encodeURIComponent(target)
+    );
+    tab.sftpPath = data.path || target;
+    tab.sftpParent = data.parent || ".";
+    if (terminalSftpPathEl) terminalSftpPathEl.value = tab.sftpPath;
+    terminalSftpRender(tab, data);
+    terminalSftpSetStatus((data.entries || []).length + " 项");
+  } catch (err) {
+    terminalSftpSetStatus(String(err));
+    if (terminalSftpListEl) terminalSftpListEl.textContent = "";
+  }
+}
+
+function terminalSftpHide() {
+  terminalSftpOpen = false;
+  terminalSftpTabId = "";
+  if (terminalSftpEl) terminalSftpEl.hidden = true;
+  terminalBodyEl.classList.remove("sftp-open");
+  const tab = terminalTabs.get(terminalActiveId);
+  requestAnimationFrame(() => terminalFit(tab));
+}
+
+function terminalSftpShow() {
+  const tab = terminalActiveSshTab();
+  if (!tab) return;
+  terminalSftpOpen = true;
+  terminalSftpTabId = tab.id;
+  if (terminalSftpEl) terminalSftpEl.hidden = false;
+  terminalBodyEl.classList.add("sftp-open");
+  requestAnimationFrame(() => terminalFit(tab));
+  terminalSftpLoad(tab.sftpPath || "");
+}
+
+async function terminalSftpDownload(tab, entry) {
+  if (!tab || !entry || tab.closed) return;
+  terminalSftpSetStatus("下载 " + entry.name + "…");
+  try {
+    const response = await fetch(
+      "/api/terminal/sftp/download?host=" + encodeURIComponent(tab.host)
+      + "&path=" + encodeURIComponent(entry.path),
+      { headers: { "X-Token": token } }
+    );
+    if (!response.ok) {
+      const text = await response.text();
+      let message = text || response.statusText;
+      try { message = JSON.parse(text).error || message; } catch (err) {}
+      throw new Error(message);
+    }
+    const headerName = response.headers.get("X-Benben-Filename");
+    const name = headerName ? decodeURIComponent(headerName) : entry.name;
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name || entry.name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    terminalSftpSetStatus("已下载 " + (name || entry.name));
+  } catch (err) {
+    terminalSftpSetStatus(String(err));
+  }
+}
+
+async function terminalSftpRemove(tab, entry) {
+  if (!tab || !entry || tab.closed) return;
+  const recursive = entry.kind === "dir";
+  const confirmed = await askConfirm({
+    title: recursive ? "删除目录" : "删除文件",
+    body: recursive
+      ? "删除目录「" + entry.name + "」及其中全部内容？此操作不可恢复。"
+      : "删除文件「" + entry.name + "」？此操作不可恢复。",
+    okText: "删除",
+    cancelText: "取消",
+  });
+  if (!confirmed) return;
+  terminalSftpSetStatus("删除 " + entry.name + "…");
+  try {
+    await api("/api/terminal/sftp/remove", {
+      host: tab.host, path: entry.path, recursive: recursive,
+    });
+    terminalSftpSetStatus("已删除 " + entry.name);
+    terminalSftpLoad(tab.sftpPath);
+  } catch (err) {
+    terminalSftpSetStatus(String(err));
+  }
+}
+
+function terminalReadBlobBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      resolve(result.split(",", 2)[1] || "");
+    };
+    reader.onerror = () => reject(new Error("读取本地文件失败"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function terminalSftpUpload(file) {
+  const tab = terminalActiveSshTab();
+  if (!tab || !file || tab.closed) return;
+  terminalSftpSetStatus("上传 " + file.name + "…");
+  const chunkSize = 8 * 1024 * 1024;
+  let uploadId = "";
+  try {
+    const sendChunk = async (start, end, final) => {
+      const encoded = await terminalReadBlobBase64(file.slice(start, end));
+      const body = { data: encoded, offset: start, final: final };
+      if (uploadId) {
+        body.upload_id = uploadId;
+      } else {
+        body.host = tab.host;
+        body.path = tab.sftpPath || ".";
+        body.name = file.name;
+      }
+      const result = await api("/api/terminal/sftp/upload", body);
+      if (result.upload_id) uploadId = result.upload_id;
+      const sent = typeof result.offset === "number" ? result.offset : end;
+      const percent = file.size ? Math.min(100, Math.floor((sent * 100) / file.size)) : 100;
+      terminalSftpSetStatus("上传 " + file.name + " " + percent + "%");
+    };
+    if (!file.size) {
+      await sendChunk(0, 0, true);
+    } else {
+      for (let start = 0; start < file.size; start += chunkSize) {
+        const end = Math.min(file.size, start + chunkSize);
+        await sendChunk(start, end, end >= file.size);
+      }
+    }
+    terminalSftpSetStatus("已上传 " + file.name);
+    terminalSftpLoad(tab.sftpPath || ".");
+  } catch (err) {
+    terminalSftpSetStatus(String(err));
+  }
+}
+
+if (terminalSftpToggleEl) {
+  terminalSftpToggleEl.addEventListener("click", () => {
+    if (terminalSftpOpen) terminalSftpHide();
+    else terminalSftpShow();
+  });
+}
+if (terminalSftpCloseEl) {
+  terminalSftpCloseEl.addEventListener("click", terminalSftpHide);
+}
+if (terminalSftpRefreshEl) {
+  terminalSftpRefreshEl.addEventListener("click", () => {
+    const tab = terminalActiveSshTab();
+    if (tab) terminalSftpLoad(tab.sftpPath || "");
+  });
+}
+if (terminalSftpUpEl) {
+  terminalSftpUpEl.addEventListener("click", () => {
+    const tab = terminalActiveSshTab();
+    if (tab) terminalSftpLoad(tab.sftpParent || ".");
+  });
+}
+if (terminalSftpPathEl) {
+  terminalSftpPathEl.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    terminalSftpLoad(terminalSftpPathEl.value.trim() || ".");
+  });
+}
+if (terminalSftpMkdirEl) {
+  terminalSftpMkdirEl.addEventListener("click", async () => {
+    const tab = terminalActiveSshTab();
+    if (!tab) return;
+    const name = prompt("新目录名");
+    if (!name) return;
+    const path = terminalSftpJoin(tab.sftpPath || ".", name);
+    terminalSftpSetStatus("创建目录…");
+    try {
+      await api("/api/terminal/sftp/mkdir", { host: tab.host, path: path });
+      terminalSftpSetStatus("已创建 " + name);
+      terminalSftpLoad(tab.sftpPath);
+    } catch (err) {
+      terminalSftpSetStatus(String(err));
+    }
+  });
+}
+if (terminalSftpFileEl) {
+  terminalSftpFileEl.addEventListener("change", () => {
+    const file = terminalSftpFileEl.files && terminalSftpFileEl.files[0];
+    terminalSftpFileEl.value = "";
+    if (file) terminalSftpUpload(file);
+  });
+}
+if (terminalSftpResizeEl && terminalSftpEl && terminalBodyEl) {
+  let sftpResizing = false;
+  let sftpStartX = 0;
+  let sftpStartWidth = 0;
+  const stopSftpResize = () => { sftpResizing = false; };
+  terminalSftpResizeEl.addEventListener("pointerdown", (event) => {
+    if (!terminalSftpOpen) return;
+    sftpResizing = true;
+    sftpStartX = event.clientX;
+    sftpStartWidth = terminalSftpEl.getBoundingClientRect().width;
+    try { terminalSftpResizeEl.setPointerCapture(event.pointerId); } catch (err) {}
+    event.preventDefault();
+  });
+  terminalSftpResizeEl.addEventListener("pointermove", (event) => {
+    if (!sftpResizing) return;
+    const bodyWidth = terminalBodyEl.clientWidth || 0;
+    const maxWidth = Math.max(220, bodyWidth - 220);
+    const next = Math.max(220, Math.min(maxWidth, sftpStartWidth + (sftpStartX - event.clientX)));
+    terminalBodyEl.style.setProperty("--sftp-width", next + "px");
+    terminalFit(terminalTabs.get(terminalActiveId));
+  });
+  terminalSftpResizeEl.addEventListener("pointerup", stopSftpResize);
+  terminalSftpResizeEl.addEventListener("pointercancel", stopSftpResize);
+}
+
+function terminalB64Uint8(value) {
+  return terminalBase64Bytes(value);
+}
+
+function terminalHandleEvent(tab, event) {
+  if (!event || !tab || tab.closed) return;
+  if (event.type === "reset") {
+    tab.after = 0;
+    try { tab.term.reset(); } catch (err) {}
+    return;
+  }
+  if (event.type === "output") {
+    const bytes = terminalB64Uint8(event.data);
+    tab.term.write(bytes);
+    if (typeof event.seq === "number" && event.seq > tab.after) tab.after = event.seq;
+    return;
+  }
+  if (event.type === "ready") {
+    if (typeof event.seq === "number" && !tab.after) tab.after = event.seq;
+    return;
+  }
+  if (event.type === "exit") {
+    tab.alive = false;
+    terminalUpdateTab(tab);
+    const code = typeof event.code === "number" ? event.code : "?";
+    tab.term.write("\r\n[进程已退出，exit=" + code + "]\r\n");
+    return;
+  }
+  if (event.type === "error") {
+    terminalSetNotice(event.message || "终端流已断开", 4000);
+    if (event.message && String(event.message).indexOf("overflow") >= 0) {
+      tab.after = 0;
+      try { tab.term.reset(); } catch (err) {}
+    }
+  }
+}
+
+async function terminalConnectStream(tab, after) {
+  if (!tab || tab.closed) return;
+  if (tab.streamAbort) {
+    try { tab.streamAbort.abort(); } catch (err) {}
+  }
+  const controller = new AbortController();
+  tab.streamAbort = controller;
+  const startAt = typeof after === "number" ? after : tab.after || 0;
+  try {
+    const response = await fetch(
+      "/api/terminal/stream?id=" + encodeURIComponent(tab.id) + "&after=" + startAt,
+      { headers: { "X-Token": token }, signal: controller.signal }
+    );
+    if (!response.ok) throw new Error(await response.text() || response.statusText);
+    if (!response.body) throw new Error("浏览器不支持流式读取");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (!tab.closed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const data = block.split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        if (data) {
+          try { terminalHandleEvent(tab, JSON.parse(data)); } catch (err) {}
+        }
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  } catch (err) {
+    if (controller.signal.aborted || tab.closed) return;
+    terminalSetNotice("终端连接中断，正在重连…", 2500);
+  } finally {
+    if (tab.streamAbort === controller) tab.streamAbort = null;
+  }
+  if (!tab.closed && tab.alive) {
+    tab.reconnectTimer = setTimeout(() => {
+      tab.reconnectTimer = null;
+      if (!tab.closed && tab.alive) terminalConnectStream(tab, tab.after || 0);
+    }, 900);
+  }
+}
+
+function terminalQueueInput(tab) {
+  if (!tab || tab.closed) return;
+  if (tab.inputTimer) return;
+  tab.inputTimer = setTimeout(() => {
+    tab.inputTimer = null;
+    const data = tab.inputBuffer;
+    tab.inputBuffer = "";
+    if (!data) return;
+    // 粘贴可能很大；按字符数切片，避免单次请求超过后端限制。
+    const parts = [];
+    for (let i = 0; i < data.length; i += 12000) parts.push(data.slice(i, i + 12000));
+    (async () => {
+      for (const part of parts) {
+        try {
+          await api("/api/terminal/input", { id: tab.id, data: part });
+        } catch (err) {
+          terminalSetNotice("发送终端输入失败: " + String(err), 4000);
+          break;
+        }
+      }
+    })();
+  }, 18);
+}
+
+function terminalCreateTab(snapshot) {
+  const paneEl = document.createElement("div");
+  paneEl.className = "terminal-pane";
+  paneEl.dataset.terminalId = snapshot.id;
+  terminalBodyEl.insertBefore(paneEl, terminalEmptyEl);
+
+  const tabEl = document.createElement("button");
+  tabEl.type = "button";
+  tabEl.className = "terminal-tab";
+  tabEl.dataset.terminalId = snapshot.id;
+  const dot = document.createElement("span");
+  dot.className = "terminal-dot";
+  const label = document.createElement("span");
+  label.className = "terminal-tab-label";
+  label.textContent = snapshot.label || snapshot.id;
+  label.title = snapshot.label || snapshot.id;
+  const close = document.createElement("span");
+  close.className = "terminal-tab-close";
+  close.textContent = "×";
+  close.title = "关闭终端";
+  tabEl.appendChild(dot);
+  tabEl.appendChild(label);
+  tabEl.appendChild(close);
+  terminalTabsEl.appendChild(tabEl);
+
+  const term = new window.Terminal({
+    cursorBlink: true,
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+    fontSize: 13,
+    lineHeight: 1.2,
+    scrollback: 5000,
+    allowProposedApi: true,
+    theme: terminalTheme(),
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(paneEl);
+  const tab = {
+    id: snapshot.id,
+    kind: snapshot.kind,
+    label: snapshot.label || snapshot.id,
+    host: snapshot.host || "",
+    paneEl: paneEl,
+    tabEl: tabEl,
+    term: term,
+    fit: fit,
+    after: 0,
+    alive: snapshot.alive !== false,
+    closed: false,
+    inputBuffer: "",
+    inputTimer: null,
+    streamAbort: null,
+    reconnectTimer: null,
+    lastSize: "",
+    sftpPath: "",
+    sftpParent: ".",
+  };
+  terminalTabs.set(tab.id, tab);
+  tabEl.addEventListener("click", (event) => {
+    if (event.target === close) return;
+    terminalActivate(tab.id);
+  });
+  close.addEventListener("click", (event) => {
+    event.stopPropagation();
+    terminalCloseTab(tab.id);
+  });
+  term.onData((data) => {
+    tab.inputBuffer += data;
+    terminalQueueInput(tab);
+  });
+  term.onResize(({ cols, rows }) => {
+    if (tab.closed || !tab.alive) return;
+    const size = cols + "x" + rows;
+    if (size === tab.lastSize) return;
+    tab.lastSize = size;
+    api("/api/terminal/resize", { id: tab.id, cols, rows }).catch(() => {});
+  });
+  terminalActivate(tab.id);
+  requestAnimationFrame(() => terminalFit(tab));
+  return tab;
+}
+
+async function terminalAttach(snapshot) {
+  if (terminalTabs.has(snapshot.id)) {
+    terminalActivate(snapshot.id);
+    return terminalTabs.get(snapshot.id);
+  }
+  const tab = terminalCreateTab(snapshot);
+  if (tab.alive) terminalConnectStream(tab, 0);
+  return tab;
+}
+
+async function terminalOpen(kind, host) {
+  try {
+    terminalSetNotice(kind === "ssh" ? "正在连接 SSH…" : "正在打开终端…", 0);
+    await terminalEnsureXterm();
+    if (!terminalInfo) terminalInfo = await api("/api/terminal");
+    const cols = 100;
+    const rows = 28;
+    const payload = { kind: kind, cols: cols, rows: rows };
+    if (host) payload.host = host;
+    if (kind === "local") payload.session = activeSessionId();
+    const data = await api("/api/terminal/open", payload);
+    await terminalAttach(data.terminal);
+    terminalSetNotice("", 0);
+    terminalDockEl.hidden = false;
+    terminalUpdateEmpty();
+    terminalFocusActive();
+    return true;
+  } catch (err) {
+    terminalSetNotice(String(err), 6000);
+    return false;
+  }
+}
+
+function terminalCloseTab(id) {
+  const tab = terminalTabs.get(id);
+  if (!tab) return;
+  tab.closed = true;
+  if (tab.streamAbort) {
+    try { tab.streamAbort.abort(); } catch (err) {}
+  }
+  if (tab.reconnectTimer) clearTimeout(tab.reconnectTimer);
+  if (tab.inputTimer) clearTimeout(tab.inputTimer);
+  api("/api/terminal/close", { id: id }).catch(() => {});
+  try { tab.term.dispose(); } catch (err) {}
+  tab.paneEl.remove();
+  tab.tabEl.remove();
+  terminalTabs.delete(id);
+  if (terminalActiveId === id) {
+    terminalActiveId = "";
+    const next = terminalTabs.keys().next();
+    if (!next.done) terminalActivate(next.value);
+  }
+  terminalSyncSftpButton();
+  terminalUpdateEmpty();
+}
+
+function terminalCloseActive() {
+  if (terminalActiveId) terminalCloseTab(terminalActiveId);
+}
+
+function terminalRenderMenu() {
+  terminalNewMenuEl.textContent = "";
+  const localTitle = document.createElement("div");
+  localTitle.className = "terminal-menu-title";
+  localTitle.textContent = "本地";
+  terminalNewMenuEl.appendChild(localTitle);
+  const local = document.createElement("button");
+  local.type = "button";
+  local.textContent = "本地终端";
+  if (!terminalInfo || !terminalInfo.local_available) {
+    local.disabled = true;
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    hint.textContent = (terminalInfo && terminalInfo.local_reason) || "当前工作区不可用";
+    local.appendChild(hint);
+  }
+  local.onclick = () => {
+    terminalNewMenuEl.hidden = true;
+    terminalOpen("local");
+  };
+  terminalNewMenuEl.appendChild(local);
+
+  const sshTitle = document.createElement("div");
+  sshTitle.className = "terminal-menu-title";
+  sshTitle.textContent = "WebSSH";
+  terminalNewMenuEl.appendChild(sshTitle);
+  const hosts = (terminalInfo && terminalInfo.hosts) || [];
+  if (!hosts.length) {
+    const empty = document.createElement("button");
+    empty.type = "button";
+    empty.disabled = true;
+    empty.textContent = "没有配置 SSH 主机";
+    terminalNewMenuEl.appendChild(empty);
+  }
+  for (const host of hosts) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const name = document.createElement("span");
+    name.textContent = host.name || host.host || "?";
+    button.appendChild(name);
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    const target = (host.user ? host.user + "@" : "") + (host.host || "");
+    hint.textContent = target + (host.read_only ? " · 只读主机不可开终端" : "");
+    button.appendChild(hint);
+    if (host.read_only || !terminalInfo.ssh_available) {
+      button.disabled = true;
+    } else {
+      button.onclick = () => {
+        terminalNewMenuEl.hidden = true;
+        terminalOpen("ssh", host.name);
+      };
+    }
+    terminalNewMenuEl.appendChild(button);
+  }
+  terminalNewMenuEl.hidden = false;
+}
+
+async function terminalRefreshInfo() {
+  try {
+    terminalInfo = await api("/api/terminal");
+  } catch (err) {
+    terminalInfo = null;
+    terminalSetNotice("终端状态读取失败: " + String(err), 5000);
+  }
+  if (terminalOpenEl) {
+    terminalOpenEl.hidden = !terminalInfo;
+  }
+  return terminalInfo;
+}
+
+async function terminalOpenDock() {
+  if (!terminalInfo) {
+    await terminalRefreshInfo();
+    if (!terminalInfo) return;
+  }
+  if (!terminalDockEl.hidden) {
+    terminalDockEl.hidden = true;
+    return;
+  }
+  terminalDockEl.hidden = false;
+  try {
+    await terminalEnsureXterm();
+    await terminalRefreshInfo();
+    if (!terminalTabs.size && terminalInfo) {
+      for (const snapshot of terminalInfo.sessions || []) {
+        await terminalAttach(snapshot);
+      }
+      if (!terminalTabs.size && terminalInfo.local_available) {
+        await terminalOpen("local");
+      }
+    }
+    terminalUpdateEmpty();
+    requestAnimationFrame(() => {
+      const tab = terminalTabs.get(terminalActiveId);
+      terminalFit(tab);
+      terminalFocusActive();
+    });
+  } catch (err) {
+    terminalSetNotice(String(err), 8000);
+  }
+}
+
+if (terminalOpenEl) {
+  terminalOpenEl.addEventListener("click", terminalOpenDock);
+}
+if (terminalNewEl) {
+  terminalNewEl.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    if (!terminalNewMenuEl.hidden) {
+      terminalNewMenuEl.hidden = true;
+      return;
+    }
+    await terminalRefreshInfo();
+    terminalRenderMenu();
+  });
+}
+if (terminalFoldEl) {
+  terminalFoldEl.addEventListener("click", () => {
+    terminalDockEl.hidden = true;
+  });
+}
+if (terminalCloseAllEl) {
+  terminalCloseAllEl.addEventListener("click", terminalCloseActive);
+}
+document.addEventListener("click", (event) => {
+  if (terminalNewMenuEl && !terminalNewMenuEl.hidden
+      && !terminalNewMenuEl.contains(event.target)
+      && event.target !== terminalNewEl) {
+    terminalNewMenuEl.hidden = true;
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && terminalNewMenuEl && !terminalNewMenuEl.hidden) {
+    terminalNewMenuEl.hidden = true;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key === "`") {
+    const tag = (event.target && event.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || (event.target && event.target.isContentEditable)) return;
+    event.preventDefault();
+    terminalOpenDock();
+  }
+});
+
+// 主题变化时同步 xterm 的配色；applyTheme 会发这个事件。
+window.addEventListener("benben-theme", () => {
+  for (const tab of terminalTabs.values()) {
+    try { tab.term.options.theme = terminalTheme(); } catch (err) {}
+  }
+});
+
+terminalRefreshInfo().catch(() => {});
+
+if (terminalResizeEl && terminalDockEl) {
+  let resizing = false;
+  let startY = 0;
+  let startHeight = 0;
+  terminalResizeEl.addEventListener("pointerdown", (event) => {
+    resizing = true;
+    startY = event.clientY;
+    startHeight = terminalDockEl.getBoundingClientRect().height;
+    terminalResizeEl.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  terminalResizeEl.addEventListener("pointermove", (event) => {
+    if (!resizing) return;
+    const next = Math.max(160, Math.min(window.innerHeight * 0.72, startHeight + (startY - event.clientY)));
+    terminalDockEl.style.height = next + "px";
+    const tab = terminalTabs.get(terminalActiveId);
+    terminalFit(tab);
+  });
+  const stop = () => { resizing = false; };
+  terminalResizeEl.addEventListener("pointerup", stop);
+  terminalResizeEl.addEventListener("pointercancel", stop);
+}
+
+if (window.ResizeObserver && terminalDockEl) {
+  new ResizeObserver(() => {
+    if (terminalDockEl.hidden) return;
+    const tab = terminalTabs.get(terminalActiveId);
+    terminalFit(tab);
+  }).observe(terminalDockEl);
+}
+
 </script>
 </body>
 </html>
@@ -56025,6 +58479,7 @@ class WebApp:
             return applied
 
         app.workspace = workspace
+        app.terminals = TerminalManager()
         app.client = client
         app.connection = connection
         app.config_path = config_path
@@ -56174,6 +58629,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(data)
+        except (ConnectionError, OSError):
+            self._client_gone = True
+
+    def _send_file(self, path: str, download_name: str) -> None:
+        """Stream a local file as an attachment without base64/JSON overhead."""
+        try:
+            size = os.path.getsize(path)
+            encoded = quote(download_name, safe="")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header(
+                "Content-Disposition", "attachment; filename*=UTF-8''" + encoded
+            )
+            self.send_header("X-Benben-Filename", encoded)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            self.wfile.flush()
         except (ConnectionError, OSError):
             self._client_gone = True
 
@@ -56809,6 +59291,549 @@ def route_get_api_mcp_logs(self, request):
         return
     self._json(200, {"ok": True, "text": manager.logs_text(name)})
     return
+
+def _terminal_dimension(payload: dict[str, Any], name: str, default: int) -> int:
+    value = payload.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ToolError(name + " must be a number")
+    return max(2, min(int(value), 500 if name == "cols" else 300))
+
+
+def route_get_api_terminal(self, request):
+    app = self.app
+    workspace = app.workspace
+    manager = workspace.ssh
+    terminals = app.terminals
+    platform_ok = os.name != "nt" or _windows_conpty_available()
+    local_ok = bool(
+        platform_ok and workspace.allow_shell and not workspace.read_only
+    )
+    local_reason = ""
+    if not platform_ok:
+        local_reason = "Windows ConPTY is unavailable; Windows 10 1809+ is required"
+    elif not workspace.allow_shell:
+        local_reason = "shell tools are disabled"
+    elif workspace.read_only:
+        local_reason = "the workspace is read-only"
+    hosts = manager.public_hosts() if manager is not None else []
+    self._json(200, {
+        "ok": True,
+        "token_required": bool(app.require_token),
+        "local_available": local_ok,
+        "local_reason": local_reason,
+        "local_cwd": workspace.root,
+        "local_shell": workspace.shell_state.current.describe(),
+        "ssh_available": platform_ok and bool(shutil.which("ssh")),
+        "hosts": hosts,
+        "sessions": terminals.list(),
+    })
+    return
+
+
+def route_post_api_terminal_open(self, request):
+    app = self.app
+    registry = app.registry
+    workspace = app.workspace
+    terminals = app.terminals
+    payload = request.body
+    kind = payload.get("kind")
+    if kind not in ("local", "ssh"):
+        self._error(400, "kind must be local or ssh")
+        return
+    try:
+        cols = _terminal_dimension(payload, "cols", 100)
+        rows = _terminal_dimension(payload, "rows", 30)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    if kind == "ssh":
+        host_name = payload.get("host")
+        if not isinstance(host_name, str) or not host_name.strip():
+            self._error(400, "host is required")
+            return
+        manager = workspace.ssh
+        if manager is None:
+            self._error(400, "SSH is not configured")
+            return
+        try:
+            session = terminals.open_ssh(
+                manager, host_name=host_name.strip(), cols=cols, rows=rows
+            )
+        except ToolError as exc:
+            self._error(400, str(exc))
+            return
+        self._json(200, {"ok": True, "terminal": session.snapshot()})
+        return
+    if not workspace.allow_shell:
+        self._error(403, "shell tools are disabled")
+        return
+    if workspace.read_only:
+        self._error(403, "the workspace is read-only")
+        return
+    uuid = payload.get("session")
+    target = None
+    if isinstance(uuid, str) and uuid.strip():
+        try:
+            target = registry.ensure(uuid.strip())
+        except SessionError:
+            target = None
+    cwd = target.workspace_root() if target is not None else workspace.root
+    shell_state = (
+        target.workspace.shell_state
+        if target is not None and target.workspace is not None
+        else workspace.shell_state
+    )
+    shell_path = shell_state.current.path
+    try:
+        session = terminals.open_local(
+            cwd=cwd, shell_path=shell_path, cols=cols, rows=rows
+        )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "terminal": session.snapshot()})
+    return
+
+
+def route_get_api_terminal_stream(self, request):
+    app = self.app
+    parsed = request.parsed
+    params = parse_qs(parsed.query)
+    terminal_id = (params.get("id") or [""])[0].strip()
+    if not terminal_id:
+        self._error(400, "id is required")
+        return
+    try:
+        after = max(0, int((params.get("after") or ["0"])[0]))
+    except ValueError:
+        self._error(400, "after must be an integer")
+        return
+    try:
+        session = app.terminals.get(terminal_id)
+    except ToolError as exc:
+        self._error(404, str(exc))
+        return
+    if not self._sse_start():
+        return
+    subscriber, chunks, gap, alive, code = session.subscribe(after)
+    try:
+        if gap:
+            self._sse({"type": "reset", "seq": 0})
+        for seq, chunk in chunks:
+            self._sse({
+                "type": "output",
+                "seq": seq,
+                "data": base64.b64encode(chunk).decode("ascii"),
+            })
+        self._sse({"type": "ready", "seq": session.snapshot()["seq"]})
+        if not alive:
+            self._sse({"type": "exit", "code": code})
+            return
+        last_ping = time.monotonic()
+        while not self._client_gone:
+            if subscriber.dropped:
+                self._sse({"type": "error", "message": "terminal output overflow; reconnect"})
+                break
+            try:
+                event = subscriber.queue.get(timeout=1.0)
+            except queue.Empty:
+                if time.monotonic() - last_ping >= 10.0:
+                    self._sse({"type": "ping"})
+                    last_ping = time.monotonic()
+                continue
+            self._sse(event)
+            if event.get("type") in ("exit", "closed"):
+                break
+    finally:
+        session.unsubscribe(subscriber)
+    return
+
+
+def route_post_api_terminal_input(self, request):
+    app = self.app
+    payload = request.body
+    terminal_id = payload.get("id")
+    if not isinstance(terminal_id, str) or not terminal_id.strip():
+        self._error(400, "id is required")
+        return
+    data = payload.get("data")
+    if not isinstance(data, str):
+        self._error(400, "data must be a string")
+        return
+    encoded = data.encode("utf-8")
+    if len(encoded) > TERMINAL_INPUT_LIMIT:
+        self._error(413, "terminal input is too large")
+        return
+    try:
+        session = app.terminals.get(terminal_id.strip())
+        session.write(encoded)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True})
+    return
+
+
+def route_post_api_terminal_resize(self, request):
+    app = self.app
+    payload = request.body
+    terminal_id = payload.get("id")
+    if not isinstance(terminal_id, str) or not terminal_id.strip():
+        self._error(400, "id is required")
+        return
+    try:
+        cols = _terminal_dimension(payload, "cols", 100)
+        rows = _terminal_dimension(payload, "rows", 30)
+        session = app.terminals.get(terminal_id.strip())
+        session.resize(cols, rows)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "cols": cols, "rows": rows})
+    return
+
+
+def route_post_api_terminal_close(self, request):
+    app = self.app
+    payload = request.body
+    terminal_id = payload.get("id")
+    if not isinstance(terminal_id, str) or not terminal_id.strip():
+        self._error(400, "id is required")
+        return
+    try:
+        app.terminals.close(terminal_id.strip())
+    except ToolError as exc:
+        self._error(404, str(exc))
+        return
+    self._json(200, {"ok": True})
+    return
+
+
+
+_SFTP_LS_RE = re.compile(
+    r"^([bcdlps-][rwxstST-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+"
+    r"([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}:\d{2}|\d{4})\s+(.*)$"
+)
+
+
+def _sftp_stdout(text: str) -> str:
+    marker = "\n--- stdout ---\n"
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    stderr = "\n--- stderr ---\n"
+    if stderr in text:
+        text = text.split(stderr, 1)[0]
+    return text
+
+
+def _sftp_join(base: str, name: str) -> str:
+    if not base or base == ".":
+        return name
+    if base.endswith("/"):
+        return base + name
+    return base + "/" + name
+
+
+def _sftp_parent(path: str) -> str:
+    text = str(path or ".")
+    if text in (".", "/", ""):
+        return text or "."
+    stripped = text.rstrip("/")
+    if not stripped:
+        return "/"
+    parent = stripped.rsplit("/", 1)[0]
+    if not parent:
+        return "/" if stripped.startswith("/") else "."
+    return parent
+
+
+def _sftp_name(value: Any) -> str:
+    name = str(value or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not name or name in (".", "..") or any(ch in name for ch in "\r\n\0"):
+        raise ToolError("invalid file name")
+    return name
+
+
+def _parse_sftp_ls(text: str, base: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for raw_line in _sftp_stdout(text).splitlines():
+        line = raw_line.rstrip("\r")
+        if not line.strip() or line.lstrip().startswith("sftp>"):
+            continue
+        match = _SFTP_LS_RE.match(line)
+        if not match:
+            continue
+        perms, size, month, day, clock_or_year, name_part = match.groups()
+        name = name_part
+        link_target = ""
+        if perms.startswith("l") and " -> " in name:
+            name, link_target = name.split(" -> ", 1)
+        if name in (".", ".."):
+            continue
+        kind = "dir" if perms.startswith("d") else (
+            "link" if perms.startswith("l") else "file"
+        )
+        rows.append({
+            "name": name,
+            "path": _sftp_join(base, name),
+            "kind": kind,
+            "size": int(size),
+            "mode": perms,
+            "mtime": " ".join((month, day, clock_or_year)),
+            "link_target": link_target,
+        })
+    rows.sort(key=lambda item: (item["kind"] != "dir", item["name"].lower()))
+    return rows
+
+
+def _terminal_sftp_manager(app: Any) -> "SshManager":
+    manager = app.workspace.ssh
+    if manager is None:
+        raise ToolError("SSH is not configured")
+    return manager
+
+
+def route_get_api_terminal_sftp_list(self, request):
+    app = self.app
+    parsed = request.parsed
+    params = parse_qs(parsed.query)
+    host = (params.get("host") or [""])[0].strip()
+    path = (params.get("path") or [""])[0].strip()
+    if not host:
+        self._error(400, "host is required")
+        return
+    try:
+        manager = _terminal_sftp_manager(app)
+        resolved = manager.resolve_host(host)
+        if not path:
+            path = str(resolved.get("remote_dir") or ".")
+        raw = manager.sftp(host, "list", remote_path=path)
+        entries = _parse_sftp_ls(raw, path)
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {
+        "ok": True,
+        "host": host,
+        "path": path,
+        "parent": _sftp_parent(path),
+        "entries": entries,
+        "raw": "" if entries else _sftp_stdout(raw)[-4000:],
+    })
+    return
+
+
+def route_post_api_terminal_sftp_upload(self, request):
+    app = self.app
+    payload = request.body
+    encoded = payload.get("data")
+    if not isinstance(encoded, str):
+        self._error(400, "data is required")
+        return
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        self._error(400, str(exc))
+        return
+    terminals = app.terminals
+    upload_id = payload.get("upload_id")
+    state: dict[str, Any] | None = None
+    try:
+        if isinstance(upload_id, str) and upload_id.strip():
+            upload_id = upload_id.strip()
+            current = terminals.sftp_upload_size(upload_id)
+            offset = payload.get("offset")
+            if offset is not None:
+                if isinstance(offset, bool) or not isinstance(offset, int):
+                    raise ToolError("offset must be an integer")
+                if offset != current:
+                    raise ToolError("upload offset mismatch")
+            new_size = terminals.sftp_upload_append(upload_id, raw)
+            final = bool(payload.get("final"))
+            if not final:
+                self._json(200, {
+                    "ok": True,
+                    "upload_id": upload_id,
+                    "offset": new_size,
+                })
+                return
+            state = terminals.sftp_upload_take(upload_id)
+        else:
+            host = payload.get("host")
+            remote_dir = payload.get("path")
+            if not isinstance(host, str) or not host.strip():
+                raise ToolError("host is required")
+            if not isinstance(remote_dir, str) or not remote_dir.strip():
+                remote_dir = "."
+            name = _sftp_name(payload.get("name"))
+            upload_id = terminals.sftp_upload_start(
+                host.strip(), remote_dir.strip(), name
+            )
+            new_size = terminals.sftp_upload_append(upload_id, raw)
+            final = bool(payload.get("final", True))
+            if not final:
+                self._json(200, {
+                    "ok": True,
+                    "upload_id": upload_id,
+                    "offset": new_size,
+                })
+                return
+            state = terminals.sftp_upload_take(upload_id)
+        manager = _terminal_sftp_manager(app)
+        remote_path = _sftp_join(state["remote_dir"], state["name"])
+        result = manager.sftp(
+            state["host"],
+            "upload",
+            remote_path=remote_path,
+            local_path=state["local_path"],
+            enforce_max_bytes=False,
+            timeout_seconds=3600,
+        )
+    except (ToolError, ValueError, OSError) as exc:
+        if isinstance(upload_id, str) and upload_id.strip():
+            terminals.sftp_upload_discard(upload_id.strip())
+        self._error(400, str(exc))
+        return
+    finally:
+        if state is not None:
+            shutil.rmtree(state["directory"], ignore_errors=True)
+    self._json(200, {
+        "ok": True,
+        "name": state["name"],
+        "path": remote_path,
+        "size": int(state["size"]),
+        "result": result,
+    })
+    return
+
+
+def route_get_api_terminal_sftp_download(self, request):
+    app = self.app
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    host = (params.get("host") or [""])[0].strip()
+    remote_path = (params.get("path") or [""])[0].strip()
+    if not host:
+        self._error(400, "host is required")
+        return
+    if not remote_path:
+        self._error(400, "path is required")
+        return
+    directory = tempfile.mkdtemp(prefix="benben-sftp-web-")
+    local_path = os.path.join(directory, "download")
+    try:
+        manager = _terminal_sftp_manager(app)
+        manager.sftp(
+            host,
+            "download",
+            remote_path=remote_path,
+            local_path=local_path,
+            timeout_seconds=3600,
+        )
+        if not os.path.isfile(local_path):
+            raise ToolError("download did not produce a local file")
+        name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download"
+        self._send_file(local_path, name)
+    except (ToolError, OSError) as exc:
+        self._error(400, str(exc))
+        return
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    return
+
+
+def route_post_api_terminal_sftp_download(self, request):
+    app = self.app
+    payload = request.body
+    host = payload.get("host")
+    remote_path = payload.get("path")
+    if not isinstance(host, str) or not host.strip():
+        self._error(400, "host is required")
+        return
+    if not isinstance(remote_path, str) or not remote_path.strip():
+        self._error(400, "path is required")
+        return
+    remote_path = remote_path.strip()
+    directory = tempfile.mkdtemp(prefix="benben-sftp-web-")
+    local_path = os.path.join(directory, "download")
+    try:
+        manager = _terminal_sftp_manager(app)
+        manager.sftp(
+            host.strip(),
+            "download",
+            remote_path=remote_path,
+            local_path=local_path,
+            timeout_seconds=3600,
+        )
+        if not os.path.isfile(local_path):
+            raise ToolError("download did not produce a local file")
+        with open(local_path, "rb") as handle:
+            raw = handle.read()
+    except (ToolError, OSError) as exc:
+        self._error(400, str(exc))
+        return
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download"
+    self._json(200, {
+        "ok": True,
+        "name": name,
+        "path": remote_path,
+        "size": len(raw),
+        "data": base64.b64encode(raw).decode("ascii"),
+    })
+    return
+
+
+def route_post_api_terminal_sftp_mkdir(self, request):
+    app = self.app
+    payload = request.body
+    host = payload.get("host")
+    remote_path = payload.get("path")
+    if not isinstance(host, str) or not host.strip():
+        self._error(400, "host is required")
+        return
+    if not isinstance(remote_path, str) or not remote_path.strip():
+        self._error(400, "path is required")
+        return
+    try:
+        manager = _terminal_sftp_manager(app)
+        result = manager.sftp(host.strip(), "mkdir", remote_path=remote_path.strip())
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "path": remote_path.strip(), "result": result})
+    return
+
+
+def route_post_api_terminal_sftp_remove(self, request):
+    app = self.app
+    payload = request.body
+    host = payload.get("host")
+    remote_path = payload.get("path")
+    recursive = bool(payload.get("recursive"))
+    if not isinstance(host, str) or not host.strip():
+        self._error(400, "host is required")
+        return
+    if not isinstance(remote_path, str) or not remote_path.strip():
+        self._error(400, "path is required")
+        return
+    try:
+        manager = _terminal_sftp_manager(app)
+        result = manager.sftp(
+            host.strip(),
+            "remove",
+            remote_path=remote_path.strip(),
+            recursive=recursive,
+        )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, "path": remote_path.strip(), "result": result})
+    return
+
+
 
 def route_get_api_ssh(self, request):
     app = self.app
@@ -64323,6 +67348,10 @@ def run_web(
     router.add("GET", "/api/mcp/prompts", route_get_api_mcp_prompts, auth="header", body=False)
     router.add("GET", "/api/mcp/logs", route_get_api_mcp_logs, auth="header", body=False)
     router.add("GET", "/api/ssh", route_get_api_ssh, auth="header", body=False)
+    router.add("GET", "/api/terminal", route_get_api_terminal, auth="header", body=False)
+    router.add("GET", "/api/terminal/stream", route_get_api_terminal_stream, auth="header", body=False)
+    router.add("GET", "/api/terminal/sftp/list", route_get_api_terminal_sftp_list, auth="header", body=False)
+    router.add("GET", "/api/terminal/sftp/download", route_get_api_terminal_sftp_download, auth="header", body=False)
     router.add("GET", "/api/mcp", route_get_api_mcp, auth="header", body=False)
     router.add("GET", "/api/image", route_get_api_image, auth="header", body=False)
     router.add("GET", "/api/sessions", route_get_api_sessions, auth="header", body=False)
@@ -64355,6 +67384,14 @@ def run_web(
     router.add("POST", "/api/mcp/prompt/get", route_post_api_mcp_prompt_get, auth="header", body=True)
     router.add("POST", "/api/ssh", route_post_api_ssh, auth="header", body=True)
     router.add("POST", "/api/ssh/{action}", route_post_api_ssh, auth="header", body=True)
+    router.add("POST", "/api/terminal/open", route_post_api_terminal_open, auth="header", body=True)
+    router.add("POST", "/api/terminal/input", route_post_api_terminal_input, auth="header", body=True)
+    router.add("POST", "/api/terminal/resize", route_post_api_terminal_resize, auth="header", body=True)
+    router.add("POST", "/api/terminal/close", route_post_api_terminal_close, auth="header", body=True)
+    router.add("POST", "/api/terminal/sftp/upload", route_post_api_terminal_sftp_upload, auth="header", body=True)
+    router.add("POST", "/api/terminal/sftp/download", route_post_api_terminal_sftp_download, auth="header", body=True)
+    router.add("POST", "/api/terminal/sftp/mkdir", route_post_api_terminal_sftp_mkdir, auth="header", body=True)
+    router.add("POST", "/api/terminal/sftp/remove", route_post_api_terminal_sftp_remove, auth="header", body=True)
     router.add("POST", "/api/mcp/add", route_post_api_mcp_add, auth="header", body=True)
     router.add("POST", "/api/mcp/update", route_post_api_mcp_add, auth="header", body=True)
     router.add("POST", "/api/mcp/remove", route_post_api_mcp_add, auth="header", body=True)
@@ -64413,14 +67450,6 @@ def run_web(
     router.add("POST", "/api/chat/stop", route_post_api_chat_stop, auth="header", body=True)
     router.add("POST", "/api/chat", route_post_api_chat, auth="header", body=True)
     router.add("POST", "/api/chat/stream", route_post_api_chat, auth="header", body=True)
-    if not token and host not in ("127.0.0.1", "::1", "localhost"):
-        print(
-            f"error: refusing to listen on {host} without a web token; "
-            "add --web-token or bind to loopback",
-            file=sys.stderr,
-        )
-        return 1
-
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -64471,17 +67500,26 @@ def run_web(
                 file=sys.stderr,
             )
     if host not in ("127.0.0.1", "localhost", "::1"):
-        print(
-            f"[web] warning: listening on {host} over plain HTTP; anyone who can "
-            "reach this port and obtain the URL token can use the agent; "
-            "prefer an SSH tunnel or a TLS reverse proxy",
-            file=sys.stderr,
-        )
+        if token:
+            print(
+                f"[web] warning: listening on {host} over plain HTTP; anyone who can "
+                "reach this port and obtain the URL token can use the agent; "
+                "prefer an SSH tunnel or a TLS reverse proxy",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[web] warning: listening on {host} without authentication; "
+                "anyone who can reach this port can use the agent and its terminal; "
+                "prefer loopback, --web-token, or a TLS reverse proxy",
+                file=sys.stderr,
+            )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nweb server stopped")
     finally:
+        app.terminals.close_all()
         server.server_close()
     return 0
 

@@ -1,7 +1,7 @@
-"""Web token 是可选项。
+"""Web token 默认启用，--no-web-token 可显式关闭。
 
-默认不起用 token：本机打开 UI 不用带一长串随机串。加 --web-token 恢复
-原来的行为——页面要 ?token=，API 要 X-Token，缺了或不对都 403。
+默认页面要 ?token=，API 要 X-Token，缺了或不对都 403；--no-web-token 时
+本机 UI/API 直接可用。配置 defaults.web.token 也可覆盖默认值。
 """
 import json
 import os
@@ -24,11 +24,16 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def request(url, token_header=None):
+def request(url, token_header=None, method="GET", payload=None):
     """Return (status, body) without following redirects or raising on 4xx."""
-    req = urllib.request.Request(url)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
     if token_header is not None:
         req.add_header("X-Token", token_header)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, resp.read().decode("utf-8", "replace")
@@ -99,6 +104,14 @@ try:
         check("default api rejects missing", status == 403, status)
         status, _ = request(base + "/api/settings", token_header=token)
         check("default api accepts correct", status == 200, status)
+        status, body = request(base + "/api/terminal", token_header=token)
+        terminal = json.loads(body) if status == 200 else {}
+        check(
+            "default terminal is enabled",
+            status == 200 and terminal.get("token_required") is True
+            and terminal.get("local_available") is True,
+            terminal,
+        )
 finally:
     stop(proc)
 
@@ -117,6 +130,32 @@ try:
         check("no-token api open", status == 200, status)
         status, _ = request(base + "/api/settings", token_header="anything")
         check("no-token ignores token header", status == 200, status)
+        status, body = request(base + "/api/terminal")
+        terminal = json.loads(body) if status == 200 else {}
+        check(
+            "no-token terminal stays available",
+            status == 200 and terminal.get("token_required") is False,
+            terminal,
+        )
+        if terminal.get("local_available"):
+            status, body = request(
+                base + "/api/terminal/open",
+                method="POST",
+                payload={"kind": "local", "cols": 80, "rows": 24},
+            )
+            opened = json.loads(body) if status == 200 else {}
+            terminal_id = (opened.get("terminal") or {}).get("id")
+            check(
+                "no-token terminal opens without header",
+                status == 200 and bool(terminal_id),
+                opened,
+            )
+            if terminal_id:
+                request(
+                    base + "/api/terminal/close",
+                    method="POST",
+                    payload={"id": terminal_id},
+                )
 finally:
     stop(proc)
 
@@ -192,28 +231,18 @@ try:
 finally:
     stop(proc)
 
-# ---------- 非回环地址没有 token：拒绝启动 ----------
-home5 = tempfile.mkdtemp(prefix="web-token-guard-")
-env5 = dict(
-    os.environ,
-    HOME=home5,
-    BENBEN_CONFIG=os.path.join(home5, ".benben-agent", "config.json"),
-)
-result = subprocess.run(
-    [sys.executable, AGENT, "--web", "--no-web-token", "--host", "0.0.0.0",
-     "--port", "0", "--no-env", "--base-url", "http://127.0.0.1:1/v1",
-     "--api-key", "k", "-m", "m"],
-    cwd=os.path.dirname(AGENT),
-    capture_output=True,
-    text=True,
-    encoding="utf-8",
-    errors="replace",
-    env=env5,
-    timeout=30,
-)
-combined = (result.stdout or "") + (result.stderr or "")
-check("non-loopback without token refused", result.returncode != 0, result.returncode)
-check("refusal explains the fix", "refusing" in combined and "--web-token" in combined, combined[-300:])
+# ---------- 非回环地址没有 token：按配置放行并警告 ----------
+home5 = tempfile.mkdtemp(prefix="web-token-lan-")
+proc, url = start(["--no-web-token", "--host", "0.0.0.0"], home5)
+try:
+    check("non-loopback without token starts", bool(url), url or "(no url line)")
+    if url:
+        check("non-loopback no-token url has no token", "token=" not in url, url)
+        base = url.rstrip("/")
+        status, _ = request(base + "/")
+        check("non-loopback no-token page opens", status == 200, status)
+finally:
+    stop(proc)
 
 print()
 if failures:
