@@ -105,10 +105,14 @@ check(
 # 提示词里的 BRE 说明必须仍是字面反斜杠+竖线：改成 `\\|` 是为了源码不报警告，
 # 模型看到的文本不能变。
 backslash_pipe = "\\|"
+_search_schema = next(
+    item for item in agent.TOOL_SCHEMAS
+    if item["function"]["name"] == "search"
+)
 check(
-    "提示词仍写明 grep 的 a\\|b 写法",
-    f"a{backslash_pipe}b" in agent.SYSTEM_PROMPT,
-    "SYSTEM_PROMPT 里找不到 a\\|b",
+    "search 描述仍写明 grep 的 a\\|b 写法",
+    f"a{backslash_pipe}b" in _search_schema["function"]["description"],
+    "search 工具描述里找不到 a\\|b",
 )
 check(
     "docstring 仍写明 def main\\|def foo",

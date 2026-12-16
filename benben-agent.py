@@ -60,9 +60,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     -i, --image PATH        给任务附加图片，可重复，最多 4 张、单张 10 MB
     --thinking / --no-thinking
                             是否打印模型的 reasoning_content
-    --reasoning PROVIDER:LEVEL
-                            思考控制：deepseek|kimi|minimax|openai|anthropic
-                            加 off|minimal|low|medium|high|max，例如 deepseek:low
+    --reasoning LEVEL        思考等级：off|minimal|low|medium|high|max
     --plan / --no-plan       计划模式：先调查出计划，批准后再动手（严格只读，默认关闭）
     -c, --continue [UUID]   恢复会话；省略 UUID 取最新，没有会话则新建
     --list                  列出已保存会话并退出，不联网
@@ -182,7 +180,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
                                   导出 Markdown 会话
     /confirm on|off               切换写操作确认
     /thinking on|off              切换思考内容显示
-    /reasoning <provider>:<level> 设置模型思考参数；clear 清除
+    /reasoning <level>            设置思考等级（off/minimal/low/medium/high/max）；clear 清除
     /plan on|off                   切换计划模式（先调查出计划，批准后再动手）
     /plan show                     查看当前计划
     /plan approve [all|步骤]       批准全部或选中步骤并执行
@@ -1416,156 +1414,51 @@ class ReasoningError(Exception):
 
 
 class ReasoningConfig(NamedTuple):
-    provider: str
     level: str
 
     @property
     def label(self) -> str:
-        return f"{self.provider}:{self.level}"
+        return self.level
 
 
-class ReasoningSpec(NamedTuple):
-    """Declarative thinking-control mapping for one provider.
-
-    Adding a provider is normally one entry in REASONING_SPECS. Providers
-    whose level payload is not ``{effort_field: effort}`` can pass a custom
-    ``level_builder`` without touching the request code.
-    """
-
-    name: str
-    off_payload: dict[str, Any] | None
-    off_error: str
-    efforts: dict[str, str]
-    model_hints: tuple[str, ...]
-    effort_field: str = "reasoning_effort"
-    level_builder: Callable[[str], dict[str, Any]] | None = None
-
-    def supports_off(self) -> bool:
-        return self.off_payload is not None
-
-    def payload(self, level: str) -> dict[str, Any]:
-        if level == "off":
-            if self.off_payload is None:
-                raise ReasoningError(self.off_error or f"{self.name} cannot disable thinking")
-            return copy.deepcopy(self.off_payload)
-        effort = self.efforts.get(level)
-        if effort is None:
-            raise ReasoningError(f"reasoning level {level} is not supported for {self.name}")
-        if self.level_builder is not None:
-            return self.level_builder(effort)
-        return {self.effort_field: effort}
-
-
-_THINKING_DISABLED = {"thinking": {"type": "disabled"}}
-_COMMON_EFFORTS = {
-    "minimal": "low",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "max": "high",
+_ANTHROPIC_THINKING_BUDGETS = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 4096,
+    "high": 6144,
+    "max": 7168,
 }
-
-# Add future providers here. Keep off_payload=None when the provider cannot
-# turn thinking off; off_error is shown before any request is sent.
-REASONING_SPECS: dict[str, ReasoningSpec] = {
-    "deepseek": ReasoningSpec(
-        name="deepseek",
-        off_payload=_THINKING_DISABLED,
-        off_error="",
-        efforts=dict(_COMMON_EFFORTS),
-        model_hints=("deepseek",),
-    ),
-    "kimi": ReasoningSpec(
-        name="kimi",
-        off_payload=_THINKING_DISABLED,
-        off_error="",
-        efforts=dict(_COMMON_EFFORTS),
-        model_hints=("kimi", "moonshot"),
-    ),
-    "minimax": ReasoningSpec(
-        name="minimax",
-        off_payload=None,
-        off_error="MiniMax-M3.1-Flash cannot disable thinking; use minimax:low or higher",
-        efforts={**_COMMON_EFFORTS, "max": "max"},
-        model_hints=("minimax",),
-    ),
-    "openai": ReasoningSpec(
-        name="openai",
-        off_payload={},
-        off_error="",
-        efforts=dict(_COMMON_EFFORTS),
-        model_hints=("gpt", "o1", "o3", "o4", "o5", "openai"),
-    ),
-    "anthropic": ReasoningSpec(
-        name="anthropic",
-        off_payload={},
-        off_error="",
-        efforts=dict(_COMMON_EFFORTS),
-        model_hints=(),
-    ),
-}
-REASONING_PROVIDERS = tuple(REASONING_SPECS)
-
-
-_REASONING_PROVIDERS_BY_FORMAT = {
-    "anthropic-messages": ("anthropic",),
-    "openai-responses": ("openai",),
-}
-
-
-def reasoning_providers_for_format(api_format: str) -> tuple[str, ...]:
-    known = _REASONING_PROVIDERS_BY_FORMAT.get(api_format)
-    if known is not None:
-        return known
-    return tuple(name for name in REASONING_PROVIDERS if name != "anthropic")
 
 
 def _parse_reasoning(value: str) -> ReasoningConfig:
-    """Parse PROVIDER:LEVEL and validate what the supported gateways accept."""
-    provider, separator, level = value.partition(":")
-    provider = provider.strip().lower()
-    level = level.strip().lower()
-    if not separator or not provider or not level:
-        raise ReasoningError("reasoning must be PROVIDER:LEVEL, e.g. deepseek:low")
+    """Parse a protocol-neutral thinking level such as ``low`` or ``off``."""
+    level = (value or "").strip().lower()
     if level == "none":
         level = "off"
-    spec = REASONING_SPECS.get(provider)
-    if spec is None:
-        raise ReasoningError(
-            "unsupported reasoning provider: "
-            f"{provider} (supported: {', '.join(REASONING_PROVIDERS)})"
-        )
     if level not in REASONING_LEVELS:
         raise ReasoningError(
             f"invalid reasoning level: {level} (use: {', '.join(REASONING_LEVELS)})"
         )
-    if level == "off" and not spec.supports_off():
-        raise ReasoningError(spec.off_error or f"{provider} cannot disable thinking")
-    return ReasoningConfig(provider, level)
+    return ReasoningConfig(level)
+
+
+def generic_reasoning_effort(level: str) -> str:
+    output = {
+        "off": "none",
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "max": "high",
+    }.get(level)
+    if output is None:
+        raise ReasoningError(f"invalid reasoning level: {level}")
+    return output
 
 
 def reasoning_payload(config: ReasoningConfig) -> dict[str, Any]:
-    """Map a canonical provider:level to OpenAI-compatible request fields."""
-    spec = REASONING_SPECS.get(config.provider)
-    if spec is None:
-        raise ReasoningError(f"unsupported reasoning provider: {config.provider}")
-    return spec.payload(config.level)
-
-
-def reasoning_model_warning(config: ReasoningConfig | None, model: str) -> str | None:
-    """Warn when an explicitly selected provider does not look like the model."""
-    if config is None:
-        return None
-    spec = REASONING_SPECS.get(config.provider)
-    if spec is None or not spec.model_hints:
-        return None
-    name = (model or "").lower()
-    if any(hint in name for hint in spec.model_hints):
-        return None
-    return (
-        f"当前模型 {model} 与 reasoning provider {config.provider} 不匹配，"
-        "参数可能被忽略或报错"
-    )
+    """Map a generic level to Chat Completions request fields."""
+    return {"reasoning_effort": generic_reasoning_effort(config.level)}
 
 
 # --------------------------------------------------------------------------- #
@@ -2999,22 +2892,29 @@ class AnthropicClient(BaseChatClient):
                 tools, cache=self.supports_cache_control
             )
             payload["tool_choice"] = {"type": "auto"}
-        if (
-            self.reasoning is not None
-            and self.reasoning.provider == "anthropic"
-            and self.reasoning.level != "off"
-        ):
-            budgets = {
-                "minimal": 1024,
-                "low": 2048,
-                "medium": 4096,
-                "high": 6144,
-                "max": 7168,
-            }
-            max_tokens = self.max_tokens or 8192
-            budget = min(budgets.get(self.reasoning.level, 4096), max_tokens - 1024)
-            if budget >= 1024:
-                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        if self.reasoning is not None:
+            if self.reasoning.level == "off":
+                payload["thinking"] = {"type": "disabled"}
+            else:
+                max_tokens = self.max_tokens or 8192
+                if max_tokens <= 1024:
+                    raise ChatError(
+                        "max_tokens must be greater than 1024 to enable thinking"
+                    )
+                budget = min(
+                    _ANTHROPIC_THINKING_BUDGETS.get(self.reasoning.level, 4096),
+                    max_tokens - 1024,
+                )
+                if budget < 1024:
+                    raise ChatError(
+                        "max_tokens is too small for the requested thinking budget"
+                    )
+                payload["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+                # Anthropic requires temperature=1 when extended thinking is on.
+                payload.pop("temperature", None)
         return payload
 
     def _finalize(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -3498,14 +3398,10 @@ class ResponsesClient(BaseChatClient):
         if tools:
             payload["tools"] = _responses_tools(tools)
             payload["tool_choice"] = "auto"
-        if (
-            self.reasoning is not None
-            and self.reasoning.provider == "openai"
-            and self.reasoning.level != "off"
-        ):
-            effort = _COMMON_EFFORTS.get(self.reasoning.level)
-            if effort:
-                payload["reasoning"] = {"effort": effort}
+        if self.reasoning is not None:
+            payload["reasoning"] = {
+                "effort": generic_reasoning_effort(self.reasoning.level)
+            }
         return payload
 
     def _finalize(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -4909,7 +4805,6 @@ class ModelInfo(NamedTuple):
     supports_tools: bool | None
     supports_parallel_tools: bool | None
     supports_reasoning: bool | None
-    reasoning_providers: tuple[str, ...]
     api_formats: tuple[str, ...]
     notes: str
     source: str
@@ -4928,7 +4823,6 @@ class ModelInfo(NamedTuple):
             "supports_tools": self.supports_tools,
             "supports_parallel_tools": self.supports_parallel_tools,
             "supports_reasoning": self.supports_reasoning,
-            "reasoning_providers": list(self.reasoning_providers),
             "api_formats": list(self.api_formats),
             "notes": self.notes,
             "source": self.source,
@@ -4944,7 +4838,6 @@ def default_model_fallback_raw() -> dict[str, Any]:
         "supports_tools": True,
         "supports_parallel_tools": None,
         "supports_reasoning": None,
-        "reasoning_providers": [],
         "api_formats": [],
         "notes": "Used when the model is not listed in models.json",
         "updated": time.strftime("%Y-%m-%d"),
@@ -4973,7 +4866,6 @@ def _fallback_model_info() -> ModelInfo:
         supports_tools=True,
         supports_parallel_tools=None,
         supports_reasoning=None,
-        reasoning_providers=(),
         api_formats=(),
         notes=str(raw["notes"]),
         source="fallback",
@@ -5038,16 +4930,6 @@ def _normalize_model_info(
             return fallback_value
         return fallback_value
 
-    providers = raw.get("reasoning_providers")
-    if isinstance(providers, (list, tuple)):
-        reasoning_providers = tuple(
-            str(item).strip().lower()
-            for item in providers
-            if isinstance(item, str) and item.strip()
-        )
-    else:
-        reasoning_providers = fallback.reasoning_providers
-
     formats = raw.get("api_formats")
     if isinstance(formats, (list, tuple)):
         api_formats = tuple(
@@ -5076,7 +4958,6 @@ def _normalize_model_info(
         supports_reasoning=optional_bool(
             "supports_reasoning", fallback.supports_reasoning
         ),
-        reasoning_providers=reasoning_providers,
         api_formats=api_formats,
         notes=str(notes) if isinstance(notes, str) else fallback.notes,
         source=source,
@@ -5251,6 +5132,7 @@ def upsert_model_info(
         payload["models"] = models
     existing = models.get(key)
     merged = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+    merged.pop("reasoning_providers", None)
     for field, value in fields.items():
         if value is None:
             merged.pop(field, None)
@@ -5264,6 +5146,269 @@ def upsert_model_info(
     save_models_config(payload, path)
     registry = ModelRegistry(path)
     return registry.models.get(key) or registry.fallback
+
+
+def _parse_model_info_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, limit in (
+        ("context_window", 100_000_000),
+        ("max_output_tokens", 10_000_000),
+    ):
+        if key in payload:
+            value = payload[key]
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and 1 <= value <= limit
+            ):
+                fields[key] = value
+            else:
+                raise ValueError(f"{key} must be a positive integer")
+    for key in ("input", "output"):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) and item.strip()
+                for item in value
+            ):
+                raise ValueError(f"{key} must be a list of strings")
+            fields[key] = [item.strip() for item in value]
+    for key in ("supports_tools", "supports_reasoning"):
+        if key in payload:
+            value = payload[key]
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{key} must be true, false or null")
+            fields[key] = value
+    if "notes" in payload:
+        value = payload["notes"]
+        if not isinstance(value, str):
+            raise ValueError("notes must be a string")
+        fields["notes"] = value
+    return fields
+
+
+def upsert_model_info_batch(
+    entries: list[dict[str, Any]],
+    path: str | None = None,
+) -> dict[str, Any]:
+    """Apply capability updates and removals to models.json in one write.
+
+    ``entries`` are already validated by the web route and carry
+    ``provider``, ``model``, optional ``api_format`` and ``fields``; an entry
+    with ``remove=True`` deletes the saved record instead.  Writing the file
+    once keeps a multi-row save atomic: a bad row cannot leave half the
+    table persisted.
+    """
+    path = path or MODELS_FILE
+    payload = _load_models_payload(path)
+    models = payload.setdefault("models", {})
+    if not isinstance(models, dict):
+        models = {}
+        payload["models"] = models
+    updated_keys: list[str] = []
+    removed_keys: list[str] = []
+    for entry in entries:
+        provider = str(entry.get("provider") or "custom").strip() or "custom"
+        model = str(entry.get("model") or "").strip()
+        key = f"{provider}/{model}".strip().lower()
+        if entry.get("remove"):
+            models.pop(key, None)
+            removed_keys.append(key)
+            continue
+        fields = entry.get("fields")
+        if not isinstance(fields, dict):
+            fields = {}
+        existing = models.get(key)
+        merged = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+        merged.pop("reasoning_providers", None)
+        for field, value in fields.items():
+            if value is None:
+                merged.pop(field, None)
+            else:
+                merged[field] = value
+        api_format = str(entry.get("api_format") or "").strip()
+        if api_format:
+            merged["api_formats"] = _merge_api_formats(
+                merged.get("api_formats"), api_format
+            )
+        merged["updated"] = time.strftime("%Y-%m-%d")
+        models[key] = merged
+        updated_keys.append(key)
+    if updated_keys or removed_keys:
+        save_models_config(payload, path)
+    registry = ModelRegistry(path)
+    updated = [
+        registry.models[key].to_dict()
+        for key in updated_keys
+        if key in registry.models
+    ]
+    return {"updated": updated, "removed": removed_keys}
+
+
+def collect_model_capabilities(
+    config: dict[str, Any],
+    registry: ModelRegistry,
+    *,
+    probe_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Return every known/discovered model grouped by provider.
+
+    Connections are probed in parallel and failures are reported separately;
+    a broken connection must not hide the models from the others.  Saved
+    models.json entries are always kept, even when no connection currently
+    lists them, so capability metadata never disappears because a gateway is
+    offline.
+    """
+    raw_connections = config.get("connections")
+    if not isinstance(raw_connections, dict):
+        raw_connections = {}
+
+    def probe_one(name: str, raw: Any) -> tuple[str, Any, list[str], str]:
+        try:
+            connection = connection_from_profile(name, raw)
+        except Exception as exc:
+            return name, None, [], str(exc)
+        try:
+            models = fetch_model_ids(connection, timeout=probe_timeout)
+            error = ""
+        except Exception as exc:
+            models = []
+            error = str(exc)
+        return name, connection, models, error
+
+    names = sorted(raw_connections)
+    results: dict[str, tuple[Any, list[str], str]] = {}
+    if names:
+        workers = min(8, len(names))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(probe_one, name, raw_connections[name])
+                for name in names
+            ]
+            for future in futures:
+                name, connection, models, error = future.result()
+                results[name] = (connection, models, error)
+
+    rows: dict[str, dict[str, Any]] = {}
+
+    def ensure_row(provider: str, model: str) -> dict[str, Any]:
+        provider_name = (provider or "custom").strip() or "custom"
+        model_name = (model or "").strip()
+        key = f"{provider_name}/{model_name}".lower()
+        row = rows.get(key)
+        if row is None:
+            row = {
+                "key": key,
+                "provider": provider_name,
+                "model": model_name,
+                "connections": [],
+                "override_connections": [],
+                "saved": False,
+                "configured": False,
+                "connection_override": False,
+                "locked": False,
+                "lock_reason": "",
+                "editable_connection": "",
+                "info": None,
+                "override_info": None,
+            }
+            rows[key] = row
+        return row
+
+    saved_config = load_models_config(registry.path)
+    for key, saved_info in saved_config["models"].items():
+        provider, sep, model = key.partition("/")
+        if not sep:
+            provider, model = "custom", key
+        row = ensure_row(provider, model)
+        row["saved"] = True
+        row["info"] = saved_info
+
+    errors: list[dict[str, str]] = []
+    for name in names:
+        connection, probed_models, error = results.get(name, (None, [], ""))
+        if error:
+            errors.append({"connection": name, "error": error})
+        if connection is None:
+            continue
+        provider = connection.provider or "custom"
+        model_names = list(probed_models)
+        if connection.model and connection.model not in model_names:
+            model_names.append(connection.model)
+        for model_name in model_names:
+            row = ensure_row(provider, model_name)
+            if name not in row["connections"]:
+                row["connections"].append(name)
+            override = (
+                connection.model_info
+                if connection.model_info and model_name == connection.model
+                else None
+            )
+            info = registry.resolve(
+                provider,
+                model_name,
+                connection.api_format,
+                override,
+            )
+            if override:
+                if name not in row["override_connections"]:
+                    row["override_connections"].append(name)
+                row["connection_override"] = True
+                if row["override_info"] is None:
+                    row["override_info"] = info
+            elif row["info"] is None:
+                row["info"] = info
+
+    for row in rows.values():
+        row["connections"] = sorted(set(row["connections"]))
+        overrides = set(row["override_connections"])
+        editable = [name for name in row["connections"] if name not in overrides]
+        row["editable_connection"] = editable[0] if editable else ""
+        row["locked"] = bool(row["connections"]) and not editable and bool(overrides)
+        if row["locked"] and row["override_info"] is not None:
+            row["info"] = row["override_info"]
+        row["configured"] = bool(row["saved"] or row["override_connections"])
+        row["needs_model_info"] = not row["configured"]
+        info = row.pop("override_info", None)
+        del info
+        info_value = row["info"] or registry.fallback
+        row["info"] = info_value.to_dict()
+        row["source"] = info_value.source
+        row["updated"] = info_value.updated
+        row["lock_reason"] = (
+            "连接级 model_info 覆盖，只能编辑连接配置"
+            if row["locked"]
+            else ""
+        )
+        del row["saved"]
+        del row["override_connections"]
+        del row["connection_override"]
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows.values():
+        provider_key = row["provider"].lower()
+        group = grouped.get(provider_key)
+        if group is None:
+            group = {
+                "provider": row["provider"],
+                "connections": set(),
+                "models": [],
+            }
+            grouped[provider_key] = group
+        group["connections"].update(row["connections"])
+        group["models"].append(row)
+    providers: list[dict[str, Any]] = []
+    for key in sorted(grouped, key=_natural_key):
+        group = grouped[key]
+        group["connections"] = sorted(group["connections"])
+        group["models"].sort(key=lambda item: _natural_key(item["model"]))
+        providers.append(group)
+    return {
+        "providers": providers,
+        "errors": errors,
+        "saved_count": sum(1 for row in rows.values() if row["configured"]),
+        "discovered_count": sum(1 for row in rows.values() if not row["configured"]),
+    }
 
 
 class ModelRegistry:
@@ -5285,6 +5430,10 @@ class ModelRegistry:
     def set_info(self, info: ModelInfo) -> None:
         with self._lock:
             self.models[info.key.lower()] = info
+
+    def remove_info(self, key: str) -> None:
+        with self._lock:
+            self.models.pop((key or "").lower(), None)
 
     def merge_remote(self, payload: Any) -> None:
         # 先在锁外整理好，锁内只做一次 update，减少持锁时间。
@@ -5422,6 +5571,11 @@ def model_supports_images(info: ModelInfo) -> bool | None:
     return "image" in info.input
 
 
+def client_reasoning_level(client: Any) -> str:
+    reasoning = getattr(client, "reasoning", None) if client is not None else None
+    return reasoning.label if reasoning is not None else "default"
+
+
 def context_usage(
     messages: list[dict[str, Any]],
     info: ModelInfo,
@@ -5456,6 +5610,7 @@ def context_usage(
         "window": window,
         "percent": percent,
         "remaining": max(0, window - tokens),
+        "reasoning_level": client_reasoning_level(client),
     }
     # 带上最近一次真实调用的明细，让 /api/runtime 与流式期间的 usage_live
     # 能拼出同样完整的一行（in/cached/new/hit）。没有历史调用时留空。
@@ -5976,7 +6131,7 @@ def model_info_summary(info: ModelInfo) -> str:
     modalities = input_text + " -> " + output_text
     tools = "yes" if info.supports_tools else ("no" if info.supports_tools is False else "?")
     if info.supports_reasoning is True:
-        reasoning = ",".join(info.reasoning_providers) or "yes"
+        reasoning = "yes"
     elif info.supports_reasoning is False:
         reasoning = "no"
     else:
@@ -6096,22 +6251,6 @@ def prompt_model_info(
     reasoning = _ask_yes_no_unknown(
         input_fn, "支持 reasoning?", info.supports_reasoning
     )
-    providers: list[str] = list(info.reasoning_providers)
-    if reasoning:
-        default_providers = ",".join(providers) or "deepseek"
-        try:
-            provider_raw = input_fn(
-                f"reasoning providers（逗号分隔） [{default_providers}]: "
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            provider_raw = ""
-        providers = [
-            item.strip()
-            for item in (provider_raw or default_providers).split(",")
-            if item.strip()
-        ]
-    else:
-        providers = []
     default_notes = "" if info.source == "fallback" else info.notes
     try:
         notes = input_fn(f"备注 [{default_notes}]: ").strip()
@@ -6125,7 +6264,6 @@ def prompt_model_info(
         "output": outputs,
         "supports_tools": tools,
         "supports_reasoning": reasoning,
-        "reasoning_providers": providers,
         "api_formats": _merge_api_formats(info.api_formats, api_format),
         "notes": notes or default_notes,
     }
@@ -6906,12 +7044,7 @@ def build_client(
     max_tokens: int | None = None,
     reasoning: ReasoningConfig | None = None,
 ) -> BaseChatClient:
-    allowed = reasoning_providers_for_format(connection.api_format)
-    effective_reasoning = (
-        reasoning
-        if reasoning is not None and reasoning.provider in allowed
-        else None
-    )
+    effective_reasoning = reasoning
     factory = CLIENT_FACTORIES.get(
         connection.api_format, CLIENT_FACTORIES[DEFAULT_API_FORMAT]
     )
@@ -7136,6 +7269,35 @@ def transcribe_images_for_text_model(
     if text:
         return f"{text}\n\n{note}{body}"
     return f"{note}{body}"
+
+
+def describe_tool_image_for_text_model(
+    config: dict[str, Any],
+    tool_name: str,
+    image: Any,
+    cancel_event: "threading.Event | None" = None,
+) -> str:
+    """Describe a tool-produced image for a main model that cannot see images."""
+    if image_tool_settings(config, IMAGE_TOOL_VISION) is None:
+        raise ImageToolError(
+            "没有配置图片识别工具 image_tools.vision；"
+            "在 config.json 的 image_tools.vision 里加上连接和模型即可启用"
+        )
+    try:
+        described = run_vision_image_tool(
+            config,
+            image.data_url,
+            "请详细描述这张图片：图中有什么、关键文字（如有）原样写出、"
+            "界面上有哪些可操作的元素。用简洁的中文分点说明。",
+            cancel_event=cancel_event,
+        )
+    except ImageToolError as exc:
+        raise ImageToolError(f"无法识别 {tool_name} 返回的图片: {exc}") from exc
+    label = getattr(image, "name", "") or tool_name or "图片"
+    return (
+        f"[{tool_name}] 图片已由视觉模型转成文字（当前主模型不支持读图，原图未发送）\n"
+        f"【{label}】\n{described}"
+    )
 
 
 def fetch_model_ids(connection: Connection, timeout: float = 10.0) -> list[str]:
@@ -7753,12 +7915,6 @@ def run_connect_command(
         client = client_factory(connection)
         print(f"connected: {rest}")
         print(_wizard_summary(connection, config_path))
-        if connection.api_format != "openai-chat-completions" and reasoning is not None:
-            print(
-                "warning: --reasoning is only supported by openai-chat-completions; "
-                "it will not be sent with this connection",
-                file=sys.stderr,
-            )
         return client, connection
 
     if action == "delete":
@@ -7800,12 +7956,6 @@ def run_connect_command(
     if connection is None:
         return None, None
     client = client_factory(connection)
-    if connection.api_format != "openai-chat-completions" and reasoning is not None:
-        print(
-            "warning: --reasoning is only supported by openai-chat-completions; "
-            "it will not be sent with this connection",
-            file=sys.stderr,
-        )
     return client, connection
 
 
@@ -12066,6 +12216,82 @@ def _session_model_override(path: str) -> tuple[str, str] | None:
     return None
 
 
+def _append_session_reasoning(path: str, level: str | None) -> None:
+    """Append the session's pinned thinking level (last record wins)."""
+    normalized = None
+    if isinstance(level, str) and level.strip():
+        text = level.strip().lower()
+        if text in REASONING_LEVELS:
+            normalized = text
+    record = {
+        "_type": "reasoning",
+        "level": normalized,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise SessionError(str(exc)) from exc
+
+
+def _session_reasoning_override(path: str) -> tuple[bool, str | None]:
+    """Read the last reasoning level recorded for a session.
+
+    Returns (found, level).  ``level`` is None when the session explicitly
+    chose "默认"; ``found=False`` means the transcript predates the field and
+    should keep following the startup/global default.
+    """
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline()
+            try:
+                record = json.loads(first.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                record = None
+            if isinstance(record, dict) and record.get("_type") == "meta":
+                if "reasoning" in record:
+                    raw = record.get("reasoning")
+                    if raw is None or raw == "":
+                        return True, None
+                    if isinstance(raw, str):
+                        level = raw.strip().lower()
+                        if level in REASONING_LEVELS:
+                            return True, level
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            chunk = 64 * 1024
+            pos = end
+            tail = b""
+            while pos > 0:
+                step = min(chunk, pos)
+                pos -= step
+                handle.seek(pos)
+                tail = handle.read(step) + tail
+                lines = tail.split(b"\n")
+                candidates = lines if pos == 0 else lines[1:]
+                for raw in reversed(candidates):
+                    if b'"reasoning"' not in raw or b'"_type"' not in raw:
+                        continue
+                    try:
+                        record = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(record, dict) or record.get("_type") != "reasoning":
+                        continue
+                    value = record.get("level")
+                    if value is None or value == "":
+                        return True, None
+                    if isinstance(value, str):
+                        level = value.strip().lower()
+                        if level in REASONING_LEVELS:
+                            return True, level
+                tail = lines[0] if lines else b""
+    except OSError:
+        pass
+    return False, None
+
+
 def _session_message_record(
     message: dict[str, Any],
     *,
@@ -12178,6 +12404,9 @@ class Session:
         self.model_override: tuple[str, str] | None = None
         # The bot this session talks as. Filled by load_session / set_bot.
         self.bot: str = DEFAULT_BOT_ID
+        # Thinking level pinned by this session (None means explicitly 默认).
+        self.reasoning_override: str | None = None
+        self.reasoning_override_set = False
 
     def _write(self, record: dict[str, Any]) -> None:
         with open(self.path, "a", encoding="utf-8") as handle:
@@ -12193,6 +12422,17 @@ class Session:
     def set_bot(self, bot_id: str) -> None:
         _append_session_bot(self.path, bot_id)
         self.bot = bot_id
+
+    def set_reasoning(self, level: str | None) -> None:
+        normalized = None
+        if isinstance(level, str) and level.strip():
+            text = level.strip().lower()
+            if text not in REASONING_LEVELS:
+                raise ReasoningError(f"invalid reasoning level: {text}")
+            normalized = text
+        _append_session_reasoning(self.path, normalized)
+        self.reasoning_override = normalized
+        self.reasoning_override_set = True
 
     def log(self, messages: "list[dict[str, Any]] | list[Message]") -> None:
         pending = [
@@ -12622,6 +12862,9 @@ def load_session(
     session = Session(path, uuid, sequence)
     session.model_override = _session_model_override(path)
     session.bot = _session_bot_override(path)
+    found_reasoning, reasoning_level = _session_reasoning_override(path)
+    session.reasoning_override_set = found_reasoning
+    session.reasoning_override = reasoning_level
     if inserted:
         print(
             f"[session] repaired {inserted} missing tool result(s) in "
@@ -32759,6 +33002,7 @@ def run_turn(
     context_window: int | None = None,
     stream: bool = False,
     budget: "TurnBudget | None" = None,
+    image_support: bool | None = None,
 ) -> bool:
     # CLI/scheduled callers have no request scope; give each turn its own
     # context instead of sharing the process-wide fallback.
@@ -32766,7 +33010,7 @@ def run_turn(
         return _run_turn_impl(
             client, workspace, messages, max_steps, show_thinking,
             session, emit, emit_data, tools, cancel_event, verbose_tools,
-            context_window, stream, budget,
+            context_window, stream, budget, image_support,
         )
     scope = SessionWorkspace(
         workspace.root,
@@ -32784,7 +33028,7 @@ def run_turn(
         return _run_turn_impl(
             client, workspace, messages, max_steps, show_thinking,
             session, emit, emit_data, tools, cancel_event, verbose_tools,
-            context_window, stream, budget,
+            context_window, stream, budget, image_support,
         )
     finally:
         _turn.reset(token)
@@ -32805,6 +33049,7 @@ def _run_turn_impl(
     context_window: int | None = None,
     stream: bool = False,
     budget: "TurnBudget | None" = None,
+    image_support: bool | None = None,
 ) -> bool:
     """Let the model call tools until it produces a final answer. Returns True if it did."""
 
@@ -32981,7 +33226,9 @@ def _run_turn_impl(
         ``input=`` 改成 ``in:`` 时前端静默失配，状态条整个回合都不刷新。
         结构化地给一份，前端就不用猜文本格式。
         """
-        snapshot: dict[str, Any] = {}
+        snapshot: dict[str, Any] = {
+            "reasoning_level": client_reasoning_level(client),
+        }
         if last_call_usage:
             last_cached = max(
                 0, int(last_call_usage.get("cached_tokens", 0) or 0)
@@ -33054,6 +33301,7 @@ def _run_turn_impl(
         model_name = str(getattr(client, "model", "") or "")
         if model_name:
             parts.append(f"model:{model_name}")
+        parts.append("effort:" + client_reasoning_level(client))
         # last: 最后一次模型调用；total: 整轮所有调用累计。
         if last_call_usage:
             last_cached = max(
@@ -33514,9 +33762,38 @@ def _run_turn_impl(
                 workspace.events.emit("tool_end", tool_end_payload, turn_id)
                 if not verbose_tools and emit_data is not None:
                     emit_data("tool_end", "", tool_end_payload)
+                result_text = outcome.text
                 tool_image: ToolImage | None = (
                     outcome.image if isinstance(outcome.image, ToolImage) else None
                 )
+                if tool_image is not None and image_support is False:
+                    config: dict[str, Any] | None = None
+                    loader = getattr(workspace, "config_loader", None)
+                    if callable(loader):
+                        try:
+                            config = loader()
+                        except Exception:  # noqa: BLE001
+                            config = None
+                    if not isinstance(config, dict):
+                        result_text = (
+                            f"{result_text}\n\nerror: 当前模型不支持图片，且没有配置"
+                            "图片识别工具 image_tools.vision"
+                        )
+                    else:
+                        try:
+                            described = describe_tool_image_for_text_model(
+                                config, name, tool_image, cancel_event
+                            )
+                        except ChatCancelled:
+                            result_text = f"{result_text}\n\nerror: 图片转文字已取消"
+                        except ImageToolError as exc:
+                            result_text = (
+                                f"{result_text}\n\nerror: 当前模型不支持图片，且无法"
+                                f"使用图片识别工具: {exc}"
+                            )
+                        else:
+                            result_text = f"{result_text}\n\n{described}"
+                    tool_image = None
                 if name == "update_plan_step" and outcome.ok:
                     record = workspace.plan_result
                     if isinstance(record, dict):
@@ -33575,7 +33852,7 @@ def _run_turn_impl(
                             {"goal": copy.deepcopy(record)},
                         )
                     goal_handoff = True
-                return outcome.text, tool_image
+                return result_text, tool_image
 
             # 同一回合里模型经常重复请求同一个文件/搜索（尤其是并行调用时），
             # 结果已经要回到上下文里了，再执行一次只是浪费 I/O 和 token。
@@ -37554,7 +37831,7 @@ CLI_ONLY = ("cli",)
 
 # 顺序即候选顺序：常用的排前面，管理类排后面。
 SLASH_COMMANDS: "list[SlashCommand]" = [
-    SlashCommand("help", "显示帮助", scopes=BOTH),
+    SlashCommand("help", "显示帮助", scopes=CLI_ONLY),
     SlashCommand("status", "查看连接、模型、工作区和压缩状态", scopes=BOTH),
     SlashCommand(
         "connect", "连接配置", scopes=BOTH,
@@ -37753,7 +38030,7 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
     ),
     SlashCommand(
         "reasoning", "设置模型思考参数", scopes=CLI_ONLY,
-        freeform="provider:level",
+        freeform="off|minimal|low|medium|high|max",
     ),
     SlashCommand(
         "image", "附加图片到下一条消息", scopes=CLI_ONLY,
@@ -38986,8 +39263,9 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); flex: none; }
 /* 标题用大写感的小字号：位置固定、重复出现，不需要和会话项争字号。 */
 .side-title { color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
-/* 第二行：添加工作区（弱化）与显示归档（开关），与上一行拉开层次。 */
-.side-subbar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); padding-bottom: var(--sp-2); border-bottom: 1px solid var(--divider-soft); flex: none; }
+/* 侧栏底部：添加工作区、显示归档、回收站固定在会话列表下方。 */
+.side-subbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); padding-top: var(--sp-2); border-top: 1px solid var(--divider-soft); flex: none; }
+.side-subbar-actions { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
 .subbar-button { padding: 3px 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-dim); border-radius: var(--r-sm); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
 .subbar-button:hover { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
 .group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--text-body); font-size: var(--fs-sm); font-weight: 600; }
@@ -39123,11 +39401,13 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .ws-browser-actions button:hover { background: var(--accent-bg-2); }
 /* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
    否则会被后面定义的 .modal-card 宽度和 max-height 覆盖掉。 */
+#settings-modal { padding: 0; }
 .modal-card.settings-card {
-  width: min(1080px, 94vw);
-  max-width: 94vw;
-  height: calc(100vh - 48px);
-  max-height: calc(100vh - 48px);
+  width: 100vw;
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -39174,10 +39454,124 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .theme-card .caption .check { color: var(--accent); font-weight: 600; }
 .theme-card[aria-pressed="true"] .caption { color: var(--text-strong); font-weight: 600; }
 @media (max-width: 700px) { .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.model-row { margin-bottom: 10px; }
-.model-row label { display: block; color: var(--text-dim); font-size: var(--fs-sm); margin-bottom: 4px; }
-#model { width: 100%; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); }
-.model-info { margin-top: 6px; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; word-break: break-word; }
+.model-settings-page { max-width: 1500px; margin: 0 auto; padding: 6px 8px 52px; }
+.model-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.model-topbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.model-topbar-left h2 { margin: 0; color: var(--text-strong); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+.model-default-meta { display: inline-flex; align-items: center; max-width: 420px; padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: 11px; line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-connect-button { flex: none; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.model-connect-button:hover { background: var(--hover); color: var(--text-strong); border-color: var(--accent-border); }
+.model-default-panel { padding: 13px 14px 11px; border: 1px solid var(--border); border-radius: var(--r-md); background: linear-gradient(180deg, var(--surface-2), var(--surface)); }
+.model-default-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 12px; }
+.model-row { margin: 0; }
+.model-row label { display: block; margin-bottom: 5px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
+.model-row select { width: 100%; padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.model-row select:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
+.model-default-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
+.model-default-hint { color: var(--text-faint); font-size: var(--fs-xs); }
+.model-info { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; word-break: break-word; }
+.model-info:empty { display: none; }
+.model-info::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: .65; }
+.model-cap-section { border-top: 1px solid var(--border); }
+.model-cap-head { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 0 -6px 10px; padding: 12px 6px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.model-cap-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.model-cap-title strong { color: var(--text-strong); font-size: 15px; font-weight: 700; }
+.model-cap-subtitle { color: var(--text-dim); font-size: var(--fs-xs); }
+.model-cap-tools { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; flex: none; }
+.model-cap-tools input[type="search"] { width: 210px; height: 30px; padding: 0 11px; border: 1px solid transparent; border-radius: 999px; background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.model-cap-tools input[type="search"]:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
+.model-cap-tools button, .model-cap-bulk-head button { height: 30px; padding: 0 11px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; }
+.model-cap-tools button:hover, .model-cap-bulk-head button:hover { background: var(--hover); color: var(--text-strong); border-color: var(--border-strong); }
+.model-cap-tools button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); font-weight: 600; }
+.model-cap-tools button.primary:hover { background: var(--accent-strong); }
+.model-cap-tools button:disabled, .model-cap-bulk-head button:disabled { opacity: .48; cursor: default; }
+.model-cap-errors { margin: 0 0 8px; padding: 7px 10px; border: 1px solid var(--warn); border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-xs); white-space: pre-wrap; }
+.model-cap-errors[hidden] { display: none; }
+#model-cap-status:not(:empty) { margin: 0 0 8px; padding: 6px 10px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); }
+.model-cap-provider { margin-bottom: 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
+.model-cap-provider-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 13px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.model-cap-provider-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.model-cap-provider-name { color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
+.model-cap-provider-count { padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: 10px; white-space: nowrap; }
+.model-cap-provider-conns { color: var(--text-faint); font-size: var(--fs-xs); }
+.model-cap-provider-body { padding: 10px 12px 12px; }
+.model-cap-block + .model-cap-block { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
+.model-cap-block-title { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
+.model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-faint); font-size: 10px; font-weight: 500; }
+.model-cap-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
+.model-cap-table { width: 100%; min-width: 1050px; border-collapse: collapse; font-size: var(--fs-xs); }
+.model-cap-table th:nth-child(2), .model-cap-table td:nth-child(2) { min-width: 190px; max-width: 260px; }
+.model-cap-table th:nth-child(3), .model-cap-table td:nth-child(3),
+.model-cap-table th:nth-child(4), .model-cap-table td:nth-child(4) { width: 98px; min-width: 96px; }
+.model-cap-table th:nth-child(5), .model-cap-table td:nth-child(5),
+.model-cap-table th:nth-child(6), .model-cap-table td:nth-child(6) { width: 190px; min-width: 185px; }
+.model-cap-table th:nth-child(7), .model-cap-table td:nth-child(7),
+.model-cap-table th:nth-child(8), .model-cap-table td:nth-child(8) { width: 66px; }
+.model-cap-table.unconfigured th:last-child, .model-cap-table.unconfigured td:last-child { width: auto; min-width: 118px; }
+.model-cap-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--text-muted); font-weight: 600; white-space: nowrap; }
+.model-cap-table th, .model-cap-table td { padding: 6px 6px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.model-cap-table th:first-child, .model-cap-table td:first-child { width: 24px; padding-right: 0; text-align: center; }
+.model-cap-table th:last-child, .model-cap-table td:last-child { width: 50px; padding-left: 2px; text-align: right; }
+.model-cap-table tbody tr:last-child td { border-bottom: 0; }
+.model-cap-table tbody tr:hover { background: var(--hover); }
+.model-cap-table tbody tr.dirty { background: var(--accent-bg); }
+.model-cap-table tbody tr.dirty td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.model-cap-table tbody tr.locked { color: var(--text-dim); }
+.model-cap-table tbody tr.locked td { background: color-mix(in srgb, var(--surface) 65%, transparent); }
+.model-cap-table input[type="number"], .model-cap-table input[type="text"], .model-cap-table select { width: 100%; min-width: 0; padding: 4px 5px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-body); font: inherit; font-size: 11px; }
+.model-cap-table input[type="number"] { width: 88px; }
+.model-cap-table input[type="text"] { min-width: 0; }
+.model-cap-table input:hover, .model-cap-table select:hover { border-color: var(--border); background: var(--surface); }
+.model-cap-table input:focus, .model-cap-table select:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
+.model-cap-table input:disabled, .model-cap-table select:disabled { opacity: .72; cursor: default; border-color: transparent; background: transparent; }
+.model-cap-model-name { color: var(--text-strong); font-weight: 600; line-height: 1.35; word-break: break-word; }
+.model-cap-conn { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.35; word-break: break-word; }
+.model-cap-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.model-cap-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: 10px; line-height: 1.5; white-space: nowrap; }
+.model-cap-badge.dirty { background: var(--accent-bg); color: var(--accent); }
+.model-cap-badge.locked { background: var(--warn-bg); color: var(--warn-text); }
+.cap-mod-cell { display: flex; align-items: center; min-height: 34px; padding: 5px 7px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.model-cap-table tbody tr:hover .cap-mod-cell, .model-cap-table tbody tr.dirty .cap-mod-cell { background: var(--surface); }
+.cap-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.cap-pill { position: relative; display: inline-flex; cursor: pointer; }
+.cap-pill input { position: absolute; width: 0; height: 0; opacity: 0; }
+.cap-pill span { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: 11px; line-height: 1.35; }
+.cap-pill input:checked + span { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.cap-pill input:disabled + span { opacity: .58; cursor: not-allowed; }
+.cap-pill input:focus-visible + span { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+.model-cap-ops { display: flex; justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
+.model-cap-ops button { padding: 3px 7px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-dim); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
+.model-cap-ops button:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent); background: var(--accent-bg); }
+.model-cap-ops button:disabled { opacity: .45; cursor: default; }
+.model-cap-table.unconfigured th, .model-cap-table.unconfigured td { border-bottom: 1px solid var(--border); }
+.model-cap-unconfigured-list { display: flex; flex-direction: column; gap: 4px; }
+.model-cap-unconfigured-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
+.model-cap-unconfigured-row .model-cap-model-cell { flex: 1; min-width: 0; }
+.model-cap-unconfigured-row .model-cap-model-name { font-weight: 500; }
+.model-cap-unconfigured-row .model-cap-ops { flex: none; }
+.model-cap-bulk { position: sticky; bottom: -2px; z-index: 6; margin-top: 14px; padding: 9px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-md); background: var(--surface); box-shadow: 0 -4px 16px rgba(15, 23, 42, .09); }
+.model-cap-bulk[hidden] { display: none; }
+.model-cap-bulk-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.model-cap-bulk-head strong { margin-right: auto; color: var(--text-strong); font-size: var(--fs-sm); }
+.model-cap-bulk-head button.link-button { border-color: transparent; background: transparent; color: var(--text-dim); }
+.model-cap-bulk-head button.model-cap-bulk-toggle { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent); }
+.model-cap-bulk-fields { display: flex; align-items: flex-end; gap: 7px; flex-wrap: wrap; margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--border); }
+.model-cap-bulk-fields[hidden] { display: none; }
+.model-cap-bulk-fields label { display: flex; flex-direction: column; gap: 3px; color: var(--text-dim); font-size: var(--fs-xs); }
+.model-cap-bulk-fields input, .model-cap-bulk-fields select { padding: 5px 6px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-xs); }
+.model-cap-bulk-fields input { width: 118px; }
+.model-cap-bulk-fields input[type="number"] { width: 94px; }
+.model-cap-empty { padding: 18px 12px; text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
+@media (max-width: 900px) {
+  .model-default-grid { grid-template-columns: 1fr; }
+  .model-topbar { align-items: flex-start; }
+  .model-default-meta { max-width: 100%; white-space: normal; }
+  .model-default-foot { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .model-cap-head { position: static; align-items: flex-start; flex-direction: column; margin: 0 0 10px; padding: 10px 0; }
+  .model-cap-tools { justify-content: flex-start; }
+  .model-cap-tools input[type="search"] { width: 170px; }
+  .model-cap-bulk { position: static; }
+}
 .group-head-actions { display: flex; align-items: center; gap: var(--sp-1); }
 #new, #trash-open { padding: 3px 9px; border: 1px solid var(--border-strong); background: var(--surface-3); border-radius: var(--r-sm); cursor: pointer; font: inherit; font-size: var(--fs-sm); color: var(--text-body); white-space: nowrap; }
 #new:hover, #trash-open:hover { background: var(--hover); color: var(--text-strong); }
@@ -39363,7 +39757,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 实时上下文指示器：单独占一行放在输入框上方，跟着每次模型调用的
    usage_live 事件更新，而不是等整轮结束。放在 composer 里而不是 #status 里，
    因为页面有 90 多处会直接赋值 statusEl.textContent，会把子元素一起清掉。 */
-.ctx-meter { display: block; margin: 0 0 4px; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
+.ctx-meter { display: block; margin: 0 6px 4px; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none; }
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
@@ -39388,7 +39782,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   aside { width: 168px; padding: 8px; }
   /* 窄屏下两个按钮挤一行会换行，改成图标化的短标签并允许收缩。 */
   #new, #trash-open { padding: 3px 6px; font-size: var(--fs-xs); }
-  .side-subbar { margin-bottom: 6px; padding-bottom: 6px; }
+  .side-subbar { margin-top: 6px; padding-top: 6px; }
   .subbar-button { padding: 3px 6px; font-size: 10px; }
   #log { padding: 10px 10px 10px 0; }
   .composer-bar, .composer-left, .composer-right { gap: 6px; }
@@ -39396,7 +39790,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   .empty-title { font-size: var(--fs-lg); }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 8px 18px 8px 0; position: relative; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 8px 0; position: relative; }
 /* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
    而不是只亮 textarea 自己那圈。 */
 .composer-box {
@@ -39406,6 +39800,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
      在浅色主题下和周围几乎同色，输入区看起来塌进去了。白色配边框更清楚。 */
   background: var(--surface);
   padding: 2px 3px 1px;
+  margin: 0 3px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer-box:focus-within {
@@ -39499,7 +39894,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   flex-wrap: wrap;
 }
 .composer-left { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
-.composer-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.composer-right { display: flex; align-items: center; gap: 8px; margin-left: auto; margin-right: 6px; }
 /* 图片入口用描边图标，不写字：一行里已经有模型/连接两个下拉，
    再摆一句"选择图片"会把左侧撑得很长。 */
 .file {
@@ -39723,9 +40118,22 @@ option { background: var(--surface); color: var(--text); }
 .modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .modal-actions button.danger { color: var(--danger); }
 .modal-actions button:disabled { color: var(--text-faint); cursor: default; }
-/* 设置弹窗底部：破坏性操作靠左，确认动作靠右，中间留白。 */
-.settings-actions { align-items: center; }
-.settings-actions .spacer { flex: 1; }
+/* 设置弹窗底部：状态在左，操作集中在右，重置降级为文字按钮。 */
+.settings-footer { flex: none; display: flex; align-items: center; gap: 12px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.settings-footer[hidden], .settings-footer-actions button[hidden] { display: none; }
+.settings-footer .modal-status { flex: 1; min-height: 0; margin: 0; font-size: var(--fs-xs); }
+.settings-footer .modal-status:empty { display: none; }
+.settings-footer-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.settings-footer-actions button { height: 34px; padding: 0 14px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.settings-footer-actions button:hover { background: var(--hover); color: var(--text-strong); border-color: var(--border-strong); }
+.settings-footer-actions button.primary { padding: 0 18px; border-color: var(--accent); background: var(--accent); color: var(--surface); font-weight: 600; }
+.settings-footer-actions button.primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
+.settings-footer-actions #settings-reset { padding: 0 8px; border-color: transparent; background: transparent; color: var(--text-dim); }
+.settings-footer-actions #settings-reset:hover { background: var(--hover); color: var(--text-strong); }
+@media (max-width: 700px) {
+  .settings-footer { align-items: flex-start; flex-direction: column; }
+  .settings-footer-actions { width: 100%; justify-content: flex-end; }
+}
 .modal-warning { margin-bottom: 10px; padding: 7px 9px; border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-sm); }
 .modal-note { margin: 6px 0 var(--sp-3); color: var(--text-dim); font-size: var(--fs-sm); }
 .modal-status { min-height: 18px; color: var(--text-muted); font-size: var(--fs-sm); white-space: pre-wrap; }
@@ -39736,11 +40144,6 @@ option { background: var(--surface); color: var(--text); }
 .context-tabs button:hover { background: var(--hover); color: var(--text-strong); }
 .context-tabs button.active { background: var(--accent-bg); color: var(--accent-strong); }
 .context-view { flex: 1; min-height: 220px; max-height: 58vh; overflow: auto; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.help-body h3 { margin: 14px 0 6px; font-size: 14px; }
-.help-body h3:first-child { margin-top: 0; }
-.help-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); }
-.help-table td { border-bottom: 1px solid var(--divider-soft); padding: 5px 6px; vertical-align: top; }
-.help-table td:first-child { width: 42%; color: var(--text-strong); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
 .help-note { margin: 8px 0; padding: 7px 9px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); font-size: var(--fs-sm); }
 .skill-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .skill-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -39864,6 +40267,128 @@ option { background: var(--surface); color: var(--text); }
 .task-empty { color: var(--text-dim); font-size: var(--fs-sm); padding: 20px 0; text-align: center; }
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .settings-hint { color: var(--text-dim); font-size: var(--fs-xs); margin: 0 0 8px; }
+/* 默认设置页：分组卡片 + 自适应字段网格，避免整页表单拉成两大列。 */
+.defaults-page { max-width: 1360px; margin: 0 auto; padding: 4px 8px 44px; }
+.defaults-page .settings-section { margin: 0 0 12px; padding: 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
+.defaults-page .settings-section summary { display: flex; align-items: center; gap: 8px; margin: 0; padding: 11px 14px; background: var(--surface-2); color: var(--text-strong); font-size: var(--fs-sm); font-weight: 600; cursor: pointer; list-style: none; user-select: none; }
+.defaults-page .settings-section summary::-webkit-details-marker { display: none; }
+.defaults-page .settings-section summary::before { content: "▸"; color: var(--text-faint); font-size: 11px; transition: transform .15s ease; }
+.defaults-page .settings-section[open] summary { border-bottom: 1px solid var(--border); }
+.defaults-page .settings-section[open] summary::before { transform: rotate(90deg); }
+.defaults-page .settings-section > :not(summary) { margin-left: 14px; margin-right: 14px; }
+.defaults-page .settings-section > .settings-hint { margin-top: 10px; margin-bottom: 8px; }
+.defaults-page .settings-section > .settings-grid { margin-top: 10px; margin-bottom: 12px; }
+.defaults-page .settings-section > .settings-grid:last-child { margin-bottom: 14px; }
+.defaults-page .settings-section > .form-row { margin-top: 10px; margin-bottom: 0; }
+.defaults-page .settings-section > .form-row:last-child { margin-bottom: 14px; }
+.defaults-page .settings-grid { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px 14px; align-items: end; }
+.defaults-page .settings-grid-toggles { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: stretch; }
+@media (max-width: 900px) { .defaults-page .settings-grid-toggles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .defaults-page .settings-grid-toggles { grid-template-columns: 1fr; } }
+.defaults-page .form-row { margin-bottom: 0; }
+.defaults-page .form-row label { margin-bottom: 4px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; }
+.defaults-page .form-row input:not([type="checkbox"]), .defaults-page .form-row select, .defaults-page .form-row textarea { width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.defaults-page .form-row input:focus, .defaults-page .form-row select:focus, .defaults-page .form-row textarea:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
+.defaults-page .form-row textarea { min-height: 66px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
+.defaults-page .form-row-wide { grid-column: 1 / -1; }
+.defaults-page .field-hint { margin-top: 4px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.45; }
+.defaults-page .settings-grid .form-row label.toggle { display: flex; align-items: center; gap: 7px; min-height: 32px; margin: 0; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font-size: var(--fs-sm); font-weight: 500; white-space: normal; cursor: pointer; }
+.defaults-page .settings-grid .form-row label.toggle:hover { border-color: var(--accent-border); background: var(--hover); }
+.defaults-page .settings-grid .form-row label.toggle input { margin: 0; accent-color: var(--accent); }
+/* 其他设置页共用布局：居中内容、卡片分组、紧凑字段网格。 */
+.settings-page { max-width: 1440px; margin: 0 auto; padding: 6px 8px 44px; }
+.settings-page > .modal-note:first-child { margin-top: 0; }
+.settings-panel-card { margin-bottom: 14px; padding: 13px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+.settings-panel-card > h3:first-child, .settings-card-title { margin: 0 0 10px; color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
+.settings-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
+.settings-card-head strong { color: var(--text-strong); font-size: var(--fs-md); }
+.settings-card-head .modal-note { margin: 4px 0 0; }
+.settings-page .settings-grid { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 14px; align-items: end; }
+.settings-page .form-row { margin-bottom: 10px; }
+.settings-page .settings-grid .form-row { margin-bottom: 0; }
+.settings-page .form-row label { margin-bottom: 4px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; }
+.settings-page .form-row label.toggle, .settings-page .form-row label.check { margin-bottom: 0; color: var(--text-body); font-size: var(--fs-sm); font-weight: 500; }
+.settings-page .form-row input:not([type="checkbox"]), .settings-page .form-row select, .settings-page .form-row textarea { padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.settings-page .form-row input:focus, .settings-page .form-row select:focus, .settings-page .form-row textarea:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
+.settings-page .form-row textarea { min-height: 68px; font-size: 12px; line-height: 1.55; }
+.settings-page .modal-note { margin: 6px 0 10px; }
+.settings-page .field-hint { margin-top: 4px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.45; }
+.bots-page .bot-intro-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; background: var(--surface-2); }
+.bot-intro-copy { min-width: 0; flex: 1; }
+.bot-intro-copy strong { color: var(--text-strong); font-size: var(--fs-md); }
+.bot-intro-copy .modal-note { margin: 4px 0 0; }
+.bot-intro-option { flex: 0 1 430px; min-width: 0; }
+.bot-intro-option .toggle { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font-size: var(--fs-sm); cursor: pointer; }
+.bot-intro-option .toggle:hover { border-color: var(--accent-border); }
+.bot-intro-option .field-hint { margin-top: 6px; }
+.bots-page .bot-layout { grid-template-columns: 168px minmax(0, 1fr); gap: 14px; align-items: start; }
+.bots-page .bot-side { max-height: 72vh; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); gap: 8px; }
+.bots-page .bot-side #bot-list { padding-right: 2px; }
+.bots-page .bot-side input[type="search"] { width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.bots-page .bot-side input[type="search"]:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
+.bots-page .bot-side .bot-row { padding: 6px 8px; border-radius: var(--r-sm); }
+.bots-page #bot-create { width: 100%; padding: 7px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; font-size: var(--fs-sm); font-weight: 600; }
+.bots-page #bot-create:hover { background: var(--accent-bg-2); color: var(--accent-strong); }
+.bots-page .bot-main { padding: 16px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); gap: 0; }
+.bot-section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+.bot-section:last-of-type { padding-bottom: 0; margin-bottom: 10px; border-bottom: 0; }
+.bot-section-title { margin-bottom: 10px; color: var(--text-strong); font-size: var(--fs-sm); font-weight: 700; }
+.bot-fields-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) 96px minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; align-items: end; }
+.bot-fields-grid .form-row { margin: 0; }
+.bot-fields-grid .bot-greeting-field { grid-column: 1 / 4; }
+.bot-fields-grid .bot-readonly-field { grid-column: 4; }
+.bot-fields-grid .bot-readonly-field .toggle { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font-size: var(--fs-sm); font-weight: 500; cursor: pointer; }
+.bots-page .bot-block > label, .bots-page .bot-block > div > label { color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; }
+.bots-page .bot-block textarea { min-height: 110px; }
+.bots-page .bot-block .modal-note { margin: 2px 0 0; }
+.bots-page #bot-guide-add { align-self: flex-start; padding: 4px 9px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-xs); }
+.bots-page #bot-guide-add:hover { border-color: var(--accent-border); color: var(--accent); }
+.bots-page .bot-quick-guides button { padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-xs); }
+.bots-page .bot-tabs { gap: 4px; padding: 3px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.bots-page .bot-tabs button { padding: 5px 12px; border: 0; border-radius: var(--r-sm); color: var(--text-muted); font-size: var(--fs-sm); }
+.bots-page .bot-tabs button.active { background: var(--surface); color: var(--accent); border-bottom-color: transparent; box-shadow: 0 1px 3px rgba(15, 23, 42, .08); }
+.bots-page .bot-md-view, .bots-page .bot-render-view { background: var(--surface-2); border-color: var(--border); min-height: 120px; max-height: 300px; }
+.bots-page .bot-actions { align-items: center; flex-wrap: wrap; margin-top: 0; padding-top: 12px; border-top: 1px solid var(--border); }
+.bots-page .bot-actions .spacer { flex: 1; }
+.bots-page .bot-actions button { padding: 6px 11px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.bots-page .bot-actions button:hover { background: var(--hover); color: var(--text-strong); }
+.bots-page .bot-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.bots-page .bot-actions button.danger { color: var(--danger); }
+.bots-page .bot-actions button.danger:hover { border-color: var(--danger-border); background: var(--danger-bg); }
+.settings-page .image-tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 12px; }
+.image-tool-card { margin-bottom: 0; }
+.image-tool-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.image-tool-head strong { color: var(--text-strong); font-size: var(--fs-md); }
+.image-tool-card .modal-note { min-height: 0; }
+.image-tool-card .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.image-tool-hint { margin: 6px 0 0; }
+.image-tool-hint:empty { display: none; }
+.settings-page .task-panel-card { padding-bottom: 10px; }
+.settings-page .task-layout { min-height: 360px; max-height: 62vh; margin: 12px 0; }
+.settings-page .task-sidebar { flex: 0 0 170px; }
+.settings-page .task-detail { padding-right: 4px; }
+.compact-page > .modal-note { margin-top: 0; }
+.compact-config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 12px; align-items: start; }
+.compact-config-card { margin-bottom: 0; }
+.compact-config-card .form-row { margin-bottom: 10px; }
+.compact-config-card .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.compact-config-card .form-row label.check { display: flex; align-items: center; gap: 7px; }
+.theme-page { max-width: 1200px; }
+.theme-page .theme-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+@media (max-width: 1100px) {
+  .bot-fields-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bot-fields-grid .bot-greeting-field, .bot-fields-grid .bot-readonly-field { grid-column: auto / -1; }
+}
+@media (max-width: 900px) {
+  .bots-page .bot-layout { grid-template-columns: 1fr; }
+  .bots-page .bot-side { max-height: 240px; }
+  .bot-intro-card { flex-direction: column; }
+  .bot-intro-option { flex: none; width: 100%; }
+  .settings-page .image-tool-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .bot-fields-grid { grid-template-columns: 1fr; }
+}
 .trash-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .trash-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .trash-item .title { font-weight: 600; min-width: 0; word-break: break-word; }
@@ -40758,19 +41283,21 @@ option { background: var(--surface); color: var(--text); }
       <div class="side-head">
         <span class="side-title">会话</span>
         <div class="group-head-actions">
-          <button id="trash-open" type="button" title="打开回收站">回收站</button>
           <button id="new" class="primary-action" type="button" title="新建会话">＋ 新建</button>
           <button id="sidebar-collapse" class="side-icon-button" type="button" title="收起侧栏"
                   aria-label="收起侧栏">‹</button>
         </div>
       </div>
+      <div id="sessions"></div>
       <div class="side-subbar">
         <button id="workspace-new" class="subbar-button" type="button" title="添加一个工作区">＋ 添加工作区</button>
-        <label class="archived-toggle" title="显示归档会话">
-          <input id="session-archived" type="checkbox"> 显示归档
-        </label>
+        <div class="side-subbar-actions">
+          <label class="archived-toggle" title="显示归档会话">
+            <input id="session-archived" type="checkbox"> 显示归档
+          </label>
+          <button id="trash-open" type="button" title="打开回收站">回收站</button>
+        </div>
       </div>
-      <div id="sessions"></div>
     </section>
     <div class="side-toolbar">
       <button id="settings-open" class="toolbar-button" type="button" title="连接、模型、默认值、压缩、主题、帮助">设置</button>
@@ -40844,29 +41371,12 @@ option { background: var(--surface); color: var(--text); }
                 <span>思考等级</span>
                 <select id="reasoning">
                   <option value="">默认</option>
-                  <optgroup label="DeepSeek">
-                    <option value="deepseek:off">关闭</option>
-                    <option value="deepseek:minimal">最小</option>
-                    <option value="deepseek:low">低</option>
-                    <option value="deepseek:medium">中</option>
-                    <option value="deepseek:high">高</option>
-                    <option value="deepseek:max">最大</option>
-                  </optgroup>
-                  <optgroup label="Kimi">
-                    <option value="kimi:off">关闭</option>
-                    <option value="kimi:minimal">最小</option>
-                    <option value="kimi:low">低</option>
-                    <option value="kimi:medium">中</option>
-                    <option value="kimi:high">高</option>
-                    <option value="kimi:max">最大</option>
-                  </optgroup>
-                  <optgroup label="MiniMax">
-                    <option value="minimax:minimal">最小</option>
-                    <option value="minimax:low">低</option>
-                    <option value="minimax:medium">中</option>
-                    <option value="minimax:high">高</option>
-                    <option value="minimax:max">最大</option>
-                  </optgroup>
+                  <option value="off">关闭</option>
+                  <option value="minimal">最小</option>
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                  <option value="max">最大</option>
                 </select>
               </div>
             </div>
@@ -41386,111 +41896,193 @@ option { background: var(--surface); color: var(--text); }
         <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH/SFTP</button>
         <div class="settings-tab-group" role="presentation">其他</div>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
-        <button class="settings-tab" type="button" role="tab" data-tab="help">帮助</button>
       </nav>
       <div class="settings-panels">
         <section class="settings-panel" data-panel="bots" hidden>
-          <div class="modal-note">机器人决定这段对话用什么身份说话、按什么准则做事。每个会话都绑定一个机器人，默认是内置的「笨笨」。</div>
-          <div class="form-row">
-            <label class="toggle" title="关闭后模型不再看到 create_bot 工具，只能在这里手动管理">
-              <input id="set-create-bot" type="checkbox"> 允许模型自己创建机器人（create_bot）
-            </label>
-          </div>
-          <div class="modal-note">
-            开启后，你可以在对话里直接说「帮我建一个叫 X 的机器人」，模型会调 create_bot 把人设、准则写到这里。
-            它只创建，不会把当前会话切换过去——切换要你自己选。
-          </div>
-          <div class="bot-layout">
-            <div class="bot-side">
-              <input id="bot-search" type="search" placeholder="搜索机器人" autocomplete="off">
-              <div id="bot-list"></div>
-              <button id="bot-create" class="primary" type="button">+ 新建机器人</button>
+          <div class="settings-page bots-page">
+            <div class="settings-panel-card bot-intro-card">
+              <div class="bot-intro-copy">
+                <strong>机器人</strong>
+                <div class="modal-note">机器人决定这段对话用什么身份说话、按什么准则做事。每个会话都绑定一个机器人，默认是内置的「笨笨」。</div>
+              </div>
+              <div class="bot-intro-option">
+                <label class="toggle" title="关闭后模型不再看到 create_bot 工具，只能在这里手动管理">
+                  <input id="set-create-bot" type="checkbox"> 允许模型自己创建机器人（create_bot）
+                </label>
+                <div class="field-hint">开启后可直接让模型创建机器人；只创建，不切换当前会话。</div>
+              </div>
             </div>
-            <div class="bot-main">
-              <div class="form-row">
-                <label for="bot-name">名称</label>
-                <input id="bot-name" autocomplete="off" placeholder="代码评审官">
+            <div class="bot-layout">
+              <div class="bot-side">
+                <input id="bot-search" type="search" placeholder="搜索机器人" autocomplete="off">
+                <div id="bot-list"></div>
+                <button id="bot-create" class="primary" type="button">+ 新建机器人</button>
               </div>
-              <div class="form-row">
-                <label for="bot-avatar">头像</label>
-                <input id="bot-avatar" autocomplete="off" maxlength="8" placeholder="🧑‍💻">
-              </div>
-              <div class="form-row">
-                <label for="bot-connection">连接</label>
-                <select id="bot-connection"></select>
-              </div>
-              <div class="form-row">
-                <label for="bot-model">模型</label>
-                <select id="bot-model"></select>
-              </div>
-              <div class="form-row">
-                <label class="toggle"><input type="checkbox" id="bot-read-only"> 只读模式</label>
-              </div>
-              <div class="form-row">
-                <label for="bot-greeting">开场白</label>
-                <input id="bot-greeting" autocomplete="off" placeholder="留空则不显示">
-              </div>
-              <div class="form-row bot-block">
-                <label for="bot-persona">人设</label>
-                <textarea id="bot-persona" rows="5" placeholder="你是…"></textarea>
-                <div class="modal-note" id="bot-persona-count"></div>
-              </div>
-              <div class="form-row bot-block">
-                <label>行为准则</label>
-                <div id="bot-guidelines" class="bot-guide-list"></div>
-                <button id="bot-guide-add" class="subbar-button" type="button">+ 添加准则</button>
-                <div id="bot-quick-guides" class="bot-quick-guides"></div>
-              </div>
-              <div class="bot-block">
-                <div class="bot-tabs">
-                  <button type="button" data-bot-tab="file" class="active">文件内容</button>
-                  <button type="button" data-bot-tab="render">预览</button>
-                  <button type="button" data-bot-tab="prompt">模型提示词</button>
+              <div class="bot-main">
+                <div class="bot-section">
+                  <div class="bot-section-title">基础信息</div>
+                  <div class="bot-fields-grid">
+                    <div class="form-row">
+                      <label for="bot-name">名称</label>
+                      <input id="bot-name" autocomplete="off" placeholder="代码评审官">
+                    </div>
+                    <div class="form-row">
+                      <label for="bot-avatar">头像</label>
+                      <input id="bot-avatar" autocomplete="off" maxlength="8" placeholder="🧑‍💻">
+                    </div>
+                    <div class="form-row">
+                      <label for="bot-connection">连接</label>
+                      <select id="bot-connection"></select>
+                    </div>
+                    <div class="form-row">
+                      <label for="bot-model">模型</label>
+                      <select id="bot-model"></select>
+                    </div>
+                    <div class="form-row bot-greeting-field">
+                      <label for="bot-greeting">开场白</label>
+                      <input id="bot-greeting" autocomplete="off" placeholder="留空则不显示">
+                    </div>
+                    <div class="form-row bot-readonly-field">
+                      <label class="toggle"><input type="checkbox" id="bot-read-only"> 只读模式</label>
+                    </div>
+                  </div>
                 </div>
-                <pre id="bot-md-view" class="bot-md-view"></pre>
-                <div id="bot-render-view" class="bot-render-view" hidden></div>
-                <pre id="bot-prompt-view" class="bot-md-view" hidden></pre>
-              </div>
+                <div class="bot-section">
+                  <div class="bot-section-title">人设与准则</div>
+                  <div class="form-row bot-block">
+                    <label for="bot-persona">人设</label>
+                    <textarea id="bot-persona" rows="5" placeholder="你是…"></textarea>
+                    <div class="modal-note" id="bot-persona-count"></div>
+                  </div>
+                  <div class="form-row bot-block">
+                    <label>行为准则</label>
+                    <div id="bot-guidelines" class="bot-guide-list"></div>
+                    <button id="bot-guide-add" class="subbar-button" type="button">+ 添加准则</button>
+                    <div id="bot-quick-guides" class="bot-quick-guides"></div>
+                  </div>
+                </div>
+                <div class="bot-section">
+                  <div class="bot-section-title">机器人文件与提示词</div>
+                  <div class="bot-block">
+                    <div class="bot-tabs">
+                      <button type="button" data-bot-tab="file" class="active">文件内容</button>
+                      <button type="button" data-bot-tab="render">预览</button>
+                      <button type="button" data-bot-tab="prompt">模型提示词</button>
+                    </div>
+                    <pre id="bot-md-view" class="bot-md-view"></pre>
+                    <div id="bot-render-view" class="bot-render-view" hidden></div>
+                    <pre id="bot-prompt-view" class="bot-md-view" hidden></pre>
+                  </div>
+                </div>
               <div id="bot-status" class="modal-status"></div>
-              <div class="modal-actions">
+              <div class="modal-actions bot-actions">
                 <button id="bot-save" class="primary" type="button">保存</button>
                 <button id="bot-chat" type="button">用这个机器人开聊</button>
+                <span class="spacer"></span>
                 <button id="bot-duplicate" type="button">复制为新机器人</button>
-                <button id="bot-delete" class="danger" type="button">删除</button>
                 <button id="bot-reset" type="button">恢复出厂</button>
+                <button id="bot-delete" class="danger" type="button">删除</button>
+              </div>
               </div>
             </div>
           </div>
         </section>
         <section class="settings-panel" data-panel="model" hidden>
-          <div class="modal-note">这里设的是<b>新会话的默认</b>连接和模型。已经打开的会话各自保持自己的选择，想改某一个会话，用输入框上方的连接/模型下拉。</div>
-          <div id="settings-default" class="modal-note"></div>
-          <div class="model-row">
-            <label for="connection-select">连接</label>
-            <select id="connection-select"></select>
-          </div>
-          <div class="model-row">
-            <label for="model">模型</label>
-            <select id="model"></select>
-            <div id="model-info" class="model-info"></div>
-            <div class="side-actions">
-              <button id="model-info-edit" class="link-button" type="button">模型能力</button>
-              <button id="connect" class="link-button" type="button">连接设置</button>
+          <div class="model-settings-page">
+            <div class="model-topbar">
+              <div class="model-topbar-left">
+                <h2>连接与模型</h2>
+                <div id="settings-default" class="model-default-meta"></div>
+              </div>
+              <button id="connect" class="model-connect-button" type="button">连接设置</button>
+            </div>
+            <div class="model-default-panel">
+              <div class="model-default-grid">
+                <div class="model-row">
+                  <label for="connection-select">连接</label>
+                  <select id="connection-select"></select>
+                </div>
+                <div class="model-row">
+                  <label for="model">模型</label>
+                  <select id="model"></select>
+                </div>
+              </div>
+              <div class="model-default-foot">
+                <div class="model-default-hint">新会话默认连接和模型；已打开的会话仍保持各自的选择。</div>
+                <div id="model-info" class="model-info"></div>
+              </div>
+            </div>
+            <div class="model-cap-section">
+              <div class="model-cap-head">
+                <div class="model-cap-title">
+                  <strong>模型能力</strong>
+                  <span id="model-cap-subtitle" class="model-cap-subtitle">正在读取模型列表…</span>
+                </div>
+                <div class="model-cap-tools">
+                  <input id="model-cap-search" type="search" placeholder="搜索模型 / 连接" autocomplete="off">
+                  <button id="model-cap-refresh" type="button">刷新模型列表</button>
+                  <button id="model-cap-save" class="primary" type="button" disabled>保存更改</button>
+                </div>
+              </div>
+              <div id="model-cap-errors" class="model-cap-errors" hidden></div>
+              <div id="model-cap-status" class="modal-status"></div>
+              <div id="model-cap-list" class="model-cap-list"></div>
+              <div id="model-cap-bulk" class="model-cap-bulk" hidden>
+                <div class="model-cap-bulk-head">
+                  <strong id="model-cap-selected-count">已选 0 个模型</strong>
+                  <button id="model-cap-bulk-toggle" class="model-cap-bulk-toggle" type="button">批量设置 ▾</button>
+                  <button id="model-cap-bulk-add" type="button">加入到已配置</button>
+                  <button id="model-cap-bulk-remove" type="button">移除到未配置</button>
+                  <button id="model-cap-bulk-clear" class="link-button" type="button">取消选择</button>
+                </div>
+                <div id="model-cap-bulk-fields" class="model-cap-bulk-fields" hidden>
+                  <label>上下文<input id="mcb-context" type="number" min="1" placeholder="不修改"></label>
+                  <label>最大输出<input id="mcb-max-output" type="number" min="1" placeholder="不修改"></label>
+                  <label>输入
+                    <select id="mcb-input">
+                      <option value="">不修改</option>
+                      <option value="text">仅文本</option>
+                      <option value="text,image">文本+图像</option>
+                      <option value="text,image,audio">文本+图像+音频</option>
+                    </select>
+                  </label>
+                  <label>输出
+                    <select id="mcb-output">
+                      <option value="">不修改</option>
+                      <option value="text">仅文本</option>
+                      <option value="text,image">文本+图像</option>
+                    </select>
+                  </label>
+                  <label>工具
+                    <select id="mcb-tools">
+                      <option value="">不修改</option>
+                      <option value="unknown">未知</option>
+                      <option value="true">是</option>
+                      <option value="false">否</option>
+                    </select>
+                  </label>
+                  <label>思考
+                    <select id="mcb-reasoning">
+                      <option value="">不修改</option>
+                      <option value="unknown">未知</option>
+                      <option value="true">是</option>
+                      <option value="false">否</option>
+                    </select>
+                  </label>
+                  <button id="model-cap-bulk-apply" class="primary" type="button">应用到选中</button>
+                </div>
+              </div>
             </div>
           </div>
         </section>
         <section class="settings-panel" data-panel="defaults" hidden>
-
+          <div class="defaults-page">
     <details class="settings-section" open>
       <summary>常用</summary>
       <div class="settings-hint">confirm / thinking / stream / plan 立即生效。</div>
-      <div class="settings-grid">
+      <div class="settings-grid settings-grid-toggles">
         <div class="form-row">
           <label class="toggle"><input id="set-confirm" type="checkbox"> 写操作和命令前确认</label>
-        </div>
-        <div class="form-row">
-          <label for="set-confirm-skip">免确认目录（每行一个，留空表示全部询问）</label>
-          <textarea id="set-confirm-skip" rows="3" placeholder="/tmp&#10;/var/tmp"></textarea>
         </div>
         <div class="form-row">
           <label class="toggle"><input id="set-thinking" type="checkbox"> 显示思考</label>
@@ -41502,9 +42094,14 @@ option { background: var(--surface); color: var(--text); }
           <label class="toggle"><input id="set-plan-mode" type="checkbox"> 计划模式（严格只读）</label>
         </div>
       </div>
+      <div class="form-row form-row-wide">
+        <label for="set-confirm-skip">免确认目录</label>
+        <textarea id="set-confirm-skip" rows="3" placeholder="/tmp&#10;/var/tmp"></textarea>
+        <div class="field-hint">每行一个目录；留空表示所有写操作和命令都需要确认。</div>
+      </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>授权与沙箱</summary>
       <div class="settings-hint">授权决定能不能做，沙箱决定做坏时最多影响多大范围；保存后立即生效。</div>
       <div class="settings-grid">
@@ -41541,17 +42138,19 @@ option { background: var(--surface); color: var(--text); }
           <label class="toggle"><input id="set-sandbox-allow-unsandboxed" type="checkbox"> 后端不可用时允许无沙箱执行</label>
         </div>
       </div>
-      <div class="form-row">
-        <label for="set-permission-rules">权限规则（每行：allow/deny action pattern）</label>
+      <div class="form-row form-row-wide">
+        <label for="set-permission-rules">权限规则</label>
         <textarea id="set-permission-rules" rows="4" placeholder="deny write_file *.pem&#10;allow run_command ls*"></textarea>
+        <div class="field-hint">每行一条，格式：allow/deny action pattern。</div>
       </div>
-      <div class="form-row">
-        <label for="set-sandbox-writable">额外可写目录（每行一个）</label>
+      <div class="form-row form-row-wide">
+        <label for="set-sandbox-writable">额外可写目录</label>
         <textarea id="set-sandbox-writable" rows="3" placeholder="/home/me/cache"></textarea>
+        <div class="field-hint">每行一个目录。</div>
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>预算、追踪与通知</summary>
       <div class="settings-hint">0 表示该预算不限制；追踪和通知立即生效。</div>
       <div class="settings-grid">
@@ -41613,7 +42212,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>生成</summary>
       <div class="settings-hint">保存后下次启动生效。</div>
       <div class="settings-grid">
@@ -41634,13 +42233,13 @@ option { background: var(--surface); color: var(--text); }
           <input id="set-max-tokens" type="number" min="1" placeholder="留空不限制">
         </div>
         <div class="form-row">
-          <label for="set-reasoning">reasoning</label>
-          <input id="set-reasoning" autocomplete="off" placeholder="如 deepseek:low；留空清除">
+          <label for="set-reasoning">思考等级</label>
+          <input id="set-reasoning" autocomplete="off" placeholder="如 low；留空清除">
         </div>
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>Shell 与命令</summary>
       <div class="settings-hint">shell 本身重启生效；启用、回退、超时和实时输出立即生效。</div>
       <div class="settings-grid">
@@ -41680,7 +42279,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>屏幕工具</summary>
       <div class="settings-hint">截图缩放、格式、保留策略和敏感窗口；保存后立即生效。</div>
       <div class="settings-grid">
@@ -41720,7 +42319,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>技能、定时、记忆</summary>
       <div class="settings-hint">保存后下次启动生效。</div>
       <div class="settings-grid">
@@ -41749,7 +42348,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>网络与 MCP</summary>
       <div class="settings-hint">保存后下次启动生效；MCP 也可以在「MCP → 管理 MCP」里立即开关。</div>
       <div class="settings-grid">
@@ -41771,7 +42370,7 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section">
+    <details class="settings-section" open>
       <summary>CLI 行为</summary>
       <div class="settings-hint">保存后下次启动生效；plain / verbose_tools / debug_stream 只影响 CLI。</div>
       <div class="settings-grid">
@@ -41803,354 +42402,215 @@ option { background: var(--surface); color: var(--text); }
       </div>
     </details>
 
-    <details class="settings-section" id="schedule-section" hidden>
+    <details class="settings-section" id="schedule-section" open hidden>
       <summary>定时任务</summary>
       <div class="settings-hint">任务列表、启停、立即运行和运行记录。</div>
       <div class="modal-actions" style="justify-content: flex-start;">
         <button id="schedules-open-panel" type="button">打开定时任务</button>
       </div>
     </details>
-
+          </div>
         </section>
         <section class="settings-panel" data-panel="ssh" hidden>
-          <div class="modal-note">SSH / SFTP 默认关闭；启用后模型才能使用 ssh_hosts / ssh_exec / sftp。
-            上面的开关只决定“能不能用”，具体主机在这里增删改。</div>
-          <div class="form-row">
-            <button id="ssh-open" class="settings-inline-button" type="button" title="管理 SSH 主机">管理主机列表…</button>
-          </div>
-          <div class="settings-grid">
-            <div class="form-row">
-              <label class="toggle"><input id="set-ssh" type="checkbox"> 启用 SSH/SFTP 工具</label>
-            </div>
-            <div class="form-row">
-              <label class="toggle"><input id="set-ssh-allow-insecure" type="checkbox"> 允许跳过 host key 校验</label>
-            </div>
-            <div class="form-row">
-              <label for="set-ssh-timeout">SSH 默认超时（秒）</label>
-              <input id="set-ssh-timeout" type="number" min="1" max="3600">
-            </div>
-            <div class="form-row">
-              <label for="set-ssh-max-bytes">单次传输上限（字节）</label>
-              <input id="set-ssh-max-bytes" type="number" min="1">
-            </div>
-            <div class="form-row">
-              <label class="toggle"><input id="set-ssh-multiplex" type="checkbox"> 复用 SSH 连接（ControlMaster）</label>
-            </div>
-            <div class="form-row">
-              <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
-              <input id="set-ssh-control-persist" type="number" min="0" max="3600">
+          <div class="settings-page">
+            <div class="settings-panel-card">
+              <div class="settings-card-head">
+                <div>
+                  <strong>SSH / SFTP</strong>
+                  <div class="modal-note">默认关闭；启用后模型才能使用 ssh_hosts / ssh_exec / sftp。下面的开关决定「能不能用」，具体主机在这里管理。</div>
+                </div>
+                <button id="ssh-open" class="settings-inline-button" type="button" title="管理 SSH 主机">管理主机列表…</button>
+              </div>
+              <div class="settings-grid">
+                <div class="form-row">
+                  <label class="toggle"><input id="set-ssh" type="checkbox"> 启用 SSH/SFTP 工具</label>
+                </div>
+                <div class="form-row">
+                  <label class="toggle"><input id="set-ssh-allow-insecure" type="checkbox"> 允许跳过 host key 校验</label>
+                </div>
+                <div class="form-row">
+                  <label class="toggle"><input id="set-ssh-multiplex" type="checkbox"> 复用 SSH 连接（ControlMaster）</label>
+                </div>
+                <div class="form-row">
+                  <label for="set-ssh-control-persist">空闲连接保留（秒）</label>
+                  <input id="set-ssh-control-persist" type="number" min="0" max="3600">
+                </div>
+                <div class="form-row">
+                  <label for="set-ssh-timeout">SSH 默认超时（秒）</label>
+                  <input id="set-ssh-timeout" type="number" min="1" max="3600">
+                </div>
+                <div class="form-row">
+                  <label for="set-ssh-max-bytes">单次传输上限（字节）</label>
+                  <input id="set-ssh-max-bytes" type="number" min="1">
+                </div>
+              </div>
             </div>
           </div>
         </section>
         <section class="settings-panel" data-panel="image-tools" hidden>
-          <div class="modal-note">
-            这里配的是两个工具：图片识别和图片生成。它们是普通工具，内部借用另一个模型跑一次单轮请求。
-            配了哪一项，主模型就多出对应的工具；没配就没有——不做任何猜测。
-          </div>
-          <h3 style="margin:14px 0 6px;">图片识别</h3>
-          <div class="form-row">
-            <label class="toggle"><input id="it-vision-enabled" type="checkbox"> 启用 describe_image</label>
-          </div>
-          <div class="modal-note">开启后主模型可以让你"看"图片：它把图交给这个视觉模型，拿回文字。</div>
-          <div class="form-row">
-            <label for="it-vision-connection">连接</label>
-            <select id="it-vision-connection"></select>
-          </div>
-          <div class="form-row">
-            <label for="it-vision-model">模型</label>
-            <select id="it-vision-model"></select>
-          </div>
-          <div id="it-vision-hint" class="modal-note"></div>
-          <h3 style="margin:14px 0 6px;">图片生成</h3>
-          <div class="form-row">
-            <label class="toggle"><input id="it-image-enabled" type="checkbox"> 启用 generate_image</label>
-          </div>
-          <div class="modal-note">开启后主模型可以画图；生成的图存进当前会话，可以直接看到。</div>
-          <div class="form-row">
-            <label for="it-image-connection">连接</label>
-            <select id="it-image-connection"></select>
-          </div>
-          <div class="form-row">
-            <label for="it-image-model">模型</label>
-            <select id="it-image-model"></select>
-          </div>
-          <div id="it-image-hint" class="modal-note"></div>
-          <div id="it-status" class="modal-status"></div>
-          <div class="modal-actions">
-            <button id="it-save" class="primary" type="button">保存图片工具配置</button>
+          <div class="settings-page">
+            <div class="modal-note">
+              这里配的是两个工具：图片识别和图片生成。它们是普通工具，内部借用另一个模型跑一次单轮请求。
+              配了哪一项，主模型就多出对应的工具；没配就没有——不做任何猜测。
+            </div>
+            <div class="image-tool-grid">
+              <div class="settings-panel-card image-tool-card">
+                <div class="image-tool-head">
+                  <strong>图片识别</strong>
+                  <label class="toggle"><input id="it-vision-enabled" type="checkbox"> 启用 describe_image</label>
+                </div>
+                <div class="modal-note">开启后主模型可以让你“看”图片：它把图交给这个视觉模型，拿回文字。</div>
+                <div class="settings-grid">
+                  <div class="form-row">
+                    <label for="it-vision-connection">连接</label>
+                    <select id="it-vision-connection"></select>
+                  </div>
+                  <div class="form-row">
+                    <label for="it-vision-model">模型</label>
+                    <select id="it-vision-model"></select>
+                  </div>
+                </div>
+                <div id="it-vision-hint" class="modal-note image-tool-hint"></div>
+              </div>
+              <div class="settings-panel-card image-tool-card">
+                <div class="image-tool-head">
+                  <strong>图片生成</strong>
+                  <label class="toggle"><input id="it-image-enabled" type="checkbox"> 启用 generate_image</label>
+                </div>
+                <div class="modal-note">开启后主模型可以画图；生成的图存进当前会话，可以直接看到。</div>
+                <div class="settings-grid">
+                  <div class="form-row">
+                    <label for="it-image-connection">连接</label>
+                    <select id="it-image-connection"></select>
+                  </div>
+                  <div class="form-row">
+                    <label for="it-image-model">模型</label>
+                    <select id="it-image-model"></select>
+                  </div>
+                </div>
+                <div id="it-image-hint" class="modal-note image-tool-hint"></div>
+              </div>
+            </div>
+            <div id="it-status" class="modal-status"></div>
+            <div class="modal-actions">
+              <button id="it-save" class="primary" type="button">保存图片工具配置</button>
+            </div>
           </div>
         </section>
         <section class="settings-panel" data-panel="tasks" hidden>
-          <div class="modal-note">
-            任务子代理（spawn_task）让主模型把探索、审查、总结类工作派生给独立上下文执行，
-            主会话只收到最终结论。每个预设是 <code>~/.benben-agent/task_profiles/</code>
-            下的一个 Markdown 文件，<b>改完即写盘</b>，不需要点保存。内置预设不需要文件存在，
-            保存一次就生成覆盖文件；删掉文件就回到内置值。
-          </div>
-          <div class="task-layout">
-            <div class="task-sidebar">
-              <div id="task-profile-list"></div>
-              <button id="task-profile-add" type="button" class="task-add-btn">+ 添加预设</button>
+          <div class="settings-page">
+            <div class="settings-panel-card task-panel-card">
+              <div class="modal-note">
+                任务子代理（spawn_task）让主模型把探索、审查、总结类工作派生给独立上下文执行，
+                主会话只收到最终结论。每个预设是 <code>~/.benben-agent/task_profiles/</code>
+                下的一个 Markdown 文件，<b>改完即写盘</b>，不需要点保存。内置预设不需要文件存在，
+                保存一次就生成覆盖文件；删掉文件就回到内置值。
+              </div>
+              <div class="task-layout">
+                <div class="task-sidebar">
+                  <div id="task-profile-list"></div>
+                  <button id="task-profile-add" type="button" class="task-add-btn">+ 添加预设</button>
+                </div>
+                <div class="task-detail">
+                  <div id="task-profile-detail"></div>
+                </div>
+              </div>
+              <div id="task-status" class="modal-status"></div>
+              <div class="modal-actions">
+                <button id="task-save" class="primary" type="button">重新载入</button>
+              </div>
             </div>
-            <div class="task-detail">
-              <div id="task-profile-detail"></div>
-            </div>
-          </div>
-          <div id="task-status" class="modal-status"></div>
-          <div class="modal-actions">
-            <button id="task-save" class="primary" type="button">重新载入</button>
           </div>
         </section>
         <section class="settings-panel" data-panel="compact" hidden>
-          <div class="modal-note">自动压缩、空闲压缩和工具输出压缩；改完点保存立即生效。</div>
-    <h3 style="margin:14px 0 6px;">自动压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-auto-enabled" type="checkbox"> 上下文达到阈值时自动压缩</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-level">档位</label>
-      <select id="cc-auto-level"></select>
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-threshold">触发阈值 %</label>
-      <input id="cc-auto-threshold" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-target">压缩后保留 %</label>
-      <input id="cc-auto-target" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <div class="form-row">
-      <label for="cc-auto-keep">最多保留用户回合</label>
-      <input id="cc-auto-keep" type="number" min="1" max="100" placeholder="跟随档位">
-    </div>
-    <h3 style="margin:14px 0 6px;">空闲压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-idle-enabled" type="checkbox"> 空闲后压缩旧上下文</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-minutes">空闲分钟数</label>
-      <input id="cc-idle-minutes" type="number" min="1" max="1440">
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-level">档位</label>
-      <select id="cc-idle-level"></select>
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-min-percent">最低上下文 %</label>
-      <input id="cc-idle-min-percent" type="number" min="1" max="100">
-    </div>
-    <div class="form-row">
-      <label for="cc-idle-min-messages">最少消息数</label>
-      <input id="cc-idle-min-messages" type="number" min="0" max="10000">
-    </div>
-    <h3 style="margin:14px 0 6px;">工具输出压缩</h3>
-    <div class="form-row">
-      <label class="check"><input id="cc-compress-enabled" type="checkbox"> 超长工具输出按内容压缩（保留报错和结尾）</label>
-    </div>
-    <div class="form-row">
-      <label for="cc-compress-limit">字符上限</label>
-      <input id="cc-compress-limit" type="number" min="600" placeholder="留空用默认 20000">
-    </div>
-    <div class="form-row">
-      <label class="check"><input id="cc-persist" type="checkbox"> 同时写入配置文件</label>
-    </div>
-    <div id="compact-config-status" class="modal-status"></div>
-    <div class="modal-actions">
-      <button id="compact-config-save" class="primary" type="button">保存</button>
-      <button id="compact-config-reset" type="button">恢复默认</button>
-    </div>
+          <div class="settings-page compact-page">
+            <div class="modal-note">自动压缩、空闲压缩和工具输出压缩；改完点保存立即生效。</div>
+            <div class="compact-config-grid">
+              <div class="settings-panel-card compact-config-card">
+                <div class="settings-card-title">自动压缩</div>
+                <div class="form-row">
+                  <label class="check"><input id="cc-auto-enabled" type="checkbox"> 上下文达到阈值时自动压缩</label>
+                </div>
+                <div class="settings-grid">
+                  <div class="form-row">
+                    <label for="cc-auto-level">档位</label>
+                    <select id="cc-auto-level"></select>
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-auto-threshold">触发阈值 %</label>
+                    <input id="cc-auto-threshold" type="number" min="1" max="100" placeholder="跟随档位">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-auto-target">压缩后保留 %</label>
+                    <input id="cc-auto-target" type="number" min="1" max="100" placeholder="跟随档位">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-auto-keep">最多保留用户回合</label>
+                    <input id="cc-auto-keep" type="number" min="1" max="100" placeholder="跟随档位">
+                  </div>
+                </div>
+              </div>
+              <div class="settings-panel-card compact-config-card">
+                <div class="settings-card-title">空闲压缩</div>
+                <div class="form-row">
+                  <label class="check"><input id="cc-idle-enabled" type="checkbox"> 空闲后压缩旧上下文</label>
+                </div>
+                <div class="settings-grid">
+                  <div class="form-row">
+                    <label for="cc-idle-minutes">空闲分钟数</label>
+                    <input id="cc-idle-minutes" type="number" min="1" max="1440">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-idle-level">档位</label>
+                    <select id="cc-idle-level"></select>
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-idle-min-percent">最低上下文 %</label>
+                    <input id="cc-idle-min-percent" type="number" min="1" max="100">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-idle-min-messages">最少消息数</label>
+                    <input id="cc-idle-min-messages" type="number" min="0" max="10000">
+                  </div>
+                </div>
+              </div>
+              <div class="settings-panel-card compact-config-card">
+                <div class="settings-card-title">工具输出压缩</div>
+                <div class="form-row">
+                  <label class="check"><input id="cc-compress-enabled" type="checkbox"> 超长工具输出按内容压缩（保留报错和结尾）</label>
+                </div>
+                <div class="settings-grid">
+                  <div class="form-row">
+                    <label for="cc-compress-limit">字符上限</label>
+                    <input id="cc-compress-limit" type="number" min="600" placeholder="留空用默认 20000">
+                  </div>
+                  <div class="form-row">
+                    <label class="check"><input id="cc-persist" type="checkbox"> 同时写入配置文件</label>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div id="compact-config-status" class="modal-status"></div>
+            <div class="modal-actions">
+              <button id="compact-config-save" class="primary" type="button">保存</button>
+              <button id="compact-config-reset" type="button">恢复默认</button>
+            </div>
+          </div>
         </section>
         <section class="settings-panel" data-panel="theme" hidden>
-          <div class="modal-note">点一张色卡即可切换，选择会记住。跟随系统会按系统的深色偏好自动选深色或浅色。</div>
-          <div class="theme-grid" id="theme-grid"></div>
-        </section>
-        <section class="settings-panel" data-panel="help" hidden>
-          <div class="modal-note">快捷键、斜杠指令和界面说明。</div>
-          <div class="help-body">
-            <h3>对话</h3>
-            <table class="help-table">
-              <tr><td>Enter</td><td>发送消息</td></tr>
-              <tr><td>Shift+Enter</td><td>输入换行</td></tr>
-              <tr><td>输入 /</td><td>弹出斜杠指令候选</td></tr>
-              <tr><td>Tab</td><td>补全当前候选；再按一次列出全部</td></tr>
-              <tr><td>空格</td><td>在 <code>/指令 </code> 后弹出下一级候选</td></tr>
-              <tr><td>↑ / ↓</td><td>在候选中移动</td></tr>
-              <tr><td>Esc</td><td>收起候选浮层</td></tr>
-              <tr><td>选择图片</td><td>附加图片到下一条消息</td></tr>
-              <tr><td>停止</td><td>中断当前模型生成和工具执行</td></tr>
-              <tr><td>压缩</td><td>把较早对话总结成摘要，减少上下文</td></tr>
-            </table>
-
-            <h3>斜杠指令</h3>
-            <table class="help-table" id="help-slash-commands">
-              <tr><td colspan="2" class="help-note">加载中…</td></tr>
-            </table>
-            <div class="help-note">输入 / 会直接弹出候选；候选浮层里的 Enter 是选中，想发送先按 Esc 收起。</div>
-
-            <h3>会话</h3>
-            <table class="help-table">
-              <tr><td>/session</td><td>列出最近会话</td></tr>
-              <tr><td>/session list all</td><td>列出全部会话</td></tr>
-              <tr><td>/session new [工作空间]</td><td>新建会话，可指定工作空间</td></tr>
-              <tr><td>/session use 编号|uuid</td><td>切换会话并恢复其工作空间</td></tr>
-              <tr><td>/session info</td><td>查看当前会话</td></tr>
-              <tr><td>/session rename 新标题</td><td>修改当前会话标题</td></tr>
-              <tr><td>/session delete 编号|uuid</td><td>移到回收站</td></tr>
-              <tr><td>/session pin 编号|uuid</td><td>置顶会话</td></tr>
-              <tr><td>/session unpin 编号|uuid</td><td>取消置顶</td></tr>
-              <tr><td>/session archive 编号|uuid</td><td>归档会话</td></tr>
-              <tr><td>/session unarchive 编号|uuid</td><td>取消归档</td></tr>
-              <tr><td>/session trash</td><td>查看回收站</td></tr>
-              <tr><td>/session trash delete 编号|uuid</td><td>从回收站永久删除</td></tr>
-              <tr><td>/session trash empty</td><td>清空回收站</td></tr>
-              <tr><td>/session restore 编号|uuid</td><td>从回收站恢复</td></tr>
-              <tr><td>/session prune --keep 100</td><td>批量移到回收站，默认 dry-run</td></tr>
-            </table>
-            <div class="help-note">右键会话可以置顶、归档、修改名称、导出或移到回收站；会话区顶部「回收站」可以恢复、永久删除或清空。归档会话默认隐藏，可在会话区勾选「显示归档」。</div>
-
-            <h3>工作空间</h3>
-            <table class="help-table">
-              <tr><td>/workspace</td><td>查看当前和最近工作空间</td></tr>
-              <tr><td>/workspace list</td><td>列出最近工作空间</td></tr>
-              <tr><td>/workspace use 编号</td><td>切换工作空间并开始新会话</td></tr>
-              <tr><td>/workspace 路径</td><td>指定工作空间并开始新会话</td></tr>
-            </table>
-            <div class="help-note">新建按钮会打开工作空间对话框；留空使用当前全局工作空间。</div>
-
-            <h3>上下文</h3>
-            <table class="help-table">
-              <tr><td>/compact</td><td>压缩上下文，保留默认用户回合数</td></tr>
-              <tr><td>/compact 3</td><td>压缩后保留最近 3 个用户回合</td></tr>
-              <tr><td>/compact 0</td><td>只保留摘要，不保留最近回合</td></tr>
-              <tr><td>/compact auto</td><td>打开压缩设置（自动压缩和空闲压缩）</td></tr>
-            </table>
-
-            <h3>输出</h3>
-            <table class="help-table">
-              <tr><td>/stream</td><td>查看当前流式输出模式</td></tr>
-              <tr><td>/stream on</td><td>后续轮次流式输出</td></tr>
-              <tr><td>/stream off</td><td>后续轮次等待完整回复</td></tr>
-              <tr><td>/stream auto</td><td>恢复本次启动时的默认值</td></tr>
-            </table>
-            <div class="help-note">输入框下方也可以直接切换「流式输出」和「显示思考」。</div>
-
-            <h3>MCP</h3>
-            <table class="help-table">
-              <tr><td>/mcp</td><td>查看 MCP 服务状态</td></tr>
-              <tr><td>/mcp on|off</td><td>全局启用或关闭 MCP</td></tr>
-              <tr><td>/mcp add [服务]</td><td>引导式添加服务</td></tr>
-              <tr><td>/mcp edit|remove 服务</td><td>编辑或删除服务</td></tr>
-              <tr><td>/mcp enable|disable 服务</td><td>启用或禁用单个服务</td></tr>
-              <tr><td>/mcp tools [服务]</td><td>查看 MCP 工具</td></tr>
-              <tr><td>/mcp resources [服务]</td><td>列出资源</td></tr>
-              <tr><td>/mcp resource 服务 URI</td><td>读取资源</td></tr>
-              <tr><td>/mcp prompts [服务]</td><td>列出提示词模板</td></tr>
-              <tr><td>/mcp prompt 服务 名称</td><td>渲染提示词</td></tr>
-              <tr><td>/mcp test|restart 服务</td><td>测试连接或重启服务</td></tr>
-            </table>
-            <div class="help-note">左侧栏「MCP → 管理 MCP」提供可视化增删改和启停。MCP 默认关闭。</div>
-
-            <h3>技能</h3>
-            <table class="help-table">
-              <tr><td>/skill</td><td>列出技能</td></tr>
-              <tr><td>/skill 名称</td><td>查看技能说明</td></tr>
-              <tr><td>/skill 名称 问题</td><td>强制加载技能来回答</td></tr>
-              <tr><td>/skill create</td><td>引导式创建或更新技能</td></tr>
-              <tr><td>/skill install</td><td>从目录、zip 或 git URL 安装</td></tr>
-              <tr><td>/skill remove 名称</td><td>删除技能并移动到备份</td></tr>
-              <tr><td>/skill reload</td><td>重新扫描技能目录</td></tr>
-              <tr><td>/skill pending</td><td>查看待确认操作</td></tr>
-              <tr><td>/skill approve|reject id</td><td>批准或拒绝待确认操作</td></tr>
-            </table>
-            <div class="help-note">左侧栏「技能 → 管理技能」支持列表、搜索、创建、编辑、安装、删除和待确认批准。技能默认关闭，用 --skill 开启。</div>
-
-            <h3>审批</h3>
-            <table class="help-table">
-              <tr><td>--confirm --web</td><td>启用 Web 工具审批</td></tr>
-              <tr><td>允许一次</td><td>执行当前的写文件、命令或脚本操作</td></tr>
-              <tr><td>拒绝</td><td>取消当前操作，工具返回 permission denied</td></tr>
-            </table>
-            <div class="help-note">
-              审批弹窗会显示动作和完整内容。120 秒内没有响应、点击停止、关闭页面或连接中断都会按拒绝处理。
-              计划模式本身是严格只读，不会触发工具审批。审批只在 --confirm --web 下出现。
-            </div>
-
-            <h3>Goal 模式</h3>
-            <table class="help-table">
-              <tr><td>🎯 目标</td><td>输入框上方快捷入口：设定目标并开始自主推进</td></tr>
-              <tr><td>/goal start <目标></td><td>创建 Goal，模型持续执行直到完成或受阻</td></tr>
-              <tr><td>/goal show</td><td>查看目标、进度、里程碑和完成证据</td></tr>
-              <tr><td>/goal pause|resume</td><td>暂停或恢复目标</td></tr>
-              <tr><td>/goal continue [说明]</td><td>从受阻或待确认状态继续</td></tr>
-              <tr><td>/goal done</td><td>确认目标完成</td></tr>
-              <tr><td>/goal cancel</td><td>取消目标</td></tr>
-            </table>
-            <div class="help-note">Goal 与计划模式互斥：进入计划模式会暂停 Goal；Goal 完成需要用户确认。</div>
-
-            <h3>计划模式</h3>
-            <table class="help-table">
-              <tr><td>/plan</td><td>查看当前模式和计划状态</td></tr>
-              <tr><td>/plan on</td><td>进入计划模式：先调查、出结构化计划，等批准后再动手</td></tr>
-              <tr><td>/plan off</td><td>退出计划模式并清除待批准计划</td></tr>
-              <tr><td>/plan show</td><td>查看当前计划、步骤、验收和待确认问题</td></tr>
-              <tr><td>/plan approve [all|步骤]</td><td>批准全部或选中步骤并开始执行</td></tr>
-              <tr><td>/plan reject [说明]</td><td>退回计划继续修改，计划模式保持开启</td></tr>
-              <tr><td>/plan answer <qid> <回答></td><td>回答计划里的待确认问题</td></tr>
-              <tr><td>/plan history</td><td>查看历史修订</td></tr>
-              <tr><td>/plan rollback <修订号></td><td>回滚到历史修订，重新批准</td></tr>
-            </table>
-            <div class="help-note">
-              计划模式永远严格只读：写工具不暴露，只允许只读命令。
-              提交计划后显示步骤清单，可批准全部、只批准选中步骤，或退回继续规划。
-            </div>
-
-            <h3>默认设置</h3>
-            <table class="help-table">
-              <tr><td>工具与帮助 → 默认设置</td><td>打开默认值配置</td></tr>
-              <tr><td>保存默认值</td><td>写入 config.json 的 defaults</td></tr>
-              <tr><td>恢复内置默认值</td><td>填回内置值，点击保存后生效</td></tr>
-            </table>
-            <div class="help-note">
-              启动时没有传对应 -- 选项就使用保存的默认值，命令行参数仍然优先。
-              保存后部分开关立即生效，标记「重启生效」的项下次启动才应用。压缩设置继续使用独立弹窗。
-            </div>
-
-            <h3>连接、模型和 Shell</h3>
-            <table class="help-table">
-              <tr><td>/connect</td><td>打开连接设置</td></tr>
-              <tr><td>/model</td><td>查看当前模型和能力</td></tr>
-              <tr><td>/model 名称</td><td>切换当前连接的模型</td></tr>
-              <tr><td>/model list</td><td>列出已保存的连接</td></tr>
-              <tr><td>/model list all</td><td>列出网关可用模型（带编号）</td></tr>
-              <tr><td>/model use 连接 [模型]</td><td>切换连接，可同时切换模型</td></tr>
-              <tr><td>/status</td><td>查看连接、模型、上下文、shell 和会话</td></tr>
-            </table>
-            <div class="help-note">模型切换也可以用侧边栏下拉框；模型能力使用「模型能力」按钮。</div>
-
-            <h3>其他入口</h3>
-            <table class="help-table">
-              <tr><td>/help</td><td>打开这个帮助弹窗</td></tr>
-              <tr><td>/context [summary|system|tools|body|raw|all]</td><td>查看实际发送的上下文；右键会话 →「上下文信息…」效果相同</td></tr>
-              <tr><td>连接设置</td><td>管理 API 连接、模型和 key</td></tr>
-              <tr><td>模型能力</td><td>编辑上下文、模态、工具和 reasoning 信息</td></tr>
-              <tr><td>定时任务</td><td>启用 --schedule 后显示，管理定时任务</td></tr>
-            </table>
-
-            <h3>CLI 专属</h3>
-            <div class="help-note">
-              以下命令只在 CLI 支持，Web 使用对应按钮或设置项：
-              /exit、/image、/save、/model info、/model config、/memory、/schedule、/config、
-              /confirm、/thinking、/reasoning。
+          <div class="settings-page theme-page">
+            <div class="modal-note">点一张色卡即可切换，选择会记住。跟随系统会按系统的深色偏好自动选深色或浅色。</div>
+            <div class="theme-grid" id="theme-grid"></div>
           </div>
         </section>
       </div>
     </div>
-    <div id="settings-status" class="modal-status"></div>
-    <div class="modal-actions settings-actions">
-      <button id="settings-reset" type="button">恢复内置默认值</button>
-      <span class="spacer"></span>
-      <button id="settings-close-bottom" type="button">关闭</button>
-      <button id="settings-save" class="primary" type="button">保存默认值</button>
+    <div id="settings-footer" class="settings-footer">
+      <div id="settings-status" class="modal-status"></div>
+      <div class="settings-footer-actions">
+        <button id="settings-reset" class="settings-reset-button" type="button">恢复内置默认值</button>
+        <button id="settings-save" class="primary" type="button">保存默认设置</button>
+      </div>
     </div>
   </div>
 </div>
@@ -42230,20 +42690,12 @@ option { background: var(--surface); color: var(--text); }
       </select>
     </div>
     <div class="form-row">
-      <label for="mi-reasoning">支持 reasoning</label>
+      <label for="mi-reasoning">支持思考</label>
       <select id="mi-reasoning">
         <option value="">未知</option>
         <option value="true">是</option>
         <option value="false">否</option>
       </select>
-    </div>
-    <div class="form-row">
-      <label for="mi-providers">reasoning providers</label>
-      <input id="mi-providers" placeholder="deepseek, openai, anthropic">
-    </div>
-    <div class="form-row">
-      <label for="mi-notes">备注</label>
-      <textarea id="mi-notes"></textarea>
     </div>
     <div id="model-info-status" class="modal-status"></div>
     <div class="modal-actions">
@@ -43278,62 +43730,6 @@ async function slashFetch() {
   slashOpen(candidates, data.level, data.complete);
 }
 
-// 一次性取回命令表和帮助文本，用来给 /help 弹窗和候选说明兜底。
-let slashSpecCache = null;
-async function loadSlashSpec() {
-  if (slashSpecCache) return slashSpecCache;
-  try {
-    slashSpecCache = await api("/api/slash-spec");
-  } catch (err) {
-    slashSpecCache = { commands: [], help: [] };
-  }
-  return slashSpecCache;
-}
-
-// 把斜杠指令速查表填进帮助弹窗。内容来自后端唯一的命令表，
-// 不再在 HTML 里手写一份（手写的那份和实现漂移过）。
-async function fillHelpSlashCommands() {
-  const table = document.getElementById("help-slash-commands");
-  if (!table) return;
-  const spec = await loadSlashSpec();
-  const commands = spec.commands || [];
-  if (!commands.length) {
-    table.textContent = "";
-    const row = document.createElement("tr");
-    const cell = document.createElement("td");
-    cell.colSpan = 2;
-    cell.className = "help-note";
-    cell.textContent = "读不到指令表，可以直接输入 / 查看候选。";
-    row.appendChild(cell);
-    table.appendChild(row);
-    return;
-  }
-  table.textContent = "";
-  for (const cmd of commands) {
-    const row = document.createElement("tr");
-    const nameCell = document.createElement("td");
-    nameCell.textContent = "/" + cmd.name;
-    const summaryCell = document.createElement("td");
-    summaryCell.textContent = cmd.summary || "";
-    row.appendChild(nameCell);
-    row.appendChild(summaryCell);
-    table.appendChild(row);
-    // 二级子命令列在下面，缩进一级，方便一眼看到能接什么。
-    for (const node of cmd.tree || []) {
-      if (!node.word) continue;
-      const subRow = document.createElement("tr");
-      const subName = document.createElement("td");
-      subName.style.paddingLeft = "20px";
-      subName.textContent = "/" + cmd.name + " " + node.word;
-      const subSummary = document.createElement("td");
-      subSummary.textContent = node.summary || "";
-      subRow.appendChild(subName);
-      subRow.appendChild(subSummary);
-      table.appendChild(subRow);
-    }
-  }
-}
-
 if (inputEl) {
   inputEl.addEventListener("input", (event) => {
     // 用户自己改内容就退出「翻历史」模式，否则下次按 ↑ 会从上次停下的
@@ -43628,11 +44024,31 @@ const previewsEl = document.getElementById("previews");
 const modelEl = document.getElementById("model");
 const connectionSelectEl = document.getElementById("connection-select");
 const modelInfoEl = document.getElementById("model-info");
-const modelInfoEditEl = document.getElementById("model-info-edit");
+const modelCapSearchEl = document.getElementById("model-cap-search");
+const modelCapRefreshEl = document.getElementById("model-cap-refresh");
+const modelCapSaveEl = document.getElementById("model-cap-save");
+const modelCapSubtitleEl = document.getElementById("model-cap-subtitle");
+const modelCapErrorsEl = document.getElementById("model-cap-errors");
+const modelCapStatusEl = document.getElementById("model-cap-status");
+const modelCapBulkEl = document.getElementById("model-cap-bulk");
+const modelCapSelectedCountEl = document.getElementById("model-cap-selected-count");
+const modelCapBulkToggleEl = document.getElementById("model-cap-bulk-toggle");
+const modelCapBulkFieldsEl = document.getElementById("model-cap-bulk-fields");
+const modelCapBulkAddEl = document.getElementById("model-cap-bulk-add");
+const modelCapBulkRemoveEl = document.getElementById("model-cap-bulk-remove");
+const modelCapBulkClearEl = document.getElementById("model-cap-bulk-clear");
+const modelCapBulkApplyEl = document.getElementById("model-cap-bulk-apply");
+const mcbContextEl = document.getElementById("mcb-context");
+const mcbMaxOutputEl = document.getElementById("mcb-max-output");
+const mcbInputEl = document.getElementById("mcb-input");
+const mcbOutputEl = document.getElementById("mcb-output");
+const mcbToolsEl = document.getElementById("mcb-tools");
+const mcbReasoningEl = document.getElementById("mcb-reasoning");
+const modelCapListEl = document.getElementById("model-cap-list");
 const settingsOpenEl = document.getElementById("settings-open");
 const settingsModalEl = document.getElementById("settings-modal");
 const settingsCloseEl = document.getElementById("settings-close");
-const settingsCloseBottomEl = document.getElementById("settings-close-bottom");
+const settingsFooterEl = document.getElementById("settings-footer");
 const settingsSaveEl = document.getElementById("settings-save");
 const settingsResetEl = document.getElementById("settings-reset");
 const settingsStatusEl = document.getElementById("settings-status");
@@ -43690,8 +44106,6 @@ const miOutputTextEl = document.getElementById("mi-output-text");
 const miOutputImageEl = document.getElementById("mi-output-image");
 const miToolsEl = document.getElementById("mi-tools");
 const miReasoningEl = document.getElementById("mi-reasoning");
-const miProvidersEl = document.getElementById("mi-providers");
-const miNotesEl = document.getElementById("mi-notes");
 const lightboxEl = document.getElementById("lightbox");
 const lightboxImg = document.getElementById("lightbox-img");
 const connectEl = document.getElementById("connect");
@@ -43888,6 +44302,7 @@ previewsEl.addEventListener("dblclick", (event) => {
 const SESSION_SCOPED_PATHS = new Set([
   "/api/chat", "/api/chat/stream", "/api/chat/stop",
   "/api/model", "/api/stream", "/api/thinking", "/api/plan", "/api/goal",
+  "/api/reasoning",
   "/api/plan/approve", "/api/plan/reject",
   "/api/plan/answer", "/api/plan/rollback",
   "/api/compact", "/api/approvals/respond",
@@ -44499,14 +44914,21 @@ function stopThinkingTimer() {
 
 function beginStreamThinking() {
   if (streamThinkingEl) {
+    const wasActive = streamThinkingActive;
     streamThinkingActive = true;
-    if (typeof latencyState.thinking_duration_ms === "number" && isFinite(latencyState.thinking_duration_ms)) {
-      streamThinkingStartedAt = Date.now() - latencyState.thinking_duration_ms;
+    if (!wasActive) {
+      // New segment after thinking_end: re-anchor from the backend's
+      // accumulated duration, otherwise start now.
+      if (typeof latencyState.thinking_duration_ms === "number" && isFinite(latencyState.thinking_duration_ms)) {
+        streamThinkingStartedAt = Date.now() - latencyState.thinking_duration_ms;
+      } else {
+        streamThinkingStartedAt = Date.now();
+      }
+      if (streamThinkingEl.__durationMs !== undefined) {
+        streamThinkingEl.__durationMs = undefined;
+      }
     } else if (streamThinkingStartedAt === null) {
       streamThinkingStartedAt = Date.now();
-    }
-    if (streamThinkingEl.__durationMs !== undefined) {
-      streamThinkingEl.__durationMs = undefined;
     }
     updateThinkingSummary();
     if (streamThinkingTimer === null) {
@@ -47133,9 +47555,14 @@ function applyLatencyData(data) {
     }
   }
   if (data.thinking_active === true) {
+    const wasActive = latencyThinkingActive;
     latencyThinkingActive = true;
-    if (typeof data.thinking_duration_ms === "number" && isFinite(data.thinking_duration_ms)) {
-      latencyThinkingStartedAt = Date.now() - data.thinking_duration_ms;
+    if (!wasActive) {
+      latencyThinkingStartedAt = (
+        typeof data.thinking_duration_ms === "number" && isFinite(data.thinking_duration_ms)
+          ? Date.now() - data.thinking_duration_ms
+          : Date.now()
+      );
     } else if (latencyThinkingStartedAt === null) {
       latencyThinkingStartedAt = Date.now();
     }
@@ -47200,6 +47627,8 @@ function renderContextMeter(context) {
       cached: typeof context.cached === "number" ? context.cached : undefined,
       new: typeof context.new === "number" ? context.new : undefined,
       hit: typeof context.hit === "number" ? context.hit : undefined,
+      reasoning_level: context && context.reasoning_level
+        ? String(context.reasoning_level) : undefined,
     }),
     percent,
     !!context.estimated
@@ -47216,6 +47645,12 @@ function renderContextMeter(context) {
 // 返回 HTML：输入构成那组包在 .seg-inputs 里，窄屏由 CSS 整组臧起来。
 function buildMeterLabel(info) {
   const segments = [];
+  if (info && info.reasoning_level) {
+    segments.push(
+      '<span class="seg-reasoning">effort:'
+      + escapeHtml(String(info.reasoning_level)) + '</span>'
+    );
+  }
   const inputs = [];
   if (info && typeof info.input === "number") {
     inputs.push("in:" + formatContextSize(info.input));
@@ -47259,11 +47694,13 @@ function renderUsageMeter(text) {
   const cached = raw.match(/cached:(\d+)/);
   const input = raw.match(/in:(\d+)/);
   const fresh = raw.match(/new:(\d+)/);
+  const reasoning = raw.match(/effort:([a-z]+)/);
   const label = buildMeterLabel({
     hit: hit ? Number(hit[1]) : undefined,
     cached: cached ? Number(cached[1]) : undefined,
     input: input ? Number(input[1]) : undefined,
     new: fresh ? Number(fresh[1]) : undefined,
+    reasoning_level: reasoning ? reasoning[1] : undefined,
     percent: context ? context.percent : undefined,
     tokens: context ? context.tokens : undefined,
     window: context ? context.window : undefined,
@@ -47330,10 +47767,9 @@ function renderModelInfo(info, context) {
   if (info.supports_tools === true) parts.push("tools");
   else if (info.supports_tools === false) parts.push("no tools");
   if (info.supports_reasoning === true) {
-    parts.push("reasoning" + (info.reasoning_providers && info.reasoning_providers.length
-      ? ":" + info.reasoning_providers.join(",") : ""));
+    parts.push("思考");
   } else if (info.supports_reasoning === false) {
-    parts.push("no reasoning");
+    parts.push("不支持思考");
   }
   if (info.source === "fallback") parts.push("fallback info");
   if (context && context.window) {
@@ -47362,8 +47798,6 @@ function openModelInfoModal(info, provider, model, connection) {
     (info.supports_tools === false ? "false" : "");
   miReasoningEl.value = info.supports_reasoning === true ? "true" :
     (info.supports_reasoning === false ? "false" : "");
-  miProvidersEl.value = (info.reasoning_providers || []).join(", ");
-  miNotesEl.value = info.notes || "";
   modelInfoStatusEl.textContent = "";
   modelInfoModalEl.hidden = false;
   miContextEl.focus();
@@ -47425,8 +47859,6 @@ async function saveModelInfo() {
       output: output,
       supports_tools: miToolsEl.value === "" ? null : miToolsEl.value === "true",
       supports_reasoning: miReasoningEl.value === "" ? null : miReasoningEl.value === "true",
-      reasoning_providers: miProvidersEl.value.split(",").map(item => item.trim()).filter(Boolean),
-      notes: miNotesEl.value,
     };
     // 能力要写在哪个 provider 名下，取决于这条模型属于哪个连接。不带上
     // 的话服务端只能猜当前默认连接，给 minimax 配能力会写进 deepseek 那条。
@@ -47443,14 +47875,695 @@ async function saveModelInfo() {
   }
 }
 
-function openHelpModal() {
-  // 帮助已经是设置弹窗里的一个 Tab，不再单开一层。
-  openSettingsModal("help");
+let modelCapData = { providers: [], errors: [] };
+let modelCapBusy = false;
+
+const CAP_DEFAULT_CONTEXT = 256000;
+const CAP_DEFAULT_MAX_OUTPUT = 8192;
+
+function capDraftFromInfo(info) {
+  const value = info || {};
+  const input = Array.isArray(value.input) && value.input.length
+    ? value.input.slice() : ["text"];
+  if (!input.includes("text")) input.unshift("text");
+  const output = Array.isArray(value.output) && value.output.length
+    ? value.output.slice() : ["text"];
+  const context = Number(value.context_window);
+  const maxOutput = Number(value.max_output_tokens);
+  return {
+    context_window: String(
+      Number.isFinite(context) && context > 0 ? context : CAP_DEFAULT_CONTEXT
+    ),
+    max_output_tokens: String(
+      Number.isFinite(maxOutput) && maxOutput > 0
+        ? maxOutput : CAP_DEFAULT_MAX_OUTPUT
+    ),
+    input: input,
+    output: output,
+    supports_tools: typeof value.supports_tools === "boolean"
+      ? value.supports_tools : true,
+    supports_reasoning: typeof value.supports_reasoning === "boolean"
+      ? value.supports_reasoning : null,
+    notes: typeof value.notes === "string" ? value.notes : "",
+  };
 }
 
-function closeHelpModal() {
-  closeSettingsModal();
+function capMakeRow(providerName, item) {
+  const provider = item.provider || providerName || "custom";
+  const model = item.model || "";
+  const connections = Array.isArray(item.connections) ? item.connections.slice() : [];
+  const configured = Boolean(item.configured);
+  const info = item.info || {};
+  return {
+    key: String(item.key || (provider + "/" + model)).toLowerCase(),
+    provider: provider,
+    model: model,
+    connections: connections,
+    editable_connection: item.editable_connection || connections[0] || "",
+    locked: Boolean(item.locked),
+    lock_reason: item.lock_reason || "",
+    configured: configured,
+    included: configured,
+    removePending: false,
+    addPending: false,
+    dirty: false,
+    selected: false,
+    info: info,
+    draft: capDraftFromInfo(info),
+  };
 }
+
+function capAllRows() {
+  const rows = [];
+  for (const group of (modelCapData.providers || [])) {
+    for (const row of (group.models || [])) rows.push(row);
+  }
+  return rows;
+}
+
+function capFindRow(key) {
+  const wanted = String(key || "").toLowerCase();
+  return capAllRows().find(row => row.key.toLowerCase() === wanted) || null;
+}
+
+function capPendingCount() {
+  let count = 0;
+  for (const row of capAllRows()) {
+    if (row.removePending) count += 1;
+    else if (row.dirty && row.included) count += 1;
+  }
+  return count;
+}
+
+function capUpdateDirtyUI() {
+  if (!modelCapSaveEl) return;
+  const count = capPendingCount();
+  modelCapSaveEl.disabled = count === 0 || modelCapBusy;
+  modelCapSaveEl.textContent = count ? "保存更改 (" + count + ")" : "保存更改";
+}
+
+function capUpdateSelectionUI() {
+  const selected = capAllRows().filter(row => row.selected);
+  if (modelCapBulkEl) modelCapBulkEl.hidden = selected.length === 0;
+  if (modelCapSelectedCountEl) {
+    modelCapSelectedCountEl.textContent = "已选 " + selected.length + " 个模型";
+  }
+  if (selected.length === 0 && modelCapBulkFieldsEl) {
+    modelCapBulkFieldsEl.hidden = true;
+    if (modelCapBulkToggleEl) modelCapBulkToggleEl.textContent = "批量设置 ▾";
+  }
+}
+
+function capSetDirty(row, tr) {
+  row.dirty = true;
+  if (tr) tr.classList.add("dirty");
+  capUpdateDirtyUI();
+}
+
+function capCollectItems() {
+  const items = [];
+  for (const row of capAllRows()) {
+    if (row.locked) continue;
+    if (row.removePending) {
+      items.push({
+        provider: row.provider,
+        model: row.model,
+        connection: row.editable_connection || "",
+        remove: true,
+      });
+      continue;
+    }
+    if (!row.dirty || !row.included) continue;
+    const context = parseInt(row.draft.context_window, 10);
+    const maxOutput = parseInt(row.draft.max_output_tokens, 10);
+    if (!Number.isFinite(context) || context <= 0
+        || !Number.isFinite(maxOutput) || maxOutput <= 0) {
+      throw new Error("「" + row.model + "」的上下文和最大输出必须是正整数");
+    }
+    const input = ["text"];
+    for (const value of (row.draft.input || [])) {
+      if (value && value !== "text" && !input.includes(value)) input.push(value);
+    }
+    const output = [];
+    for (const value of (row.draft.output || [])) {
+      if (value && !output.includes(value)) output.push(value);
+    }
+    if (!output.length) {
+      throw new Error("「" + row.model + "」的输出模态至少选择一个");
+    }
+    items.push({
+      provider: row.provider,
+      model: row.model,
+      connection: row.editable_connection || "",
+      context_window: context,
+      max_output_tokens: maxOutput,
+      input: input,
+      output: output,
+      supports_tools: row.draft.supports_tools === true ? true
+        : (row.draft.supports_tools === false ? false : null),
+      supports_reasoning: row.draft.supports_reasoning === true ? true
+        : (row.draft.supports_reasoning === false ? false : null),
+      notes: String(row.draft.notes || ""),
+    });
+  }
+  return items;
+}
+
+function capEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function capBadge(text, kind) {
+  return capEl("span", "model-cap-badge" + (kind ? " " + kind : ""), text);
+}
+
+function capSelectionCell(row) {
+  const td = capEl("td");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = Boolean(row.selected);
+  cb.onchange = () => {
+    row.selected = Boolean(cb.checked);
+    capUpdateSelectionUI();
+  };
+  td.appendChild(cb);
+  return td;
+}
+
+function capModelCell(row) {
+  const td = capEl("td", "model-cap-model-cell");
+  td.appendChild(capEl("div", "model-cap-model-name", row.model));
+  const connText = row.connections.length
+    ? "连接：" + row.connections.join(", ") : "未绑定连接";
+  td.appendChild(capEl("div", "model-cap-conn", connText));
+  const badges = capEl("div", "model-cap-badges");
+  if (row.locked) badges.appendChild(capBadge("连接级覆盖", "locked"));
+  if (row.removePending) badges.appendChild(capBadge("保存后移除", "dirty"));
+  else if (!row.configured && row.included) badges.appendChild(capBadge("待保存", "dirty"));
+  else if (row.dirty) badges.appendChild(capBadge("已修改", "dirty"));
+  if (badges.childElementCount || badges.children.length) td.appendChild(badges);
+  return td;
+}
+
+function capNumberInput(row, tr, field) {
+  const input = document.createElement("input");
+  input.type = "number";
+  input.min = "1";
+  input.value = String(row.draft[field] || "");
+  input.disabled = row.locked;
+  input.oninput = () => {
+    row.draft[field] = input.value;
+    capSetDirty(row, tr);
+  };
+  return input;
+}
+
+function capTextInput(row, tr, field, placeholder) {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = String(row.draft[field] || "");
+  input.placeholder = placeholder || "";
+  input.disabled = row.locked;
+  input.oninput = () => {
+    row.draft[field] = input.value;
+    capSetDirty(row, tr);
+  };
+  return input;
+}
+
+function capModalityPills(row, tr, field, options, textLocked) {
+  const wrap = capEl("div", "cap-pills");
+  for (const option of options) {
+    const value = option[0];
+    const label = capEl("label", "cap-pill");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = (row.draft[field] || []).includes(value);
+    cb.disabled = row.locked || (textLocked && value === "text");
+    cb.onchange = () => {
+      const current = new Set(row.draft[field] || []);
+      if (cb.checked) current.add(value);
+      else current.delete(value);
+      if (field === "input") current.add("text");
+      row.draft[field] = options
+        .map(item => item[0])
+        .filter(item => current.has(item));
+      capSetDirty(row, tr);
+    };
+    label.appendChild(cb);
+    label.appendChild(capEl("span", "", option[1]));
+    wrap.appendChild(label);
+  }
+  return wrap;
+}
+
+function capModalitiesCell(row, tr, field, options, textLocked) {
+  const td = capEl("td");
+  const cell = capEl("div", "cap-mod-cell");
+  cell.appendChild(capModalityPills(row, tr, field, options, textLocked));
+  td.appendChild(cell);
+  return td;
+}
+
+function capBoolSelect(row, tr, field) {
+  const select = document.createElement("select");
+  select.disabled = row.locked;
+  const options = [["", "未知"], ["true", "是"], ["false", "否"]];
+  for (const option of options) {
+    const el = document.createElement("option");
+    el.value = option[0];
+    el.textContent = option[1];
+    select.appendChild(el);
+  }
+  select.value = row.draft[field] === true ? "true"
+    : (row.draft[field] === false ? "false" : "");
+  select.onchange = () => {
+    row.draft[field] = select.value === "" ? null : select.value === "true";
+    capSetDirty(row, tr);
+  };
+  return select;
+}
+
+function capRemoveRow(row) {
+  if (row.locked) return;
+  row.selected = false;
+  if (row.configured) {
+    row.included = false;
+    row.removePending = true;
+    row.addPending = false;
+    row.dirty = false;
+    modelCapStatusEl.textContent = "已移到未配置，保存后生效";
+  } else {
+    row.included = false;
+    row.addPending = false;
+    row.removePending = false;
+    row.dirty = false;
+  }
+  capRender();
+}
+
+function capAddRow(row) {
+  if (row.locked) return;
+  row.selected = false;
+  if (row.removePending) {
+    row.removePending = false;
+    row.included = true;
+    row.dirty = false;
+    row.addPending = false;
+    modelCapStatusEl.textContent = "已恢复到已配置";
+  } else if (!row.configured) {
+    row.included = true;
+    row.addPending = true;
+    row.removePending = false;
+    row.dirty = true;
+    modelCapStatusEl.textContent = "已加入到已配置，点击保存后写入 models.json";
+  }
+  capRender();
+}
+
+function capRenderCapabilityTable(parent, rows, unconfigured) {
+  const wrap = capEl("div", "model-cap-table-wrap");
+  const table = capEl("table", "model-cap-table" + (unconfigured ? " unconfigured" : ""));
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  for (const text of [
+    "", "模型 / 连接", "上下文", "最大输出", "输入模态", "输出模态",
+    "工具", "思考", "操作",
+  ]) {
+    htr.appendChild(capEl("th", "", text));
+  }
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    const rowClasses = [];
+    if (row.dirty) rowClasses.push("dirty");
+    if (row.locked) rowClasses.push("locked");
+    if (rowClasses.length) tr.className = rowClasses.join(" ");
+    tr.appendChild(capSelectionCell(row));
+    tr.appendChild(capModelCell(row));
+    const contextTd = capEl("td");
+    contextTd.appendChild(capNumberInput(row, tr, "context_window"));
+    tr.appendChild(contextTd);
+    const maxTd = capEl("td");
+    maxTd.appendChild(capNumberInput(row, tr, "max_output_tokens"));
+    tr.appendChild(maxTd);
+    tr.appendChild(capModalitiesCell(
+      row, tr, "input",
+      [["text", "文本"], ["image", "图像"], ["audio", "音频"]], true
+    ));
+    tr.appendChild(capModalitiesCell(
+      row, tr, "output",
+      [["text", "文本"], ["image", "图像"]], false
+    ));
+    const toolsTd = capEl("td");
+    toolsTd.appendChild(capBoolSelect(row, tr, "supports_tools"));
+    tr.appendChild(toolsTd);
+    const reasoningTd = capEl("td");
+    reasoningTd.appendChild(capBoolSelect(row, tr, "supports_reasoning"));
+    tr.appendChild(reasoningTd);
+    const opsTd = capEl("td");
+    const ops = capEl("div", "model-cap-ops");
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.textContent = unconfigured
+      ? (row.removePending ? "恢复到已配置" : "加入到已配置")
+      : "移除";
+    actionBtn.disabled = row.locked;
+    if (row.locked && row.lock_reason) actionBtn.title = row.lock_reason;
+    actionBtn.onclick = () => (
+      unconfigured ? capAddRow(row) : capRemoveRow(row)
+    );
+    ops.appendChild(actionBtn);
+    opsTd.appendChild(ops);
+    tr.appendChild(opsTd);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  parent.appendChild(wrap);
+}
+
+function capRenderBlock(parent, title, rows, configured) {
+  if (!rows.length) return;
+  const block = capEl("div", "model-cap-block");
+  const heading = capEl("div", "model-cap-block-title");
+  heading.appendChild(capEl("span", "", title));
+  heading.appendChild(capEl("span", "model-cap-block-count", String(rows.length)));
+  block.appendChild(heading);
+  capRenderCapabilityTable(block, rows, !configured);
+  parent.appendChild(block);
+}
+
+function capRender() {
+  if (!modelCapListEl) return;
+  modelCapListEl.textContent = "";
+  const query = String(
+    (modelCapSearchEl && modelCapSearchEl.value) || ""
+  ).trim().toLowerCase();
+  let visible = 0;
+  for (const group of (modelCapData.providers || [])) {
+    const matching = (group.models || []).filter(row => {
+      if (!query) return true;
+      if (row.model.toLowerCase().includes(query)) return true;
+      if (row.provider.toLowerCase().includes(query)) return true;
+      return row.connections.some(name => name.toLowerCase().includes(query));
+    });
+    if (!matching.length) continue;
+    visible += matching.length;
+    const configuredRows = matching.filter(row => row.included);
+    const unconfiguredRows = matching.filter(row => !row.included);
+    const card = capEl("div", "model-cap-provider");
+    const head = capEl("div", "model-cap-provider-head");
+    const headLeft = capEl("div", "model-cap-provider-left");
+    headLeft.appendChild(capEl("span", "model-cap-provider-name", group.provider));
+    if (configuredRows.length) {
+      headLeft.appendChild(capEl(
+        "span", "model-cap-provider-count", configuredRows.length + " 已设置"
+      ));
+    }
+    if (unconfiguredRows.length) {
+      headLeft.appendChild(capEl(
+        "span", "model-cap-provider-count", unconfiguredRows.length + " 未设置"
+      ));
+    }
+    const connText = (group.connections || []).length
+      ? "连接：" + group.connections.join(", ") : "未绑定连接";
+    headLeft.appendChild(capEl("span", "model-cap-provider-conns", connText));
+    head.appendChild(headLeft);
+    card.appendChild(head);
+    const body = capEl("div", "model-cap-provider-body");
+    capRenderBlock(body, "已设置", configuredRows, true);
+    capRenderBlock(body, "未设置", unconfiguredRows, false);
+    card.appendChild(body);
+    modelCapListEl.appendChild(card);
+  }
+  if (!visible) {
+    modelCapListEl.appendChild(capEl("div", "model-cap-empty", "没有匹配的模型"));
+  }
+  if (modelCapSubtitleEl) {
+    const all = capAllRows();
+    const configured = all.filter(row => row.included).length;
+    const unconfigured = all.length - configured;
+    modelCapSubtitleEl.textContent = all.length
+      ? configured + " 个已设置 · " + unconfigured + " 个未设置 · 按 provider 分组"
+      : "按 provider 分组";
+  }
+  capUpdateDirtyUI();
+  capUpdateSelectionUI();
+}
+
+function capRenderErrors(errors) {
+  if (!modelCapErrorsEl) return;
+  const lines = (errors || []).map(item =>
+    "获取 " + item.connection + " 的模型列表失败：" + item.error
+  );
+  modelCapErrorsEl.textContent = lines.join("\n");
+  modelCapErrorsEl.hidden = lines.length === 0;
+}
+
+function capClearBulkFields() {
+  for (const el of [
+    mcbContextEl, mcbMaxOutputEl, mcbInputEl, mcbOutputEl,
+    mcbToolsEl, mcbReasoningEl,
+  ]) {
+    if (el) el.value = "";
+  }
+}
+
+async function loadModelCapabilities() {
+  if (!modelCapListEl) return;
+  if (capPendingCount() && typeof confirm === "function"
+      && !confirm("刷新模型列表会丢弃未保存的模型能力更改，继续？")) {
+    return;
+  }
+  modelCapBusy = true;
+  if (modelCapRefreshEl) modelCapRefreshEl.disabled = true;
+  capUpdateDirtyUI();
+  modelCapStatusEl.textContent = "正在获取各连接的模型列表…";
+  try {
+    const data = await api("/api/model/capabilities");
+    const providers = [];
+    for (const group of (data.providers || [])) {
+      const rows = (group.models || []).map(item => capMakeRow(group.provider, item));
+      providers.push({
+        provider: group.provider,
+        connections: group.connections || [],
+        models: rows,
+      });
+    }
+    modelCapData = { providers: providers, errors: data.errors || [] };
+    capRenderErrors(data.errors || []);
+    capRender();
+    modelCapStatusEl.textContent = "";
+  } catch (err) {
+    modelCapData = { providers: [], errors: [] };
+    capRenderErrors([]);
+    if (modelCapListEl) modelCapListEl.textContent = "";
+    modelCapStatusEl.textContent = "模型能力加载失败: " + String(err);
+  } finally {
+    modelCapBusy = false;
+    if (modelCapRefreshEl) modelCapRefreshEl.disabled = false;
+    capUpdateDirtyUI();
+  }
+}
+
+function refreshDefaultModelInfo() {
+  const info = defaultConnectionInfo();
+  if (!info || !info.name || !info.model) return;
+  api("/api/model/info?connection=" + encodeURIComponent(info.name)
+    + "&model=" + encodeURIComponent(info.model))
+    .then(data => {
+      if (data && data.info) renderModelInfo(data.info, null);
+    })
+    .catch(() => {});
+}
+
+async function saveModelCapabilities() {
+  if (modelCapBusy) return;
+  let items = [];
+  try {
+    items = capCollectItems();
+  } catch (err) {
+    modelCapStatusEl.textContent = String(err.message || err);
+    return;
+  }
+  if (!items.length) {
+    modelCapStatusEl.textContent = "没有需要保存的更改";
+    return;
+  }
+  modelCapBusy = true;
+  if (modelCapSaveEl) modelCapSaveEl.disabled = true;
+  if (modelCapRefreshEl) modelCapRefreshEl.disabled = true;
+  modelCapStatusEl.textContent = "正在保存…";
+  try {
+    const data = await api("/api/model/capabilities/batch", { items: items });
+    const updated = data.updated || [];
+    for (const info of updated) {
+      const row = capFindRow(info.key || "");
+      if (!row) continue;
+      row.info = info;
+      row.key = String(info.key || row.key).toLowerCase();
+      row.configured = true;
+      row.included = true;
+      row.removePending = false;
+      row.addPending = false;
+      row.dirty = false;
+      row.selected = false;
+      row.draft = capDraftFromInfo(info);
+    }
+    const removed = data.removed || [];
+    for (const key of removed) {
+      const row = capFindRow(key);
+      if (!row) continue;
+      row.configured = false;
+      row.included = false;
+      row.removePending = false;
+      row.addPending = false;
+      row.dirty = false;
+      row.selected = false;
+    }
+    capAllRows().forEach(row => { row.selected = false; });
+    capRender();
+    modelCapStatusEl.textContent = "已保存 " + updated.length + " 个模型"
+      + (removed.length ? "，移除 " + removed.length + " 个" : "");
+    refreshDefaultModelInfo();
+  } catch (err) {
+    modelCapStatusEl.textContent = "保存失败: " + String(err);
+  } finally {
+    modelCapBusy = false;
+    if (modelCapRefreshEl) modelCapRefreshEl.disabled = false;
+    capUpdateDirtyUI();
+  }
+}
+
+function capApplyBulk() {
+  const selected = capAllRows().filter(row => row.selected && !row.locked);
+  if (!selected.length) {
+    modelCapStatusEl.textContent = "先选择未锁定的模型";
+    return;
+  }
+  const updates = {};
+  try {
+    const contextRaw = mcbContextEl ? mcbContextEl.value.trim() : "";
+    if (contextRaw) {
+      const value = parseInt(contextRaw, 10);
+      if (!Number.isFinite(value) || value <= 0) throw new Error("上下文必须是正整数");
+      updates.context_window = String(value);
+    }
+    const maxRaw = mcbMaxOutputEl ? mcbMaxOutputEl.value.trim() : "";
+    if (maxRaw) {
+      const value = parseInt(maxRaw, 10);
+      if (!Number.isFinite(value) || value <= 0) throw new Error("最大输出必须是正整数");
+      updates.max_output_tokens = String(value);
+    }
+  } catch (err) {
+    modelCapStatusEl.textContent = String(err.message || err);
+    return;
+  }
+  if (mcbInputEl && mcbInputEl.value) updates.input = mcbInputEl.value.split(",");
+  if (mcbOutputEl && mcbOutputEl.value) updates.output = mcbOutputEl.value.split(",");
+  if (mcbToolsEl && mcbToolsEl.value) {
+    updates.supports_tools = mcbToolsEl.value === "unknown"
+      ? null : mcbToolsEl.value === "true";
+  }
+  if (mcbReasoningEl && mcbReasoningEl.value) {
+    updates.supports_reasoning = mcbReasoningEl.value === "unknown"
+      ? null : mcbReasoningEl.value === "true";
+  }
+  if (!Object.keys(updates).length) {
+    modelCapStatusEl.textContent = "先填写要批量设置的字段";
+    return;
+  }
+  for (const row of selected) {
+    for (const key of Object.keys(updates)) {
+      const value = updates[key];
+      row.draft[key] = Array.isArray(value) ? value.slice() : value;
+    }
+    if (!row.configured) {
+      row.included = true;
+      row.addPending = true;
+    } else {
+      row.included = true;
+    }
+    row.removePending = false;
+    row.dirty = true;
+  }
+  capClearBulkFields();
+  capRender();
+  modelCapStatusEl.textContent = "已批量设置 " + selected.length + " 个模型，点击保存后生效";
+}
+
+function capBulkAdd() {
+  const selected = capAllRows().filter(row => row.selected && !row.locked);
+  let changed = 0;
+  for (const row of selected) {
+    if (row.removePending) {
+      row.removePending = false;
+      row.included = true;
+      row.dirty = false;
+      row.addPending = false;
+      changed += 1;
+    } else if (!row.configured && !row.included) {
+      row.included = true;
+      row.addPending = true;
+      row.removePending = false;
+      row.dirty = true;
+      changed += 1;
+    }
+  }
+  for (const row of capAllRows()) row.selected = false;
+  capRender();
+  modelCapStatusEl.textContent = changed
+    ? "已把 " + changed + " 个模型加入到已配置，点击保存后写入 models.json"
+    : "没有可加入的未配置模型";
+}
+
+function capBulkRemove() {
+  const selected = capAllRows().filter(row => row.selected && !row.locked);
+  let changed = 0;
+  for (const row of selected) {
+    if (!row.included) continue;
+    if (row.configured) {
+      row.included = false;
+      row.removePending = true;
+      row.addPending = false;
+      row.dirty = false;
+    } else {
+      row.included = false;
+      row.addPending = false;
+      row.removePending = false;
+      row.dirty = false;
+    }
+    changed += 1;
+  }
+  for (const row of capAllRows()) row.selected = false;
+  capRender();
+  modelCapStatusEl.textContent = changed
+    ? "已移除 " + changed + " 个模型到未配置，点击保存后生效"
+    : "没有可移除的模型";
+}
+
+if (modelCapSearchEl) modelCapSearchEl.oninput = () => capRender();
+if (modelCapRefreshEl) modelCapRefreshEl.onclick = loadModelCapabilities;
+if (modelCapSaveEl) modelCapSaveEl.onclick = saveModelCapabilities;
+if (modelCapBulkApplyEl) modelCapBulkApplyEl.onclick = capApplyBulk;
+if (modelCapBulkAddEl) modelCapBulkAddEl.onclick = capBulkAdd;
+if (modelCapBulkRemoveEl) modelCapBulkRemoveEl.onclick = capBulkRemove;
+if (modelCapBulkClearEl) modelCapBulkClearEl.onclick = () => {
+  for (const row of capAllRows()) row.selected = false;
+  capRender();
+};
+if (modelCapBulkToggleEl) modelCapBulkToggleEl.onclick = () => {
+  if (!modelCapBulkFieldsEl) return;
+  const open = modelCapBulkFieldsEl.hidden;
+  modelCapBulkFieldsEl.hidden = !open;
+  modelCapBulkToggleEl.textContent = open ? "收起批量设置 ▴" : "批量设置 ▾";
+};
 
 function fillCompactLevels(select, presets, current, allowEmpty) {
   select.textContent = "";
@@ -48356,17 +49469,27 @@ async function loadSettings() {
   }
 }
 
+const SETTINGS_DEFAULT_FOOTER_TABS = ["defaults", "ssh", "bots"];
+
+function syncSettingsFooter(name) {
+  const usesDefaultSave = SETTINGS_DEFAULT_FOOTER_TABS.includes(name);
+  if (settingsFooterEl) settingsFooterEl.hidden = !usesDefaultSave;
+  if (settingsResetEl) settingsResetEl.hidden = name !== "defaults";
+  if (settingsStatusEl) settingsStatusEl.textContent = "";
+}
+
 function switchSettingsTab(name) {
   const tabs = document.querySelectorAll(".settings-tab");
   const panels = document.querySelectorAll(".settings-panel");
   tabs.forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   panels.forEach(panel => { panel.hidden = panel.dataset.panel !== name; });
+  syncSettingsFooter(name);
   try { localStorage.setItem("benben-settings-tab", name); } catch (e) {}
   // 压缩 Tab 的数据要在打开时才拉，避免每次开设置都多一次请求。
   if (name === "compact") openCompactConfigModal();
-  // 帮助里的斜杠指令表同理：点标签切换过来时才生成。
-  if (name === "help") {
-    try { fillHelpSlashCommands(); } catch (err) {}
+  // 模型能力表格会联网探测各连接的模型列表，也等切到该 Tab 再拉。
+  if (name === "model") {
+    try { loadModelCapabilities(); } catch (err) {}
   }
 }
 
@@ -48385,11 +49508,6 @@ async function openSettingsModal(tabName) {
   if (!document.querySelector('.settings-tab[data-tab="' + target + '"]')) target = "model";
   switchSettingsTab(target);
   await loadSettings();
-  // 帮助里的斜杠指令表由后端命令表生成，打开帮助页时再填，避免白打开
-  // 设置也要拉一次。
-  if (target === "help") {
-    try { await fillHelpSlashCommands(); } catch (err) {}
-  }
   // 打开设置面板时把模型列表刷新成全局默认连接的那一份。上次填的可能是
   // 当前会话的模型，用户在这里选的却是全局默认，列表不对就选不到想要的。
   await loadModels(defaultConnectionName());
@@ -48436,11 +49554,6 @@ function resetSettings() {
 }
 
 
-modelInfoEditEl.onclick = () => {
-  // 设置面板的模型下拉是"新会话默认"，能力配置必须跟着它走，不能去动当前
-  // 会话那个模型的能力。
-  openModelInfoFor(connectionSelectEl.value, modelEl.value);
-};
 modelInfoCloseEl.onclick = closeModelInfoModal;
 modelInfoCancelEl.onclick = closeModelInfoModal;
 modelInfoSaveEl.onclick = saveModelInfo;
@@ -48452,7 +49565,6 @@ compactConfigSaveEl.onclick = saveCompactConfig;
 compactConfigResetEl.onclick = resetCompactConfig;
 settingsOpenEl.onclick = openSettingsModal;
 settingsCloseEl.onclick = closeSettingsModal;
-settingsCloseBottomEl.onclick = closeSettingsModal;
 settingsSaveEl.onclick = saveSettings;
 settingsResetEl.onclick = resetSettings;
 settingsModalEl.addEventListener("click", (event) => {
@@ -48701,34 +49813,15 @@ function addReasoningOption(value, label) {
   reasoningEl.appendChild(option);
 }
 
-function addReasoningGroup(label, prefix, values) {
-  const group = document.createElement("optgroup");
-  group.label = label;
-  const names = { off: "关闭", minimal: "最小", low: "低", medium: "中", high: "高", max: "最大" };
-  for (const level of values) {
-    const option = document.createElement("option");
-    option.value = prefix + ":" + level;
-    option.textContent = names[level] || level;
-    group.appendChild(option);
-  }
-  reasoningEl.appendChild(group);
-}
-
 function setReasoningOptions(apiFormat, label) {
   reasoningEl.textContent = "";
   addReasoningOption("", "默认");
-  if (apiFormat === "anthropic-messages") {
-    addReasoningGroup("Anthropic", "anthropic", ["off", "minimal", "low", "medium", "high", "max"]);
-  } else if (apiFormat === "openai-responses") {
-    addReasoningGroup("OpenAI", "openai", ["off", "minimal", "low", "medium", "high", "max"]);
-  } else {
-    addReasoningGroup("DeepSeek", "deepseek", ["off", "minimal", "low", "medium", "high", "max"]);
-    addReasoningGroup("Kimi", "kimi", ["off", "minimal", "low", "medium", "high", "max"]);
-    addReasoningGroup("MiniMax", "minimax", ["minimal", "low", "medium", "high", "max"]);
-    addReasoningGroup("OpenAI", "openai", ["off", "minimal", "low", "medium", "high", "max"]);
+  const names = { off: "关闭", minimal: "最小", low: "低", medium: "中", high: "高", max: "最大" };
+  for (const level of ["off", "minimal", "low", "medium", "high", "max"]) {
+    addReasoningOption(level, names[level] || level);
   }
   if (label && !Array.from(reasoningEl.options).some(option => option.value === label)) {
-    addReasoningOption(label, label);
+    addReasoningOption(label, label + "（旧配置）");
   }
   reasoningEl.value = label || "";
 }
@@ -49294,9 +50387,7 @@ reasoningEl.onchange = async () => {
       show_thinking: true,
       reasoning: data.reasoning,
     });
-    let message = "思考等级: " + (data.reasoning.label || "默认");
-    if (data.reasoning_warning) message += "；" + data.reasoning_warning;
-    statusEl.textContent = message;
+    statusEl.textContent = "思考等级: " + (data.reasoning.label || "默认");
   } catch (err) {
     reasoningEl.value = previous;
     statusEl.textContent = String(err);
@@ -49613,10 +50704,8 @@ async function saveConnection() {
     editingConnection = name;
     currentModel = data.connection.model;
     setModelOptions([currentModel], currentModel);
-    let message = "已保存并切换: " + name;
-    if (data.reasoning_warning) message += "；" + data.reasoning_warning;
     await refreshConnections();
-    connectStatusEl.textContent = message;
+    connectStatusEl.textContent = "已保存并切换: " + name;
     await loadModels(editingConnection);
     await loadRuntimeSettings();
     // 能力配置属于这条连接的那个模型，不能按当前会话的来。
@@ -49636,10 +50725,8 @@ async function useConnection() {
     const data = await api("/api/connections/use", { name: editingConnection });
     currentModel = data.model;
     setModelOptions([currentModel], currentModel);
-    let message = "已切换: " + editingConnection;
-    if (data.reasoning_warning) message += "；" + data.reasoning_warning;
     await refreshConnections();
-    connectStatusEl.textContent = message;
+    connectStatusEl.textContent = "已切换: " + editingConnection;
     await loadModels(editingConnection);
     await loadRuntimeSettings();
     // 能力配置属于这条连接的那个模型，不能按当前会话的来。
@@ -50928,8 +52015,7 @@ async function switchWebModel(name) {
   currentModel = data.model;
   if (data.info) renderModelInfo(data.info, null);
   addLine("tool", "model switched: " + data.model
-    + "\n" + formatModelInfoLine(data.info)
-    + (data.reasoning_warning ? "\nwarning: " + data.reasoning_warning : ""));
+    + "\n" + formatModelInfoLine(data.info));
   statusEl.textContent = "模型已切换: " + data.model;
   await loadModels();
   await loadRuntimeSettings();
@@ -50939,15 +52025,12 @@ async function switchWebModel(name) {
 async function switchWebConnection(name, targetModel) {
   const data = await api("/api/connections/use", { name: name });
   currentModel = data.model;
-  let warning = data.reasoning_warning || "";
   if (targetModel) {
     const modelData = await api("/api/model", { model: targetModel });
     currentModel = modelData.model;
     if (modelData.info) renderModelInfo(modelData.info, null);
-    warning = modelData.reasoning_warning || warning;
   }
-  addLine("tool", "connection switched: " + name + " · model: " + currentModel
-    + (warning ? "\nwarning: " + warning : ""));
+  addLine("tool", "connection switched: " + name + " · model: " + currentModel);
   statusEl.textContent = "连接已切换: " + name + " · " + currentModel;
   await refreshConnections();
   await loadModels();
@@ -52471,11 +53554,6 @@ async function send(explicitText) {
   // 发出去的内容都进输入历史，↑ 能翻回来。斜杠指令也算：
   // 反复执行同一个命令时不用重打。
   if (!auto) rememberInput(text);
-  if (!auto && /^\/help\s*$/.test(text)) {
-    clearInput();
-    openHelpModal();
-    return;
-  }
   const streamMatch = auto ? null : text.match(/^\/stream(?:\s+(.*))?$/);
   if (streamMatch) {
     clearInput();
@@ -53187,6 +54265,8 @@ class WebSession:
         "_approval",
         "_connection_name",
         "_model",
+        "_reasoning_override",
+        "_reasoning_override_set",
         "_client",
         # 和 _client 成对：client 是从哪条连接解析出来的。
         "_client_connection",
@@ -53263,6 +54343,9 @@ class WebSession:
         # what a brand new session does.
         self._connection_name = ""
         self._model = ""
+        # None + set=True means the session explicitly chose "默认".
+        self._reasoning_override: str | None = None
+        self._reasoning_override_set = False
         self._client: BaseChatClient | None = None
         # client 和它是从哪条连接解析出来的必须成对缓存。client 是建好就不
         # 动的，而连接如果每次重新解析，全局默认连接一换就会和缓存的 client
@@ -53535,6 +54618,11 @@ class WebSession:
                 self._client = None
                 self._client_connection = None
             self._bot = disk.bot
+            if disk.reasoning_override_set:
+                self._reasoning_override = disk.reasoning_override
+                self._reasoning_override_set = True
+                self._client = None
+                self._client_connection = None
             self._refresh_bot_policy()
             # A bot can pin a connection+model. It sits between the global
             # default and the session's own choice: the user switching model
@@ -53597,6 +54685,14 @@ class WebSession:
                 # Record the model a fresh transcript started with, so opening
                 # it later keeps that model instead of the global default.
                 disk.set_model(self._connection_name, client.model)
+            if not self._reasoning_override_set:
+                active_reasoning = getattr(client, "reasoning", None)
+                self._reasoning_override = (
+                    active_reasoning.level if active_reasoning is not None else None
+                )
+                self._reasoning_override_set = True
+            if not disk.reasoning_override_set:
+                disk.set_reasoning(self._reasoning_override)
             messages = self._messages
             last_activity = self._last_activity
         if self._plan_mode or self._plan_result is not None:
@@ -53744,6 +54840,11 @@ class WebSession:
                 connection = copy.copy(connection)
                 connection.model = wanted_model
             fresh = self._conn_factory(connection)
+            if self._reasoning_override_set:
+                fresh.reasoning = (
+                    ReasoningConfig(self._reasoning_override)
+                    if self._reasoning_override else None
+                )
             self._timeout_applier(fresh)
             # 同一个会话固定用一个缓存键：服务端按它把请求分到同一个缓存
             # 分片。换个键（甚至换成随机值）会让每一轮都落在冷缓存上，
@@ -53969,6 +55070,24 @@ class WebSession:
     def set_stream(self, value: bool) -> None:
         with self._lock:
             self._stream_enabled = value
+
+    def set_reasoning(self, level: str | None) -> None:
+        normalized = None
+        if isinstance(level, str) and level.strip():
+            text = level.strip().lower()
+            if text not in REASONING_LEVELS:
+                raise ReasoningError(f"invalid reasoning level: {text}")
+            normalized = text
+        with self._lock:
+            self._reasoning_override = normalized
+            self._reasoning_override_set = True
+            if self._client is not None:
+                self._client.reasoning = (
+                    ReasoningConfig(normalized) if normalized else None
+                )
+            disk = self._disk_session
+        if disk is not None:
+            disk.set_reasoning(normalized)
 
     def refresh_timeouts(self) -> None:
         with self._lock:
@@ -55401,6 +56520,7 @@ class Handler(BaseHTTPRequestHandler):
                     verbose_tools=True,
                     context_window=request_model_info.context_window,
                     stream=(stream and turn_stream_enabled),
+                    image_support=model_supports_images(request_model_info),
                 )
             except ChatCancelled:
                 emit("warning", "已停止")
@@ -56328,7 +57448,6 @@ def route_get_api_state(self, request):
             "stream": snapshot["stream"],
             "reasoning": {
                 "label": active_reasoning.label if active_reasoning else "",
-                "provider": active_reasoning.provider if active_reasoning else "",
                 "level": active_reasoning.level if active_reasoning else "",
                 "supported": bool(active_client.supports_reasoning_config),
             },
@@ -56497,7 +57616,6 @@ def route_get_api_runtime(self, request):
             "connection": defaults["connection"].name,
             "reasoning": {
                 "label": defaults["client"].reasoning.label if defaults["client"].reasoning else "",
-                "provider": defaults["client"].reasoning.provider if defaults["client"].reasoning else "",
                 "level": defaults["client"].reasoning.level if defaults["client"].reasoning else "",
                 "supported": bool(defaults["client"].supports_reasoning_config),
             },
@@ -56533,7 +57651,6 @@ def route_get_api_runtime(self, request):
             "connection": active_connection.name,
             "reasoning": {
                 "label": active_reasoning.label if active_reasoning else "",
-                "provider": active_reasoning.provider if active_reasoning else "",
                 "level": active_reasoning.level if active_reasoning else "",
                 "supported": bool(active_client.supports_reasoning_config),
             },
@@ -58024,45 +59141,11 @@ def route_post_api_model_info(self, request):
         self._error(400, "model must be a non-empty string")
         return
     wanted_connection = (payload.get("connection") or "").strip()
-    fields: dict[str, Any] = {}
-    for key, limit in (
-        ("context_window", 100_000_000),
-        ("max_output_tokens", 10_000_000),
-    ):
-        if key in payload:
-            value = payload[key]
-            if (
-                isinstance(value, int)
-                and not isinstance(value, bool)
-                and 1 <= value <= limit
-            ):
-                fields[key] = value
-            else:
-                self._error(400, f"{key} must be a positive integer")
-                return
-    for key in ("input", "output", "reasoning_providers"):
-        if key in payload:
-            value = payload[key]
-            if not isinstance(value, list) or not all(
-                isinstance(item, str) and item.strip()
-                for item in value
-            ):
-                self._error(400, f"{key} must be a list of strings")
-                return
-            fields[key] = [item.strip() for item in value]
-    for key in ("supports_tools", "supports_reasoning"):
-        if key in payload:
-            value = payload[key]
-            if value is not None and not isinstance(value, bool):
-                self._error(400, f"{key} must be true, false or null")
-                return
-            fields[key] = value
-    if "notes" in payload:
-        value = payload["notes"]
-        if not isinstance(value, str):
-            self._error(400, "notes must be a string")
-            return
-        fields["notes"] = value
+    try:
+        fields = _parse_model_info_fields(payload)
+    except ValueError as exc:
+        self._error(400, str(exc))
+        return
     with config_lock:
         # 能力写在哪条 provider 名下，取决于这个模型属于哪个连接。
         # 以前这里硬用默认连接，于是给 minimax 的模型配能力会写进
@@ -58083,7 +59166,7 @@ def route_post_api_model_info(self, request):
                 return
         else:
             active_connection = defaults["connection"]
-        if active_connection.model_info:
+        if active_connection.model_info and model.strip() == active_connection.model:
             self._error(
                 400,
                 "connection-level model_info overrides models.json; "
@@ -58108,6 +59191,114 @@ def route_post_api_model_info(self, request):
         "info": info.to_dict(),
         "needs_model_info": info.source in ("fallback", "remote"),
     })
+    return
+
+def route_get_api_model_capabilities(self, request):
+    app = self.app
+    with app.config_lock:
+        config = copy.deepcopy(app.config_state["config"])
+    data = collect_model_capabilities(config, app.model_registry)
+    self._json(200, data)
+    return
+
+def route_post_api_model_capabilities_batch(self, request):
+    app = self.app
+    config_lock = app.config_lock
+    config_state = app.config_state
+    model_registry = app.model_registry
+    payload = request.body
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        self._error(400, "items must be a non-empty list")
+        return
+    entries: list[dict[str, Any]] = []
+    try:
+        with config_lock:
+            connections = config_state["config"].get("connections") or {}
+            for index, item in enumerate(items):
+                prefix = f"items[{index}]"
+                if not isinstance(item, dict):
+                    raise ValueError(f"{prefix} must be an object")
+                model = item.get("model")
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{prefix}.model must be a non-empty string")
+                model = model.strip()
+                remove = item.get("remove", False)
+                if not isinstance(remove, bool):
+                    raise ValueError(f"{prefix}.remove must be a boolean")
+                wanted_connection = item.get("connection") or ""
+                if not isinstance(wanted_connection, str):
+                    raise ValueError(f"{prefix}.connection must be a string")
+                wanted_connection = wanted_connection.strip()
+                provider_input = item.get("provider") or ""
+                if not isinstance(provider_input, str):
+                    raise ValueError(f"{prefix}.provider must be a string")
+                provider_input = provider_input.strip()
+                api_format = ""
+                if wanted_connection:
+                    raw_profile = connections.get(wanted_connection)
+                    if not isinstance(raw_profile, dict):
+                        raise ValueError(
+                            f"{prefix}: unknown connection: {wanted_connection}"
+                        )
+                    try:
+                        connection = connection_from_profile(
+                            wanted_connection, raw_profile
+                        )
+                    except ConfigError as exc:
+                        raise ValueError(f"{prefix}: {exc}")
+                    provider = connection.provider or "custom"
+                    if provider_input and provider_input.lower() != provider.lower():
+                        raise ValueError(
+                            f"{prefix}: provider does not match connection "
+                            f"{wanted_connection}"
+                        )
+                    if (
+                        connection.model_info
+                        and model == connection.model
+                    ):
+                        raise ValueError(
+                            f"{prefix}: connection-level model_info overrides "
+                            "models.json; edit the connection profile instead"
+                        )
+                    api_format = connection.api_format
+                else:
+                    provider = provider_input or "custom"
+                fields: dict[str, Any] = {}
+                if not remove:
+                    try:
+                        fields = _parse_model_info_fields(item)
+                    except ValueError as exc:
+                        raise ValueError(f"{prefix}: {exc}")
+                    if not fields:
+                        raise ValueError(
+                            f"{prefix}: at least one model capability "
+                            "field is required"
+                        )
+                entries.append({
+                    "provider": provider,
+                    "model": model,
+                    "api_format": api_format,
+                    "fields": fields,
+                    "remove": remove,
+                })
+    except ValueError as exc:
+        self._error(400, str(exc))
+        return
+    try:
+        with config_lock:
+            result = upsert_model_info_batch(entries, model_registry.path)
+    except OSError as exc:
+        self._error(500, f"cannot save model info: {exc}")
+        return
+    for raw_info in result.get("updated", []):
+        info = _normalize_model_info(
+            raw_info, raw_info.get("key", ""), model_registry.fallback, "models.json"
+        )
+        model_registry.set_info(info)
+    for key in result.get("removed", []):
+        model_registry.remove_info(key)
+    self._json(200, result)
     return
 
 def route_post_api_model(self, request):
@@ -58154,9 +59345,6 @@ def route_post_api_model(self, request):
     except SessionError as exc:
         self._error(500, str(exc))
         return
-    warning = reasoning_model_warning(
-        active_client.reasoning, active_client.model
-    )
     info = model_registry.resolve(
         probe.provider,
         active_client.model,
@@ -58166,7 +59354,6 @@ def route_post_api_model(self, request):
     self._json(200, {
         "model": active_client.model,
         "connection": probe.name,
-        "reasoning_warning": warning,
         "info": info.to_dict(),
         "needs_model_info": info.source in ("fallback", "remote"),
     })
@@ -58595,57 +59782,60 @@ def route_post_api_goal(self, request):
 
 def route_post_api_reasoning(self, request):
     app = self.app
-    client = app.client
-    config = app.config
     config_lock = app.config_lock
-    connection = app.connection
     defaults = app.defaults
     reasoning_state = app.reasoning_state
+    registry = app.registry
     parsed = request.parsed
     payload = request.body
     value = payload.get("value")
     if not isinstance(value, str):
         self._error(400, "value must be a string")
         return
+    reasoning = None
+    if value.strip():
+        try:
+            reasoning = _parse_reasoning(value)
+        except ReasoningError as exc:
+            self._error(400, str(exc))
+            return
+    uuid = payload.get("session")
+    if isinstance(uuid, str) and uuid.strip():
+        session = registry.ensure(uuid.strip())
+        if session is None:
+            self._error(404, "session is not open")
+            return
+        if not self.require_idle(session, "change reasoning"):
+            return
+        session.set_reasoning(reasoning.level if reasoning else None)
+        active_client = session.client()
+        if not active_client.supports_reasoning_config:
+            self._error(400, "current protocol does not support reasoning settings")
+            return
+        self._json(200, {
+            "reasoning": {
+                "label": reasoning.label if reasoning else "",
+                "level": reasoning.level if reasoning else "",
+                "supported": True,
+            },
+        })
+        return
     with config_lock:
         active_client = defaults["client"]
-        active_connection = defaults["connection"]
         if not active_client.supports_reasoning_config:
             self._error(
                 400,
                 "current protocol does not support reasoning settings",
             )
             return
-        if value.strip():
-            try:
-                reasoning = _parse_reasoning(value)
-            except ReasoningError as exc:
-                self._error(400, str(exc))
-                return
-            allowed = reasoning_providers_for_format(
-                active_connection.api_format
-            )
-            if reasoning.provider not in allowed:
-                self._error(
-                    400,
-                    f"reasoning provider {reasoning.provider} is not "
-                    f"supported with {active_connection.api_format}; "
-                    f"use one of: {', '.join(allowed)}",
-                )
-                return
-        else:
-            reasoning = None
         active_client.reasoning = reasoning
         reasoning_state["config"] = reasoning
-        warning = reasoning_model_warning(reasoning, active_client.model)
         self._json(200, {
             "reasoning": {
                 "label": reasoning.label if reasoning else "",
-                "provider": reasoning.provider if reasoning else "",
                 "level": reasoning.level if reasoning else "",
                 "supported": True,
             },
-            "reasoning_warning": warning,
         })
     return
 
@@ -58844,14 +60034,6 @@ def route_post_api_connections_save(self, request):
                 workspace.memory.update_context(
                     saved_connection, defaults["client"].model
                 )
-            if (
-                saved_connection.api_format != "openai-chat-completions"
-                and reasoning_state.get("config") is not None
-            ):
-                warning = (
-                    "--reasoning is only supported by openai-chat-completions; "
-                    "it will not be sent with this connection"
-                )
         self._json(200, {
             "connection": {
                 "name": name,
@@ -58864,7 +60046,6 @@ def route_post_api_connections_save(self, request):
                 "active": draft.get("active") == name,
             },
             "active": draft.get("active"),
-            "reasoning_warning": warning,
             "model_info": saved_info.to_dict(),
             "needs_model_info": (
                 make_active
@@ -58927,15 +60108,6 @@ def route_post_api_connections_use(self, request):
             workspace.memory.update_context(
                 selected, defaults["client"].model
             )
-        warning = None
-        if (
-            selected.api_format != "openai-chat-completions"
-            and reasoning_state.get("config") is not None
-        ):
-            warning = (
-                "--reasoning is only supported by openai-chat-completions; "
-                "it will not be sent with this connection"
-            )
         selected_info = model_registry.resolve(
             selected.provider,
             selected.model,
@@ -58946,7 +60118,6 @@ def route_post_api_connections_use(self, request):
             "active": name,
             "model": selected.model,
             "api_format": selected.api_format,
-            "reasoning_warning": warning,
             "model_info": selected_info.to_dict(),
             "needs_model_info": selected_info.source in ("fallback", "remote"),
         })
@@ -60590,6 +61761,11 @@ def run_tui(
     if target_uuid:
         try:
             resumed_session = load_session(target_uuid, messages)
+            if resumed_session.reasoning_override_set:
+                client.reasoning = (
+                    ReasoningConfig(resumed_session.reasoning_override)
+                    if resumed_session.reasoning_override else None
+                )
         except SessionError as exc:
             transcript.append(("warning", f"could not resume {target_uuid}: {exc}"))
     input_chars: list[str] = []
@@ -60961,7 +62137,10 @@ def run_tui(
             if session["value"] is None:
                 try:
                     created = create_session(client.model, workspace.root)
-                except SessionError as exc:
+                    created.set_reasoning(
+                        client.reasoning.level if client.reasoning is not None else None
+                    )
+                except (SessionError, ReasoningError) as exc:
                     add("error", f"session: {exc}")
                     return
                 set_session(created)
@@ -60999,6 +62178,7 @@ def run_tui(
                     cancel_event=cancel, stream=True,
                     verbose_tools=True,
                     context_window=info.context_window,
+                    image_support=model_supports_images(info),
                 )
                 with state_lock:
                     turn["result"] = bool(ok)
@@ -62938,6 +64118,12 @@ def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
         else:
             root = workspace.root
         session = create_session(client.model, root)
+        try:
+            session.set_reasoning(
+                client.reasoning.level if client.reasoning is not None else None
+            )
+        except ReasoningError:
+            pass
         messages: list[dict[str, Any]] = [system_message()]
         cancel = threading.Event()
         state = {
@@ -63074,6 +64260,14 @@ def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
                 cancel_event=cancel,
                 context_window=None,
                 stream=False,
+                image_support=model_supports_images(
+                    runtime.model_registry.resolve(
+                        runtime.connection.provider,
+                        client.model,
+                        runtime.connection.api_format,
+                        runtime.connection.model_info,
+                    )
+                ),
             )
             stop_reason = "cancelled" if cancel.is_set() else ("end_turn" if ok else "max_turn_requests")
             reply(request_id, {"stopReason": stop_reason, "sessionId": state["session"].uuid})
@@ -63137,6 +64331,7 @@ def run_web(
     router.add("GET", "/api/schedules", route_get_api_schedules, auth="header", body=False)
     router.add("GET", "/api/models", route_get_api_models, auth="header", body=False)
     router.add("GET", "/api/model/info", route_get_api_model_info, auth="header", body=False)
+    router.add("GET", "/api/model/capabilities", route_get_api_model_capabilities, auth="header", body=False)
     router.add("GET", "/api/connections", route_get_api_connections, auth="header", body=False)
     router.add("GET", "/api/shells", route_get_api_shells, auth="header", body=False)
     router.add("GET", "/api/task-profiles", route_get_api_task_profiles, auth="header", body=False)
@@ -63196,6 +64391,7 @@ def run_web(
     router.add("POST", "/api/session/prune", route_post_api_session_prune, auth="header", body=True)
     router.add("POST", "/api/open", route_post_api_open, auth="header", body=True)
     router.add("POST", "/api/model/info", route_post_api_model_info, auth="header", body=True)
+    router.add("POST", "/api/model/capabilities/batch", route_post_api_model_capabilities_batch, auth="header", body=True)
     router.add("POST", "/api/model", route_post_api_model, auth="header", body=True)
     router.add("POST", "/api/stream", route_post_api_stream, auth="header", body=True)
     router.add("POST", "/api/thinking", route_post_api_thinking, auth="header", body=True)
@@ -63689,10 +64885,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--reasoning",
-        metavar="PROVIDER:LEVEL",
+        metavar="LEVEL",
         help=(
-            "thinking control: deepseek|kimi|minimax|openai|anthropic : "
-            "off|minimal|low|medium|high|max (default: send nothing)"
+            "thinking level: off|minimal|low|medium|high|max "
+            "(default: send nothing)"
         ),
     )
     plan_group = parser.add_mutually_exclusive_group()
@@ -64144,19 +65340,6 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        if reasoning is not None:
-            allowed = reasoning_providers_for_format(connection.api_format)
-            if reasoning.provider not in allowed:
-                message = (
-                    f"reasoning provider {reasoning.provider} is not supported "
-                    f"with --api-format {connection.api_format}; "
-                    f"use one of: {', '.join(allowed)}"
-                )
-                if raw_reasoning is not None:
-                    print(f"error: {message}", file=sys.stderr)
-                    return 2
-                print(f"warning: saved reasoning ignored: {message}", file=sys.stderr)
-                reasoning = None
         profile_values = (
             startup_config.get("connections", {}).get(connection.name, {})
             if connection.name
@@ -64180,16 +65363,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"{connection.name!r} (use --no-env to ignore it)",
                 file=sys.stderr,
             )
-    elif (
-        reasoning is not None
-        and reasoning.provider
-        not in reasoning_providers_for_format(connection.api_format)
-    ):
-        print(
-            f"warning: reasoning provider {reasoning.provider} is not supported "
-            f"with {connection.api_format}; it will not be sent with this connection",
-            file=sys.stderr,
-        )
     reasoning_state["config"] = reasoning
 
     try:
@@ -64325,10 +65498,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         workspace.prompt_mode = "interactive"
     client: BaseChatClient = make_client(connection)
-    if reasoning is not None and client.reasoning is not None:
-        warning = reasoning_model_warning(reasoning, client.model)
-        if warning:
-            print(f"warning: {warning}", file=sys.stderr)
     model_info = model_registry.resolve(
         connection.provider,
         client.model,
@@ -64368,22 +65537,12 @@ def main(argv: list[str] | None = None) -> int:
             f"the current connection uses {connection.api_format}",
             file=sys.stderr,
         )
-    if reasoning is not None:
-        if model_info.supports_reasoning is False:
-            print(
-                "warning: model info says this model does not support reasoning; "
-                "the parameter may be ignored or rejected",
-                file=sys.stderr,
-            )
-        elif (
-            model_info.reasoning_providers
-            and reasoning.provider not in model_info.reasoning_providers
-        ):
-            print(
-                f"warning: reasoning provider {reasoning.provider} is not listed "
-                f"for this model ({', '.join(model_info.reasoning_providers)})",
-                file=sys.stderr,
-            )
+    if reasoning is not None and model_info.supports_reasoning is False:
+        print(
+            "warning: model info says this model does not support reasoning; "
+            "the parameter may be ignored or rejected",
+            file=sys.stderr,
+        )
     if args.check_mode:
         return run_self_check(
             args,
@@ -64637,6 +65796,16 @@ def main(argv: list[str] | None = None) -> int:
                 sink.directory, f"{workspace.session_uuid}.jsonl"
             )
 
+    def apply_session_reasoning(target: "Session | None") -> None:
+        if target is None or not target.reasoning_override_set:
+            return
+        cfg = (
+            _parse_reasoning(target.reasoning_override)
+            if target.reasoning_override else None
+        )
+        client.reasoning = cfg
+        reasoning_state["config"] = cfg
+
     if resume_uuid is not None:
         try:
             session = load_session(resume_uuid, messages)
@@ -64647,6 +65816,11 @@ def main(argv: list[str] | None = None) -> int:
             f"resumed session: {os.path.basename(session.path)} "
             f"({len(messages) - 1} messages)"
         )
+        apply_session_reasoning(session)
+        reasoning_label = (
+            client.reasoning.label if client.reasoning is not None else "default"
+        )
+        print(f"reasoning: {reasoning_label}")
         print_replay_history(
             messages[1:], args.resume_history_turns, len(messages) - 1
         )
@@ -64708,6 +65882,7 @@ def main(argv: list[str] | None = None) -> int:
                 verbose_tools=args.verbose_tools,
                 context_window=model_info.context_window,
                 stream=stream_runtime["current"],
+                image_support=model_supports_images(model_info),
             )
         finally:
             sink.finish()
@@ -64839,7 +66014,10 @@ def main(argv: list[str] | None = None) -> int:
                     session = create_session(
                         client.model, workspace.root, bot=current_bot_id
                     )
-                except SessionError as exc:
+                    session.set_reasoning(
+                        client.reasoning.level if client.reasoning is not None else None
+                    )
+                except (SessionError, ReasoningError) as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     return 1
                 print(f"session: {os.path.basename(session.path)} (continue with -c {session.uuid})")
@@ -64889,6 +66067,7 @@ def main(argv: list[str] | None = None) -> int:
                     verbose_tools=args.verbose_tools,
                     context_window=model_info.context_window,
                     stream=stream_runtime["current"],
+                    image_support=model_supports_images(model_info),
                 )
             finally:
                 sink.finish()
@@ -65465,6 +66644,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     messages = new_messages
                     session = loaded
+                    apply_session_reasoning(session)
                     pending_images = []
                     print(
                         f"resumed session: {os.path.basename(session.path)} "
@@ -65846,14 +67026,18 @@ def main(argv: list[str] | None = None) -> int:
                     current = client.reasoning.label if client.reasoning is not None else "default"
                     print(f"reasoning: {current}")
                     print(
-                        "usage: /reasoning <provider>:<level> | /reasoning clear "
-                        f"(providers: {', '.join(REASONING_PROVIDERS)}; "
-                        f"levels: {', '.join(REASONING_LEVELS)})"
+                        "usage: /reasoning <level> | /reasoning clear "
+                        f"(levels: {', '.join(REASONING_LEVELS)})"
                     )
                     continue
-                if argument.lower() in ("clear", "default", "reset", "off"):
+                if argument.lower() in ("clear", "default", "reset"):
                     client.reasoning = None
                     reasoning_state["config"] = None
+                    if session is not None:
+                        try:
+                            session.set_reasoning(None)
+                        except SessionError as exc:
+                            print(f"warning: {exc}", file=sys.stderr)
                     print("reasoning: cleared (no extra fields)")
                     continue
                 try:
@@ -65861,21 +67045,14 @@ def main(argv: list[str] | None = None) -> int:
                 except ReasoningError as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     continue
-                allowed = reasoning_providers_for_format(connection.api_format)
-                if reasoning_config.provider not in allowed:
-                    print(
-                        f"error: reasoning provider {reasoning_config.provider} is not "
-                        f"supported with {connection.api_format}; "
-                        f"use one of: {', '.join(allowed)}",
-                        file=sys.stderr,
-                    )
-                    continue
                 reasoning_state["config"] = reasoning_config
                 client.reasoning = reasoning_config
+                if session is not None:
+                    try:
+                        session.set_reasoning(reasoning_config.level)
+                    except SessionError as exc:
+                        print(f"warning: {exc}", file=sys.stderr)
                 print(f"reasoning: {reasoning_config.label}")
-                warning = reasoning_model_warning(reasoning_config, client.model)
-                if warning:
-                    print(f"warning: {warning}", file=sys.stderr)
                 continue
             if user_input == "/image" or user_input.startswith("/image "):
                 argument = user_input[len("/image"):].strip()
@@ -66375,11 +67552,6 @@ def main(argv: list[str] | None = None) -> int:
                                 "run /model config to add it",
                                 file=sys.stderr,
                             )
-                    warning = reasoning_model_warning(
-                        client.reasoning, client.model
-                    )
-                    if warning:
-                        print(f"warning: {warning}", file=sys.stderr)
                     continue
                 if " ".join(argument.lower().split()) in ("all", "list all"):
                     try:
@@ -66501,9 +67673,6 @@ def main(argv: list[str] | None = None) -> int:
                             "run /model config to add it",
                             file=sys.stderr,
                         )
-                warning = reasoning_model_warning(client.reasoning, client.model)
-                if warning:
-                    print(f"warning: {warning}", file=sys.stderr)
                 continue
 
             if user_input.startswith("/") and workspace.command_store is not None:
@@ -66584,7 +67753,10 @@ def main(argv: list[str] | None = None) -> int:
                     session = create_session(
                         client.model, workspace.root, bot=current_bot_id
                     )
-                except SessionError as exc:
+                    session.set_reasoning(
+                        client.reasoning.level if client.reasoning is not None else None
+                    )
+                except (SessionError, ReasoningError) as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     continue
                 print(f"session: {os.path.basename(session.path)} (continue with -c {session.uuid})")

@@ -131,7 +131,7 @@ web = subprocess.Popen(
         "--base-url", model_base,
         "--api-key", "cli-key",
         "-m", "m1",
-        "--reasoning", "deepseek:low",
+        "--reasoning", "low",
     ],
     stdout=log_handle,
     stderr=log_handle,
@@ -246,17 +246,20 @@ try:
     check("web html no model datalist", 'id="conn-model-options"' not in html)
     check("web html connection select", 'id="connection-select"' in html)
     check(
-        "web html help panel",
-        # 帮助已经是设置弹窗里的一个 Tab，不再单开一层弹窗。
-        'data-panel="help"' in html
+        "web html no help tab",
+        'data-panel="help"' not in html
+        and 'data-tab="help"' not in html
         and 'id="help-modal"' not in html
-        and "openSettingsModal(\"help\")" in html
-        and "/session" in html
-        and "/compact" in html,
+        and "fillHelpSlashCommands" not in html,
     )
     check(
-        "web html model info modal",
-        'id="model-info-modal"' in html and 'id="model-info-edit"' in html,
+        "web html model capability table",
+        'id="model-info-modal"' in html
+        and 'id="model-cap-list"' in html
+        and 'id="model-cap-save"' in html
+        and 'id="model-cap-bulk"' in html
+        and "loadModelCapabilities" in html
+        and "saveModelCapabilities" in html,
     )
     # 思考内容现在总是推给前端（由前端渲染成默认折叠的块），没有开关。
     check("web html no thinking toggle", 'id="thinking-toggle"' not in html)
@@ -433,7 +436,6 @@ try:
         "output": ["text"],
         "supports_tools": True,
         "supports_reasoning": False,
-        "reasoning_providers": [],
         "notes": "web test",
     })
     check("model info saved", saved_info["info"]["context_window"] == 128000, saved_info)
@@ -443,29 +445,77 @@ try:
     check("model info persisted", refreshed_info["info"]["input"] == ["text", "image"], refreshed_info)
     check("model info image support", "image" in refreshed_info["info"]["input"], refreshed_info)
 
+    # Model capability table: loaded saved entries are configured, remote-only
+    # entries stay unconfigured, and batch add/remove moves between the two.
+    capabilities = api_json("/api/model/capabilities")
+    custom_group = next(
+        (item for item in capabilities["providers"] if item["provider"] == "custom"),
+        None,
+    )
+    check("capabilities grouped by provider", custom_group is not None, capabilities)
+    cap_rows = {item["model"]: item for item in (custom_group or {}).get("models", [])}
+    check("capabilities saved model configured", cap_rows.get("model-a", {}).get("configured") is True, cap_rows.get("model-a"))
+    check("capabilities remote model unconfigured", cap_rows.get("model-b", {}).get("configured") is False, cap_rows.get("model-b"))
+    batch_add = api_json("/api/model/capabilities/batch", {
+        "items": [{
+            "provider": "custom",
+            "model": "model-b",
+            "connection": "work",
+            "context_window": 32000,
+            "max_output_tokens": 2048,
+            "input": ["text"],
+            "output": ["text"],
+            "supports_tools": True,
+            "supports_reasoning": False,
+            "notes": "batch added",
+        }],
+    })
+    check("capabilities batch add saved", len(batch_add["updated"]) == 1, batch_add)
+    capabilities = api_json("/api/model/capabilities")
+    custom_group = next(
+        (item for item in capabilities["providers"] if item["provider"] == "custom"),
+        None,
+    )
+    cap_rows = {item["model"]: item for item in (custom_group or {}).get("models", [])}
+    check("capabilities batch add configured", cap_rows.get("model-b", {}).get("configured") is True, cap_rows.get("model-b"))
+    batch_remove = api_json("/api/model/capabilities/batch", {
+        "items": [{"provider": "custom", "model": "model-b", "connection": "work", "remove": True}],
+    })
+    check("capabilities batch remove saved", "custom/model-b" in batch_remove["removed"], batch_remove)
+    capabilities = api_json("/api/model/capabilities")
+    custom_group = next(
+        (item for item in capabilities["providers"] if item["provider"] == "custom"),
+        None,
+    )
+    cap_rows = {item["model"]: item for item in (custom_group or {}).get("models", [])}
+    check("capabilities batch remove unconfigured", cap_rows.get("model-b", {}).get("configured") is False, cap_rows.get("model-b"))
+    code, text = api("/api/model/capabilities/batch", {
+        "items": [{"provider": "custom", "model": "model-b", "connection": "work", "context_window": 0}],
+    }, expect_error=True)
+    check("capabilities batch validates", code == 400, code)
+
     # Runtime toggles: show thinking and reasoning level.
     runtime = api_json("/api/runtime")
     # /api/runtime 的 show_thinking 现在恒为 True（前端不提供开关）。
     check("runtime thinking always on", runtime["show_thinking"] is True, runtime)
-    check("runtime reasoning initial", runtime["reasoning"]["label"] == "deepseek:low", runtime)
+    check("runtime reasoning initial", runtime["reasoning"]["label"] == "low", runtime)
     check("runtime reasoning supported", runtime["reasoning"]["supported"] is True, runtime)
     thinking = api_json("/api/thinking", {"show": True})
     check("thinking enabled", thinking["show_thinking"] is True, thinking)
     check("thinking in runtime", api_json("/api/runtime")["show_thinking"] is True)
-    reasoning = api_json("/api/reasoning", {"value": "kimi:low"})
-    check("reasoning changed", reasoning["reasoning"]["label"] == "kimi:low", reasoning)
-    # 多会话之后 /api/reasoning 改的是全局默认，已经打开的会话不会被它改写；
-    # 会话的模型/连接来自会话自己那份状态。
+    reasoning = api_json("/api/reasoning", {"value": "medium"})
+    check("reasoning changed", reasoning["reasoning"]["label"] == "medium", reasoning)
+    # /api/reasoning 带 session 时写回当前会话，并刷新该会话的 runtime。
     check(
-        "global reasoning does not retarget an open session",
-        api_json("/api/runtime")["reasoning"]["label"] != "kimi:low",
+        "session reasoning changed",
+        api_json("/api/runtime")["reasoning"]["label"] == "medium",
         api_json("/api/runtime"),
     )
     cleared = api_json("/api/reasoning", {"value": ""})
     check("reasoning cleared", cleared["reasoning"]["label"] == "", cleared)
-    code, text = api("/api/reasoning", {"value": "qwen:low"}, expect_error=True)
+    code, text = api("/api/reasoning", {"value": "bogus"}, expect_error=True)
     check("reasoning invalid rejected", code == 400, code)
-    api_json("/api/reasoning", {"value": "deepseek:low"})
+    api_json("/api/reasoning", {"value": "low"})
     stopped = api_json("/api/chat/stop", {})
     check("stop idle request", stopped["stopping"] is False, stopped)
 
@@ -622,7 +672,7 @@ try:
     mm = json.loads(text)
     check("minimax saved", mm["connection"]["name"] == "mm")
     check("minimax active", mm["active"] == "mm")
-    check("minimax reasoning warning", bool(mm["reasoning_warning"]))
+    check("minimax no stale reasoning warning", "reasoning_warning" not in mm, mm)
     config = json.load(open(config_path, encoding="utf-8"))
     check("minimax auth bearer", config["connections"]["mm"]["anthropic_auth"] == "bearer")
     state = api_json("/api/state")
@@ -630,12 +680,12 @@ try:
     runtime = api_json("/api/runtime")
     check("anthropic reasoning supported", runtime["reasoning"]["supported"] is True, runtime)
     check("anthropic runtime format", runtime["api_format"] == "anthropic-messages", runtime)
-    code, text = api("/api/reasoning", {"value": "deepseek:low"}, expect_error=True)
+    code, text = api("/api/reasoning", {"value": "bogus"}, expect_error=True)
     check("anthropic wrong provider rejected", code == 400, code)
-    anthropic_reasoning = api_json("/api/reasoning", {"value": "anthropic:low"})
+    anthropic_reasoning = api_json("/api/reasoning", {"value": "low"})
     check(
         "anthropic reasoning set",
-        anthropic_reasoning["reasoning"]["label"] == "anthropic:low",
+        anthropic_reasoning["reasoning"]["label"] == "low",
         anthropic_reasoning,
     )
 

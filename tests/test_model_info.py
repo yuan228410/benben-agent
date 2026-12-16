@@ -62,7 +62,6 @@ payload = {
             "context_window": 1000,
             "input": ["text", "image"],
             "supports_reasoning": True,
-            "reasoning_providers": ["deepseek"],
         },
     },
 }
@@ -129,7 +128,6 @@ upserted = agent.upsert_model_info(
         "output": ["text"],
         "supports_tools": True,
         "supports_reasoning": True,
-        "reasoning_providers": ["deepseek"],
         "notes": "first",
     },
     models_path,
@@ -144,8 +142,148 @@ updated = agent.upsert_model_info(
 check("upsert preserves", updated.context_window == 64000, updated)
 check("upsert updated notes", updated.notes == "second", updated)
 
+# ---------- batch capability updates, removal and provider grouping ----------
+batch = agent.upsert_model_info_batch([
+    {
+        "provider": "batch",
+        "model": "m1",
+        "api_format": "openai-chat-completions",
+        "fields": {
+            "context_window": 20000,
+            "max_output_tokens": 1024,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "supports_tools": True,
+            "supports_reasoning": False,
+        },
+    },
+    {
+        "provider": "batch",
+        "model": "m2",
+        "fields": {"context_window": 10000, "output": ["text"]},
+    },
+], models_path)
+check("batch updates two", len(batch["updated"]) == 2, batch)
+batch_registry = agent.ModelRegistry(models_path)
+check(
+    "batch persisted m1",
+    batch_registry.resolve("batch", "m1").context_window == 20000,
+)
+check(
+    "batch persisted m2",
+    batch_registry.resolve("batch", "m2").context_window == 10000,
+)
+batch_removed = agent.upsert_model_info_batch(
+    [{"provider": "batch", "model": "m2", "remove": True}], models_path
+)
+check("batch removes", "batch/m2" in batch_removed["removed"], batch_removed)
+check(
+    "batch removal persisted",
+    agent.ModelRegistry(models_path).resolve("batch", "m2").source == "fallback",
+)
+
+orig_fetch = agent.fetch_model_ids
+
+
+def fake_fetch(connection, timeout=10.0):
+    if connection.name == "broken":
+        raise agent.ChatError("probe failed")
+    if connection.provider == "deepseek":
+        return ["deepseek-chat", "deepseek-new"]
+    if connection.provider == "minimax":
+        return ["MiniMax-M2"]
+    if connection.provider == "locked":
+        return ["locked-model"]
+    return []
+
+
+agent.fetch_model_ids = fake_fetch
+try:
+    capabilities = agent.collect_model_capabilities({
+        "connections": {
+            "d1": {
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "deepseek-chat",
+                "api_key": "k",
+            },
+            "mm1": {
+                "provider": "minimax",
+                "base_url": "https://api.minimaxi.com/anthropic",
+                "api_format": "anthropic-messages",
+                "model": "MiniMax-M2",
+                "api_key": "k",
+            },
+            "broken": {
+                "provider": "broken",
+                "base_url": "https://example.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "broken-default",
+                "api_key": "k",
+            },
+            "locked": {
+                "provider": "locked",
+                "base_url": "https://example.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "locked-model",
+                "api_key": "k",
+                "model_info": {"context_window": 1234},
+            },
+        },
+    }, agent.ModelRegistry(models_path))
+finally:
+    agent.fetch_model_ids = orig_fetch
+
+groups = {item["provider"]: item for item in capabilities["providers"]}
+check(
+    "capabilities grouped by provider",
+    set(groups) == {"custom", "deepseek", "minimax", "broken", "locked", "batch"},
+    sorted(groups),
+)
+check(
+    "capabilities do not mix providers",
+    [row["model"] for row in groups["deepseek"]["models"]]
+    == ["deepseek-chat", "deepseek-new"],
+    groups["deepseek"]["models"],
+)
+deepseek_rows = {row["model"]: row for row in groups["deepseek"]["models"]}
+check(
+    "capabilities saved row configured",
+    deepseek_rows["deepseek-chat"]["configured"] is True,
+    deepseek_rows["deepseek-chat"],
+)
+check(
+    "capabilities discovered row unconfigured",
+    deepseek_rows["deepseek-new"]["configured"] is False,
+    deepseek_rows["deepseek-new"],
+)
+check(
+    "capabilities probe failure reported",
+    any(item["connection"] == "broken" for item in capabilities["errors"]),
+    capabilities["errors"],
+)
+broken_rows = {row["model"]: row for row in groups["broken"]["models"]}
+check(
+    "capabilities failed connection keeps configured model",
+    "broken-default" in broken_rows,
+    broken_rows,
+)
+locked_rows = {row["model"]: row for row in groups["locked"]["models"]}
+check(
+    "capabilities connection override locked",
+    locked_rows["locked-model"]["locked"] is True
+    and locked_rows["locked-model"]["configured"] is True,
+    locked_rows["locked-model"],
+)
+check(
+    "capabilities saved only entry kept",
+    "batch" in groups and any(row["model"] == "m1" for row in groups["batch"]["models"]),
+    groups.get("batch"),
+)
+
 prompt_info = agent._fallback_model_info()._replace(key="custom/prompt-model")
-answers = iter(["", "128000", "4096", "2", "", "n", "y", "deepseek", "prompt note"])
+answers = iter(["", "128000", "4096", "2", "", "n", "y", "prompt note"])
 fields = agent.prompt_model_info(
     "custom",
     "prompt-model",
@@ -159,7 +297,6 @@ check("prompt max output", fields and fields["max_output_tokens"] == 4096, field
 check("prompt image", fields and fields["input"] == ["text", "image"], fields)
 check("prompt tools false", fields and fields["supports_tools"] is False, fields)
 check("prompt reasoning", fields and fields["supports_reasoning"] is True, fields)
-check("prompt providers", fields and fields["reasoning_providers"] == ["deepseek"], fields)
 check("prompt notes", fields and fields["notes"] == "prompt note", fields)
 configured = prompt_info._replace(source="models.json")
 check(

@@ -303,11 +303,11 @@ chat = agent.build_client(
     max_retries=2,
     temperature=0.2,
     max_tokens=123,
-    reasoning=agent._parse_reasoning("deepseek:low"),
+    reasoning=agent._parse_reasoning("low"),
 )
 check("chat client", isinstance(chat, agent.ChatClient))
 check("chat timeout", chat.timeout == 7)
-check("chat reasoning", chat.reasoning is not None and chat.reasoning.label == "deepseek:low")
+check("chat reasoning", chat.reasoning is not None and chat.reasoning.label == "low")
 check("chat max tokens", chat.max_tokens == 123)
 
 responses = agent.build_client(

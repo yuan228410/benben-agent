@@ -148,7 +148,7 @@ full_config["defaults"].update({
     "shell_fallback": False,
     "confirm": True,
     "thinking": True,
-    "reasoning": "deepseek:low",
+    "reasoning": "low",
     "plan_mode": True,
     "max_steps": 42,
     "timeout": 33.0,
@@ -195,7 +195,7 @@ check("all shell enabled", full.shell_enabled is False, full.shell_enabled)
 check("all shell fallback", full.shell_fallback is False, full.shell_fallback)
 check("all confirm", full.confirm is True, full.confirm)
 check("all thinking", full.thinking is True, full.thinking)
-check("all reasoning", full.reasoning == "deepseek:low", full.reasoning)
+check("all reasoning", full.reasoning == "low", full.reasoning)
 check("all plan", full.plan_mode is True, full.plan_mode)
 check("all steps", full.max_steps == 42, full.max_steps)
 check("all timeout", full.timeout == 33.0, full.timeout)

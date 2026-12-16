@@ -312,7 +312,7 @@ Windows 乱码处理：
 | `--verbose-tools` / `--no-verbose-tools` | 关 | 显示完整工具参数和工具结果（最多 20000 字符） |
 | `--thinking` / `--no-thinking` | 关 | 在回答前用暗色打印模型的 `reasoning_content`；交互模式可用 `/thinking on\|off` 切换 |
 | `--all-skill-dirs` | 关 | 关闭 `only_own_skills`，重新扫描全部技能目录 |
-| `--reasoning` | 不发送 | 思考控制，格式 `provider:level`；provider 支持 `deepseek`/`kimi`/`minimax`，level 支持 `off/minimal/low/medium/high/max`；详见下文 |
+| `--reasoning` | 不发送 | 思考等级，格式 `LEVEL`（`off/minimal/low/medium/high/max`）；详见下文 |
 | `--plan` / `--no-plan` | 关 | 计划模式：先调查出计划，批准后再动手；详见下文 |
 | `--permissions` | `auto` | 授权模式：`ask` / `auto` / `read-only` / `plan` / `bypass` |
 | `--sandbox` | `off` | 命令沙箱：`off` / `auto` / `bwrap` / `seatbelt`；后端缺失默认 fail-closed |
@@ -520,7 +520,7 @@ ssh_hosts(action="save", name="prod", host="10.0.0.5", user="deploy", password="
 - `/config save` 会把当前有效设置写回 `defaults`，包括当前 `cwd` 和 shell
 - `/config save` 会保留 `connections` 和 `mcpServers`，不会保存 API key 之外的临时连接状态
 - `--no-thinking`、`--no-plain`、`--no-verbose-tools`、`--all-skill-dirs` 可以覆盖配置文件里的 true
-- Web 端「工具与帮助 → 默认设置」可以编辑这些默认值；保存时立即生效项会更新当前进程，其余标记为重启生效
+- Web 端「设置 → 默认设置」可以编辑这些默认值；保存时立即生效项会更新当前进程，其余标记为重启生效
 - 设置 API：`GET /api/settings` 读取默认值和内置值，`POST /api/settings` 保存；响应不会包含连接或 MCP 的密钥
 - 对话进行中保存设置会返回 409，先停止当前请求再保存
 
@@ -574,7 +574,6 @@ python3 benben-agent.py --memory --thinking
     "supports_tools": true,
     "supports_parallel_tools": null,
     "supports_reasoning": null,
-    "reasoning_providers": [],
     "api_formats": [],
     "notes": "Used when the model is not listed in models.json",
     "updated": "2026-12-07"
@@ -597,7 +596,6 @@ python3 benben-agent.py --memory --thinking
       "supports_tools": true,
       "supports_parallel_tools": true,
       "supports_reasoning": true,
-      "reasoning_providers": ["deepseek"],
       "api_formats": ["openai-chat-completions", "openai-responses", "anthropic-messages"]
     }
   }
@@ -666,11 +664,13 @@ Web 侧边栏增加连接下拉框和模型下拉框：先选连接，再选该�
 
 Web 端：
 
-- 侧边栏「模型能力」按钮可以编辑当前模型
-- 切换未配置模型或保存新连接后，会自动打开模型能力对话框
+- 「设置 → 连接与模型」中的模型能力表格按 provider 分组展示，联网汇总各连接发现的模型
+- `models.json` 中已有记录的模型默认在「已设置」；只有能力元数据、未配置的模型在「未设置」，显示「加入到已配置」后才能编辑并保存；已设置模型也可以移除回未设置
+- 已设置模型支持行内编辑、勾选多个模型批量设置，保存时一次性写入；连接级 `model_info` 覆盖的模型只读
+- 切换未配置模型或保存新连接后，仍会自动打开单模型能力对话框
 - 保存写入 `~/.benben-agent/models.json`
-- `GET /api/model/info` 读取
-- `POST /api/model/info` 保存
+- `GET /api/model/info` 读取单个模型；`POST /api/model/info` 保存单个模型
+- `GET /api/model/capabilities` 获取按 provider 分组的全量表格；`POST /api/model/capabilities/batch` 批量保存/移除
 
 字段：
 
@@ -681,7 +681,6 @@ input: text / image / audio
 output: text / image
 supports_tools
 supports_reasoning
-reasoning_providers
 notes
 ```
 
@@ -867,34 +866,28 @@ CLI 直接改 `config.json` 的同一段即可。
 `--thinking` 只控制是否显示 `reasoning_content`，不改变模型是否思考；`--reasoning` 才真正控制发给模型的思考参数。
 
 ```bash
-python3 benben-agent.py --reasoning deepseek:off "..."
-python3 benben-agent.py --reasoning kimi:low "..."
-python3 benben-agent.py --reasoning minimax:low "..."
-python3 benben-agent.py --reasoning openai:high "..."       # Chat/Responses
-python3 benben-agent.py --api-format anthropic-messages \
-  --reasoning anthropic:medium "..."                        # Claude extended thinking
+python3 benben-agent.py --reasoning low "..."
+python3 benben-agent.py --reasoning off "..."
+python3 benben-agent.py --reasoning high "..."
+python3 benben-agent.py --reasoning high --api-format openai-responses "..."
+python3 benben-agent.py --api-format anthropic-messages --reasoning medium "..."
 ```
 
-| provider | `off` | 级别 | 实际发送 |
-| --- | --- | --- | --- |
-| `deepseek` | `thinking: {"type":"disabled"}` | `minimal`→low，`low/medium/high`，`max`→high | `thinking` / `reasoning_effort` |
-| `kimi` | `thinking: {"type":"disabled"}` | 同 DeepSeek | `thinking` / `reasoning_effort` |
-| `minimax` | **不支持，启动报错** | `minimal`→low，`low/medium/high/max` | `reasoning_effort` |
-| `openai` | 不发送 | `minimal/low`→low，`medium`→medium，`high/max`→high | Chat：`reasoning_effort`；Responses：`reasoning.effort` |
-| `anthropic` | 不发送 | 按级别映射 `budget_tokens` | `thinking: {"type":"enabled","budget_tokens":...}` |
+通用等级按协议适配：
 
-- 不设置 `--reasoning` 时不发送任何思考字段，使用模型默认值；MiniMax-M3.1-Flash 默认是 `max`。
-- DeepSeek/Kimi 的 `off` 实测能把 reasoning token 归零；MiniMax-M3.1-Flash 强制 adaptive thinking，不能关闭。
-- `none` 可以作为 `off` 的别名，但 `minimax:none` 同样会报错。
-- 交互模式用 `/reasoning provider:level` 设置，`/reasoning clear` 清除，`/reasoning` 查看当前值。
+| 协议 | 实际发送 | 映射 |
+| --- | --- | --- |
+| `openai-chat-completions` | `reasoning_effort` | `off`→`none`，`minimal/low/medium/high` 原样，`max`→`high` |
+| `openai-responses` | `reasoning: {"effort": ...}` | 同上 |
+| `anthropic-messages` | `thinking: {"type":"enabled","budget_tokens":...}` | `minimal`→1024，`low`→2048，`medium`→4096，`high`→6144，`max`→7168；`off`→`{"type":"disabled"}` |
+
+- 不设置 `--reasoning` 时不发送任何思考字段，使用模型默认值。
+- 通用等级不依赖 provider 名称；网关或模型不支持时直接返回错误，不再猜测或静默降级。
+- Anthropic 开启 thinking 时会自动省略 `temperature`（避免与扩展思考冲突），`budget_tokens` 会根据 `max_tokens` 限制；输出上限太小会直接报错。
+- `none` 可以作为 `off` 的别名。
+- 交互模式用 `/reasoning low` 设置，`/reasoning clear` 清除，`/reasoning` 查看当前值。
 - 如果网关忽略了 `off`，运行时会打印一次警告。
-- `qwen`、`glm`、`claude`、`gemini`、`grok` 暂不支持；指定这些 provider 会直接报错，避免误以为生效。
-- Provider 要和协议匹配：
-  - `openai-chat-completions`：deepseek / kimi / minimax / openai
-  - `anthropic-messages`：anthropic
-  - `openai-responses`：openai
-- Anthropic 的 `budget_tokens` 会根据配置项 `max_tokens` 自动限制，确保小于输出上限。
-- 切换模型时如果 provider 与模型名明显不匹配，会给出警告，但不会自动清除配置。
+- 旧的 `provider:level` 写法不再支持，传入会直接报 `invalid reasoning level`。
 - `/compact` 的摘要调用复用同一份配置，`off` 时摘要也更省 token。
 
 ## Anthropic 协议
@@ -913,7 +906,7 @@ python3 benben-agent.py \
 - 默认认证是 `x-api-key` + `anthropic-version: 2023-06-01`；只认 Bearer 的兼容网关用 `--anthropic-auth bearer`；
 - Anthropic 必须传 `max_tokens`，默认 8192，可用配置项 `max_tokens` 调整；
 - 支持文本、工具调用、PNG/JPEG/GIF/WEBP 图片；BMP 会直接报错；
-- 支持流式文本、思考和工具调用；支持 extended thinking（`--reasoning anthropic:low/medium/high`），不支持 prompt caching、PDF；
+- 支持流式文本、思考和工具调用；支持 extended thinking（`--reasoning low/medium/high`），不支持 prompt caching、PDF；
 - 内网 A 系列本身走 OpenAI 兼容接口，不需要加 `--api-format anthropic-messages`。
 
 ## Responses 协议
@@ -935,7 +928,7 @@ python3 benben-agent.py \
 - `max_output_tokens` 默认 8192，可用配置项 `max_tokens` 调整；
 - 支持 PNG/JPEG/GIF/WEBP 图片，BMP 会报错；
 - `store` 固定为 `false`；
-- 支持流式输出和 `reasoning.effort` 映射（`--reasoning openai:low/medium/high`）；
+- 支持流式输出和 `reasoning.effort` 映射（`--reasoning low/medium/high`）；
 - 不支持内置工具（web_search/file_search/computer_use）；
 - 内网网关也支持 `/v1/responses`，可以直接用 `--api-format openai-responses`。
 
@@ -2213,21 +2206,21 @@ python3 benben-agent.py --web --web-token
 - 输入框上方有一行上下文指示器，显示 `in:267k cache:262k new:5k·hit:98%·ctx:26%(267k/1.0M)`：灰段是输入构成、青绿是缓存命中率、蓝段是上下文占用（≥70% 转橙、≥90% 转红加粗）。它跟着每次模型调用的 `usage_live` 事件实时刷新，不用等整轮结束；窗口宽度小于 900px 时自动隐去灰段，只留 `hit` 和 `ctx`；
 - Web 的思考块标题显示 `thinking… 0.8s` 或 `thinking done · 1.4s`，重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；
 - 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：设置 / MCP / SSH / 技能；
-- 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题、帮助）。模型名也显示在输入框上方的上下文指示器最前面；
-- 帮助是「设置 → 帮助」Tab 的内容，列出 Web 支持的斜杠命令和常用操作；输入 `/help` 直接跳过去；
+- 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题）。设置弹窗铺满整个主界面；模型名也显示在输入框上方的上下文指示器最前面；
+- 「设置 → 连接与模型」的模型能力表格按 provider 分组，区分「已设置」和「未设置」；未设置模型需要点「加入到已配置」才会进入待保存状态，支持多选批量设置和移除，保存时只写入已配置/已修改的模型（`models.json`）；
 - 会话列表支持右键置顶、归档、修改名称、导出 Markdown、上下文信息、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
 - 归档会话默认隐藏，勾选会话标题旁的「归档」后显示；多个标签页切换会话或工作空间时会提示刷新；
 - 会话区顶部有「回收站」按钮，可查看已删除会话、恢复、永久删除单个会话或清空回收站；
 - 启用 `--schedule` 后「设置 → 默认设置」里显示「定时任务」分组，可查看/运行/启停/删除任务和查看运行记录，后台每 5 秒轮询一次并提示新结果；
 - 工具调用显示为可展开块，默认折叠；展开后可查看完整参数和工具结果，历史会话也会回放；
 - 用户/助手消息气泡右下角显示小时间标签（今天 `HH:MM`，旧消息 `MM-DD HH:MM`，悬浮显示完整时间）；工具块标题右侧显示开始时间和执行耗时；
-- 输入框下方有「流式输出」「显示思考」开关和「思考等级」选择，旁边是「压缩」按钮；思考等级按协议显示 DeepSeek/Kimi/MiniMax/OpenAI/Anthropic 选项；
+- 输入框下方有「流式输出」「显示思考」开关和「思考等级」选择，旁边是「压缩」按钮；思考等级使用统一档位（默认/关闭/最小/低/中/高/最大），后端按当前协议适配；
 - 输入框下方有「计划模式」开关和 `🎯 目标` 快捷入口；计划提交后渲染为带步骤勾选、「批准全部」「批准选中」「继续规划」的计划块，Goal 则显示常驻进度条；聊天框输入 `/plan` 或 `/goal` 也能操作；
 - 生成过程中显示「停止」按钮，点击后立即中断浏览器端等待，并请求服务端停止后续模型调用和工具执行；
 - 在输入框直接输入 `/compact` 或 `/compact 3` 也会被前端拦截；
 - 压缩摘要渲染为对话末尾的虚线可展开块，标题显示保留回合数（如「上下文已压缩 · 保留最近 2 轮」）；点完「压缩」会自动展开并滚到可视区域，加载历史时默认折叠；
 - 侧边栏「工具与帮助」里显示「压缩设置」，上两块配置自动压缩和空闲压缩的档位、阈值、目标百分比和保留回合数，底部「工具输出压缩」配置工具输出是否按内容压缩和字符上限；改动全部立即生效，可勾选同时写入配置文件；聊天框输入 `/compact auto` 也会打开这个设置；
-- 侧边栏「工具与帮助 → 默认设置」可以编辑 `config.json` 的 `defaults`：常用开关、生成参数、Shell、技能、定时、记忆、MCP、Web 和 CLI 行为；保存后立即生效项会更新当前进程，其余下次启动生效；
+- 侧边栏「设置 → 默认设置」可以编辑 `config.json` 的 `defaults`：常用开关、生成参数、Shell、技能、定时、记忆、MCP、Web 和 CLI 行为；保存后立即生效项会更新当前进程，其余下次启动生效；
 - 双击对话里的图片可以全屏查看，点击遮罩或按 Esc 关闭；
 - 历史会话里的图片默认只显示「点击加载」占位，点击后才请求 `/api/image` 并打开灯箱，避免首屏传输大量 base64；刚上传的图片仍直接显示本地预览；
 - Web 默认免确认；加 `--confirm --web` 后，写文件、修改状态的命令和技能脚本会弹出审批框。`run_command` 是否可用仍由 `--no-shell` 决定；shell 开启时启动会打印提醒；
@@ -2271,7 +2264,6 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 
 | 命令 | 作用 |
 | --- | --- |
-| `/help` | 打开帮助弹窗 |
 | `/status` | 查看连接、模型、上下文、shell 和会话 |
 | `/context [summary\|system\|tools\|body\|raw\|all]` | 打开上下文查看器：用量汇总、系统提示词、工具 schema、正文或原始请求（右键会话 →「上下文信息…」相同） |
 | `/connect` | 打开连接设置 |
@@ -2479,6 +2471,7 @@ python3 benben-agent.py --gui-use "帮我看看这个报错弹窗，点掉它"
 - **截图会以 base64 进入对话**，会话文件会变大；默认保持原始分辨率；配置项 `gui_max_edge` 可限制最长边，支持 PNG/JPEG。大图会优先压缩为 JPEG 以保住坐标比例。
 - 工具消息在 OpenAI chat 协议里只能是文本，所以画面作为**紧跟在工具结果后面的一条 user 消息**发出，三种协议都已验证。
 - **定时任务里始终不给**屏幕工具：后台无人值守，截图会把你的屏幕内容发给模型，点击也没人确认。
+- 主模型配置为不支持图片时，`view_screen` 的截图会交给 `image_tools.vision` 转成文字再回填；未配置视觉工具或转换失败时，工具结果明确报错，不把图片发给主模型。
 - 运行在 `--web` 模式下时，设置页有「启用屏幕工具」开关，切换立即生效。
 - 坐标是绝对屏幕像素，左上角为 `(0, 0)`。
 - **坐标换算**：`view_screen` 会在结果里直接打印换算公式。截图被缩放过、或者截的是窗口/区域时，`screen_x = round(image_x * scale) + offset` 这样的式子会写出来，照着算即可。
@@ -2564,7 +2557,7 @@ python3 tests/run_all.py
 - 历史消息默认不裁剪；长对话需要手动 `/compact`，或在配置里开启 `auto_compact` / `idle_compact`，否则可能超出模型上下文。
 - 模型必须支持 OpenAI 风格的 `tools` / `tool_calls`；不支持 function calling 的模型只能当聊天机器人用。
 - 图片不会缩放或转码，单张上限 10 MB，不支持 HEIC；图片会占用较多上下文 token。
-- MiniMax-M3.1-Flash 不能关闭思考，只能降低 `reasoning_effort`；Qwen、GLM、Claude、OpenAI/Codex、Gemini、Grok 未纳入思考映射。
+- 思考等级是协议级通用配置，不依赖 provider 名称；不支持时由网关报错。
 - Anthropic 协议支持流式文本、思考和工具调用，不支持 prompt caching 和 PDF 输入。
 - Responses 协议支持流式文本、reasoning 和函数调用，但无状态，不支持内置工具（web_search/file_search/computer_use）。
 - 会话文件默认只增不减，`/compact` 也只在末尾追加压缩记录，不删除原历史；文件包含完整对话内容，注意 `~/.benben-agent/sessions/` 的访问权限。

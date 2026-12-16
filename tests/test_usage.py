@@ -58,6 +58,7 @@ check("usage event", bool(usage_text), events)
 # 新格式：第一段是最后一次调用（in/cached/new/hit），随后是 ctx 段。
 # 只调用一次模型时不再输出 total 段（它与第一段完全相同）。
 check("usage first segment", "in:10" in usage_text, usage_text)
+check("usage shows reasoning level", "effort:default" in usage_text, usage_text)
 check("usage no turn label", "turn:" not in usage_text, usage_text)
 check("usage hit rate", "hit:20%" in usage_text, usage_text)
 check("usage cached field", "cached:2" in usage_text, usage_text)

@@ -242,7 +242,7 @@ check("cli auth", Handler.headers[-1].get("x-api-key") == "t", Handler.headers[-
 
 result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "anthropic-messages", "--base-url", BASE,
-     "--api-key", "t", "-m", "claude-test", "--reasoning", "anthropic:high", "hi"],
+     "--api-key", "t", "-m", "claude-test", "--reasoning", "high", "hi"],
     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     # A thinking budget has a floor of 1024, so it needs the default
     # max_tokens rather than the 123 pinned for the test above.
@@ -263,8 +263,8 @@ result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "anthropic-messages", "--reasoning", "deepseek:low", "hi"],
     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env,
 )
-check("reasoning rejected", result.returncode == 2, result.returncode)
-check("reasoning message", "not supported with --api-format anthropic-messages" in result.stderr, result.stderr[-200:])
+check("legacy reasoning rejected", result.returncode == 2, result.returncode)
+check("legacy reasoning message", "invalid reasoning level" in result.stderr, result.stderr[-200:])
 
 result = subprocess.run(
     [sys.executable, AGENT, "--api-format", "anthropic-messages", "--base-url", BASE,

@@ -4,7 +4,7 @@
 这套功能有三处容易悄悄坏掉，所以都固定成测试：
 
 1. 命令表（SLASH_COMMANDS）和两端实际分派漂移。历史上就漂过：CLI 有
-   /bot、/ssh、/memory 而 Web 没有，Web 的 /help 是弹窗而 CLI 是文本，
+   /bot、/ssh、/memory 而 Web 没有，/help 只保留在 CLI，
    CLI 分派里还留着一个 help 没写的 /skills 别名。这里直接扫源码，检查
    表里每个命令在对应端的 if 链里真的有人处理，反过来也查。
 2. 补全位置算错。补全最常见的 bug 是「补错了词」：把光标前一个词当成本
@@ -186,8 +186,14 @@ for name in cli_names:
     check(f"cli help mentions /{name}", any(f"/{name}" in row for row in help_cli))
 
 web_html = agent.WEB_HTML
-check("web help has the slash table", 'id="help-slash-commands"' in web_html)
-check("web help loads the table from the backend", "fillHelpSlashCommands" in web_html)
+check(
+    "web has no help tab",
+    'data-tab="help"' not in web_html
+    and 'data-panel="help"' not in web_html
+    and 'id="help-slash-commands"' not in web_html,
+)
+check("web no longer loads a help slash table", "fillHelpSlashCommands" not in web_html)
+check("web slash commands do not include /help", "help" not in web_names, sorted(web_names))
 check("web html has the slash menu", 'id="slash-menu"' in web_html)
 check("web html styles the slash menu", ".slash-menu" in web_html)
 
@@ -469,7 +475,7 @@ check(
 check(
     "echo happens before the slash dispatch",
     agent.WEB_HTML.index('text.startsWith("/"))')
-    < agent.WEB_HTML.index("/^\\/help\\s*$/.test(text)"),
+    < agent.WEB_HTML.index('text.match(/^\\/stream'),
     "echo is not at the top of send()",
 )
 
@@ -528,9 +534,9 @@ check(
     "cli help missing the new /model list meaning",
 )
 check(
-    "web help documents /model list",
-    "<tr><td>/model list</td><td>列出已保存的连接</td></tr>" in agent.WEB_HTML,
-    "web help missing the new /model list meaning",
+    "web no longer has a static help table",
+    "<tr><td>/model list</td><td>列出已保存的连接</td></tr>" not in agent.WEB_HTML,
+    "web still contains the removed help table",
 )
 model_cmd = agent.SLASH_BY_NAME["model"]
 list_node = next(n for n in model_cmd.children if n.word == "list")

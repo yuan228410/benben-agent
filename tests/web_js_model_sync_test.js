@@ -157,6 +157,63 @@ function fetchStub(url, options) {
   const body = options && options.body ? JSON.parse(options.body) : null;
   calls.push({ url: target, method: method, body: body });
 
+  if (target.indexOf("/api/model/capabilities/batch") >= 0) {
+    const items = (body && body.items) || [];
+    return jsonResponse({
+      updated: items.filter((item) => !item.remove).map((item) => ({
+        key: String(item.provider || "custom").toLowerCase() + "/" + String(item.model).toLowerCase(),
+        name: item.model,
+        context_window: item.context_window,
+        max_output_tokens: item.max_output_tokens,
+        input: item.input,
+        output: item.output,
+        input_known: true,
+        output_known: true,
+        supports_tools: item.supports_tools,
+        supports_reasoning: item.supports_reasoning,
+        notes: item.notes || "",
+        source: "models.json",
+        updated: "2026-01-01",
+      })),
+      removed: items.filter((item) => item.remove)
+        .map((item) => String(item.provider || "custom").toLowerCase() + "/" + String(item.model).toLowerCase()),
+    });
+  }
+  if (target.indexOf("/api/model/capabilities") >= 0) {
+    return jsonResponse({
+      providers: [{
+        provider: "deepseek",
+        connections: ["deepseek"],
+        models: [
+          {
+            key: "deepseek/deepseek-chat", provider: "deepseek", model: "deepseek-chat",
+            connections: ["deepseek"], editable_connection: "deepseek",
+            configured: true, locked: false, needs_model_info: false,
+            info: {
+              key: "deepseek/deepseek-chat", name: "deepseek-chat",
+              context_window: 64000, max_output_tokens: 4096,
+              input: ["text"], output: ["text"], input_known: true, output_known: true,
+              supports_tools: true, supports_reasoning: false,
+              notes: "saved", source: "models.json", updated: "2026-01-01",
+            },
+          },
+          {
+            key: "deepseek/deepseek-new", provider: "deepseek", model: "deepseek-new",
+            connections: ["deepseek"], editable_connection: "deepseek",
+            configured: false, locked: false, needs_model_info: true,
+            info: {
+              key: "deepseek/deepseek-new", name: "deepseek-new",
+              context_window: 128000, max_output_tokens: 8192,
+              input: ["text"], output: ["text"], input_known: false, output_known: false,
+              supports_tools: true, supports_reasoning: null,
+              notes: "", source: "fallback", updated: "2026-01-01",
+            },
+          },
+        ],
+      }],
+      errors: [],
+    });
+  }
   if (target.indexOf("/api/connections/models") >= 0) {
     const name = body && body.name;
     return jsonResponse({ models: MODEL_LISTS[name] || [] });
@@ -330,6 +387,66 @@ function labels() { return modelEl.children.map((o) => o.textContent); }
     "主页底部的模型下拉里没有无效模型",
     sessionModelEl.children.map((o) => o.value).indexOf("deepseek-flash") < 0,
     JSON.stringify(sessionModelEl.children.map((o) => o.value)),
+  );
+
+  // ---- 7. 模型能力表格按 provider 分组，未设置需先加入，移除需保存 ----
+  calls.length = 0;
+  await ctx.loadModelCapabilities();
+  let capRows = ctx.capAllRows();
+  const savedRow = capRows.find((row) => row.model === "deepseek-chat");
+  const newRow = capRows.find((row) => row.model === "deepseek-new");
+  check(
+    "模型能力按 provider 分组",
+    capRows.length === 2 && savedRow && newRow,
+    JSON.stringify(capRows.map((row) => row.key)),
+  );
+  check(
+    "已保存的默认进入已设置",
+    savedRow.configured === true && savedRow.included === true,
+    JSON.stringify([savedRow.configured, savedRow.included]),
+  );
+  check(
+    "未配置模型默认未设置",
+    savedRow.configured === true && newRow.configured === false
+      && savedRow.included === true && newRow.included === false,
+    JSON.stringify([savedRow.configured, newRow.configured, savedRow.included, newRow.included]),
+  );
+  ctx.capAddRow(newRow);
+  check(
+    "未设置模型加入后进入已设置",
+    newRow.included === true && newRow.dirty === true,
+    JSON.stringify([newRow.included, newRow.dirty]),
+  );
+  calls.length = 0;
+  await ctx.saveModelCapabilities();
+  const addBatch = calls.find((c) => c.url.indexOf("/api/model/capabilities/batch") >= 0);
+  check(
+    "只保存加入的模型",
+    addBatch && addBatch.body.items.length === 1
+      && addBatch.body.items[0].model === "deepseek-new"
+      && !addBatch.body.items[0].remove,
+    JSON.stringify(addBatch),
+  );
+  check(
+    "保存后转为已配置",
+    newRow.configured === true && newRow.dirty === false,
+    JSON.stringify([newRow.configured, newRow.dirty]),
+  );
+  ctx.capRemoveRow(newRow);
+  check(
+    "移除后回到未设置",
+    newRow.included === false && newRow.removePending === true,
+    JSON.stringify([newRow.included, newRow.removePending]),
+  );
+  calls.length = 0;
+  await ctx.saveModelCapabilities();
+  const removeBatch = calls.find((c) => c.url.indexOf("/api/model/capabilities/batch") >= 0);
+  check(
+    "移除也通过批量保存",
+    removeBatch && removeBatch.body.items.length === 1
+      && removeBatch.body.items[0].model === "deepseek-new"
+      && removeBatch.body.items[0].remove === true,
+    JSON.stringify(removeBatch),
   );
 
   console.log();
