@@ -6,6 +6,14 @@
 python3 tests/run_all.py
 ```
 
+## 补充回归覆盖
+
+- `test_agent_reliability.py`、`test_execution_state.py`：任务可靠性与执行状态。
+- `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率与扩展能力。
+- `test_cache_gateway.py`、`test_prompt_matrix.py`：缓存网关和请求模式组合。
+- `test_job_cursor.py`、`test_session_lifecycle_cache.py`：后台输出游标、会话生命周期与缓存。
+- `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互。
+
 ## 手动验证（需要真实模型）
 
 `tests/manual_*.py` 不在 `run_all` 里，默认跳过；它们用真实连接验证只有端到端才能
@@ -221,7 +229,7 @@ python3 tests/test_bots.py
 | `test_estimate_perf.py` | token 估算改造：正则数宽字符与旧实现逐字节等价、`context_usage` 只扫描一次历史、`project_context_tokens` 复用传入的本地值 |
 | `test_chat_lock_scope.py` | 对话回合不持有全局会话锁：`run_turn` 与 SSE 写入在锁外、锁块足够窄、替换 state 的端点（`/api/open`、`/api/new`、`/api/delete`）在忙时返回 409、回合进行中其他请求仍能快速响应 |
 | `test_background_and_http.py` | 后台任务与 HTTP 工具：`background=true` 起任务、`job_output` 读尾部、`job_cancel` 杀进程树、数量上限与自动超时、`http_request` 的 GET/POST/4xx/重定向/非法 URL |
-| `test_compact_prompt.py` | 压缩摘要模板：8 个小节齐全、规则要点（省略系统指令/路径原样保留/不调用工具）、散文回复也照收且不额外发请求、滚动压缩的合并说明且不重复旧摘要 |
+| `test_compact_prompt.py` | 可选章节、分角色请求、50 次滚动压缩、超长消息首尾保留、常见敏感字段脱敏、异常及无收益摘要不得写回 |
 | `test_usage_protocol.py` | 前后端 usage 协议：跑一次真实回合拿到后端发出的 usage_live 文本和结构化 data，再喂给页面真实函数——结构化 data 能直接渲染，文本兜底能解出上下文百分比且与快照一致。防止两边字段名再次静默脱节 |
 | `test_latency.py` | 首字、思考耗时和消息时间：流式 thinking/content TTFT、thinking_end 耗时、usage 的 think/ttft、turn_end 与 `_latency` 持久化、`_ts` 消息时间与旧日期格式、history_view 可选回放思考、TUI 历史元数据、非流式只记 req、CLI 完成提示 |
 | `test_latency_ui.py` | Web 首字/思考状态：延迟指示器实时刷新与清理、思考块 `thinking active/done` 计时、历史思考块的耗时和首字提示 |

@@ -43,8 +43,8 @@ wanted_funcs = [
     "isTableSeparator",
     "renderQuoteBody",
     "renderMarkdown",
-    "scrollLog",
-    "updateScrollButton",
+    "scrollLog", "pinLogBottom",
+    "updateScrollButton", "scheduleAutoScroll",
     "atLogBottom",
     "beginStreamBubble",
     "paintStreamBubble",
@@ -68,7 +68,7 @@ wanted_consts = [
 wanted_lets = [
     "streamBubble", "streamText", "streamRenderTimer",
     "streamLastRender", "streamRenderedText", "streamThinkingEl",
-    "historyFragment",
+    "historyFragment", "autoScrollFrame", "autoScrollTarget", "streamRenderedHtml",
 ]
 
 pieces = []
@@ -108,6 +108,7 @@ const logEl = {
   get scrollTop() { return 0; },
 };
 let autoScroll = true;
+function requestAnimationFrame(callback) { return setImmediate(callback); }
 const bubbles = [];
 function makeBubble(tag) {
   const b = { className: "", _html: "", children: [], dataset: {},
@@ -195,18 +196,32 @@ out.overrideUsesFull = /<strong>版本<\/strong>/.test(out.overrideHtml || "");
 fakeNow = 0;
 beginStreamBubble();
 const before = bubbles.length;
+appendStreamDelta("首帧");
+const firstHtml = streamBubble._html;
 appendStreamDelta("**未完");
 cancelStreamRender();
 advance(1000);
 out.afterCancelHtml = bubbles[bubbles.length - 1]._html;
-out.afterCancelIsText = out.afterCancelHtml === "";
+out.afterCancelIsText = firstHtml === renderMarkdown('首帧') && out.afterCancelHtml === firstHtml;
 
-// --- 场景6：内容没变化时不重复渲染 ---
-fakeNow = 0;
+// --- 场景6：长回复分片，记录实际 HTML 写入次数 ---
+fakeNow = 10000;
 beginStreamBubble();
-appendStreamDelta("abc");
-advance(100);
-out.emptyAdapterOk = true;
+const longBubble = streamBubble;
+let writes = 0;
+Object.defineProperty(longBubble, 'innerHTML', {
+  set(html) { writes++; this._html = html; }, get() { return this._html; },
+});
+const chunk = '**正文** ' + '测试'.repeat(75) + '\n\n';
+for (let k = 0; k < 240; k++) { appendStreamDelta(chunk); advance(20); }
+advance(500);
+out.longWrites = writes;
+finishStreamBubble();
+out.finishWrites = writes - out.longWrites;
+out.longMatches = longBubble._html === renderMarkdown(chunk.repeat(240));
+beginStreamBubble();
+appendStreamDelta('新回复');
+out.immediate = streamBubble._html === renderMarkdown('新回复');
 
 console.log(JSON.stringify(out));
 """
@@ -229,6 +244,11 @@ if result.returncode != 0:
     check("streaming runner executes", False, (result.stdout + result.stderr)[-1500:])
 else:
     out = json.loads(result.stdout)
+    print('长回复 HTML 写入次数:', out['longWrites'], '收尾额外写入:', out['finishWrites'])
+    check('长回复最终内容与一次渲染相同', out['longMatches'])
+    check('长回复合并更多分片', 1 < out['longWrites'] < 60, out['longWrites'])
+    check('相同正文收尾不重复写入', out['finishWrites'] == 0)
+    check('新气泡首帧立即显示', out['immediate'])
     check("stream render interval is sane",
           0 < out["interval"] <= 200, out["interval"])
     check("mid-stream renders heading", out["midStreamHasHeading"], out["midStreamHtml"])

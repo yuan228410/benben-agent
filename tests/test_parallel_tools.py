@@ -533,7 +533,7 @@ try:
             self.last_usage = {"prompt_tokens": 10, "completion_tokens": 5}
             self.last_finish_reason = "stop"
             self.last_reasoning_ignored = False
-            return {"role": "assistant", "content": "SUMMARY " * 400}
+            return {"role": "assistant", "content": "SUMMARY " * 12}
     cc = mod.IncrementalTokenCounter()
     mm = [{"role": "system", "content": "SYS"}] + [
         {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " * 20} for i in range(30)

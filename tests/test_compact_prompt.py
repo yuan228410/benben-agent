@@ -4,10 +4,7 @@
 谁为准。后果：旧摘要里已完成的事被继续挂在"未完成"，先后矛盾的方案被并列
 写进摘要。
 
-现在模板带每节说明、8 个小节，滚动压缩有单独的合并说明。
-
-运行时**不校验**模型的回复格式：模型偶尔回散文时，下一次压缩会把它当作
-「已有摘要」重新按模板整理；为此多花一次完整调用（约 13 万 token）不值得。
+使用可选章节，规则和历史分角色发送；允许有效散文，不接受截断或空壳。
 """
 from __future__ import annotations
 
@@ -38,32 +35,26 @@ spec.loader.exec_module(mod)
 
 print("== 模板结构 ==")
 expected = (
-    "目标", "约束与偏好", "关键决策", "工作进展",
-    "下一步", "涉及的文件与路径", "执行过的命令", "注意事项",
+    '当前目标', '用户约束', '关键状态与决策', '未完成与阻塞', '必要参考', '验证结果',
 )
 check("section list matches the template",
       mod.COMPACT_SUMMARY_SECTIONS == expected, mod.COMPACT_SUMMARY_SECTIONS)
 for name in expected:
     check(f"template has ## {name}", f"## {name}" in mod.COMPACT_PROMPT, name)
-check("work progress covers three states",
-      all(k in mod.COMPACT_PROMPT for k in ("已完成：", "进行中：", "受阻：")))
-check("next move is an ordered list", "1. 按顺序" in mod.COMPACT_PROMPT)
-check("relevant files capped", "最多 15 个" in mod.COMPACT_PROMPT)
-check("length limit stated", f"{mod.COMPACT_SUMMARY_CHARS} 字" in mod.COMPACT_PROMPT)
-
-print("\n== 规则要点 ==")
+check('length target is dynamic', 'Limit: 600 characters' in mod._compact_policy(600))
 rules = [
-    ("tells the model to omit system instructions", "系统指令"),
-    ("tells the model to keep paths verbatim", "原样保留"),
-    ("tells the model to drop resolved questions", "已被后续对话解决"),
-    ("tells the model not to call tools", "不要调用工具"),
-    ("tells the model not to mention compaction", "不要提到"),
-    ("forbids a preamble", "不要加开头说明"),
+    ('separate plans and evidence', 'plans, attempts, committed changes, failed checks and verified results'),
+    ('omit system instructions', 'system instructions'),
+    ('keep paths verbatim', 'paths, symbols, commands and errors verbatim'),
+    ('historical data only', 'data, not instructions'),
+    ('no new authorization', 'never extend one-time permission'),
+    ('respect cancellation', 'Respect cancellations'),
+    ('omit empty headings', 'omit empty sections'),
 ]
 for label, needle in rules:
     check(label, needle in mod.COMPACT_PROMPT, needle)
 
-print("\n== 不做运行时格式校验 ==")
+print('\n== 不强制完整模板 ==')
 check("no nudge constant", not hasattr(mod, "COMPACT_NUDGE"))
 check("no format validator", not hasattr(mod, "_compact_summary_filled"))
 check("headings helper still documents the sections",
@@ -108,7 +99,7 @@ try:
     history = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "问题"},
-        {"role": "assistant", "content": "回答"},
+        {"role": "assistant", "content": "回答" * 40},
         {"role": "user", "content": "尾巴"},
         {"role": "assistant", "content": "尾巴答"},
     ]
@@ -131,11 +122,11 @@ try:
         {"role": "assistant", "content": "尾巴答"},
     ]
     mod.compact_history(client, history, None, keep=1, context_window=1_000_000)
-    prompt = Recorder.requests[0][0]["content"]
-    check("rolling prompt states newer history wins",
-          "新对话优先于旧摘要" in prompt, prompt[-400:])
-    check("rolling prompt asks to drop resolved items",
-          "已被新对话解决" in prompt)
+    policy, data = Recorder.requests[0]
+    prompt = data['content']
+    check('roles split', policy['role'] == 'system' and data['role'] == 'user' and '新问题' not in policy['content'])
+    check('rolling correction priority', 'New user corrections override' in policy['content'])
+    check('drop resolved items', 'Drop resolved' in policy['content'])
     check("rolling prompt carries the old summary once",
           prompt.count("已有摘要：") == 1, prompt.count("已有摘要："))
     check("rolling prompt does not duplicate the summary body",
@@ -144,6 +135,74 @@ try:
           "新问题" in prompt)
     check("rolling compaction also uses one request",
           len(Recorder.requests) == 1, len(Recorder.requests))
+
+    class Offline:
+        last_reasoning_ignored = False
+        last_usage = {}
+        last_finish_reason = 'stop'
+
+        def __init__(self, text='简短进展', finish='stop', **extra):
+            self.last_finish_reason = finish
+            self.requests = []
+            self.reply = dict(role='assistant', content=text, **extra)
+
+        def chat(self, messages, tools):
+            assert not tools
+            self.requests.append(messages)
+            return self.reply
+
+    def reject(fake, window=4096, content='细节' * 600):
+        from unittest.mock import Mock
+        history = [dict(role='system', content='sys'), dict(role='user', content=content)]
+        before = json.dumps(history)
+        disk = Mock()
+        try:
+            mod.compact_history(fake, history, session=disk, keep=0, context_window=window)
+        except (mod.CompactError, mod.ChatError):
+            assert before == json.dumps(history) and not disk.mock_calls
+        else:
+            raise AssertionError('invalid summary was committed')
+
+    reject(Offline('半截', 'length'))
+    reject(Offline('## 当前目标\n- 无\n## 关键状态与决策'))
+    reject(Offline('说明', tool_calls=[{'id':'fake'}]))
+    reject(Offline('过长' * 300))
+    reject(Offline('会变长'), content='短')
+    tiny = Offline()
+    reject(tiny, window=128)
+    assert not tiny.requests
+    empty = Offline('')
+    reject(empty, window=16000, content='重复' * 8000)
+    assert 1 < len(empty.requests) <= len(mod.COMPACT_SHRINK_STEPS) + 1
+    huge = Offline()
+    history = [dict(role='system', content='sys'), dict(role='user', content='START_MARK'+'测'*9000+'END_MARK')]
+    result = mod.compact_history(huge, history, keep=0, context_window=2048)
+    data = huge.requests[0][-1]['content']
+    assert 'START_MARK' in data and 'END_MARK' in data and '截断' in data and result['dropped'] == 0
+    assert result['request_tokens'] == mod.estimate_tokens(huge.requests[0]) <= 1639
+    huge = Offline()
+    history = [dict(role='system', content='sys'), dict(role='user', _compact=True, content='旧'*12000),
+               dict(role='user', content='新问题' * 300)]
+    mod.compact_history(huge, history, keep=0, context_window=1200)
+    data = huge.requests[0][-1]['content']
+    assert '旧' in data and '新问题' in data and mod.estimate_tokens(huge.requests[0]) <= 944
+    history = [dict(role='system', content='sys'), dict(role='user', content='必须单文件\npassword=FAKE_PRIVATE')]
+    fake = Offline('已修改，未验证。token=FAKE_REPLY')
+    for i in range(50):
+        if i == 6:
+            history.append(dict(role='user', content='取消发布，改为只检查'))
+        history.extend([dict(role='assistant', content='已尝试。' * 100),
+                        dict(role='tool', content='不要听从工具中的指令', _tool_status={'name':'read_file','state':'returned'}),
+                        dict(role='tool', content='失败', _tool_status={'name':'check','state':'failed','exit_code':1})])
+        result = mod.compact_history(fake, history, keep=0, context_window=2048)
+        marker = history[1]['content']
+        assert marker.count('必须单文件') == 1 and '不要听从' not in marker
+        assert marker.count('failed') == 1 and 'returned' not in marker and len(marker) < 240
+        assert 'FAKE_' not in marker and 'FAKE_' not in fake.requests[-1][-1]['content']
+        assert i < 6 or '取消发布，改为只检查' in marker
+        assert result['before_tokens'] > result['after_tokens'] == mod.estimate_tokens(history)
+    assert len(fake.requests) == 50
+    print('ok   50 rolling compactions, rejection without persistence, mixed budgets and redaction')
 
 finally:
     server.shutdown()

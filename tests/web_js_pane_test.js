@@ -264,6 +264,32 @@ check("migrating to the same id changes nothing", paneFor(REAL) === pane);
 const other = paneFor("cccc3333");
 check("another conversation gets its own pane", other !== pane);
 
+// 模拟浏览大量已落盘历史，同时保留后台输出和审批。
+const protectedPanes = ['busy', 'waiting', 'approval', 'controller', 'attached', 'streamBubble'].map(field => {
+  const p = paneFor('active-' + field);
+  p.renderedCount = 1;
+  p[field] = true;
+  return p;
+});
+const history = [];
+let detached = 0;
+for (let i = 0; i < 100; i++) {
+  const key = 'history-' + i;
+  switchToPane(key);
+  const p = paneFor(key);
+  p.renderedCount = 4;
+  p.el.remove = () => { detached++; };
+  history.push(p);
+}
+check('100 个历史面板只保留当前和最近 8 个', detached === 91, detached);
+check('后台面板未被回收', protectedPanes.every(p => paneFor(p.key) === p));
+check('当前面板未被回收', paneFor('history-99') === history[99]);
+switchToPane('history-91');
+switchToPane('history-100');
+check('重新访问的历史保留原节点', paneFor('history-91') === history[91]);
+check('最久未使用的面板重新创建', paneFor('history-92') !== history[92]);
+check('回收的面板没有旧渲染标记', paneFor('history-0').renderedCount == null);
+
 setTimeout(() => {
   if (failures.length) {
     console.log("FAILURES: " + JSON.stringify(failures));

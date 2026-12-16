@@ -143,7 +143,7 @@ check("resources detected", skills["log-triage"]["has_resources"])
 
 prompt = agent.build_system_prompt(workspace, skills)
 check("prompt lists skill", "log-triage" in prompt and "Triage logs" in prompt)
-check("prompt no skills", "可用技能" not in agent.build_system_prompt(workspace, {}))
+check("prompt no skills", "Skills" not in agent.build_system_prompt(workspace, {}))
 
 ws = agent.Workspace(workspace, skills=skills)
 tools = {tool["function"]["name"] for tool in agent.tool_schemas(ws)}
@@ -247,7 +247,7 @@ server.shutdown()
 empty_ws = agent.Workspace(workspace, skills={})
 empty_tools = {t["function"]["name"] for t in agent.tool_schemas(empty_ws)}
 check("no skill tools when disabled", not ({"load_skill", "read_skill_resource", "run_skill_script"} & empty_tools))
-check("no skill in prompt when disabled", "可用技能" not in agent.build_system_prompt(workspace, {}))
+check("no skill in prompt when disabled", "Skills" not in agent.build_system_prompt(workspace, {}))
 
 shutil.rmtree(base)
 print()

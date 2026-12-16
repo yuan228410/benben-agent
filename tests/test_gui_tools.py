@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
@@ -111,6 +112,7 @@ finally:
 
 # ---------- schemas are gated on what the machine can do ----------
 
+saved_caps = agent.gui_capabilities
 saved_capture = agent.gui_capture_available
 saved_input = agent.gui_input_available
 try:
@@ -141,6 +143,7 @@ try:
     except agent.ToolError as exc:
         check("dispatch refuses click while off", "disabled" in str(exc), str(exc))
 
+    agent.gui_capabilities = lambda: {}
     agent.gui_capture_available = lambda: False
     agent.gui_input_available = lambda: False
     names = [t["function"]["name"] for t in agent.tool_schemas(ws)]
@@ -148,18 +151,14 @@ try:
 
     agent.gui_capture_available = lambda: True
     agent.gui_input_available = lambda: True
-    saved_caps = agent.gui_capabilities
     agent.gui_capabilities = lambda: {
         "backend": True, "capture": True, "input": True, "windows": True,
         "clipboard": True, "scroll": True, "drag": True, "window_capture": True,
         "region_capture": True, "window_actions": True, "multi_monitor": True,
         "accessibility": True, "ocr": True,
     }
-    try:
-        names = [t["function"]["name"] for t in agent.tool_schemas(ws)]
-        check("all gui tools with a screen", set(agent.GUI_TOOL_NAMES) <= set(names), names)
-    finally:
-        agent.gui_capabilities = saved_caps
+    names = [t["function"]["name"] for t in agent.tool_schemas(ws)]
+    check("all gui tools with a screen", set(agent.GUI_TOOL_NAMES) <= set(names), names)
 
     ws_readonly = agent.Workspace(root=base, confirm=False, allow_gui=True)
     ws_readonly.read_only = True
@@ -191,6 +190,7 @@ try:
             str(exc),
         )
 finally:
+    agent.gui_capabilities = saved_caps
     agent.gui_capture_available = saved_capture
     agent.gui_input_available = saved_input
 
@@ -207,7 +207,12 @@ def make_ws(confirm, approve_result=True):
     return workspace
 
 
+original_xdotool = agent._xdotool
+saved_backend = agent.detect_gui_backend_name
+saved_bounds = agent._screen_bounds
 try:
+    agent.detect_gui_backend_name = lambda: "x11"
+    agent._screen_bounds = lambda: (0, 0, 1920, 1080)
     agent.gui_input_available = lambda: True
     movements = []
     agent._xdotool = lambda *args, **kwargs: movements.append(args) or ""
@@ -256,17 +261,25 @@ try:
     approvals.clear()
     agent.capture_screen_png = lambda path, timeout=20.0: open(path, "wb").write(PNG_1PX) or None
     agent.gui_capture_available = lambda: True
+    agent.capture_gui = lambda path, **kwargs: Path(path).write_bytes(PNG_1PX)
     ws_shot = make_ws(confirm=True, approve_result=False)
     shot = ws_shot.view_screen(save_path=os.path.join(base, "shot2.png"))
     check("read-only capture skips approval", isinstance(shot, agent.ToolImage))
     check("read-only capture asked nothing", approvals == [], approvals)
 finally:
-    agent._xdotool = original_xdotool if "original_xdotool" in globals() else agent._xdotool
+    agent._xdotool = original_xdotool
     agent._powershell = original_powershell
+    agent.capture_gui = original_capture_gui
+    agent.capture_screen_png = original_capture
+    agent.detect_gui_backend_name = saved_backend
+    agent._screen_bounds = saved_bounds
+    agent.gui_input_available = saved_input
+    agent.gui_capture_available = saved_capture
 
 # ---------- argument validation ----------
 
 try:
+    agent._screen_bounds = lambda: (0, 0, 1920, 1080)
     agent.gui_input_available = lambda: True
     agent._xdotool = lambda *args, **kwargs: ""
     def fake_powershell_args(script, **kwargs):
@@ -292,8 +305,10 @@ try:
         except agent.ToolError as exc:
             check(f"rejects {func.__name__} {kwargs}", needle in str(exc), str(exc))
 finally:
-    agent._xdotool = original_xdotool if "original_xdotool" in globals() else agent._xdotool
+    agent._xdotool = original_xdotool
     agent._powershell = original_powershell
+    agent._screen_bounds = saved_bounds
+    agent.gui_input_available = saved_input
 
 # ---------- image dimensions parser ----------
 
@@ -349,6 +364,8 @@ try:
     )
     agent.gui_capture_available = lambda: True
     agent.gui_input_available = lambda: True
+    agent.gui_capabilities = lambda: {"backend": True, "capture": True, "input": True}
+    agent.capture_gui = lambda path, **kwargs: Path(path).write_bytes(PNG_1PX)
     turn_ws = agent.Workspace(root=base, confirm=False, allow_gui=True)
     client = agent.ChatClient(f"http://127.0.0.1:{server.server_port}/v1", "", "m", timeout=5)
     messages = [{"role": "user", "content": "look"}]
@@ -414,6 +431,8 @@ try:
         agent._compact_split(unmarked, 2),
     )
 finally:
+    agent.gui_capabilities = saved_caps
+    agent.capture_gui = original_capture_gui
     agent.capture_screen_png = saved_capture
     agent.gui_capture_available = saved_available
     agent.gui_input_available = saved_input2

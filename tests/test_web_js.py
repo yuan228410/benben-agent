@@ -79,6 +79,10 @@ check(
 # placeholder id and the first turn replaces it with the real one. The pane
 # holding the rendered message must move with it, or the next message opens
 # an empty pane and hides the content.
+perf = subprocess.run([node, str(Path(__file__).with_name('web_js_stream_render_perf_test.js')), js_path],
+                      capture_output=True, text=True, timeout=20)
+check('stream frame scheduling', perf.returncode == 0, perf.stdout[-600:] + perf.stderr[:500])
+
 PANE_TEST = Path(__file__).resolve().with_name("web_js_pane_test.js")
 if PANE_TEST.exists():
     pane_result = subprocess.run(

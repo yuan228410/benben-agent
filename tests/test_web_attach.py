@@ -52,6 +52,75 @@ def make_session(active=True):
 
 
 # ---------------------------------------------------------------------------
+# 追加和系统提示更新不能让已有分页失效；压缩后自动取得新页。
+paged = make_session(False)
+paged._messages_revision = 1
+paged._messages = [{'role':'user','content':str(i)} for i in range(181)]
+indices = []
+end = None
+version = paged.history_page()['page']['version']
+while True:
+    data = paged.history_page(end, version)
+    indices[:0] = [m['message_index'] for m in data['messages']]
+    end = data['page']['start']
+    if not end:
+        break
+assert indices == list(range(181))
+paged._messages.extend([{'role':'user','content':'追加'}, {'role':'assistant','content':'回复'}])
+paged._messages_revision += 1
+paged.replace_system_message({'role':'system','content':'更新系统提示'})
+older = paged.history_page(121, version)
+assert not older['page']['reset'] and older['page']['start'] == 61
+assert [m['message_index'] for m in older['messages']] == list(range(61, 121))
+paged._messages[1:170] = [{'role':'user','content':'摘要', '_compact':True}]
+changed = paged.history_page(10, version)
+assert changed['page']['reset'] and changed['page']['end'] == len(paged._messages)
+assert not paged.history_page(10, changed['page']['version'])['page']['reset']
+assert paged.history_page(121, version, live_tail=True)['page']['end'] == len(paged._messages)-2
+assert paged.history_page(121, changed['page']['version'])['page']['reset']
+class Disk:
+    uuid = '12345678-1234-4234-9234-123456789abc'
+    path = os.path.join(_tmp_home, 'demo.jsonl')
+ident = ba._save_edit_diff(Disk, [('a', 'old\n', 'new\n'), ('b', None, 'b'*30000+'尾部')])
+patch = ba._read_edit_diff(Disk, ident)
+assert '-old\n+new' in patch and '尾部' in patch and '+++ b/b' in patch
+assert ba.remove_session_checkpoints(Disk.uuid) == 1
+print('分页全量拼接、过期游标、完整多文件补丁和清理通过')
+
+# 刷新后，快照必须先于增量抵达，且不受后续同类事件合并影响。
+s = make_session(active=False)
+s._approval = None
+assert s.begin_turn()
+s.publish({'type':'tool','text':'读取文件','data':{'call_id':'t1','name':'read_file'}})
+s.publish({'type':'tool_result','text':'完成','data':{'call_id':'t1'}})
+s.publish({'type':'thinking_delta','text':'分析中'})
+s.publish({'type':'content_start','text':''})
+for _ in range(3000):
+    s.publish({'type':'content_delta','text':'刷新'})
+received = []
+ready = threading.Event()
+def take(event):
+    received.append(event)
+    if event.get('text') == '继续':
+        ready.set()
+sub = s.subscribe(take, turn=s._cancel)
+s.publish({'type':'content_delta','text':'继续'})
+assert ready.wait(3)
+assert [item['type'] for item in received] == ['turn_snapshot','content_delta']
+replayed = received[0]['events']
+assert [item['type'] for item in replayed[:4]] == ['tool','tool_result','thinking_delta','content_start']
+assert ''.join(item['text'] for item in replayed[4:]) == '刷新'*3000
+assert s._active
+s.unsubscribe(sub)
+for _ in range(700):
+    s.publish({'type':'command_output','text':'a'*4096})
+assert s._turn_replay.size <= 524288 and len(s._turn_replay.events) <= 512
+s.end_turn(s._cancel)
+assert s._turn_replay is None and s.begin_turn()
+assert not s._turn_replay.events
+s.end_turn(s._cancel)
+print('刷新快照、实时增量顺序、工具及思考回放、回合清理通过')
+
 print("\n== 1. 订阅只在回合运行时成立 ==")
 # 回合跑完才来挂的页面必须立刻知道「没得挂」，否则它会一直等一条
 # 永远不会再来的 done。

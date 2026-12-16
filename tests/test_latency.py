@@ -68,9 +68,9 @@ def run_once(client, *, stream=True):
     end_events = []
     workspace = agent.Workspace(tempfile.mkdtemp(prefix="latency-ws-"))
     token = workspace.events.subscribe(lambda event: end_events.append(event))
-    session_path = Path(tempfile.mkdtemp(prefix="latency-session-")) / "s.jsonl"
-    session = agent.Session(str(session_path), "latency-test", 1)
-    messages = [{"role": "user", "content": "hi"}]
+    session = agent.create_session("m", workspace.root)
+    session_path = Path(session.path)
+    messages = [{"role": "system", "content": "test"}, {"role": "user", "content": "hi"}]
     ok = agent.run_turn(
         client,
         workspace,

@@ -87,7 +87,7 @@ check("persisted", stats["persisted"] is True)
 check("usage merged", stats["usage"]["total_tokens"] == 10, stats["usage"])
 check("nothing dropped", stats["dropped"] == 0, stats)
 
-prompt = Handler.requests[-1]["messages"][0]["content"]
+prompt = Handler.requests[-1]["messages"][-1]["content"]
 check("image omitted", "base64" not in prompt and "AAAA" not in prompt, prompt[:200])
 check("image placeholder", "[图片]" in prompt)
 check("tool rendered", "list_dir" in prompt and "a.txt" in prompt)
@@ -144,7 +144,7 @@ check("second summary only", loaded3[1].get("_compact") is True and loaded3[2]["
 
 # a repeated compaction carries the old summary in as "已有摘要" instead of
 # letting it reach the prompt through _summary_text as a fake user turn
-prompt2 = Handler.requests[-1]["messages"][0]["content"]
+prompt2 = Handler.requests[-1]["messages"][-1]["content"]
 check("second carries summary", "已有摘要：" in prompt2, prompt2[-300:])
 check("second summary not a user turn", "用户：[历史对话摘要]" not in prompt2, prompt2[-300:])
 check("second carries summary body", "测试摘要" in prompt2, prompt2[-300:])
@@ -162,7 +162,7 @@ agent.load_session(session.uuid, again)
 check("resume compact load", len(again) == 4 and again[1].get("_compact"), again)
 check("resume compact tail", again[2]["content"] == "恢复后问题", again)
 check("resume compact no old", all(m.get("content") != "压缩后问题" for m in again), again)
-prompt_resume = Handler.requests[-1]["messages"][0]["content"]
+prompt_resume = Handler.requests[-1]["messages"][-1]["content"]
 check("resume carries summary", "已有摘要：" in prompt_resume, prompt_resume[-300:])
 check("resume summary not a user turn", "用户：[历史对话摘要]" not in prompt_resume, prompt_resume[-300:])
 

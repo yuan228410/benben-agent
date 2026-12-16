@@ -119,6 +119,7 @@ class CreateGoalClient:
             }
         if self.calls == 2:
             self.second_tools = names
+            check('creation hint removed on next request', 'create_goal' not in messages[0]['content'])
             return {
                 "role": "assistant",
                 "content": "",
@@ -186,7 +187,8 @@ try:
 
     create_turn_ws = new_workspace()
     create_client = CreateGoalClient()
-    create_messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "帮我持续做到测试全绿"}]
+    create_messages = [agent._runtime_system_message(create_turn_ws, 'web'), {"role": "user", "content": "帮我持续做到测试全绿"}]
+    check('creation hint initially present', 'create_goal' in create_messages[0]['content'])
     ok = agent.run_turn(
         create_client, create_turn_ws, create_messages, 6,
         tools=agent.tool_schemas(create_turn_ws),
@@ -371,12 +373,12 @@ try:
     prompt = agent.build_system_prompt(
         ws_root, {}, None, "interactive", goal=saved_goal,
     )
-    check("prompt contains goal section", "当前目标（Goal 模式）" in prompt, prompt)
+    check("prompt contains goal section", "## Current goal" in prompt, prompt)
     check("prompt contains objective", "persistent goal" in prompt, prompt)
     plan_prompt = agent.build_system_prompt(
         ws_root, {}, None, "interactive", plan_mode=True, goal=saved_goal,
     )
-    check("plan prompt omits goal section", "当前目标（Goal 模式）" not in plan_prompt, plan_prompt)
+    check("plan prompt omits goal section", "## Current goal" not in plan_prompt, plan_prompt)
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

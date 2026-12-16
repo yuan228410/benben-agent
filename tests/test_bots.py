@@ -176,10 +176,10 @@ prompt = agent.build_system_prompt(work, {}, None, "web", bot=profile)
 check("persona reaches the prompt", "你是一名严格的代码评审专家。" in prompt)
 check("bot name reaches the prompt", "代码评审官" in prompt)
 check("guidelines reach the prompt", "先给结论" in prompt and "指出问题给行号" in prompt)
-check("identity comes first", prompt.index("## 你的身份") < prompt.index("工作区："))
-check("platform facts survive", "## 安全与边界" in prompt)
-check("platform rules survive a custom bot", "不要主动读取或输出" in prompt)
-check("the conflict note is there", "以平台事实为准" in prompt)
+check("stable prefix before identity", prompt.index("Workspace:") < prompt.index("## Bot profile"))
+check("platform facts survive", "## Boundaries" in prompt)
+check("platform rules survive a custom bot", "Never seek or expose secrets" in prompt)
+check("the conflict note is there", "Platform limits override bot and project preferences" in prompt)
 
 # 没给 bot 时用出厂人格（CLI 和定时任务走这条路）。
 plain = agent.build_system_prompt(work, {}, None, "web")
@@ -188,7 +188,7 @@ check("no bot means the factory rules", "先给结论，再给依据" in plain)
 
 # 默认 bot 的关键准则一条都不能丢。
 default_prompt = agent.build_system_prompt(work, {}, None, "web", bot=store.get("default"))
-for text in ("所有自然语言输出使用简体中文", "验证要看目标行为本身", "不确定的事实不要编造"):
+for text in ("所有自然语言输出使用简体中文", "Test the target behavior", "不确定的事实不要编造"):
     check(f"default bot keeps: {text[:12]}", text in default_prompt)
 
 # ---------- 9. bot 不能伪造系统段落 ----------
@@ -325,7 +325,7 @@ if url:
     ro_preview = web_api(f"/api/bots/preview?id={ro_id}")
     check(
         "preview of a read-only bot says it is read-only",
-        "当前是只读运行" in ro_preview.get("prompt", ""),
+        "Read-only workspace" in ro_preview.get("prompt", ""),
         ro_preview.get("prompt", "")[:150],
     )
 
@@ -434,12 +434,12 @@ def _cb_names(store):
 _check_names = _cb_names(None)
 check("create_bot is absent without a store", "create_bot" not in _check_names)
 _check_names = _cb_names(agent.BotStore(os.path.join(_cb_home, "bots")))
-check("create_bot appears with a store", "create_bot" in _check_names)
+check("create_bot stays hidden by default even with a store", "create_bot" not in _check_names)
 
-# 开关：defaults.create_bot 默认开，关掉就不进工具列表。
+# 开关：defaults.create_bot 默认关闭。
 check(
-    "create_bot defaults to enabled",
-    agent.default_settings()["create_bot"] is True,
+    "create_bot defaults to disabled",
+    agent.default_settings()["create_bot"] is False,
     agent.default_settings().get("create_bot"),
 )
 check(
@@ -479,6 +479,35 @@ check(
 )
 _cb_ws.read_only = False
 
+# 在 HTTP 边界检查序列化后的工具，禁止访问实际模型。
+from unittest.mock import patch
+import io
+import re
+
+_client = agent.ChatClient("https://offline.invalid/v1", "", "offline")
+_reply = io.BytesIO(b'{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}')
+with patch("urllib.request.urlopen", return_value=_reply) as _send:
+    _client.chat([{"role": "user", "content": "创建机器人"}], agent._build_tool_schemas(_cb_ws))
+_wire = json.loads(_send.call_args.args[0].data)
+_functions = {t["function"]["name"]: t["function"] for t in _wire["tools"]}
+_mixed = [k for k, v in _functions.items() if re.search(r"[一-鿿]", json.dumps(v, ensure_ascii=False))]
+check("English built-in tools on the wire", not _mixed, _mixed)
+_rules = _functions["create_bot"]["parameters"]["properties"]["guidelines"]
+check("guideline limit matches storage", str(agent.BOT_GUIDELINES_MAX) in _rules["description"])
+_over = {"name": "中文", "guidelines": ["规则"] * (agent.BOT_GUIDELINES_MAX + 1)}
+try:
+    _cb_ws.bot_store.save(_over)
+except agent.BotError as exc:
+    check("UI retains Chinese errors", "行为准则" in str(exc))
+else:
+    check("UI enforces guideline limit", False)
+try:
+    _cb_ws.create_bot(**_over)
+except agent.ToolError as exc:
+    check("English tool validation", str(exc).isascii() and str(agent.BOT_GUIDELINES_MAX) in str(exc))
+else:
+    check("tool enforces guideline limit", False)
+
 _cb_schema = agent.CREATE_BOT_SCHEMA
 check(
     "create_bot declares name as required",
@@ -502,6 +531,7 @@ _saved = json.loads(_cb_ws.create_bot(
     read_only=True,
 ))
 check("create_bot reports saved", _saved.get("status") == "saved", _saved)
+check("English receipt preserves user data", _saved["message"].isascii() and _saved["name"] == "代码审阅")
 _cb_id = _saved.get("id")
 check("create_bot returns an id", bool(_cb_id), _saved)
 check(

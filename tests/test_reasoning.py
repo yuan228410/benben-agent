@@ -85,6 +85,14 @@ check("generic none alias", parse("none").level == "off")
 # Session metadata stores an explicit reasoning level (including explicit 默认).
 persist_dir = tempfile.mkdtemp(prefix="reason-session-")
 persist_path = os.path.join(persist_dir, "session.jsonl")
+try:
+    agent._append_session_reasoning(persist_path, "high")
+except agent.SessionError:
+    check("missing transcript stays absent", not os.path.exists(persist_path))
+else:
+    check("missing transcript rejects append", False)
+with open(persist_path, "x", encoding="utf-8") as transcript:
+    transcript.write('{"_type":"meta"}\n')
 agent._append_session_reasoning(persist_path, "high")
 found, persisted = agent._session_reasoning_override(persist_path)
 check("session reasoning persisted", found and persisted == "high", (found, persisted))

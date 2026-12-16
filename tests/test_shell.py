@@ -270,31 +270,31 @@ check(
 
 posix_state = agent.ShellState(posix_info, [posix_info])
 prompt = agent.build_system_prompt(root, {}, posix_state)
-check("prompt startup shell", "启动时 shell：sh" in prompt)
-check("prompt available", "可用 shell（按优先顺序）：sh" in prompt)
-check("prompt static note", "系统提示只在启动时生成" in prompt)
+check("prompt startup shell", "Shell snapshot: sh" in prompt)
+check("prompt available", "available: sh" in prompt)
+check("prompt static note", "Check list_shells for live state" in prompt)
 # 启动日期已删除：它记的是进程启动那天的日期，跨天就成了过期锚点，
 # 而"用只读时间命令查当前时间"那条规则已经覆盖了这个需求。
 check("prompt drops the startup date", "启动日期" not in prompt)
 check("prompt posix shell kind", "posix" in prompt.lower())
-check("prompt no fabrication", "不要编造" in prompt)
-check("prompt online lookup", "curl" in prompt and "Invoke-WebRequest" in prompt)
-check("prompt timeliness", "易变信息" in prompt and "发布日期" in prompt)
-check("prompt plan first", "复杂任务" in prompt and "确认后再执行" in prompt)
-check("prompt progress updates", "阶段性汇报" in prompt and "不要长时间没有任何反馈" in prompt)
-check("prompt self verify", "先自己验证" in prompt)
-check("prompt interactive mode", "交互模式" in prompt)
+check("prompt no fabrication", "Separate inference from fact" in prompt)
+check("prompt online lookup", "Public reads" in prompt and "trusted sources" in prompt)
+check("prompt timeliness", "volatile facts" in prompt and "publication" in prompt)
+check("complexity does not force approval", "complex work" in prompt and "complexity alone does not require confirmation" in prompt)
+check("prompt progress updates", "brief progress" in prompt and "milestones or blockers" in prompt)
+check("prompt self verify", "Test the target behavior" in prompt)
+check("prompt interactive mode", "interactive:" in prompt)
 one_shot_prompt = agent.build_system_prompt(
     root, {}, posix_state, "one_shot", confirm=False
 )
-check("prompt one-shot mode", "一次性任务" in one_shot_prompt)
+check("prompt one-shot mode", "One-shot:" in one_shot_prompt)
 check(
     "prompt one-shot without confirm says no confirmation",
-    "无法等待后续确认" in one_shot_prompt,
+    "no follow-up possible" in one_shot_prompt,
 )
 check(
     "prompt one-shot with confirm warns about the prompt",
-    "无法等待后续确认"
+    "no follow-up possible"
     not in agent.build_system_prompt(
         root, {}, posix_state, "one_shot", confirm=True
     ),
@@ -303,14 +303,14 @@ web_prompt = agent.build_system_prompt(root, {}, posix_state, "web")
 check("prompt web has no redundant mode note", "网页对话" not in web_prompt)
 check(
     "prompt web with confirm describes approval",
-    "审批框"
+    "runtime approval enabled"
     in agent.build_system_prompt(
         root, {}, posix_state, "web", confirm=True
     ),
 )
-check("prompt completion report", "改了什么" in web_prompt)
-check("prompt loop guard", "连续两次" in web_prompt and "停止" in web_prompt)
-check("prompt network privacy", "不可信 URL" in web_prompt)
+check("prompt completion report", "Report actual changes" in web_prompt)
+check("prompt loop guard", "Diagnose failures" in web_prompt and "stop and report" in web_prompt)
+check("prompt network privacy", "untrusted destinations" in web_prompt)
 
 powershell_state = agent.ShellState(powershell_info, [powershell_info])
 ps_prompt = agent.build_system_prompt(root, {}, powershell_state)

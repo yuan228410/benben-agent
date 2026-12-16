@@ -159,7 +159,7 @@ check("edit: normal edit still works", "1 replacement" in ok, ok)
 prompt = agent.build_system_prompt(root, {}, workspace.shell_state, "web")
 check(
     "prompt: read tools are preferred over grep",
-    "不要用 grep/sed/cat 代替" in prompt,
+    "Prefer dedicated tools" in prompt,
 )
 
 schema = {

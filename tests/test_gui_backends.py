@@ -138,6 +138,7 @@ finally:
 info = agent.WindowInfo("123", "42", "Demo", 100, 50, 400, 300, True, "demo", False)
 calls = []
 try:
+    agent.gui_input_available = lambda: True
     agent.gui_window_available = lambda: True
     agent.gui_find_window = lambda target: info
     agent.gui_click = lambda x, y, button="left", count=1, window=None: calls.append(("click", x, y, button, count, window)) or "clicked"
@@ -165,6 +166,7 @@ finally:
     reset2 = importlib.util.module_from_spec(spec3)
     sys.argv = ["benben-agent.py"]
     spec3.loader.exec_module(reset2)
+    agent.gui_input_available = reset2.gui_input_available
     agent.gui_window_available = reset2.gui_window_available
     agent.gui_find_window = reset2.gui_find_window
     agent.gui_click = reset2.gui_click

@@ -53,17 +53,17 @@ check("count after compact", row["count"] == 3, row)
 check("meta model", row["model"] == "m", row)
 check("meta workspace", row["workspace"] == "/tmp/ws", row)
 
-original_count = agent._session_count
+original_count = agent._scan_session_summary
 calls = []
 
 
-def counting(target):
+def counting(target, key):
     calls.append(target)
-    return original_count(target)
+    return original_count(target, key)
 
 
 agent._SESSION_SUMMARY_CACHE.clear()
-agent._session_count = counting
+agent._scan_session_summary = counting
 agent.session_summaries()
 agent.session_summaries()
 check("cache avoids recount", len(calls) == 1, calls)
@@ -104,7 +104,9 @@ except agent.SessionError:
 # ---------- titles ----------
 session_obj = agent.Session(path, "a1b2c3d4", 1)
 check("set title", session_obj.set_title("自定义标题") == "自定义标题")
-check("title marker read", agent._session_title(path) == "自定义标题")
+with open(path, encoding="utf-8") as transcript:
+    marker = json.loads(transcript.readlines()[-1])
+check("title marker read", marker.get("_type") == "title" and marker.get("title") == "自定义标题")
 rows = agent.session_summaries()
 row = next(item for item in rows if item["uuid"] == "a1b2c3d4")
 check("summary custom title", row["title"] == "自定义标题", row)
@@ -112,7 +114,9 @@ agent.set_session_title("b2c3d4e5", "另一个标题")
 rows = agent.session_summaries()
 row = next(item for item in rows if item["uuid"] == "b2c3d4e5")
 check("title by uuid", row["title"] == "另一个标题", row)
-check("title marker latest wins", session_obj.set_title("第二个标题") == "第二个标题" and agent._session_title(path) == "第二个标题")
+check("second title saved", session_obj.set_title("第二个标题") == "第二个标题")
+latest = next(item for item in agent.session_summaries() if item["uuid"] == session_obj.uuid)
+check("title marker latest wins", latest["title"] == "第二个标题", latest)
 try:
     session_obj.set_title("  ")
     check("empty title rejected", False)

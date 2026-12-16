@@ -68,10 +68,18 @@ mod.gui_capabilities = lambda: {
     "region_capture": True, "window_actions": True, "multi_monitor": True,
     "accessibility": True, "ocr": True,
 }
-all_tools = {schema["function"]["name"] for schema in mod.tool_schemas(ws)}
-documented_tools = all_tools | {
-    "submit_plan", "create_goal", "get_goal", "update_goal_progress", "complete_goal", "block_goal",
-}
+ws.bot_store = object()
+ws.create_bot_enabled = True
+ws.image_tools = dict(mod.IMAGE_TOOL_SCHEMAS)
+all_tools = set()
+for planning, plan, goal in (
+    (False, None, None),
+    (True, {"status": "submitted"}, None),
+    (False, {"status": "failed", "approval": {}, "steps": [{"id": "s1"}]}, None),
+    (False, None, {"status": "active"}),
+):
+    ws.plan_mode, ws.plan_result, ws.goal_result = planning, plan, goal
+    all_tools.update(schema["function"]["name"] for schema in mod.tool_schemas(ws))
 
 # README 的工具表：以 "| `tool_name` |" 开头的行，且该行剩余部分像描述
 tool_table = set()
@@ -90,7 +98,7 @@ for line in readme.splitlines():
 
 check("README tool table is non-empty", len(tool_table) > 20, len(tool_table))
 missing_in_readme = sorted(all_tools - tool_table)
-extra_in_readme = sorted(tool_table - documented_tools)
+extra_in_readme = sorted(tool_table - all_tools)
 check("every tool is documented", not missing_in_readme, missing_in_readme)
 check("no documented tool was removed", not extra_in_readme, extra_in_readme)
 
@@ -99,7 +107,7 @@ stated = re.search(r"全部功能开启时共 (\d+) 个工具", readme)
 check("README states a tool count", stated is not None)
 if stated:
     claimed = int(stated.group(1))
-    check("stated tool count matches code", claimed == len(documented_tools),
+    check("stated tool count matches code", claimed == len(all_tools),
           f"README {claimed} vs code {len(all_tools)}")
 
 # ---------- 3. read_file 行数上限 ----------

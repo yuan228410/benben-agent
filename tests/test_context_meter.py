@@ -28,10 +28,11 @@ text = AGENT.read_text(encoding="utf-8")
 
 # ---------- 静态检查：接线是否正确 ----------
 check("ctx-meter element exists", 'id="ctx-meter"' in text)
-check("ctx-meter lives in composer", '<div id="composer">\n      <span id="ctx-meter"' in text)
+check("ctx-meter follows log in log-wrap", bool(re.search(
+    r'<div id="log-wrap">\s*<div id="log"></div>\s*<span id="ctx-meter"', text)))
 check(
     "status bar keeps its plain text usage",
-    '    <div id="status"></div>' in text,
+    '<div id="status" role="status" aria-live="polite"></div>' in text,
     "statusEl.textContent 有 90 多处调用，指示器不能放进 #status",
 )
 css = re.search(r"\.ctx-meter \{([^}]*)\}", text)
@@ -41,7 +42,8 @@ if css:
     check("ctx-meter is block-level (own row)",
           "display: block" in body, body[:160])
     check("ctx-meter is right-aligned", "text-align: right" in body, body[:160])
-    check("ctx-meter sits above the textarea", "margin: 0 0" in body, body[:160])
+    check("ctx-meter sits above the textarea", 'flex: none' in body and
+          0 <= text.find('id="ctx-meter"') < text.find('id="composer"') < text.find('id="input"'), body[:160])
 check("warn style targets ctx segment only",
       ".ctx-meter.warn .seg-ctx {" in text)
 check("danger style targets ctx segment only",

@@ -290,12 +290,16 @@ if function:
     body = function.group(0)
     start = body.index("const stat =")
     end = body.index("loadSessions();")
-    snippet = body[start:end]
+    callback = body[body.index("const note ="):body.index("  try {", body.index("const note ="))]
+    snippet = callback + body[start:end]
     script = """
-const statusEl = { textContent: "" };
-function fmt(data) {
+function fmt(data, active=true) {
+  const pane = {}, key = 'A', curPaneKey = active ? key : 'B';
+  let status = 'unchanged';
+  const setSessionStatus = text => { status = text; };
 """ + snippet + """
-  return statusEl.textContent;
+  if (status !== (active ? pane.statusNote : 'unchanged')) throw Error('wrong session');
+  return pane.statusNote;
 }
 const cases = [
   ["完整", {before_total: 12, after_messages: 5, before_tokens: 2033,
@@ -305,7 +309,11 @@ const cases = [
   ["null", {before_total: null, after_messages: null, before_tokens: null,
             after_tokens: null}],
 ];
-for (const [label, data] of cases) console.log(fmt(data));
+for (const [label, data] of cases) {
+  const text = fmt(data);
+  if (text !== fmt(data, false)) throw Error(label);
+  console.log(text);
+}
 """
     js_path = os.path.join(home, "fmt.js")
     with open(js_path, "w", encoding="utf-8") as handle:
@@ -327,7 +335,7 @@ for (const [label, data] of cases) console.log(fmt(data));
               "12 条 → 5 条" in lines[0] and "2033 → 704" in lines[0], lines[0])
         check("缺 token 时只报条数",
               "12 条 → 3 条" in lines[1] and "tokens" not in lines[1], lines[1])
-        check("全缺时只写已压缩", lines[2] == "已压缩", lines[2])
+        check("全缺或 null 时只写已压缩", lines[2:] == ["已压缩", "已压缩"], lines[2:])
 
 summary_server.shutdown()
 shutil.rmtree(home, ignore_errors=True)

@@ -216,9 +216,8 @@ try:
     check("fit drops everything when budget is below overhead",
           dropped == 2 and text == "", f"dropped={dropped} len={len(text)}")
 
-    text, dropped = fit(["a" * 100], 10)
-    check("fit truncates when one entry exceeds budget",
-          dropped == 1 or len(text) < 200, f"dropped={dropped} len={len(text)}")
+    text, dropped = fit(['START' + '中' * 5000 + 'END'], overhead + 100)
+    check('single oversized entry retains both ends', dropped == 0 and text.startswith('START') and text.endswith('END'))
 
     text, dropped = fit([], 1000)
     check("fit handles empty input", text == "" and dropped == 0)
@@ -242,8 +241,8 @@ try:
         reserve = min(mod.COMPACT_OUTPUT_RESERVE, max(256, window // 5))
         budget = max(1, window - reserve)
         tr, _ = fit(items, budget)
-        full = f"{mod.COMPACT_PROMPT}\n\n待压缩的对话：\n{tr}"
-        actual = mod._estimate_text_tokens(full) + mod.COMPACT_MESSAGE_OVERHEAD
+        actual = mod.estimate_tokens([dict(role='system', content=mod._compact_policy(mod.COMPACT_SUMMARY_CHARS)),
+                                      dict(role='user', content=tr)])
         check(f"prompt fits budget at window {window}",
               actual <= budget, f"{actual} > {budget}")
 
@@ -258,9 +257,9 @@ try:
     check("no fixed chars-per-token constant remains",
           not hasattr(mod, "COMPACT_CHARS_PER_TOKEN"))
 
-    cjk, _ = fit(["中" * 400], 100)
-    check("cjk budget measured in tokens not chars",
-          len(cjk) < 400 * 3, f"kept {len(cjk)} chars for a 100-token budget")
+    cjk, _ = fit(['中' * 400], overhead + 100)
+    check('cjk budget measured in tokens not chars', 0 < mod._estimate_text_tokens(cjk) <= 100 and bool(cjk))
+    check('quota errors are not overflow', not mod._looks_like_context_overflow(mod.ChatError('HTTP 429: quota exceeded')))
 
     # ---------- 8. 乐观估算 + 缩减重试 ----------
     # 让服务器前 N 次返回"上下文超长"，之后正常回复

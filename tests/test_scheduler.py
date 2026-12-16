@@ -54,7 +54,7 @@ for bad in ("every", "every 0s", "daily 25:00", "once 2020-01-01T00:00", "weekly
 enabled_prompt = agent.build_system_prompt(
     base, {}, None, "interactive", scheduler_enabled=True
 )
-check("prompt has schedule tools", "create_schedule" in enabled_prompt and "every 30s" in enabled_prompt)
+check("prompt has schedule tools", "create_schedule" in enabled_prompt and "unattended" in enabled_prompt)
 check(
     "prompt schedule disabled",
     "create_schedule" not in agent.build_system_prompt(base, {}, None, "interactive"),
@@ -62,7 +62,7 @@ check(
 run_prompt = agent.build_system_prompt(
     base, {}, None, "scheduled", scheduler_enabled=False, scheduled_run=True
 )
-check("scheduled prompt note", "本次运行由定时任务触发" in run_prompt and "create_schedule" not in run_prompt)
+check("scheduled prompt note", "Scheduled, unattended" in run_prompt and "create_schedule" not in run_prompt)
 
 # ---------- storage ----------
 tasks = [{"id": "abcd1234", "name": "demo", "prompt": "x", "when": "every 1h"}]
@@ -130,7 +130,7 @@ check(
     "read-only scheduled tools",
     scheduled_names == [
         "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
-        "job_output", "job_list", "search_tools",
+        "job_output", "job_list", "search_tools", "read_symbol", "diagnostics", "get_changes",
     ],
     scheduled_names,
 )

@@ -208,20 +208,20 @@ if posix is not None:
 
 # ---------- the system prompt ----------
 prompt = agent.build_system_prompt(ws_root, {}, ws.shell_state)
-check("prompt mentions the shell parameter", "shell 参数" in prompt, prompt[-800:])
+check("prompt mentions the shell parameter", "shell parameter" in prompt, prompt[-800:])
 check(
     "prompt explains the shell syntax rule",
-    "命令语法由 shell 决定" in prompt,
+    "match its syntax" in prompt,
     prompt[-800:],
 )
 check(
     "prompt tells the model to pick a shell",
-    "选择合适的 shell 是你的职责" in prompt,
+    "Choose the shell" in prompt,
     prompt[-800:],
 )
 check(
-    "prompt says the system prompt is not rewritten",
-    "系统提示只在启动时生成" in prompt,
+    "prompt directs live checks to list_shells",
+    "Check list_shells for live state" in prompt,
     prompt[-800:],
 )
 

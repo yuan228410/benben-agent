@@ -47,13 +47,13 @@ check(
 )
 check(
     "command guidance is injected when the shell is on",
-    "宿主机已有环境" in agent.build_system_prompt(
+    "installed project tools" in agent.build_system_prompt(
         tempfile.mkdtemp(prefix="timeout-prompt-"), {}, None, "web"
     ),
 )
 check(
     "command guidance is dropped when the shell is off",
-    "宿主机已有环境"
+    "installed project tools"
     not in agent.build_system_prompt(
         tempfile.mkdtemp(prefix="timeout-prompt-"),
         {},

@@ -345,7 +345,18 @@ for bad in ("abc", True, [1]):
 check("预设步数被采纳", runner_anon._resolve_steps(None, {"max_steps": 7}) == 7)
 
 # ---------------------------------------------------------------------------
-print("\n== 7e. cancel watcher 不泄漏线程 ==")
+print("\n== 7e. 已取消的排队任务不发模型请求 ==")
+server, model, port = start_server([{"content": "不应请求", "tool_calls": []}])
+ws = make_workspace()
+runner = make_runner(ws, port)
+stopped = threading.Event()
+stopped.set()
+result = runner.run("取消的排队任务", parent_cancel=stopped)
+check("取消任务没有执行步骤", result.cancelled and result.steps == 0 and not result.usage)
+check("假模型未收到请求", not model.calls)
+server.shutdown()
+
+print("\n== 7f. 取消传播不泄漏线程 ==")
 server, model, port = start_server([{"content": "完成。", "tool_calls": []}])
 ws = make_workspace()
 runner = make_runner(ws, port)

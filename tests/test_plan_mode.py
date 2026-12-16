@@ -239,16 +239,16 @@ check(
 
 # ---------- system prompt ----------
 plan_prompt = agent.build_system_prompt(ws_root, {}, None, "interactive", plan_mode=True)
-check("prompt has plan section", "当前处于计划模式" in plan_prompt)
+check("prompt has plan section", "Plan mode:" in plan_prompt)
 check("prompt mentions submit_plan", "submit_plan" in plan_prompt)
-check("prompt has mode contract", "工作模式：" in plan_prompt)
-check("prompt allows investigation commands", "运行只读命令了解现状" in plan_prompt)
-check("prompt forbids writing", "不要写或改文件" in plan_prompt)
-check("prompt allows exceptions", "例外：" in plan_prompt)
+check("prompt has mode contract", "## Mode" in plan_prompt)
+check("prompt allows investigation commands", "Only read-only commands for investigation" in plan_prompt)
+check("prompt forbids writing", "do not implement, edit files" in plan_prompt)
+check("prompt allows exceptions", "Exception:" in plan_prompt)
 
 off_prompt = agent.build_system_prompt(ws_root, {}, None, "interactive", plan_mode=False)
-check("prompt off has no plan section", "当前处于计划模式" not in off_prompt)
-check("prompt off keeps mode contract", "工作模式：" in off_prompt)
+check("prompt off has no plan section", "Plan mode:" not in off_prompt)
+check("prompt off keeps mode contract", "## Mode" in off_prompt)
 
 # ---------- config defaults ----------
 config = agent.load_config(os.path.join(root, "defaults.json"))
@@ -309,8 +309,27 @@ result = run_cli([], "/plan\n/exit\n")
 check("cli restores saved plan mode", "plan mode: on" in result.stdout, result.stdout[-800:])
 
 # a one-shot plan task must not wait for an approval that nobody can give
-result = run_cli(["--plan"], "hi\n")
-check("cli one-shot plan does not hang", result.returncode in (0, 1), result.returncode)
+# Stub the HTTP boundary in the child, not the plan or CLI implementation.
+# Keep the test independent of proxy settings, credentials and gateway latency.
+mock_cli = '''
+import io, json, runpy, sys, urllib.request
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+def reply(*args, **kwargs):
+    payload = dict(choices=[dict(message=dict(role='assistant', content='offline-plan-reply'), finish_reason='stop')])
+    response = io.BytesIO(json.dumps(payload).encode())
+    response.status = 200
+    response.headers = {}
+    return response
+with patch.object(urllib.request, 'urlopen', reply):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+result = subprocess.run([sys.executable, '-c', mock_cli, AGENT, '--plan', '--no-stream',
+                         '--api-format', 'openai-chat-completions', '--base-url', 'https://offline.invalid/v1',
+                         '--api-key', 'synthetic'], input='hi\n', text=True, capture_output=True,
+                        env=cli_env, timeout=15)
+check('cli one-shot plan exits with model reply', result.returncode == 0 and 'offline-plan-reply' in result.stdout,
+      (result.stdout + result.stderr)[-400:])
 check("cli one-shot plan no approval prompt", "Approve and execute?" not in result.stdout)
 
 # ---------- Web ----------
