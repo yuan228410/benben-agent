@@ -10,13 +10,13 @@ python3 tests/run_all.py
 
 - `test_agent_reliability.py`、`test_execution_state.py`：任务可靠性与执行状态。
 - `test_tool_modes.py`、`test_tool_workflow.py`：固定字段占位、符号筛选与版本写入、歧义提示、审批与差异输出、后台等待、并行边界、跨请求复用、统计、错误抑制和四协议 Schema。
-- `test_task_center.py`：会话待办、四协议序列化、并发冲突、暂停取消、任务干预、证据与恢复（离线模拟）。
+- `test_task_center.py`：会话待办、归档恢复与清理保护、收尾提醒、工具实时与回放状态一致性、四协议序列化、并发冲突、暂停取消、任务干预、证据与恢复（离线模拟）。
 - `test_task_progress.py`：循环提醒和停止、源码一致性、参数组合、版本关联、混合批次重试、逐路径权限、整批撤销与失败回滚。
 - `python3 -B tests/benchmark_agent_tasks.py`：默认离线；每个协议使用独立目录和脚本化回复，执行读取、跨文件失败、局部重试、诊断和整批撤销，校验文件内容与重试统计。另用同一合成文件比较四协议的重复读取出站字节和整文件/按符号读取请求。`--profile` 仅用于另行授权的联网对比，可多次指定；真实连接测试仅比较合成问答，不执行模型生成的工具调用。
 - `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率、参数归一化、版本行编辑、跨文件预检、批次隔离、并发领取及外部修改保护。
 - `test_cache_gateway.py`、`test_prompt_matrix.py`：缓存网关和请求模式组合。
 - `test_job_cursor.py`、`test_session_lifecycle_cache.py`：后台输出游标、会话生命周期与缓存。
-- `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互，含 1200 次工具回放、4000 行补丁合并与任务变化面板。
+- `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互，含历史懒加载和清空确认、工具语义分组与乱序结果、1200 次工具回放、4000 行补丁合并与任务变化面板。
 
 ## 手动验证（需要真实模型）
 

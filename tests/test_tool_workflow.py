@@ -84,6 +84,7 @@ class Workflow(unittest.TestCase):
                 with patch.object(a.difflib,'unified_diff',wraps=a.difflib.unified_diff) as diff:
                     text = self.call(name, **args)
                     ident = a._save_edit_diff(session, cap)
+                    self.assertEqual(cap.stats,[[e['path'],1,1] for e in edits])
                     self.assertEqual(diff.call_count,len(edits))
             finally:
                 a._EDIT_CAPTURE.reset(token)

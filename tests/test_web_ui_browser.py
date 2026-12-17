@@ -198,6 +198,34 @@ CHECK = r'''
   }
   check(logEl.querySelectorAll('.tool-group .tool-detail').length===3 && logEl.lastElementChild.open,'工具分组或失败显示');
   const oldApi = api;
+  const example=(name,args,id,display={ok:true})=>{
+    addToolDetail('参数',id,name,args);addToolResult('error: 文件原文',id,10,null,null,display);
+  };
+  example('todo',{changes:[{},{}]},'todo1');
+  example('spawn_task',{profile:'review'},'agent1');
+  example('http_request',{},'net1');
+  check(!logEl.lastElementChild.classList.contains('tool-group'),'跨语义误合并');
+  example('read_files',{paths:['a','b']},'query1');
+  example('search',{},'query0');
+  appendStreamThinking('中间思考');finishStreamThinking(5);endStreamThinking();
+  const thought=logEl.lastElementChild, beforeThought=thought.previousElementSibling;
+  example('search',{},'query2');example('get_changes',{},'query3');
+  const q=logEl.lastElementChild;
+  check(thought.parentNode===logEl && thought.previousElementSibling===beforeThought && thought.nextElementSibling===q,'折叠的思考被工具组吞入');
+  check(beforeThought.firstElementChild.textContent.includes('读取 2 个文件 · 搜索 1 次') && q.querySelectorAll('.tool-detail').length===2,'思考两侧分别统计');
+  thought.firstElementChild.click();
+  check(thought.open && !beforeThought.open && !q.open && thought.lastElementChild.getBoundingClientRect().height>0,'思考不能独立展开');
+  q.firstElementChild.click();thought.firstElementChild.click();
+  check(!thought.open && q.open && !beforeThought.open,'折叠思考影响工具组');
+  q.firstElementChild.click();
+  example('edit_file',{},'edit1',{ok:true,stats:[['a.py',2,1]]});
+  example('multi_edit',{},'edit2',{ok:true,stats:[['a.py',1,1],['b.py',5,0]]});
+  check(logEl.lastElementChild.firstElementChild.textContent.includes('2 个文件 · +8 -2 · a.py、b.py'),'编辑去重与行数');
+  for(let i=0;i<5;i++)addToolDetail('参数','unordered'+i,'diagnostics',{});
+  for(const i of [0,1,3,4,2])addToolResult('OK','unordered'+i,1,null,null,{ok:true,state:'checked'});
+  check(logEl.lastElementChild.querySelectorAll('.tool-detail').length===5,'乱序合并');
+  addToolDetail('参数','failed','diagnostics',{});addToolResult('OK','failed',1,null,null,{ok:false});
+  check(logEl.lastElementChild.open&&logEl.lastElementChild.dataset.state==='error','结构化失败优先');
   const oldDetails = [lastToolDetail, toolDetailIndex, liveOut];
   toolDetailIndex = new Map(); liveOut = {}; lastToolDetail = null;
   const longHistory = [];
@@ -206,6 +234,8 @@ CHECK = r'''
     longHistory.push({role:'tool_call',name,arguments:'{}',call_id:'long'+i},
       {role:'tool_result',tool_call_id:'long'+i,text:'x'.repeat(2000)});
   }
+  const mixed=historyChunk([ ...longHistory.slice(0,4), {role:'thinking',text:'历史思考'}, ...longHistory.slice(4,8) ],false,null);
+  check(mixed.children.length===3 && mixed.children[1].matches('.thinking-block') && mixed.querySelectorAll('.tool-group').length===2,'历史回放思考与工具组未分开');
   const replay = historyChunk(longHistory, false, null);
   check(!toolDetailIndex.size && replay.querySelectorAll('.tool-detail').length===1200, '长历史工具索引释放');
   check(!replay.querySelector('pre') && replay.querySelectorAll('.tool-group').length===30, '长历史延迟展开和分组');
@@ -237,6 +267,19 @@ CHECK = r'''
   }
   check(streamBubble._md.start > 6, '冻结已完成块');
   finishStreamBubble();
+  const checkInlineTime = (bubble,label) => {
+    const time=bubble.querySelector('.msg-time');
+    check(time && time.title && time.dateTime,'缺少消息时间 '+label);
+    const range=document.createRange();range.selectNodeContents(time.previousSibling);
+    const rects=range.getClientRects(), last=rects[rects.length-1], stamp=time.getBoundingClientRect();
+    check(stamp.left>last.right && stamp.top<last.bottom && stamp.bottom>last.top,'时间单独占行 '+label);
+  };
+  beginStreamBubble();appendStreamDelta('第一段\n\n回复完成');flushStreamRender();finishStreamBubble();
+  checkInlineTime(logEl.lastElementChild,'流式回复');
+  addMarkdown('- 第一项\n- 第二项');checkInlineTime(logEl.lastElementChild,'列表');
+  addUserMessage('问题\n第二行',[]);checkInlineTime(logEl.lastElementChild,'用户多行');
+  addMarkdown('```js\nx++\n```');
+  check(logEl.lastElementChild.querySelector('code').textContent==='x++' && logEl.lastElementChild.querySelector(':scope > time'),'时间混入代码');
   setSessionStatus('后台状态','b');
   check(el('status').textContent !== '后台状态','状态串会话');
   const pane=sessionPanes.get('a');
@@ -257,6 +300,29 @@ CHECK = r'''
   pane.busy=false; syncSessionControls(); finishQueuedTurn(pane,true);
   await tick();
   check(sent.map(s=>s.message).join(',')==='下一条,第三条,第四条' && sent.every(s=>s.session==='a' && !s.images.length) && inputEl.value==='不要发送','实际排队请求体 '+JSON.stringify(sent));
+  const priorFetch=window.fetch, priorRows=sessionRows;
+  sessionRows=[{uuid:'a',pinned:true},{uuid:'b',pinned:true}];
+  const dot=()=>sessionsEl.querySelector('.session-row .running-dot');
+  let channel;
+  window.fetch=async(path,opts)=>{
+    if(path!=='/api/chat/stream' && !path.startsWith('/api/chat/attach?'))return priorFetch(path,opts);
+    return new Response(new ReadableStream({start(c){channel=c;}}),{headers:{'Content-Type':'text/event-stream'}});
+  };
+  const emit=event=>channel.enqueue(new TextEncoder().encode('data: '+JSON.stringify(event)+'\n\n'));
+  const background=send('后台任务');await tick();
+  visit('b');check(dot()?.dataset.state==='running','切走后运行标记缺失');
+  showApproval({id:'front'});
+  emit({type:'done',session:'a',ok:true});await tick();
+  check(dot()?.dataset.state==='unread' && !pane.busy,'收到 done 后仍等待流关闭才更新后台圆点');
+  check(currentApprovalId==='front' && curPaneKey==='b' && !sendEl.disabled,'后台结束影响前台会话');
+  await background;closeApprovalModal();visit('a');
+  check(!dot(),'切回后仍显示未读');
+  pane.busy=true;syncSessionControls();const attached=attachToTurn('a');await tick();visit('b');
+  emit({type:'approval',text:JSON.stringify({id:'back'})});await tick();
+  check(dot()?.dataset.state==='waiting' && !sessionPanes.get('b').busy && !currentApprovalId,'后台审批状态串到前台');
+  emit({type:'error',text:'模拟失败'});emit({type:'done',ok:false});await attached;
+  check(dot()?.dataset.state==='error' && !sessionRows[1].dotError && !pane.waiting,'后台失败圆点定位');
+  visit('a');window.fetch=priorFetch;sessionRows=priorRows;renderSessionRows();
   let complete;
   api = () => new Promise(resolve => { complete=resolve; });
   const compacting = compactContext(2);
@@ -264,7 +330,34 @@ CHECK = r'''
   complete({session:'a',messages:[],summary:'摘要'});
   await compacting;
   check(currentSession==='b' && logEl===sessionPanes.get('b').el && pane.statusNote.includes('已压缩'),'后台压缩');
-  const makePage = end => ({page:{end,start:end-60,total:180,version:'0'}, messages:Array.from({length:60},(_,i)=>({role:'assistant',text:'历史消息'+(end-60+i),message_index:end-60+i}))});
+  const makePage = end => {
+    const length=150, start=end-length;
+    return {page:{end,start,total:450,version:'0'}, messages:Array.from({length},(_,i)=>({role:i===0?'user':'assistant',text:'历史消息'+(start+i),message_index:start+i}))};
+  };
+  function checkSides(parent,label){
+    const user=parent.querySelector(':scope > .msg.user'), model=parent.querySelector(':scope > .msg.assistant');
+    check(getComputedStyle(user).maxWidth===(innerWidth<=760?'98%':'92%') && getComputedStyle(model).maxWidth===(innerWidth<=760?'98%':'95%'),label+' 气泡最大宽度');
+    const u=user.getBoundingClientRect(), m=model.getBoundingClientRect(), box=parent.getBoundingClientRect();
+    const right=box.left+parent.clientWidth-parseFloat(getComputedStyle(parent).paddingRight);
+    check(Math.abs(u.right-right)<1 && u.left>box.left+5 && u.width<parent.clientWidth/2,label+' 用户气泡未靠右 '+[u.left,u.right,right]);
+    check(Math.abs(m.left-box.left)<1 && m.width<parent.clientWidth/2,label+' 模型气泡未靠左');
+  }
+  // 真实观察器触发预加载，响应到达前用户继续上翻。测屏幕位置而非 scrollTop。
+  const initialPage = makePage(450);
+  let respondEarlier;
+  api = (_,args) => new Promise(resolve => { respondEarlier=()=>resolve(makePage(args.before)); });
+  renderHistory(initialPage.messages,true,null,initialPage.page);
+  await tick();
+  logEl.scrollTop=420;
+  for(let i=0;i<10 && !respondEarlier;i++) await tick();
+  check(respondEarlier && !autoScroll,'上翻未触发历史预加载');
+  logEl.scrollTop=190;
+  await tick();
+  const screenY=node=>node.getBoundingClientRect().top-logEl.getBoundingClientRect().top;
+  const readingMsg=Array.from(logEl.querySelectorAll('.history-page > .msg')).find(node=>screenY(node)>=0);
+  const beforeY=screenY(readingMsg);
+  respondEarlier();await tick();await tick();
+  check(logEl.querySelectorAll('.history-page').length===2 && Math.abs(screenY(readingMsg)-beforeY)<=1 && !autoScroll,'上翻加载后消息跳动 '+[beforeY,screenY(readingMsg)]);
   api = async (_,args) => makePage(args.before);
   const nativeObserver = window.IntersectionObserver;
   let visibility;
@@ -273,18 +366,37 @@ CHECK = r'''
     observe() {}
     disconnect() {}
   };
-  const latest = makePage(180);
+  const latest = makePage(450);
   renderHistory(latest.messages,true,null,latest.page);
   const more = logEl.querySelector('.history-more');
-  more.click(); await tick(); more.click(); await tick();
+  // 禁用原生锚定，覆盖末页隐藏按钮及离屏页重新排版后高度变化。
+  logEl.style.overflowAnchor='none';
+  logEl.scrollTop=260;await tick();
+  const lastPage=logEl.querySelector('.history-page');
+  const pageY=screenY(lastPage);
+  more.click();await tick();
+  check(Math.abs(screenY(lastPage)-pageY)<=1,'加载上一页后位置偏移 '+[pageY,screenY(lastPage)]);
+  const middlePage=logEl.querySelector('.history-page');
+  const middleY=screenY(middlePage);
+  more.click();await tick();
+  check(Math.abs(screenY(middlePage)-middleY)<=1,'加载最后一页后位置偏移 '+[middleY,screenY(middlePage)]);
   check(logEl.querySelectorAll('.history-page').length===3 && more.hidden, '历史游标');
-  check(logEl.textContent.includes('历史消息179'), '最新页');
+  check(logEl.textContent.includes('历史消息449'), '最新页');
+  visibility([{target:lastPage,isIntersecting:false}]);
+  visibility([{target:lastPage,isIntersecting:true}]);await tick();
+  check(lastPage.querySelectorAll('.msg').length===150 && lastPage.textContent.includes('历史消息300'),'首屏回填缺少消息');
   const first = logEl.querySelector('.history-page');
+  checkSides(first,'历史分页');
   visibility([{target:first,isIntersecting:false}]);
   check(first.childElementCount===0 && first.offsetHeight>0,'卸载并保留占位高度');
+  first.style.height=(first.offsetHeight+350)+'px';
+  const restoreY=screenY(lastPage);
   visibility([{target:first,isIntersecting:true}]);
   await tick();
-  check(first.textContent.includes('历史消息0') && first.querySelectorAll('.msg').length===60,'回滚恢复');
+  check(Math.abs(screenY(lastPage)-restoreY)<=1,'回填上方历史页改变阅读位置 '+[restoreY,screenY(lastPage)]);
+  logEl.style.overflowAnchor='';
+  check(first.textContent.includes('历史消息0') && first.querySelectorAll('.msg').length===150,'回滚恢复');
+  checkSides(first,'回滚恢复');
   const staleVisibility = visibility;
   const slots = Array.from(logEl.querySelectorAll('.history-page'));
   const pending = [];
@@ -302,10 +414,12 @@ CHECK = r'''
   check(pending.length===2 && pending.every(p=>p.args.live_tail), '并发回填标记');
   pending[1].resolve({page:{start:0,end:2,version:'new',reset:true},messages:[{role:'assistant',text:'新摘要'}]});
   await tick();
-  pending[0].resolve(makePage(60)); await tick();
+  pending[0].resolve(makePage(150)); await tick();
   appendStreamDelta('继续'); flushStreamRender();
   check(streamBubble===liveBubble && logEl.contains(liveBubble) && liveBubble.textContent.includes('正在回答继续'), '恢复不打断流');
   check(logEl.textContent.includes('新摘要') && logEl.textContent.includes('当前问题') && !logEl.textContent.includes('历史消息') && !logEl.textContent.includes('失败'), '忽略过期响应');
+  await tick();
+  checkSides(logEl,'实时消息');
   finishStreamBubble(); running.controller=null;
   window.IntersectionObserver = nativeObserver;
   // 固定帧顺序：上次贴底的 scroll 事件在最后一大块 Markdown 写入后才送达。
@@ -355,10 +469,11 @@ CHECK = r'''
   setSidebarCollapsed(true,false);
   await new Promise(resolve => setTimeout(resolve, 250));
   check(document.documentElement.scrollWidth<=innerWidth+1 && sendEl.getBoundingClientRect().right<=innerWidth+1,'窄屏溢出');
-  const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t1',status:'in_progress',title:'<img src=x>排版'}]},
+  const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t28',status:'in_progress',title:'<img src=x>排版'}]},
     run:{turn:'r1',seq:4,live:true,start:Date.now()/1000,last:Date.now()/1000,agents:[{id:'a1',batch:'b1',task:'检查',status:'running',steps:3}],timeline:[],files:[{path:'app.py',current:'changed'}]},
     plan:{id:'p',status:'submitted',steps:[{id:'s',title:'确认步骤'}]},goal:null};
   fixture.todo.items.push(...['completed','blocked','pending','cancelled'].map((status,i)=>({id:'t'+(i+2),status,title:'状态示例'})));
+  fixture.todo.history=[{id:'t18',batch:2,status:'completed',title:'另一批'},{id:'t9',batch:1,status:'completed',title:'已归档测试',files:[{path:'test.py',status:'syntax_ok'}]}];
   fixture.run.agents.push({id:'a2',batch:'b1',task:'失败样例',status:'failed',end:1,steps:2});
   fixture.run.checks=[{name:'run_command',state:'exited',code:1},{name:'run_command',state:'exited',code:0}];
   const mutations=[];
@@ -366,7 +481,9 @@ CHECK = r'''
     if(path!=='/api/tasks') throw Error(path);
     if(args.action==='pause'){ mutations.push(args); fixture.run.paused=true; }
     if(args.action==='todo'){ mutations.push(args);Object.assign(fixture.todo.items[0],args.value[0]);fixture.todo.version++; }
-    return JSON.parse(JSON.stringify(fixture));
+    const copy=JSON.parse(JSON.stringify(fixture));
+    if(!args.history){copy.todo.archived=copy.todo.history.length;delete copy.todo.history;}
+    return copy;
   };
   visit('abcd5678');await tick();
   if(!tcPanel.hidden)tc('open').click();
@@ -375,6 +492,8 @@ CHECK = r'''
   tc('open').textContent='任务中心 · '+'超长任务名称'.repeat(30);
   renderContextMeter({window:128000,tokens:32000,percent:25,input:28000,cached:24000,hit:86,reasoning_level:'high'});
   const bar=tc('bar').getBoundingClientRect(),meter=ctxMeterEl.getBoundingClientRect(),btn=toggle.getBoundingClientRect();
+  const inputBox=inputEl.closest('.composer-box').getBoundingClientRect();
+  check(Math.abs(btn.left-inputBox.left)<1 && Math.abs(meter.right-inputBox.right)<1,'任务中心和用量未对齐输入框两侧');
   check(!ctxMeterEl.hidden && Math.abs(bar.right-meter.right)<1 && btn.right<meter.left && Math.abs(btn.top+btn.height/2-meter.top-meter.height/2)<1,'用量未与任务中心同行靠右');
   toggle.click();await tick();check(!tcPanel.hidden && toggle.getAttribute('aria-expanded')==='true','按钮未展开');
   toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
@@ -382,12 +501,17 @@ CHECK = r'''
   }
   check(!tcPanel.hidden && tc('items').textContent.includes('排版')&&!tc('items').querySelector('img'),'任务清单缺失或未转义');
   check(tc('plan').textContent.includes('确认步骤'),'计划未迁移');
+  const todoNumber=id=>tc('items').querySelector(`[data-id="${id}"] > summary`).lastChild.textContent.split(' · ')[0];
+  check(todoNumber('t28')==='1' && todoNumber('t2')==='2' && todoNumber('t3')==='3','当前批次序号未重置或状态分区重复编号');
   const originalTheme=document.documentElement.dataset.theme;
   for(const theme of ['light','dark']) {
     document.documentElement.dataset.theme=theme;
     await new Promise(r=>setTimeout(r,250));
     const badges=[...tc('items').querySelectorAll('.tc-badge')];
-    check(badges.map(b=>b.dataset.tone).join(',')==='active,ok,warn,neutral,off','待办状态映射');
+    check(badges.map(b=>b.dataset.tone).join(',')==='active,ok,warn,neutral,off','待办原序及状态映射');
+    const list=tc('items').querySelector('progress').parentElement;
+    check([...list.querySelectorAll(':scope > details[data-id]')].map(d=>d.dataset.id).join(',')==='t28,t2,t3,t4,cancelled' && list.querySelector('[data-id="t2"] > summary').getClientRects().length,'已完成项未在原位显示');
+    check(list.querySelector('progress').max===4 && list.querySelector('progress').value===1 && !list.querySelector('[data-id="cancelled"]').open,'取消项折叠并排除在进度外');
     check(new Set(badges.slice(0,4).map(b=>getComputedStyle(b).color)).size===4,'主题状态色未区分 '+theme);
     check(tc('plan').querySelector('.plan-status').dataset.tone==='warn','待批准提示色');
   }
@@ -396,6 +520,21 @@ CHECK = r'''
   check(mutations[0].turn==='r1' && tc('controls').textContent.includes('恢复'),'暂停请求未绑定回合');
   const priority=[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('优先级'));
   priority.click();await tick();check(mutations[1].version===3&&fixture.todo.items[0].priority==='high','增量编辑');
+  check(!tc('items').textContent.includes('test.py'),'历史按需加载');
+  tc('items').querySelector('[data-id="history"]').open=true;
+  await new Promise(r=>setTimeout(r,80));
+  check(tc('items').textContent.includes('test.py'),'展开历史读取证据');
+  await tcSlash('todo','history');await tick();
+  const hist=tc('items').querySelector('[data-id="history"]');
+  check(hist.open&&hist.textContent.includes('test.py'),'历史证据');
+  check(todoNumber('t9')==='1' && todoNumber('t18')==='1' && mutations[1].value[0].id==='t28','各历史批次独立编号及当前操作定位');
+  hist.querySelector('[data-id="t9"] button').click();await tick();
+  check(mutations[2].value[0].restore&&mutations[2].value[0].id==='t9','恢复历史任务');
+  const originalConfirm=askConfirm;
+  askConfirm=async()=>false;await tcSlash('todo','clear');check(mutations.length===3,'取消清理');
+  askConfirm=async()=>true;await tcSlash('todo','clear');check(mutations[3].value[0].clear==='confirm','确认清理');
+  askConfirm=originalConfirm;
+  await tcSlash('todo','archive');check(mutations[4].value[0].archive,'手动归档');
   tc('tabs').children[1].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
   check(tc('agents').querySelector('[data-id="a2"] .tc-badge').dataset.tone==='fail','失败代理');
   tc('tabs').children[2].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');

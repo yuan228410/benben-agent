@@ -213,6 +213,74 @@ class Tasks(unittest.TestCase):
         self.assertFalse((self.root/'blocked.py').exists())
         self.assertEqual(a._todos(ws)['items'][0]['status'],'cancelled')
 
+    def test_batches_and_guards(self):
+        a,w=self.a,self.ws
+        w.todo([dict(title='one',status='completed'),dict(title='two')],0)
+        a._center_command(w,'/todo cancel t2')
+        self.assertEqual(a._todo_note(a._todos(w)),'')
+        with self.assertRaises(a.ToolError): w.todo([dict(title='TWO')],2)
+        self.assertEqual(len(a._todos(w)['items']),2)
+        w.todo([dict(title='new')],2)
+        self.assertEqual([r['id'] for r in json.loads(w.todo())['items']],['t3'])
+        self.assertNotIn('history',json.loads(w.todo()))
+        self.assertEqual([r['batch'] for r in json.loads(w.todo(history=True))['history']],[1,1])
+        self.assertNotIn('new',a._center_command(w,'/todo history'))
+        listing=a._center_command(w,'/todo all')
+        self.assertIn('1. [pending] new',listing)
+        self.assertIn('1. [completed] one',listing)
+        self.assertIn('2. [cancelled] two',listing)
+        self.assertIn('ID: t3',listing)
+        self.assertIn('pending',a._center_command(w,'/todo restore t1'))
+        w.todo([dict(id='t1',status='completed')],4)
+        a._center_command(w,'/todo archive')
+        self.assertIn('confirm',a._center_command(w,'/todo clear'))
+        self.assertIn('two',a._center_command(w,'/todo history'))
+        with self.assertRaises(a.ToolError): a._todos(w,[dict(clear='confirm')],5,user=True)
+        a._center_command(w,'/todo clear confirm')
+        self.assertEqual(json.loads(w.todo(history=True))['history'],[])
+        with self.assertRaises(a.ToolError): w.todo([dict(title='two')],7)
+        self.assertIn('t4',a._center_command(w,'/todo add two'))
+        w.todo([dict(id='t4',status='in_progress')],8)
+
+    def test_evidence_survives_archive(self):
+        a,w=self.a,self.ws
+        w.todo([dict(title='verify',status='in_progress')],0)
+        a._todos(w,evidence=dict(name='run_command',state='exited',exit_code=0))
+        self.assertNotIn('events',w.todo())
+        self.assertIn('events',w.todo(proof=True))
+        state=json.loads(w.todo([dict(id='t1',status='completed'),dict(title='next')],1))
+        self.assertEqual({r['id'] for r in state['items']},{'t1','t2'})
+        self.assertIn('events',w.todo(history=True,proof=True))
+        self.assertNotIn('events',w.todo(history=True))
+        a._center_command(w,'/todo restore t1')
+        self.assertIn('events',w.todo(proof=True))
+
+    def test_reminder_is_outbound_once(self):
+        self.ws.todo([dict(title='open',status='in_progress')],0)
+        sent=[]
+        def respond(messages,tools,**kw):
+            sent.append(messages[1]['content'])
+            if len(sent)==1: return call('list_dir',path='.')
+            return dict(role='assistant',content='ok')
+        self.assertTrue(self.run_script(respond))
+        self.assertEqual(len(sent),2)
+        self.assertEqual(sum('Before finishing' in s for s in sent),1)
+        self.assertNotIn('Before finishing',str(self.history))
+        self.assertIn('in_progress',self.ws.todo())
+
+    def test_display_live_and_replay(self):
+        (self.root/'sample.py').write_text('error: literal\n')
+        calls=iter([call('read_file',path='sample.py'),call('diagnostics',paths=['missing.py']),
+                    call('run_command',command='exit 7',timeout_seconds=5),dict(role='assistant',content='ok')])
+        self.ws.allow_shell=True
+        events=[]
+        self.assertTrue(self.run_script(calls,verbose_tools=True,emit=lambda *_:None,emit_data=lambda kind,text,data:events.append((kind,data))))
+        live=[data['display'] for kind,data in events if kind=='tool_result']
+        replay=[item['display'] for item in self.a.history_view(self.history,include_tools=True) if item['role']=='tool_result']
+        self.assertEqual(live,replay)
+        self.assertEqual([x['ok'] for x in live],[True,False,False])
+        self.assertEqual([x['state'] for x in live],['returned','issues','failed'])
+
     def test_checkpoint_api(self):
         a,ws=self.a,self.ws
         web=a.WebSession(ws.session_uuid,self.history[0],conn_resolver=None,client_factory=None,timeout_applier=None,default_workspace=ws)

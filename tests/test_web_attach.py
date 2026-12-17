@@ -55,29 +55,35 @@ def make_session(active=True):
 # 追加和系统提示更新不能让已有分页失效；压缩后自动取得新页。
 paged = make_session(False)
 paged._messages_revision = 1
-paged._messages = [{'role':'user','content':str(i)} for i in range(181)]
+paged._messages = [{'role':'user','content':str(i)} for i in range(371)]
+sizes = []
 indices = []
 end = None
 version = paged.history_page()['page']['version']
 while True:
     data = paged.history_page(end, version)
+    sizes.append(len(data['messages']))
     indices[:0] = [m['message_index'] for m in data['messages']]
     end = data['page']['start']
     if not end:
         break
-assert indices == list(range(181))
+assert sizes == [150, 150, 71]
+assert indices == list(range(371))
 paged._messages.extend([{'role':'user','content':'追加'}, {'role':'assistant','content':'回复'}])
 paged._messages_revision += 1
 paged.replace_system_message({'role':'system','content':'更新系统提示'})
-older = paged.history_page(121, version)
-assert not older['page']['reset'] and older['page']['start'] == 61
-assert [m['message_index'] for m in older['messages']] == list(range(61, 121))
+restored = paged.history_page(371, version)
+assert [m['message_index'] for m in restored['messages']] == list(range(221, 371))
+older = paged.history_page(221, version)
+assert not older['page']['reset'] and older['page']['start'] == 71
+assert [m['message_index'] for m in older['messages']] == list(range(71, 221))
 paged._messages[1:170] = [{'role':'user','content':'摘要', '_compact':True}]
 changed = paged.history_page(10, version)
 assert changed['page']['reset'] and changed['page']['end'] == len(paged._messages)
 assert not paged.history_page(10, changed['page']['version'])['page']['reset']
 assert paged.history_page(121, version, live_tail=True)['page']['end'] == len(paged._messages)-2
-assert paged.history_page(121, changed['page']['version'])['page']['reset']
+assert len(changed['messages']) == 150
+assert paged.history_page(371, changed['page']['version'])['page']['reset']
 class Disk:
     uuid = '12345678-1234-4234-9234-123456789abc'
     path = os.path.join(_tmp_home, 'demo.jsonl')
