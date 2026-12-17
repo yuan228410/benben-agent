@@ -43,7 +43,7 @@ wanted_funcs = [
     "isTableSeparator",
     "renderQuoteBody",
     "renderMarkdown",
-    "scrollLog", "pinLogBottom",
+    "scrollLog", "pinLogBottom", "watchLogLayout",
     "updateScrollButton", "scheduleAutoScroll",
     "atLogBottom",
     "beginStreamBubble",
@@ -108,6 +108,7 @@ const logEl = {
   get scrollTop() { return 0; },
 };
 let autoScroll = true;
+const logResize = null; // Node has no layout engine. Real observation is tested in Chrome.
 function requestAnimationFrame(callback) { return setImmediate(callback); }
 const bubbles = [];
 function makeBubble(tag) {

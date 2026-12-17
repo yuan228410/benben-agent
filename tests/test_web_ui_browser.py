@@ -1,7 +1,7 @@
 """离线 Chrome 验证内嵌 Web UI；使用临时用户目录和合成消息。"""
 import os
 from pathlib import Path
-import re
+import threading
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +14,34 @@ CHECK = r'''
   const el = id => document.getElementById(id);
   const tick = () => new Promise(resolve => setTimeout(resolve, 40));
   const sent = [];
+  const initialApi=api;
+  const restored={session:'restored',messages:[],connection:'session',model:'B18-Standard-6.3',context:{tokens:333,window:8192},model_info:{context_window:8192},reasoning:{label:'high',supported:true}};
+  const displayName=()=>el('ctx-meter').querySelector('.ctx-model')?.textContent;
+  const selectedName=()=>parseSessionChoiceKey(sessionModelEl.value).model;
+  api=async url=>url.startsWith('/api/models')?{current:'Qwen-35B',models:['Qwen-35B'],info:{context_window:4096}}:url.startsWith('/api/session/models')?{current:restored,models:[]}:restored;
+  rememberSession('restored');
+  await runStartupForTest();
+  check(activeSessionId()==='restored' && reasoningEl.value==='high','启动时恢复原会话与思考等级');
+  rememberSession(null);
+  check(displayName()===restored.model && selectedName()===restored.model && modelEl.value==='Qwen-35B','重启恢复模型不一致 '+displayName()+' / '+selectedName());
+  const alternate={...restored,connection:'other',model:'Other',context:{tokens:28,window:2048},reasoning:{label:'low',supported:true}};
+  let deliverRuntime,deliverPicker;
+  api=url=>url.startsWith('/api/session/models')?new Promise(done=>{deliverPicker=done;}):url.includes('?')?Promise.resolve(restored):new Promise(done=>{deliverRuntime=done;});
+  const oldRuntime=loadRuntimeSettings(),oldPicker=loadSessionPicker();
+  visit('other');check(ctxMeterEl.hidden && !selectedName(),'切换时清除已过期的会话信息');
+  applyRuntimeSettings(alternate);
+  deliverRuntime(restored);deliverPicker({current:restored,models:[]});await Promise.all([oldRuntime,oldPicker]);
+  check(displayName()==='Other' && selectedName()==='Other' && reasoningEl.value==='low','旧会话回包不覆盖新会话');
+  const otherLabel=ctxMeterEl.textContent;
+  dispatchStreamEvent({type:'usage_live',data:{tokens:999,window:8192}},'restored');
+  check(ctxMeterEl.textContent===otherLabel,'后台用量不得污染当前会话');
+  api=async ()=>restored;
+  await applySessionModel(restored.connection,restored.model);
+  check(displayName()===restored.model && selectedName()===restored.model && reasoningEl.value==='high','手动切换模型同步用量和思考等级');
+  visit(null);await applySessionModel('other','Other');await loadSessionPicker();
+  check(selectedName()==='Other' && ctxMeterEl.hidden,'未建会话预选不被默认模型替换');
+  pendingModelChoice=null;
+  api=initialApi;
   loadSessions = loadRuntimeSettings = loadSessionPicker = async () => {};
   window.fetch = async (path, opts) => {
     if (path !== '/api/chat/stream') throw Error('离线');
@@ -122,6 +150,33 @@ CHECK = r'''
   check(prefsCount('tasks')===1 && taskStatusEl.querySelector('button'),'预设失败保留并可重试');
   api=async(url,body)=>({task_profiles:{sample:body}});taskStatusEl.querySelector('button').click();await tick();
   check(!prefsCount('tasks') && taskProfiles.sample.description==='保留输入','预设重试成功');
+  populateTaskProfiles({task_profiles:{sample:{read_only:true,tools:['read_file']}},task_tool_catalog:{available:['read_file','write_file','search'],readonly:['read_file','search'],defaults:['search']}});
+  const picker=el('task-profile-detail').querySelector('details');picker.open=true;
+  const toolInput=name=>picker.querySelector(`input[value="${name}"]`);
+  check(toolInput('write_file').disabled && toolInput('read_file').checked,'只读工具过滤');
+  toolInput('read_file').click();await tick();
+  check(taskProfiles.sample.tools.length===0 && picker.querySelector('summary').textContent.includes('0 项'),'取消全部工具');
+  toolInput('search').click();await tick();
+  check(taskProfiles.sample.tools.join(',')==='search','勾选工具保存');
+  taskToolCatalog.sets={'阅读':['search','read_file'],'无工具':[]};
+  let creates=0, bodySent;
+  api=async(url,body)=>{if(!url.endsWith('/save'))return {};creates++;bodySent=body;if(creates===1)throw Error('模拟失败');return {task_profiles:{...taskProfiles,[body.name]:body}};};
+  taskProfileAddEl.click();await tick();
+  const dlg=el('task-create'), formNew=dlg.querySelector('form'),fields=formNew.elements;
+  check(dlg.open && dlg.querySelector('details').open && !creates,'打开可视化新建');
+  check(dlg.scrollWidth<=dlg.clientWidth+1,'创建窗口无横向溢出');
+  fields.key.value='sample';formNew.requestSubmit();check(!creates && dlg.querySelector('[role=alert]').textContent.includes('已存在'),'防止重名');
+  fields.key.value='my-test';fields.template.value='sample';fields.template.dispatchEvent(new Event('change'));
+  dlg.querySelector('.task-sets button').click();
+  const findTool=dlg.querySelector('.task-tool-search');findTool.value='读取';findTool.dispatchEvent(new Event('input'));
+  check(dlg.querySelector('input[value=read_file]').checked && dlg.querySelector('input[value=search]').parentElement.style.display==='none','工具包和用途搜索');
+  dlg.querySelector('input[value=read_file]').click();formNew.requestSubmit();await tick();
+  check(dlg.open && fields.key.value==='my-test' && creates===1,'失败保留创建内容');
+  formNew.requestSubmit();await tick();
+  check(creates===2 && bodySent.create_only && bodySent.tools.join(',')==='search' && taskSelectedProfile==='my-test','重试并选中新建预设');
+  el('task-profile-detail').querySelector('.detail-actions button').click();await tick();
+  check(el('task-create').querySelector('[name=key]').value==='my-test-copy','复制先预览');
+  el('task-create').querySelector('footer button').click();await tick();check(creates===2,'取消不落盘');
   closeSettingsModal();
   api = savedApi;
   visit('a');
@@ -279,11 +334,91 @@ CHECK = r'''
   beginStreamBubble(); finishStreamBubble(longText); paint();
   check(gap()<=1 && logEl.scrollTop>0,'切换会话后未贴底');
   window.requestAnimationFrame=nativeFrame; window.cancelAnimationFrame=nativeCancel;
+  // ResizeObserver 在真实布局阶段交付，虚拟时间的 setTimeout 不能代替绘制帧。
+  const settle = () => new Promise(resolve => nativeFrame(() => nativeFrame(() => nativeFrame(resolve))));
+  await settle();
+  const late = document.createElement('div');
+  late.style.height='380px';
+  logEl.lastElementChild.appendChild(late);
+  await settle();
+  check(autoScroll && gap()<=1,'收尾后气泡二次增高未跟随 '+gap());
+  logEl.style.flex='0 0 140px';
+  await settle();
+  check(autoScroll && gap()<=1,'可视区变矮未贴底 '+gap());
+  logEl.scrollTop-=240; scrolled();
+  const stoppedAt=logEl.scrollTop;
+  late.style.height='620px';
+  await settle();
+  check(!autoScroll && logEl.scrollTop===stoppedAt,'上翻后异步排版抢滚动');
+  scrollBottomEl.click(); scrolled();
+  logEl.style.flex='';
   setSidebarCollapsed(true,false);
   await new Promise(resolve => setTimeout(resolve, 250));
   check(document.documentElement.scrollWidth<=innerWidth+1 && sendEl.getBoundingClientRect().right<=innerWidth+1,'窄屏溢出');
-  document.body.textContent='UI_OK';
-})().catch(e=>document.body.textContent='UI_FAIL '+e.stack);
+  const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t1',status:'in_progress',title:'<img src=x>排版'}]},
+    run:{turn:'r1',seq:4,live:true,start:Date.now()/1000,last:Date.now()/1000,agents:[{id:'a1',batch:'b1',task:'检查',status:'running',steps:3}],timeline:[],files:[{path:'app.py',current:'changed'}]},
+    plan:{id:'p',status:'submitted',steps:[{id:'s',title:'确认步骤'}]},goal:null};
+  fixture.todo.items.push(...['completed','blocked','pending','cancelled'].map((status,i)=>({id:'t'+(i+2),status,title:'状态示例'})));
+  fixture.run.agents.push({id:'a2',batch:'b1',task:'失败样例',status:'failed',end:1,steps:2});
+  fixture.run.checks=[{name:'run_command',state:'exited',code:1},{name:'run_command',state:'exited',code:0}];
+  const mutations=[];
+  api=async(path,args)=>{
+    if(path!=='/api/tasks') throw Error(path);
+    if(args.action==='pause'){ mutations.push(args); fixture.run.paused=true; }
+    if(args.action==='todo'){ mutations.push(args);Object.assign(fixture.todo.items[0],args.value[0]);fixture.todo.version++; }
+    return JSON.parse(JSON.stringify(fixture));
+  };
+  visit('abcd5678');await tick();
+  if(!tcPanel.hidden)tc('open').click();
+  {
+  const toggle=tc('open');
+  tc('open').textContent='任务中心 · '+'超长任务名称'.repeat(30);
+  renderContextMeter({window:128000,tokens:32000,percent:25,input:28000,cached:24000,hit:86,reasoning_level:'high'});
+  const bar=tc('bar').getBoundingClientRect(),meter=ctxMeterEl.getBoundingClientRect(),btn=toggle.getBoundingClientRect();
+  check(!ctxMeterEl.hidden && Math.abs(bar.right-meter.right)<1 && btn.right<meter.left && Math.abs(btn.top+btn.height/2-meter.top-meter.height/2)<1,'用量未与任务中心同行靠右');
+  toggle.click();await tick();check(!tcPanel.hidden && toggle.getAttribute('aria-expanded')==='true','按钮未展开');
+  toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
+  toggle.click();await tick();
+  }
+  check(!tcPanel.hidden && tc('items').textContent.includes('排版')&&!tc('items').querySelector('img'),'任务清单缺失或未转义');
+  check(tc('plan').textContent.includes('确认步骤'),'计划未迁移');
+  const originalTheme=document.documentElement.dataset.theme;
+  for(const theme of ['light','dark']) {
+    document.documentElement.dataset.theme=theme;
+    await new Promise(r=>setTimeout(r,250));
+    const badges=[...tc('items').querySelectorAll('.tc-badge')];
+    check(badges.map(b=>b.dataset.tone).join(',')==='active,ok,warn,neutral,off','待办状态映射');
+    check(new Set(badges.slice(0,4).map(b=>getComputedStyle(b).color)).size===4,'主题状态色未区分 '+theme);
+    check(tc('plan').querySelector('.plan-status').dataset.tone==='warn','待批准提示色');
+  }
+  if(originalTheme) document.documentElement.dataset.theme=originalTheme;else delete document.documentElement.dataset.theme;
+  tc('controls').querySelector('button').click();await tick();
+  check(mutations[0].turn==='r1' && tc('controls').textContent.includes('恢复'),'暂停请求未绑定回合');
+  const priority=[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('优先级'));
+  priority.click();await tick();check(mutations[1].version===3&&fixture.todo.items[0].priority==='high','增量编辑');
+  tc('tabs').children[1].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
+  check(tc('agents').querySelector('[data-id="a2"] .tc-badge').dataset.tone==='fail','失败代理');
+  tc('tabs').children[2].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');
+  check([...tc('files').querySelectorAll('.tc-badge')].map(b=>b.dataset.tone).join(',')==='warn,fail,ok','过期、失败、正常退出颜色');
+  tc('tabs').children[3].click();await tick();
+  const event={turn:'r1',seq:5,start:fixture.run.start,live:true,phase:'request',entry:{kind:'request',at:Date.now()/1000,detail:'首字等待'}};
+  tcEvent('abcd5678',event);tcEvent('abcd5678',event);tcEvent('abcd9999',{...event,seq:6});
+  await new Promise(r=>setTimeout(r,125));
+  check(tcData.run.timeline.length===1&&tc('history').textContent.includes('首字等待'),'事件去重与会话隔离');
+  check(tcPanel.getBoundingClientRect().right<=innerWidth+1&&document.documentElement.scrollWidth<=innerWidth+1,'任务面板溢出');
+  tc('hide').click();await tcLoad('abcd5678');check(tcPanel.hidden,'手动收起没有保留');
+  const guidedPane=sessionPanes.get('abcd5678');guidedPane.busy=true;syncSessionControls();
+  const guideCalls=[];
+  api=async(path,args)=>{guideCalls.push(args);if(args.value==='拒绝')throw Error('stale');return fixture;};
+  for(const [id,action] of [['guide-send','instruction'],['guide-interrupt','interrupt_instruction']]){
+    check(!el(id).hidden && el(id).getBoundingClientRect().right<=innerWidth+1,'引导按钮溢出');
+    inputEl.value='纠正方向';el(id).click();await tick();const req=guideCalls.pop();
+    check(req.action===action&&req.turn==='r1'&&req.session==='abcd5678'&&req.value==='纠正方向'&&!inputEl.value&&!guidedPane.queued,'引导请求与队列隔离');
+  }
+  inputEl.value='拒绝';el('guide-send').click();await tick();check(inputEl.value==='拒绝','失败保留草稿');
+  guidedPane.busy=false;syncSessionControls();check(el('guide-send').hidden&&el('guide-interrupt').hidden,'空闲隐藏引导');
+  console.log('BENBEN_UI_OK');
+})().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
 '''
 
 
@@ -296,7 +431,14 @@ def main():
     html = src.split('WEB_HTML = r"""', 1)[1].split('"""', 1)[0]
     html = html.replace('<head>', '<head><script>window.fetch=async()=>{throw Error("离线")};window.onerror=m=>document.title="UI_FAIL "+m;</script>', 1)
     start = html.index('\n(async () => {\n', html.index('async function send(explicitText)'))
-    html = html[:start] + html[html.index('\n})();', start)+6:]
+    end = html.index('\n})();', start)
+    # 保留真实启动逻辑，只隔离模型显示以外的网络和轮询。
+    startup = html[start+len('\n(async () => {'):end]
+    isolated = ('loadSessions,refreshConnections,loadBots,refreshMCPStatus,refreshSkillStatus,'
+                'loadSSH,refreshSchedules,setInterval').split(',')
+    html = (html[:start] + '\nasync function runStartupForTest(){\n' +
+            ''.join('const '+name+'=async()=>{};\n' for name in isolated) +
+            'const defaultConnectionName=()=>"defaults";\n' + startup + '\n}' + html[end+6:])
     prefix, script = html.rsplit('\n<script>\n', 1)
     script, suffix = script.split('\n</script>', 1)
     assert 'function restoreComposer(' in script and 'function switchToPane(' in script
@@ -306,13 +448,26 @@ def main():
         (Path(tmp)/'check.js').write_text(CHECK)
         page.write_text(html)
         for width in (1280, 390):
-            result = subprocess.run([chrome, '--headless', '--disable-background-networking', '--no-first-run',
-                                     '--user-data-dir='+tmp+'/profile', '--window-size=%s,850'%width,
-                                     '--virtual-time-budget=3000', '--dump-dom', page.as_uri()],
-                                    env=dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, LANG='C.UTF-8'),
-                                    capture_output=True, text=True, timeout=20)
-            if result.returncode or not re.search(r'<body[^>]*>UI_OK</body>', result.stdout):
-                raise AssertionError((result.returncode, re.findall(r'(?:<body[^>]*>|<title>)UI_FAIL[^<]{0,350}',result.stdout),result.stderr[-400:]))
+            # 等待页面主动报告结果，不用虚拟时间跳过动画帧。
+            args = [chrome, '--headless', '--disable-background-networking', '--no-first-run',
+                    '--user-data-dir='+tmp+'/profile', '--window-size=%s,850'%width,
+                    '--enable-logging=stderr', page.as_uri()]
+            env = dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, LANG='C.UTF-8')
+            with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, text=True, errors='replace') as browser:
+                timer = threading.Timer(20, browser.kill)
+                timer.start()
+                try:
+                    for line in browser.stderr:
+                        if 'BENBEN_UI_FAIL' in line:
+                            raise AssertionError(line)
+                        if 'BENBEN_UI_OK' in line:
+                            break
+                    else:
+                        raise AssertionError('Chrome exited or timed out before UI checks completed')
+                finally:
+                    timer.cancel()
+                    browser.terminate()
+                    browser.communicate(timeout=5)
             print(width, 'UI_OK')
 
 

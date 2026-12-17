@@ -10,6 +10,7 @@ python3 tests/run_all.py
 
 - `test_agent_reliability.py`、`test_execution_state.py`：任务可靠性与执行状态。
 - `test_tool_modes.py`、`test_tool_workflow.py`：固定字段占位、符号筛选与版本写入、歧义提示、审批与差异输出、后台等待、并行边界、跨请求复用、统计、错误抑制和四协议 Schema。
+- `test_task_center.py`：会话待办、四协议序列化、并发冲突、暂停取消、任务干预、证据与恢复（离线模拟）。
 - `test_task_progress.py`：循环提醒和停止、源码一致性、参数组合、版本关联、混合批次重试、逐路径权限、整批撤销与失败回滚。
 - `python3 -B tests/benchmark_agent_tasks.py`：默认离线；每个协议使用独立目录和脚本化回复，执行读取、跨文件失败、局部重试、诊断和整批撤销，校验文件内容与重试统计。另用同一合成文件比较四协议的重复读取出站字节和整文件/按符号读取请求。`--profile` 仅用于另行授权的联网对比，可多次指定；真实连接测试仅比较合成问答，不执行模型生成的工具调用。
 - `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率、参数归一化、版本行编辑、跨文件预检、批次隔离、并发领取及外部修改保护。
@@ -200,7 +201,7 @@ python3 tests/test_bots.py
 | `test_mcp.py` | MCP stdio/HTTP 握手、工具注入、增删改、启停、资源/提示词、只读过滤、计划门控、配置持久化、CLI 向导、端到端调用 |
 | `test_outline.py` | `read_file_outline` 多语言解析：Python `ast` 嵌套、Go/Rust/TS/JS 等括号计数、通用回退、截断 |
 | `test_outline_cache.py` | outline 解析缓存：命中后结果一致、不同 `max_items` 不串、文件改动失效、LRU 上限、并发安全、二进制拒绝 |
-| `test_read_files_diff.py` | `read_files` 多文件读取（共享行预算、单文件出错不中断、数量上限）与 `edit_file`/`multi_edit` 的 unified diff 回显 |
+| `test_read_files_diff.py` | `read_files` 多文件读取（共享行预算、单文件出错不中断、数量上限）与 `edit_file`/`multi_edit` 的默认摘要及显式 unified diff 回显 |
 | `test_list_dir.py` | `list_dir` 排序、大小/条目数显示、隐藏文件、非目录报错 |
 | `test_multi_edit.py` | `multi_edit` 跨文件原子提交、顺序应用、失败全回滚 |
 | `test_search_context.py` | `search` 的 `context=N` 前后行、`output=lines`、`max_results` 上限 |
@@ -226,7 +227,7 @@ python3 tests/test_bots.py
 | `test_workspace_isolation_e2e.py` | 多会话工作区端到端：真起 `--web`，两个会话各在一个工作区时各自回报自己的目录、`/api/new` 不再改进程默认（串台根因）、建完 B 后回头问 A 仍报 A 的目录、会话列表里每行各报自己的目录、`/api/shell` 按会话切换且不影响其他会话 |
 | `test_output_offload.py` | 大输出落盘：阈值边界（恰到阈值原样返回、超一字符即落盘）、文件内容与原输出一致且提示里的路径能 `read_file`/`search` 续读、落盘失败退化成截断提示而不谎报文件、文件 0600 与目录 0700、落盘文件随会话删除清理（彻底删除与清空回收站会删、仅移入回收站则保留、多文件全部清掉且不影响其他会话、重复删除与空 uuid 不报错、三条删除路径都挂了清理）、10 MB 硬上限时明确告知文件也缺这一段（不再用「完整输出」措辞）、无空档（超预算一律落盘且声称长度与实际一致）、报错在尾部时仍可见且给模型的长度不超预算、`job_output` 的尾部提示只在真被截断时出现、常量不变量（阈值≥HEAD+TAIL、阈值==MAX_TOOL_OUTPUT、TAIL>0、硬上限>阈值）、调参失当时 head/tail 仍不重叠且省略数不为负 |
 | `test_git_summary_undo.py` | git 输出结构化摘要 + 写文件撤销：`git diff` 摘要报文件数/增删数/文件名清单（超 40 个折叠）、非 diff 内容与空输出不产生摘要、`git status` 按暂存/未暂存/未跟踪三列计数（`MM`/`AD` 两列都算、长格式因翻译依赖不解析）、`git log` oneline 与完整格式两种计数（diff 里的 `-hash` 不算提交）、命令识别（`git -C`/env 前缀/`--no-pager` 识别，`sudo`/`sh -c`/非 git 命令不动）、超阈值 diff 截断后摘要仍在最前面、undo 覆盖 write_file/edit_file/multi_edit 三条路径、multi_edit 逐文件存快照并按逆序回滚、无快照/用掉的 stamp/非法 stamp 的报错、会话隔离、快照上限丢最旧、无会话时写入不被快照失败阻断、真实 git 仓库端到端、只读模式拦 undo、**undo 也走审批**（拒绝后文件不改且快照仍在，可重试）、**写盘失败时快照不被吃掉**（写盘失败时 undo 报错但快照保留，修好后能重试成功）、**CRLF 文件的快照字节保真**（Windows 上 undo 不能往每行之间塞空行，`write_file` 的内容按原样落盘） |
-| `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与磁盘预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、Markdown 往返与非法名拒绝、`save` 与 `all_merged` 形状一致、大小写文件名被跳过且不互相覆盖（大小写不敏感的文件系统上跳过该断言）、未知预设名报错并列出可用名、子代理提示词里的运行时信息（工作目录/步数预算/只读限制）、`manage_task_profile` 的 list/save/delete 与内置预设不可改、工具暴露范围（只读会话/定时任务/子代理都拿不到）、`scheduled_run` 下不提供 `spawn_task` |
+| `test_spawn_task.py` | 任务子代理（`spawn_task`）：子任务独立上下文跑完整循环自给终结论、十个角色实际请求、指定文件/符号/命令执行边界、创建重名保护、预设工具白名单与空集、实际请求和执行一致、原地编辑刷新、只读子任务工具裁剪与 `run_command` 白名单（含 `shell` 参数与参数别名归一）、回传消息经 `clean_assistant_message` 清洗、cancel 从父向子传播且不泄漏 watcher 线程、步数上限与非法 `max_steps` 的归一、禁止嵌套、预设 instructions 注入、内置与磁盘预设按字段合并/覆盖/禁用（开关不会抹掉内置描述）、Markdown 往返与非法名拒绝、`save` 与 `all_merged` 形状一致、大小写文件名被跳过且不互相覆盖（大小写不敏感的文件系统上跳过该断言）、未知预设名报错并列出可用名、子代理提示词里的运行时信息（工作目录/步数预算/只读限制）、`manage_task_profile` 的 list/save/delete 与内置预设不可改、工具暴露范围（只读会话/定时任务/子代理都拿不到）、`scheduled_run` 下不提供 `spawn_task` |
 | `test_registry_concurrency.py` | `ModelRegistry` 并发安全：`resolve()` 走兜底遍历时用快照而非活字典（防止另一个会话 `merge_remote()` 扩容时抛 `dictionary changed size during iteration`）、写操作持锁、`_sse` 的写入在锁内（命令的 stdout/stderr 两个线程会同时写同一个 SSE 流） |
 | `test_loop_detection.py` | 循环检测真的会中断：模型反复用相同参数调只读工具时，先提示两次、再次重复则结束本轮（不是跑满 `max_steps`），最后一条是「本轮停止」告警；**每轮换个文件读、调用各不同但内容都见过时同样判为空转**（这一条能区分「整轮输出完全相同」的旧检测，旧实现会一直跑到步数上限）；改过之后能正常结束；每轮都有真实新内容时不误判（能跑完 10 轮调查）；连续写同一文件不算循环（写操作不参与计数） |
 | `test_tool_cache_isolation.py` | 工具列表缓存按会话隔离：缓存键含会话级的 `plan_mode`，缓存在绑定会话上（CLI 无会话时回落 workspace）、`WebSession` 的 `__slots__` 含缓存字段与失效方法、并发下两种计划模式互不串味、同一状态第二次调用命中缓存 |

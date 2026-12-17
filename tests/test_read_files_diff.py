@@ -3,8 +3,7 @@
 这两个能力都为了减少模型往返：
 - read_files：一次读多个文件。以前每个文件一次 read_file，每次都是一个
   额外的模型轮次，还要各自把调用和结果塞进上下文。
-- unified diff：edit_file / multi_edit 直接回显改了什么，省掉事后单独跑
-  git diff 的那一轮。
+- unified diff：显式请求 full 时回显变更，默认只返回统计及变更区间。
 """
 from pathlib import Path
 import importlib.util
@@ -151,7 +150,7 @@ try:
 
     # ---------- edit_file 回显 diff ----------
     write("edit_me.py", "alpha = 1\nbeta = 2\n")
-    result = ws.edit_file("edit_me.py", "alpha = 1", "alpha = 99")
+    result = ws.edit_file("edit_me.py", "alpha = 1", "alpha = 99", output='full')
     check("edit_file reports the edit", "edited" in result, result)
     check("edit_file includes a diff", "@@" in result, result)
     check("edit_file diff shows old line", "-alpha = 1" in result, result)
@@ -164,13 +163,12 @@ try:
     write("multi.py", "x = 1\nx = 1\n")
     result = ws.edit_file("multi.py", "x = 1", "x = 2", replace_all=True)
     check("replace_all reports count", "2 replacements" in result, result)
-    check("replace_all diff shows both hunks",
-          result.count("-x = 1") >= 1, result)
+    check('replace_all defaults to counts without source', '+2 -2' in result and 'x = ' not in result, result)
 
     # ---------- multi_edit 回显 diff ----------
     write("m1.py", "one = 1\n")
     write("m2.py", "two = 2\n")
-    result = ws.multi_edit(edits=[
+    result = ws.multi_edit(output='full', edits=[
         {"path": "m1.py", "old_string": "one = 1", "new_string": "one = 111"},
         {"path": "m2.py", "old_string": "two = 2", "new_string": "two = 222"},
     ])

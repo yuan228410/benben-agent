@@ -422,7 +422,7 @@ for name in ("explore", "review", "summarize"):
 merged = ba._merge_task_profiles({"explore": {"description": "自定义", "max_steps": 10}})
 check("覆盖后描述是用户的", merged["explore"]["description"] == "自定义")
 check("覆盖后步数是用户的", merged["explore"]["max_steps"] == 10)
-check("review 未被覆盖", "review" in merged and merged["review"]["max_steps"] == 80)
+check("review 未被覆盖", "review" in merged and merged["review"]["max_steps"] == 35)
 
 # 禁用
 orig = ba.BUILTIN_TASK_PROFILES["review"]["enabled"]
@@ -689,6 +689,88 @@ for _ro in (True, False):
           "manage_task_profile" not in _names, str(_names))
 
 # ---------------------------------------------------------------------------
+print('\n== 9a. 预设权限、缓存与实际模型请求 ==')
+ws = make_workspace()
+store = ws.task_profile_store
+profile_path = os.path.join(store.root, 'review.md')
+with open(profile_path, 'w') as f:
+    f.write('---\ndescription: first\nread_only: treu\n---\n')
+review = store.all_merged()['review']
+check('手写拼写错误不会放开写入', review['read_only'] and review['max_steps']==35)
+check('预设原描述', 'first' in _profile_desc(ws))
+with open(profile_path, 'w') as f:
+    f.write('---\ndescription: second\ntools: []\n---\n')
+check('原地更新刷新工具缓存', 'second' in _profile_desc(ws))
+check('空白名单不继承', store.all_merged()['review']['tools']==[])
+store.delete('review')
+store.save(dict(name='limited', tools=['read_file','read_file','write_file','spawn_task']))
+store.save(dict(name='limited', description='edited'))
+check('更新保留白名单且去重', store.get('limited')['tools']==['read_file','write_file','spawn_task'])
+store.save(dict(name='empty',tools=[],enabled=False))
+check('停用仍可编辑', 'empty' not in store.all_merged() and not store.all_merged(include_disabled=True)['empty']['enabled'])
+store.save(dict(name='empty',enabled=True))
+check('正确恢复空清单',store.all_merged()['empty']['tools']==[])
+server, model, port = start_server([
+    {'content':'','tool_calls':[{'id':'c1','type':'function','function':{'name':'search','arguments':'{}'}}]},
+    {'content':'完成。','tool_calls':[]},
+])
+try:
+    runner = make_runner(ws,port)
+    runner.run('只读', profile='limited',read_only=False)
+    check('实际请求只发允许工具',ba._context_tool_names(model.calls[0]['tools'])==['read_file'])
+    check('直接调用被禁工具拒绝', 'not available to this subtask' in model.calls[1]['messages'][-1]['content'])
+    for name,count in [('empty',0),('summarize',5),('explore',7),('review',9),('debug',9),('architect',7),('research',1),('implement',9),('docs',8),('verify',9),('performance',8)]:
+        runner.run('test',profile=name)
+        names=ba._context_tool_names(model.calls[-1].get('tools') or [])
+        check(name+' 请求工具清单',len(names)==count and 'run_command' not in names,str(names))
+    store.save(dict(name='writer',tools=['write_file'],read_only=False))
+    ws.read_only=True
+    runner.run('test',profile='writer',read_only=False)
+    check('父只读优先',not model.calls[-1].get('tools'))
+finally:
+    server.shutdown()
+
+print('\n== 9b. 新建、复制和范围控制 ==')
+ws = make_workspace()
+store = ws.task_profile_store
+roles = store.all_merged()
+check('十个内置预设可发现', len(roles)==10 and all(k+' (' in ba.task_profile_hint(ws) for k in roles))
+store.save(dict(name='docs-copy',scope='docs',tools=['write_file'],read_only=False),create_only=True)
+for key in ('docs-copy','docs'):
+    try:
+        store.save(dict(name=key),create_only=True)
+        check('重复创建应拒绝',False)
+    except ba.TaskProfileError:
+        pass
+fresh=ba.TaskProfileStore(store.root).all_merged()
+check('重新加载仍限制文档',fresh['docs-copy']['scope']=='docs' and fresh['docs-copy']['tools']==['write_file'])
+runner=make_runner(ws,1)
+def scoped(name, **kwargs):
+    preset=fresh[name]
+    scope=ba._TaskScope(ws,preset,**kwargs)
+    tools=[x for x in runner._build_tools(False,preset['tools']) if scope.permits(x['function']['name'])]
+    return runner._filter_dispatch(False,tools,scope)
+def blocked(fn):
+    try:
+        return str(fn()).startswith('error:')
+    except ba.ToolError:
+        return True
+check('文档禁止源码',blocked(lambda:scoped('docs-copy',paths=['a.py'])))
+check('禁止越出工作区',blocked(lambda:scoped('implement',paths=['../a.py'])))
+edit=scoped('implement',paths=['a.py'])
+edit('write_file',dict(path='a.py',content='def foo(): return 1\n'))
+check('只允许指定路径',blocked(lambda:edit('write_file',dict(path='b.py',content='bad'))))
+check('批次中任一越界整体拒绝',blocked(lambda:edit('multi_edit',dict(edits=[dict(path=p,old_string='1',new_string='2') for p in ('a.py','b.py')]))))
+sym=scoped('implement',paths=['a.py'],symbols=['foo'])
+check('禁止用文本替换绕过符号限制',blocked(lambda:sym('edit_file',dict(path='a.py',old_string='1',new_string='2'))))
+version=ws.read_symbol('a.py',['foo'],with_version=True).splitlines()[0].split()[1]
+sym('edit_file',dict(path='a.py',version=version,symbol='foo',new_string='def foo(): return 3'))
+check('允许符号编辑', 'return 3' in ws.read_file('a.py'))
+verify=scoped('verify',commands=['echo verified'])
+check('拒绝额外命令',blocked(lambda:verify('run_command',dict(command='echo other',timeout_seconds=5))))
+check('拒绝后台执行',blocked(lambda:verify('run_command',dict(command='echo verified',background=True,timeout_seconds=5))))
+check('执行允许的命令','verified' in verify('run_command',dict(command='echo verified',timeout_seconds=5)))
+check('授权离开调用即清除',ba._TASK_SCOPE.get() is None)
 print("\n== 10. scheduled_run 排除 spawn_task ==")
 ws_normal = make_workspace()
 ws_normal.scheduled_run = False

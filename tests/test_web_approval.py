@@ -267,11 +267,21 @@ try:
             approval is not None and int(approval.get("timeout") or 0) >= 1,
             approval,
         )
+        current = api('/api/tasks', {})['run']
+        check('approval reflected in running snapshot', current['live'] and current['phase']=='approval', current['phase'])
+        check('task SSE before approval', any(e.get('type')=='task_event' for e in events))
+        paused=api('/api/tasks',dict(action='pause',turn=current['turn']))
+        check('task pause accepted',paused['run']['paused'])
         code, _text = request(
             "/api/approvals/respond",
             {"id": approval["id"], "allow": True},
         )
         check("approval allow response", code == 200, code)
+        event, extra=read_until(response,'tool_result')
+        events.extend(extra)
+        check('current tool completed before pause',event is not None)
+        resumed=api('/api/tasks',dict(action='resume',turn=current['turn']))
+        check('resume accepted',not resumed['run']['paused'])
         done, rest = read_until(response, "done")
         check("approval allow done", done is not None and done.get("ok") is True, done)
         check(
@@ -292,6 +302,8 @@ try:
     finally:
         response.close()
 
+    final=api('/api/tasks',dict(action='files'))['run']
+    check('end snapshot verified after SSE',not final['live'] and final['phase']=='ended' and final['files'][0]['current']=='same',final['phase'])
     response = chat_stream("write deny")
     try:
         approval_event, events = read_until(response, "approval")

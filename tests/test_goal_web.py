@@ -124,6 +124,16 @@ try:
     check("goal API is session-scoped",
           re.search(r"SESSION_SCOPED_PATHS\s*=.*?\"/api/goal\"", html, re.S) is not None)
 
+    code, text = web_api('/api/tasks', {'action':'todo','version':0,'value':[{'title':'web任务'}]})
+    check('web task created',code==200 and json.loads(text)['todo']['version']==1,text)
+    code, text = web_api('/api/tasks', {'action':'todo','version':0,'value':[{'title':'stale'}]})
+    check('web task stale version',code==409,text)
+    code, text = web_api('/api/tasks', {'action':'todo','version':1,'value':[{'id':'t1','status':'cancelled','reason':'停止'}]})
+    check('web user cancellation',code==200 and json.loads(text)['todo']['items'][0]['user_cancelled'],text)
+    code, text = web_api('/api/tasks', {'action':'files'})
+    check('web files snapshot',code==200 and 'checkpoints' in json.loads(text),text)
+    code, text = web_api('/api/tasks', {'action':'pause','turn':'wrong'})
+    check('web task stale run',code==409,text)
     code, text = web_api("/api/goal", {"action": "start", "objective": "修复测试"})
     check("goal start status", code == 200, f"{code} {text}")
     data = json.loads(text)

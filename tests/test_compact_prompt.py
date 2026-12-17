@@ -41,7 +41,7 @@ check("section list matches the template",
       mod.COMPACT_SUMMARY_SECTIONS == expected, mod.COMPACT_SUMMARY_SECTIONS)
 for name in expected:
     check(f"template has ## {name}", f"## {name}" in mod.COMPACT_PROMPT, name)
-check('length target is dynamic', 'Limit: 600 characters' in mod._compact_policy(600))
+check('length target is advisory', 'Aim for about 600 characters' in mod._compact_policy(600))
 rules = [
     ('separate plans and evidence', 'plans, attempts, committed changes, failed checks and verified results'),
     ('omit system instructions', 'system instructions'),
@@ -166,14 +166,47 @@ try:
     reject(Offline('半截', 'length'))
     reject(Offline('## 当前目标\n- 无\n## 关键状态与决策'))
     reject(Offline('说明', tool_calls=[{'id':'fake'}]))
-    reject(Offline('过长' * 300))
+    for size in (151, 2001, 6000):
+        text = '进' * (size - 1) + '末'
+        fake = Offline(text)
+        history = [dict(role='system', content='sys'), dict(role='user', content='细节' * (600 if size == 151 else 16000))]
+        result = mod.compact_history(fake, history, keep=0, context_window=65536)
+        assert result['summary_target_chars'] < size == result['summary_chars']
+        assert len(fake.requests) == 1 and result['summary'] == text and text in history[1]['content']
+        assert result['after_tokens'] < result['before_tokens']
+    reject(Offline('过长' * 3000))
     reject(Offline('会变长'), content='短')
     tiny = Offline()
     reject(tiny, window=128)
     assert not tiny.requests
     empty = Offline('')
     reject(empty, window=16000, content='重复' * 8000)
-    assert 1 < len(empty.requests) <= len(mod.COMPACT_SHRINK_STEPS) + 1
+    assert len(empty.requests) == 2
+    for placeholder in ('## 当前目标\n- 无\n## 关键状态与决策', '暂无有效信息。', '[redacted]', '## 用户约束：暂无'):
+        fake = Offline(placeholder)
+        reject(fake)
+        assert len(fake.requests) == 2
+    for useful in ('## 当前目标：修复压缩，保留历史', '# 已修复，待验收', '【验证结果】通过', '已完成'):
+        fake = Offline(useful)
+        history = [dict(role='system', content='sys'), dict(role='user', content='细节'*600)]
+        result = mod.compact_history(fake, history, keep=0, context_window=4096)
+        assert result['summary'] == useful and len(fake.requests) == 1
+    class Recover(Offline):
+        def chat(self, messages, tools):
+            super().chat(messages, tools)
+            if len(self.requests) == 1:
+                raise mod.ChatError('maximum context length exceeded')
+            return dict(role='assistant', content='## 当前目标' if len(self.requests)==2 else '## 当前目标：完成回归')
+    recovering = Recover()
+    history = [dict(role='system', content='sys'), dict(role='user', content='细节'*6000)]
+    result = mod.compact_history(recovering, history, keep=0, context_window=8192)
+    assert len(recovering.requests) == 3 and result['attempts'] == 2
+    assert result['overflow_retries'] == result['empty_retries'] == 1
+    assert recovering.requests[1][-1] == recovering.requests[2][-1]
+    assert result['summary'] == '## 当前目标：完成回归'
+    for invalid in (Offline('内容' * 5000), Offline('有内容', 'length'), Offline('拒绝', refusal='no')):
+        reject(invalid)
+        assert len(invalid.requests) == 1
     huge = Offline()
     history = [dict(role='system', content='sys'), dict(role='user', content='START_MARK'+'测'*9000+'END_MARK')]
     result = mod.compact_history(huge, history, keep=0, context_window=2048)
