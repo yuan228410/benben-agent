@@ -143,13 +143,36 @@ CHECK = r'''
   }
   check(logEl.querySelectorAll('.tool-group .tool-detail').length===3 && logEl.lastElementChild.open,'工具分组或失败显示');
   const oldApi = api;
-  api = async (_path, args) => ({patch:'--- a/f\n+++ b/f\n@@ -1 +1 @@\n-旧\n+<新>\n'});
+  const oldDetails = [lastToolDetail, toolDetailIndex, liveOut];
+  toolDetailIndex = new Map(); liveOut = {}; lastToolDetail = null;
+  const longHistory = [];
+  for (let i=0; i<1200; i++) {
+    const name = i<600 ? 'read_file' : i<1000 ? 'multi_edit' : 'run_command';
+    longHistory.push({role:'tool_call',name,arguments:'{}',call_id:'long'+i},
+      {role:'tool_result',tool_call_id:'long'+i,text:'x'.repeat(2000)});
+  }
+  const replay = historyChunk(longHistory, false, null);
+  check(!toolDetailIndex.size && replay.querySelectorAll('.tool-detail').length===1200, '长历史工具索引释放');
+  check(!replay.querySelector('pre') && replay.querySelectorAll('.tool-group').length===30, '长历史延迟展开和分组');
+  check(replay.querySelectorAll('[data-category="编辑"].tool-group').length===10, '按编辑类别分组');
+  [lastToolDetail, toolDetailIndex, liveOut] = oldDetails;
+  api = async url => {
+    check(url.includes('part=summary'), '变化面板只读取汇总');
+    return {summary:{task_state:{files:[{path:'<img>',version:'abc',status:'syntax_ok',command_exit:0}]},
+      jobs:[{id:'job-9',state:'running',seconds:2}],activity:[{kind:'observed',path:'a',before:'a',after:'b'}]}};
+  };
+  openContextModal('a','activity'); await tick();
+  check(contextViewEl.textContent.includes('语法通过') && contextViewEl.textContent.includes('job-9') &&
+    contextViewEl.textContent.includes('observed') && !contextViewEl.querySelector('img'), '任务与变化面板');
+  closeContextModal();
+  api = async (_path, args) => ({patch:'--- a/f\n+++ b/f\n@@ -1 +1 @@\n-旧\n'+ '+<新>\n'.repeat(4000)});
   addToolDetail('参数','d1','edit_file',{});
   addToolResult('摘要','d1',5,null,'diff-test');
   const diff = logEl.querySelector('.patch-view');
   diff.parentNode.open = diff.open = true;
   await tick();
   check(diff.querySelector('.patch-add')?.textContent.includes('<新>') && diff.querySelector('.patch-del'), '完整补丁');
+  check(diff.querySelectorAll('.patch-add').length===1 && diff.querySelector('summary').textContent.includes('+4000'), '大补丁节点合并');
   api = oldApi;
   beginStreamBubble();
   for (const text of ['第一段\n\n','```js\n','x=1;\n\n','x++;\n```\n\n','| 列 |\n|---|\n| 值 |']) {

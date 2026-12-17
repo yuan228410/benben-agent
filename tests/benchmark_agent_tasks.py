@@ -9,6 +9,53 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+def workflow(a, client, tmp):
+    """Script the model only; use actual request serializers, turn loop, tools and files."""
+    root = Path(tmp, type(client).__name__)
+    root.mkdir()
+    ws = a['Workspace'](str(root))
+    ws.session_uuid = 'b00bf001'
+    ws.checkpoint_store = a['CheckpointStore'](str(root/'checkpoints'))
+    source = 'def value(): return 7\n'
+    (root/'calc.py').write_text(source, encoding='utf8')
+    (root/'expect.txt').write_text('7', encoding='utf8')
+    history = [dict(role='user',content='把 value 和预期值改为 8，验证后整批还原。')]
+    sizes = []
+    def reply(messages, tools, **kwargs):
+        body = client._build_payload(messages,tools)
+        sizes.append(len(json.dumps(body,ensure_ascii=False).encode()))
+        step = len(sizes)
+        last = messages[-1]['content']
+        if step == 1:
+            name, params = 'read_symbol', dict(path='calc.py', symbols=['value'],with_version=True)
+        elif step == 2:
+            version = last.split()[1]
+            name, params = 'multi_edit', dict(edits=[dict(path='calc.py',symbol='value',version=version,new_string='def value(): return 8'),
+                                                    dict(path='expect.txt',old_string='missing',new_string='8')])
+        elif step == 3:
+            assert (root/'calc.py').read_text()==source and 'batch_id=' in last
+            name, params = 'multi_edit', dict(batch_id=last.split('batch_id=')[1].split()[0], edits=[dict(index=2,old_string='7')])
+        elif step == 4:
+            assert (root/'calc.py').read_text()==source.replace('7','8') and (root/'expect.txt').read_text()=='8', last
+            name, params = 'diagnostics',dict(paths=['calc.py'])
+        elif step == 5:
+            assert 'syntax OK' in last
+            name, params = 'undo',dict(batch=True)
+        else:
+            assert 'undid batch' in last
+            return dict(role='assistant',content='done')
+        call = dict(id='c'+str(step), type='function',function=dict(name=name,arguments=json.dumps(params)))
+        return dict(role='assistant',content='',tool_calls=[call])
+    started=time.monotonic()
+    with patch.object(client,'chat',side_effect=reply):
+        assert a['run_turn'](client,ws,history,8)
+    assert (root/'calc.py').read_text()==source and (root/'expect.txt').read_text()=='7'
+    stats=a['_tool_quality'](history)
+    assert sum(r['attempts'] for r in stats)==5 and sum(r['retries'] for r in stats)==1
+    ws.close()
+    print('离线任务通过：5 次工具，1 次局部重试，6 轮请求字节',sum(sizes),'耗时 ms',round((time.monotonic()-started)*1000,1))
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument('--profile', action='append', help='仅指定已授权的连接；可重复传参比较多个模型，不传则不联网')
@@ -37,6 +84,7 @@ def main():
         for client, mock in protocols:
             print(type(client).__name__, client.model)
             if mock is not None:
+                workflow(a, client, tmp)
                 # Compare serialized tool history before/after outbound reuse, same model and schema.
                 history = [dict(role='user', content='Read the same file twice.')]
                 body = variants[0][1]

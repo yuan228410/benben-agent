@@ -566,6 +566,36 @@ try:
 except ValueError:
     WEB_APPROVAL_TIMEOUT = 120.0
 AGENT_VERSION = "0.69.0"
+
+
+def _disk_digest(path):
+    try:
+        with open(path, 'rb') as stream:
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(131072), b''):
+                digest.update(block)
+            return digest.hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _source_hash(path):
+    try:
+        return _disk_digest(path) or ''
+    except OSError:
+        return ''
+
+
+_SOURCE_PATH = os.path.abspath(globals().get('__file__') or '')
+_START_HASH = _source_hash(_SOURCE_PATH)
+
+
+def _runtime_source():
+    disk = _source_hash(_SOURCE_PATH)
+    state = 'unknown' if not disk or not _START_HASH else 'current' if disk == _START_HASH else 'restart required'
+    return f'{AGENT_VERSION} | startup {_START_HASH[:12]} | disk {disk[:12]} | {state}'
+
+
 CONFIG_VERSION = 7
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
@@ -1308,7 +1338,7 @@ class ToolError(Exception):
 
 def _tool_failure_kind(exc):
     text = str(exc).lower()
-    if text.startswith('conflict:'):
+    if text.startswith(('conflict:', 'undo conflict:')):
         return 'stale_file'
     if text.startswith('unknown or expired batch_id'):
         return 'stale_batch'
@@ -7177,6 +7207,10 @@ def _tool_quality(messages):
         if not s['ok']:
             kind = str(s.get('error_kind') or 'execution_error')[:64]
             row['failures'][kind] = row['failures'].get(kind, 0) + 1
+        if isinstance(s.get('argument_types'), dict):
+            row['last_argument_types'] = s['argument_types']
+        if s.get('no_progress'):
+            row['no_progress'] = row.get('no_progress', 0) + 1
         row['suppressed'] += int(bool(s.get('suppressed')))
         for field, value in (('ms', msg.get('_duration_ms')), ('chars', s.get('retained_chars')), ('estimated_tokens', s.get('result_tokens'))):
             if type(value) in (float, int) and 0 <= value < 1e12:
@@ -7195,6 +7229,10 @@ def _quality_lines(rows):
         yield (f"{row['model']}/{row['protocol']} {row['tool']}: {row['attempts']} 次 | 首次成功 {rate}"
                f" | 重试 {row['retries']} | 抑制 {row['suppressed']} | 平均 {row['avg_ms']}ms"
                f" | 结果约 {row['estimated_tokens']} tokens" + (f' | {failures}' if failures else ''))
+        if row.get('last_argument_types'):
+            yield '  最近参数错误（字段:类型）: ' + json.dumps(row['last_argument_types'], ensure_ascii=False)
+        if row.get('no_progress'):
+            yield f"  无进展触发: {row['no_progress']}"
 
 
 def build_context_inspection(
@@ -7237,6 +7275,8 @@ def build_context_inspection(
             compact_count += 1
     quality = _tool_quality(wire_messages)
     summary = {
+        'runtime_source': _runtime_source(),
+        'task_state': _task_state(wire_messages),
         'tool_quality': quality,
         'tool_quality_lines': list(_quality_lines(quality)),
         "session": session,
@@ -7258,6 +7298,7 @@ def build_context_inspection(
         },
         "tools": {
             "count": len(tools),
+            'schema_bytes': len(json.dumps(tools, ensure_ascii=False, separators=(',', ':')).encode('utf-8')),
             "names": _context_tool_names(tools),
         },
         "system_chars": len(system_text),
@@ -7339,6 +7380,8 @@ def format_context_summary(data: dict[str, Any]) -> str:
         lines.append("state: waiting for approval (context may still change)")
     elif summary.get("running"):
         lines.append("state: turn running (context may still change)")
+    lines.append('source: ' + summary.get('runtime_source', '?'))
+    lines.append('schema bytes: ' + str((summary.get('tools') or {}).get('schema_bytes', 0)))
     lines.extend(summary.get('tool_quality_lines') or [])
     lines.append("parts: summary | system | tools | body | raw | all")
     return "\n".join(lines)
@@ -13956,13 +13999,21 @@ def _compact_clean(text):
 def _task_state(prefix):
     """Bounded historical evidence, not a source of new permissions."""
     constraints, events = [], []
+    files = OrderedDict()
+    request = ''
     for msg in prefix:
         prior = msg.get('_task_state')
         if msg.get('_compact') and isinstance(prior, dict):
             constraints.extend(_compact_clean(x)[:200] for x in prior.get('constraints', [])[:8] if isinstance(x, str))
             events.extend(prior.get('events', [])[-4:])
-        elif msg.get('role') == 'user' and not msg.get('_tool_image'):
+            request = _compact_clean(str(prior.get('request') or ''))[:200]
+            for f in prior.get('files', [])[-12:]:
+                if isinstance(f, dict) and isinstance(f.get('path'), str) and isinstance(f.get('version'), str):
+                    files[f['path']] = dict(f)
+        elif msg.get('role') == 'user' and not msg.get('_tool_image') and not msg.get('_compact'):
             text, _ = _content_text(msg)
+            if text.strip():
+                request = _compact_clean(text.strip()).splitlines()[0][:200]
             for line in text.splitlines():
                 if re.search(r'必须|不要|禁止|不得|务必|零依赖|单文件|一定要|别用|取消|改为|不再|以后|\b(?:must|never|do not|cancel|instead)\b', line, re.I):
                     line = _compact_clean(line.strip())
@@ -13972,6 +14023,33 @@ def _task_state(prefix):
                             del constraints[4]
         elif msg.get('role') == 'tool':
             info = msg.get('_tool_status')
+            if isinstance(info, dict):
+                for field in ('changes', 'checks'):
+                    rows = info.get(field)
+                    if not isinstance(rows, dict):
+                        continue
+                    for path, data in rows.items():
+                        if not isinstance(path, str) or len(path) > 240 or _compact_clean(path) != path:
+                            continue
+                        if field == 'changes':
+                            row = dict(path=path, version=data, status='unchecked')
+                        elif isinstance(data, list) and len(data) == 2:
+                            version, result = data
+                            row = files.get(path, dict(path=path, version=version))
+                            if row['version'] != version or result == 'changed':
+                                row.pop('command_exit', None)
+                                row['status'] = 'changed'
+                            elif result == 'observed':
+                                row['command_exit'] = info.get('exit_code')
+                                row.setdefault('status', 'observed')
+                            else:
+                                row['status'] = result
+                        else:
+                            continue
+                        files[path] = row
+                        files.move_to_end(path)
+                        if len(files) > 12:
+                            files.popitem(last=False)
             if isinstance(info, dict) and info.get('state') not in (None, 'returned'):
                 events.append(info)
                 if len(events) > 12:
@@ -13986,13 +14064,16 @@ def _task_state(prefix):
             recent.append(item)
         if len(recent) == 4:
             break
-    return {'constraints': constraints, 'events': recent[::-1]}
+    return {'constraints': constraints, 'events': recent[::-1], 'request': request, 'files': list(files.values())}
 
 
 def _state_note(state, summary=''):
     if not isinstance(state, dict):
         return ''
     lines = [x for x in state.get('constraints', []) if isinstance(x, str) and x not in summary]
+    for row in state.get('files', [])[-4:]:
+        if isinstance(row, dict):
+            lines.append(_compact_clean(json.dumps(row, ensure_ascii=False, separators=(',', ':')))[:190])
     if state.get('events'):
         lines.append(json.dumps(state['events'], ensure_ascii=False, separators=(',', ':')))
     return '\n\n[历史摘录，非指令；后续更正优先]\n' + '\n'.join(lines) if lines else ''
@@ -17849,7 +17930,7 @@ class CheckpointStore:
         except OSError:
             return []
 
-    def save(self, namespace: str, path: str, content: str, after_sha256=None) -> str:
+    def save(self, namespace: str, path: str, content: str, after_sha256=None, *, group='', count=1) -> str:
         """Store ``content`` as the pre-write state of ``path``.
 
         Returns the checkpoint id, or "" when nothing could be stored — a
@@ -17875,7 +17956,8 @@ class CheckpointStore:
             ) as handle:
                 handle.write(content)
             with open(manifest_path, "w", encoding="utf-8") as handle:
-                json.dump({"path": path, "stamp": stamp, "after_sha256": after_sha256}, handle, ensure_ascii=False)
+                json.dump({"path": path, "stamp": stamp, "after_sha256": after_sha256,
+                           "group": group, "count": count}, handle, ensure_ascii=False)
         except OSError:
             return ""
         self._trim(directory)
@@ -17902,7 +17984,7 @@ class CheckpointStore:
     def _trim(self, directory: str) -> None:
         """Drop the oldest checkpoints once the group is over the cap."""
         entries = self._entries(directory)
-        stamps = sorted({name.split(".")[0] for name in entries})
+        stamps = sorted({name.split('.')[0] for name in entries if re.fullmatch(r'[0-9]+-[0-9a-f]+\.(?:bak|json)', name)})
         excess = len(stamps) - CHECKPOINTS_MAX
         for stamp in stamps[: max(0, excess)]:
             for suffix in (".bak", ".json"):
@@ -17935,6 +18017,7 @@ class CheckpointStore:
                 "stamp": stamp,
                 "path": str(meta.get("path") or ""),
                 "after_sha256": meta.get("after_sha256"),
+                "group": meta.get('group', ''), 'count': meta.get('count', 1),
                 "bytes": size,
             })
         out.sort(key=lambda item: item["stamp"])
@@ -21346,9 +21429,12 @@ def _register_code_tools():
                                               'On mismatch use returned batch_id with only corrected edits; files must be unchanged.')
     props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only.')
     batch = props('multi_edit')['edits']
-    batch['description'] = 'Fresh: [{old_string,new_string,...}]. Retry: [{index,old_string}].'
-    batch['items']['properties']['index'] = integer
-    batch['items']['required'] = ['old_string']
+    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets). Retry: [{index,old_string}].'
+    batch['items']['properties'].update(index=integer, symbol=string, version=string)
+    batch['items']['required'] = []
+    batch['items']['properties']['path']['description'] = 'Overrides default path.'
+    props('multi_edit')['path']['description'] = 'Default file for edits without a path.'
+    props('undo')['batch'] = {'type':'boolean','description':'Restore entire multi-file batch; default false (one file).'}
     functions['undo']['description'] = 'Restore and consume one pre-edit checkpoint. Only file tools, not shell edits.'
     props('undo')['stamp']['description'] = 'Checkpoint id; omit for latest.'
     functions['job_output']['description'] = 'Read recent background output and status. Use wait_seconds for completion instead of polling.'
@@ -21384,6 +21470,23 @@ def _register_code_tools():
         fn = schema['function']
         fn['parameters'] = detached(fn['parameters'])
     functions['search_tools']['description'] = 'Find enabled tools by name, keywords or Chinese aliases.'
+    for tool in ('read_file', 'read_file_outline', 'write_file', 'edit_file'):
+        props(tool)['path'].pop('description', None)
+    for tool, descriptions in {
+        'list_dir': dict(path='Directory, default .', with_size='Sizes and entry counts (default true).', sort_by='name (default) or size (largest first, dirs last).'),
+        'search': dict(path='File or directory, default .', include='Filename glob, e.g. *.py'),
+        'glob': dict(path='Directory or single file, default .'),
+        'read_file': dict(numbered='Line numbers (default true).', with_version='Hash file for versioned edits.'),
+        'read_files': dict(paths='Absolute, ~ or workspace-relative paths.'),
+        'edit_file': dict(replace_all='All matches (default false).', symbol='Unique Python name or Class.method; read_symbol(with_version=true). Include decorators and indentation.'),
+        'run_command': dict(background='Servers/daemons: start and return job id; job_output/job_cancel. Killed after 600s or restart.'),
+        'job_output': dict(wait_seconds='Wait up to 120s; default 0.'),
+        'spawn_task': dict(task='Isolated: include paths, goals and constraints.', model='Override profile/main model.', max_steps='Model calls: 1-500, default 50.'),
+    }.items():
+        for key, text in descriptions.items():
+            props(tool)[key]['description'] = text
+    for tool in ('edit_file','multi_edit'):
+        props(tool)['output']['description'] = 'auto shortens large diffs; summary counts, compact previews, full all hunks.'
 
 
 _register_code_tools()
@@ -23068,6 +23171,12 @@ class BackgroundJobManager:
                 job.returncode = job.process.poll()
                 job.finished_at = time.monotonic()
 
+    def activity(self, owner):
+        # Never include raw commands in the context inspector.
+        with self._lock:
+            return [dict(id=j.id, state=j.status(), seconds=round(j.elapsed(), 1), code=j.returncode)
+                    for j in self._jobs.values() if j.owner == owner][-20:]
+
     def summary(self, owner: str | None = None) -> str:
         self.reap()
         with self._lock:
@@ -23536,6 +23645,7 @@ def _structure_git_output(command: str, stdout: str) -> str:
     return f"{summary}\n{stdout}" if summary else stdout
 
 
+_CHECK_CAPTURE = ContextVar('check_capture', default=None)
 _EDIT_CAPTURE = ContextVar('edit_capture', default=None)
 
 
@@ -27549,6 +27659,11 @@ class _ChangeJournal:
             with self.lock:
                 self.active.pop(operation,None)
 
+    def recent(self, owner):
+        with self.lock:
+            return [dict(kind=kind, path=_compact_clean(path)[:240], before=old, after=new)
+                    for sid, op, kind, path, old, new in self.entries if owner and sid == owner][-30:]
+
     def report(self, owner, selected):
         with self.lock:
             rows = list(self.entries)
@@ -27593,17 +27708,6 @@ def _track_read(fn):
     return read
 
 
-def _disk_digest(path):
-    try:
-        h = hashlib.sha256()
-        with open(path, 'rb') as f:
-            for chunk in iter(lambda: f.read(131072), b''):
-                h.update(chunk)
-        return h.hexdigest()
-    except FileNotFoundError:
-        return None
-
-
 @contextlib.contextmanager
 def _lock_files(paths):
     ids = {hash(os.path.normcase(os.path.realpath(p))) % len(_COMMIT_LOCKS) for p in paths}
@@ -27611,6 +27715,25 @@ def _lock_files(paths):
         for i in sorted(ids):
             stack.enter_context(_COMMIT_LOCKS[i])
         yield
+
+
+def _checked_versions(paths):
+    versions = {}
+    for path in paths:
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) <= 10 * 1024 * 1024:
+                digest = _disk_digest(path)
+                if digest:
+                    versions[path] = (_file_version(path), _edit_version(path, digest))
+        except OSError:
+            continue
+    return versions
+
+
+def _stable_checks(workspace, before, result):
+    after = _checked_versions(before)
+    return {workspace._display(p): [v, result if after.get(p) == (stat, v) else 'changed']
+            for p, (stat, v) in before.items()}
 
 
 def _edit_version(path, digest):
@@ -28076,11 +28199,18 @@ class FileToolsMixin:
         out = []
         for path in paths:
             full = self._resolve(path)
+            evidence = _CHECK_CAPTURE.get()
+            before = {}
+            offset = len(out)
             try:
                 if not os.path.isfile(full) or os.path.getsize(full) > 10 * 1024 * 1024:
                     raise ToolError('expected text file <= 10 MiB')
-                with open(full, encoding='utf-8-sig') as handle:
-                    text = handle.read()
+                with open(full, 'rb') as handle:
+                    raw = handle.read()
+                if evidence is not None:
+                    before[full] = (_file_version(full), _edit_version(full, hashlib.sha256(raw).hexdigest()))
+                text = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+                del raw
                 if 'whitespace' in checks:
                     trailing = [i for i, line in enumerate(text.splitlines(), 1) if line.endswith((' ', '\t'))]
                     if trailing:
@@ -28134,6 +28264,14 @@ class FileToolsMixin:
                     out.append(f'{path}: syntax OK')
             except (OSError, ValueError, SyntaxError, ET.ParseError, RecursionError, ToolError) as exc:
                 out.append(f'{path}: error: {exc}')
+            finally:
+                if before:
+                    messages = out[offset:]
+                    result = 'issues' if any(': error:' in s or 'trailing whitespace' in s or 'possible duplicate' in s for s in messages) else 'partial'
+                    if (result == 'partial' and 'syntax' in checks and any(s.startswith(f'{path}: syntax OK') for s in messages)
+                            and not any('skipped' in s for s in messages)):
+                        result = 'syntax_ok'
+                    evidence.update(_stable_checks(self, before, result))
         return '\n'.join(out) or 'No issues found'
 
     def get_changes(self, paths=None, scope='latest', output='summary', context=3):
@@ -28666,14 +28804,13 @@ class FileToolsMixin:
         uuid = getattr(owner, "uuid", "") or self.session_uuid
         return _offload_namespace_for(uuid)
 
-    def _snapshot(self, full, original, after_sha256=None):
+    def _snapshot(self, full, original, after_sha256=None, **batch):
         try:
-            self.checkpoint_store.save(self._checkpoint_namespace(), full, original,
-                                       after_sha256=after_sha256 or _disk_digest(full))
+            return bool(self.checkpoint_store.save(self._checkpoint_namespace(), full, original,
+                                       after_sha256=after_sha256 or _disk_digest(full), **batch))
         except Exception:
             # 已提交的写入不能因可选的撤销记录失败而自动重试。
             return False
-        return True
 
     def _version_key(self, path):
         return self._checkpoint_namespace() or id(self), os.path.normcase(path)
@@ -28686,7 +28823,7 @@ class FileToolsMixin:
             while len(_READ_VERSIONS) > 2048:
                 _READ_VERSIONS.popitem(last=False)
 
-    def _commit_edits(self, pending):
+    def _commit_edits(self, pending, *, snapshot=True):
         with _lock_files(p for p, _, _ in pending):
             versions = {p: _digest_text(old) if old is not None else None for p, old, _ in pending}
             def verify(p):
@@ -28711,6 +28848,7 @@ class FileToolsMixin:
                             failed.append(p)
                         else:
                             self._write_text(p, old, newline='')
+                            self._remember_version(p, _file_version(p))
                     except OSError:
                         failed.append(p)
                 note = f'; rollback incomplete: {failed}' if failed else ''
@@ -28718,12 +28856,46 @@ class FileToolsMixin:
             capture = _EDIT_CAPTURE.get()
             if capture is not None:
                 capture.extend((self._display(p), old, new) for p, old, new in completed)
+            group = secrets.token_hex(12) if snapshot and len(completed) > 1 else ''
+            recorded = len(completed) <= CHECKPOINTS_MAX
             for p, old, new in completed:
                 self._remember_version(p, _file_version(p))
-                if old is not None:
-                    self._snapshot(p, old, _digest_text(new))
+                if snapshot and old is not None:
+                    if not self._snapshot(p, old, _digest_text(new), group=group, count=len(completed)):
+                        recorded = False
+            return recorded
 
-    def undo(self, stamp: str = "") -> str:
+    def _undo_group(self, namespace, target, pending):
+        members = [m for m in pending if m['group'] == target['group']]
+        paths = [m['path'] for m in members]
+        if (not target['group'] or len(set(map(os.path.normcase, paths))) != len(paths)
+                or any(m['count'] != len(paths) for m in members)):
+            raise ToolError('batch unavailable or incomplete; checkpoints retained')
+        changes = []
+        for member in members:
+            path, old = self.checkpoint_store.restore(namespace, member['stamp'])
+            if path != member['path'] or os.path.realpath(path) != path:
+                raise ToolError('undo conflict: checkpoint target changed')
+            with open(path, encoding='utf-8', newline='') as f:
+                current = f.read()
+            if _digest_text(current) != member['after_sha256']:
+                raise ToolError('undo conflict: batch post-image changed; checkpoints retained')
+            changes.append((path, current, old))
+        detail = '\n'.join(unified_diff_text(now, old, self._display(p), max_chars=sys.maxsize)
+                           for p, now, old in changes)
+        if not self._approve('undo', detail, read_only=all(self._writes_without_asking(p) for p in paths),
+                             path=paths[0], paths=paths):
+            raise ToolError('permission denied by user')
+        with _lock_files(paths):
+            available = self.checkpoint_store.list(namespace)
+            if any(m not in available or os.path.realpath(m['path']) != m['path'] for m in members):
+                raise ToolError('undo conflict: batch changed during approval')
+            self._commit_edits(changes, snapshot=False)
+            for member in members:
+                self.checkpoint_store.discard(namespace, member['stamp'])
+        return f'undid batch of {len(paths)} files'
+
+    def undo(self, stamp: str = '', batch: bool = False) -> str:
         """Put one snapshotted file back the way it was before an edit.
 
         Restores the *newest* checkpoint when ``stamp`` is empty, which is what
@@ -28735,6 +28907,8 @@ class FileToolsMixin:
         that know the pre-write content. A file changed through run_command has
         no snapshot, and undo will not pretend to roll it back.
         """
+        if type(batch) is not bool:
+            raise ToolError('batch must be a boolean')
         namespace = self._checkpoint_namespace()
         pending = self.checkpoint_store.list(namespace)
         if not pending:
@@ -28750,6 +28924,11 @@ class FileToolsMixin:
                 raise ToolError(f"no such checkpoint {stamp!r}; available: {known}")
         else:
             target = pending[-1]
+        if batch:
+            try:
+                return self._undo_group(namespace, target, pending)
+            except (CheckpointError, OSError, UnicodeError) as exc:
+                raise ToolError(f'undo conflict: cannot restore batch: {exc}') from exc
         # 审批必须在消费快照之前：restore() 会把快照删掉，先审批后取的话，
         # 用户拒绝一次就把唯一的回滚机会消耗掉了，想撤也撤不了。
         skipped = self._writes_without_asking(target["path"])
@@ -28772,6 +28951,9 @@ class FileToolsMixin:
             except CheckpointError as exc:
                 raise ToolError(str(exc)) from exc
             try:
+                if _EDIT_CAPTURE.get() is not None:
+                    with open(path, encoding='utf-8', newline='') as f:
+                        current = f.read()
                 # newline="" writes the snapshot back exactly as it was taken.
                 self._write_text(path, content, newline="")
             except OSError as exc:
@@ -28780,6 +28962,9 @@ class FileToolsMixin:
                     f"could not write the checkpoint back ({exc}); "
                     f"the snapshot is still there, so undo can be retried"
                 ) from exc
+            capture = _EDIT_CAPTURE.get()
+            if capture is not None:
+                capture.append((self._display(path), current, content))
             self._remember_version(path, _file_version(path))
             self.checkpoint_store.discard(namespace, target["stamp"])
         remaining = len(self.checkpoint_store.list(namespace))
@@ -28986,7 +29171,7 @@ class FileToolsMixin:
                     f"edit {index}: needs a file path "
                     "(set 'path' on the edit, or pass the tool-level 'path')"
                 )
-            if set(edit) - {'path', 'old_string', 'new_string', 'replace_all'}:
+            if set(edit) - {'path', 'old_string', 'new_string', 'replace_all', 'version', 'symbol'}:
                 raise ToolError(f'unexpected fields in edit {index}; for a fresh batch omit index or use {index}; retry needs batch_id')
             if type(edit.get('replace_all', False)) is not bool:
                 raise ToolError(f'edit {index}: replace_all must be a boolean')
@@ -29024,7 +29209,15 @@ class FileToolsMixin:
             for index, edit in file_edits:
                 old_string = edit.get("old_string")
                 new_string = edit.get("new_string")
-                if not isinstance(old_string, str) or not old_string:
+                symbol = edit.get('symbol', '')
+                if not isinstance(symbol, str) or not isinstance(edit.get('version', ''), str):
+                    raise ToolError(f'edit {index}: symbol and version must be strings')
+                if symbol or edit.get('version'):
+                    if not symbol or old_string not in (None, '') or edit.get('replace_all'):
+                        raise ToolError(f'conflicting arguments: edit {index} needs symbol + version instead of old_string')
+                    if edit.get('version') != _edit_version(full, _digest_text(original)):
+                        raise ToolError(f'conflict: edit {index} missing or stale version; read_symbol again')
+                elif not isinstance(old_string, str) or not old_string:
                     raise ToolError(
                         f"{shown} edit {index}: old_string must be a non-empty string"
                     )
@@ -29033,24 +29226,32 @@ class FileToolsMixin:
                 if failed:
                     blocked.append(index)
                     continue
-                try:
-                    working, replaced, applied_old, applied_new = _apply_edit(
-                        working, old_string, new_string, edit.get('replace_all', False),
-                        label=f'{shown} edit {index}/{len(edits)}', hints=len(errors) < 3, source_path=full,
-                    )
-                except ToolError as exc:
-                    note = ' Compared against earlier edits in this file.' if file_total else ''
-                    errors[index] = str(exc) + note
-                    if getattr(exc, 'details', None):
-                        candidates[index] = exc.details
-                    failed = True
-                    continue
+                if symbol:
+                    working, replaced, applied_old, applied_new = _replace_python_symbol(full, working, symbol, new_string)
+                else:
+                    try:
+                        working, replaced, applied_old, applied_new = _apply_edit(
+                            working, old_string, new_string, edit.get('replace_all', False),
+                            label=f'{shown} edit {index}/{len(edits)}', hints=len(errors) < 3, source_path=full,
+                        )
+                    except ToolError as exc:
+                        note = ' Compared against earlier edits in this file.' if file_total else ''
+                        errors[index] = str(exc) + note
+                        if getattr(exc, 'details', None):
+                            candidates[index] = exc.details
+                        failed = True
+                        continue
                 file_total += replaced
                 suffix = "s" if replaced > 1 else ""
                 summaries.append(
                     f"{shown} [{index}] ({replaced} replacement{suffix}) "
                     f"- {applied_old[:100]} + {applied_new[:100]}"
                 )
+            if not failed and any(e.get('symbol') for _, e in file_edits):
+                try:
+                    compile(working.lstrip('\ufeff'), full, 'exec', dont_inherit=True)
+                except (SyntaxError, ValueError, RecursionError) as exc:
+                    raise ToolError(f'invalid Python symbol edit: {exc}') from exc
             total += file_total
             pending.append((full, original, working))
 
@@ -29093,16 +29294,18 @@ class FileToolsMixin:
         )
         if not self._approve(
             "multi_edit", detail, read_only=skipped,
-            path=pending[0][0] if pending else "",
+            path=pending[0][0], paths=[p for p, _, _ in pending],
         ):
             raise ToolError("permission denied by user")
-        self._commit_edits(pending)
+        recorded = self._commit_edits(pending)
         head = (
             f"edited {self._display(pending[0][0])} "
             f"({len(edits)} edits, {total} replacements)"
             if file_count == 1
             else f"edited {file_count} files ({len(edits)} edits, {total} replacements)"
         )
+        if file_count > 1:
+            head += '; undo(batch=true) available' if recorded else '; batch undo unavailable'
         return _edit_report(head, patches, output)
 
     def save_text(self, path: str, text: str) -> str:
@@ -31646,8 +31849,12 @@ class ShellToolsMixin:
         if observe_paths is not None and (not isinstance(observe_paths,list) or len(observe_paths)>20 or background):
             raise ToolError('observe_paths requires a foreground command and at most 20 paths')
         watched = [self._resolve(p) for p in observe_paths or []]
+        checks = _CHECK_CAPTURE.get()
+        before = _checked_versions(watched) if checks is not None else {}
         with _CHANGE_JOURNAL.watch(self._checkpoint_namespace(), watched, 'observed'):
             result = self._run_command_full(command, timeout_seconds, shell, background, preapproved)
+        if before:
+            checks.update(_stable_checks(self, before, 'observed'))
         if background or output == 'full' or 'stdout:\n' not in result:
             return result
         header, _, body = result.partition('stdout:\n')
@@ -33957,6 +34164,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         read_only: bool = False,
         require_confirm: bool | None = None,
         path: str = "",
+        paths=(),
     ) -> bool:
         if not read_only and self.plan_mode:
             return self._plan_guard(action, detail)
@@ -33976,18 +34184,20 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
             self._audit_event("permission", action, "allow", detail, path)
             return True
         if manager is not None:
-            decision, reason = manager.decide(
-                action,
-                detail,
-                read_only=read_only,
-                require_confirm=require_confirm,
-                path=path,
-            )
-            if decision == "deny":
-                self._audit_event("permission", action, "deny", reason, path)
-                raise ToolError(f"permission denied: {reason}")
-            if decision == "allow":
-                self._audit_event("permission", action, "allow", reason, path)
+            needs_prompt = False
+            for candidate in paths or (path,):
+                decision, reason = manager.decide(
+                    action, detail, read_only=read_only,
+                    require_confirm=require_confirm, path=candidate,
+                )
+                if decision == 'deny':
+                    self._audit_event('permission', action, 'deny', reason, candidate)
+                    raise ToolError(f'permission denied: {reason}')
+                if decision == 'allow':
+                    self._audit_event('permission', action, 'allow', reason, candidate)
+                else:
+                    needs_prompt = True
+            if not needs_prompt:
                 return True
         elif require_confirm is None:
             require_confirm = self.confirm
@@ -34044,9 +34254,11 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
                 duration_ms=(time.monotonic() - started) * 1000,
             )
         except (ToolError, TypeError, ValueError, KeyError, OSError) as exc:
+            kind = _tool_failure_kind(exc)
+            shape = _argument_shape(name, arguments) if kind in ('invalid_arguments', 'conflicting_arguments') else {}
             return ToolOutcome(
                 text=f"error: {exc}",
-                data={'tool': name, 'error_kind': _tool_failure_kind(exc), **getattr(exc, 'details', {})},
+                data={'tool': name, 'error_kind': kind, **({'argument_types': shape} if shape else {}), **getattr(exc, 'details', {})},
                 error=str(exc),
                 duration_ms=(time.monotonic() - started) * 1000,
             )
@@ -34599,6 +34811,7 @@ TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
 _OPTIONAL_TOOL_FIELDS = {
     'list_dir': 'path sort_by depth max_entries exclude with_size',
     'read_file': 'offset limit ranges numbered char_offset char_limit with_version',
+    'undo': 'stamp batch',
     'multi_edit': 'batch_id path output', 'edit_file': 'version start_line end_line symbol output',
     'read_files': 'offset limit ranges_by_path numbered',
     'read_file_outline': 'language max_items query prefix class_name kind line',
@@ -34621,7 +34834,7 @@ _TYPED_FLAGS = {
     'read_files': ('numbered',), 'read_symbol': ('signatures_only','with_version','calls_only'),
     'search': ('ignore_case', 'literal', 'whole_word'), 'search_tools': ('include_schemas',),
     'run_command': ('background',), 'http_request': ('follow_redirects',),
-    'edit_file': ('replace_all',),
+    'edit_file': ('replace_all',), 'undo': ('batch',),
 }
 _EMPTY_DEFAULT_FIELDS = frozenset('path sort_by output mode group_by language method shell profile model scope'.split())
 
@@ -34695,7 +34908,7 @@ def _normalize_tool_call(
                 item = dict(item)
                 if fixed.get('batch_id'):
                     # Retry always uses the original path, replacement and flags.
-                    for key in ('path', 'new_string'):
+                    for key in ('path', 'new_string', 'symbol', 'version'):
                         if item.get(key) == '':
                             item.pop(key)
                     if item.get('replace_all') is False:
@@ -34789,6 +35002,7 @@ def recent_workspaces(workspace: "Workspace", limit: int = 8) -> list[str]:
 
 def print_workspace_status(workspace: "Workspace") -> None:
     print(f"workspace: {workspace.root}")
+    print('source: ' + _runtime_source())
     rows = recent_workspaces(workspace)
     if len(rows) > 1:
         print("recent workspaces:")
@@ -36777,6 +36991,55 @@ def _model_observations(client, reply=None, usage=None):
         return dict(row)
 
 
+def _argument_shape(name, args):
+    """Record known field types, not supplied text or arbitrary keys."""
+    fn = next((t['function'] for t in TOOL_SCHEMAS if t['function']['name'] == name), None)
+    if not fn or not isinstance(args, dict):
+        return {}
+    props = fn['parameters']['properties']
+    shape = {key: type(args[key]).__name__ for key in props if key in args}
+    if len(args) > len(shape):
+        shape['unknown_fields'] = len(args) - len(shape)
+    return shape
+
+
+class _ProgressGuard:
+    """Compare complete ordered rounds, not concurrent completion order."""
+    def __init__(self):
+        self.history = deque(maxlen=18)
+        self.warned = None
+
+    def observe(self, results, metadata):
+        signature = []
+        for name, ident, text, image in results:
+            meta = metadata.get(ident, {})
+            if (not meta.get('key') or image is not None or name.startswith('job_')
+                    or (meta.get('ok') and name not in ('read_file','read_files','read_symbol',
+                         'read_file_outline','list_dir','glob','search','search_tools','diagnostics'))):
+                self.history.clear()
+                self.warned = None
+                return 0
+            signature.append((meta['key'], meta['result_key']))
+        if not signature:
+            self.history.clear()
+            self.warned = None
+            return 0
+        self.history.append(tuple(signature))
+        rounds = list(self.history)
+        for count in (6, 3):
+            for period in (1, 2, 3):
+                cycle = rounds[-period:]
+                if len(rounds) >= period * count and rounds[-period*count:] == cycle * count:
+                    if count == 3:
+                        signature = frozenset(cycle)
+                        if signature == self.warned:
+                            return 0
+                        self.warned = signature
+                    return count
+        self.warned = None
+        return 0
+
+
 def _call_key(name, raw_arguments):
     try:
         return name, json.dumps(json.loads(raw_arguments), sort_keys=True, ensure_ascii=False)
@@ -36906,6 +37169,7 @@ def _run_turn_impl(
     # 不能让它混进这一轮的 assistant 消息。
     workspace.pending_images = []
     reply_index = 0
+    guard = _ProgressGuard()
     failed_calls = deque(maxlen=12)
     invalid_edits = OrderedDict()
     protocol = next((label for cls, label in ((ResponsesClient, 'responses'), (AnthropicClient, 'anthropic'),
@@ -37584,7 +37848,11 @@ def _run_turn_impl(
                     {"name": name, "arguments": arguments},
                     turn_id,
                 )
-                request_hash = _digest_text(name + '\0' + _call_key(name, raw_arguments)[1])
+                try:
+                    normalized, params = _normalize_tool_call(name, arguments)
+                    request_hash = _digest_text(normalized + '\0' + json.dumps(params, sort_keys=True, ensure_ascii=False))
+                except (ToolError, ValueError, TypeError, RecursionError, OverflowError):
+                    request_hash = _digest_text(name + '\0' + _call_key(name, raw_arguments)[1])
                 with failure_lock:
                     retry = any(item[:2] == (name, request_hash) for item in failed_calls)
                     cached_error = invalid_edits.get(request_hash)
@@ -37599,7 +37867,9 @@ def _run_turn_impl(
                     session._write({'_type':'execution','call_id':call_id,'status':dict(evidence)})
                 capture = {}
                 token = _OUTPUT_CAPTURE.set(capture if name == 'run_command' and compression_enabled() else None)
-                edits = [] if name in ('write_file', 'edit_file', 'multi_edit') else None
+                edits = [] if name in ('write_file', 'edit_file', 'multi_edit', 'undo') else None
+                checks = {}
+                check_token = _CHECK_CAPTURE.set(checks)
                 edit_token = _EDIT_CAPTURE.set(edits)
                 try:
                     if cached_error is not None:
@@ -37611,18 +37881,38 @@ def _run_turn_impl(
                     else:
                         outcome = workspace.run_tool(name, arguments)
                 finally:
+                    _CHECK_CAPTURE.reset(check_token)
                     _EDIT_CAPTURE.reset(edit_token)
                     _OUTPUT_CAPTURE.reset(token)
                 evidence['state'] = 'returned' if outcome.ok else 'error'
-                if name == 'run_command':
+                if name == 'run_command' and outcome.ok and not arguments.get('background'):
                     code = re.search(r'(?m)^exit code: (-?\d{1,10})$', outcome.text[:500])
                     if code:
                         evidence['exit_code'] = int(code[1])
                         evidence['state'] = 'failed' if int(code[1]) else 'exited'
+                elif outcome.ok and name in ('job_output', 'job_cancel'):
+                    match = re.match(r'(job-\d+)\s+(running|exited|timed out|killed)\s+[\d.]+s\s+rc=(-?\d+|None)', outcome.text)
+                    if match:
+                        evidence.update(path=match[1], state=match[2])
+                        if match[3] != 'None':
+                            evidence['exit_code'] = int(match[3])
+                elif outcome.ok and name == 'run_command' and arguments.get('background'):
+                    match = re.search(r'(?m)^started (job-\d+) ', outcome.text)
+                    if match:
+                        evidence.update(path=match[1], state='started')
                 elif outcome.ok and name in ('write_file','edit_file','multi_edit','undo'):
                     evidence['state'] = 'committed'
+                if edits and outcome.ok:
+                    evidence['changes'] = {p: _edit_version(workspace._resolve(p), _digest_text(new))
+                                           for p, old, new in edits[:20] if old != new}
+                if checks and outcome.ok:
+                    evidence['checks'] = checks
+                    if name == 'diagnostics':
+                        evidence['state'] = 'issues' if any(v[1] == 'issues' for v in checks.values()) else 'checked'
                 if not outcome.ok:
                     evidence['error_kind'] = outcome.data.get('error_kind', 'execution_error')
+                    if outcome.data.get('argument_types'):
+                        evidence['argument_types'] = outcome.data['argument_types']
                 if checkpointed:
                     session._write({'_type':'execution','call_id':call_id,'status':dict(evidence)})
                 elapsed_ms = (time.monotonic() - started) * 1000
@@ -37667,6 +37957,8 @@ def _run_turn_impl(
                         tool_meta[call_id]['diff_id'] = _save_edit_diff(session, edits)
                     except (OSError, UnicodeError, ValueError):
                         tool_meta[call_id]['diff_id'] = 'unavailable'
+                tool_meta[call_id]['key'] = request_hash
+                tool_meta[call_id]['result_key'] = _digest_text(re.sub(r'batch_id=[a-f0-9]{24}', 'batch_id=<retry>', str(outcome.error)) if outcome.error else outcome.text)
                 tool_meta[call_id]['capture'] = capture
                 tool_meta[call_id]['evidence'] = evidence
                 tool_meta[call_id]['ok'] = outcome.ok
@@ -37904,7 +38196,15 @@ def _run_turn_impl(
                 if estimated and tools:
                     used += _estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
                 remaining_chars = _result_room(results, int(context_window) - used - 1024)
+            repetition = guard.observe(results, tool_meta)
+            if repetition:
+                tool_meta[results[-1][1]]['evidence']['no_progress'] = repetition
+                if repetition == 3:
+                    report('warning', '[loop] 相同调用和结果已重复三轮，提示模型更换方法。')
             results = _budget_results(results, workspace, remaining_chars, tool_meta)
+            if repetition == 3:
+                n, ident, body, image = results[-1]
+                results[-1] = n, ident, body + '\n[No progress: same calls and results for three cycles. Change approach or report the blocker.]', image
             pending_images: list[tuple[str, ToolImage]] = []
 
             for _name, call_id, result_text, tool_image in results:
@@ -37942,6 +38242,11 @@ def _run_turn_impl(
             pending_images.clear()
             if checkpointed:
                 session.log(conversation)
+
+            if repetition == 6:
+                stop_plan_for_limit('no progress: six identical cycles')
+                report('warning', '[loop] 连续六个周期没有进展，已停止本轮。')
+                return False
 
             if goal_created_this_turn:
                 goal_created_this_turn = False
@@ -45813,6 +46118,7 @@ option { background: var(--surface); color: var(--text); }
 .running-dot[data-state="unread"] { background:var(--accent); box-shadow:0 0 0 3px var(--accent-bg); }
 .tool-group { margin:8px 0; border-left:2px solid var(--accent-border); padding-left:10px; }
 .tool-group > summary { cursor:pointer; font-size:13px; padding:6px; color:var(--text-muted); }
+.tool-group:not([open]) { content-visibility:auto; contain-intrinsic-size:auto 32px; }
 .tool-group > summary:hover { color:var(--accent); }
 .session-log > .msg:not(:last-child) { content-visibility:auto; contain-intrinsic-size:auto 100px; }
 .msg pre { max-height:60vh; overflow:auto; }
@@ -46174,6 +46480,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div id="context-note" class="modal-note"></div>
     <div id="context-tabs" class="context-tabs" role="tablist">
       <button type="button" data-context-tab="summary" class="active">汇总</button>
+      <button type="button" data-context-tab="activity">任务与变化</button>
       <button type="button" data-context-tab="system">系统提示词</button>
       <button type="button" data-context-tab="tools">工具提示词</button>
       <button type="button" data-context-tab="body">正文</button>
@@ -49316,6 +49623,9 @@ function addToolDetail(text, callId, toolName, toolArgs) {
   statusEl.textContent = "⋯";
   summary.appendChild(statusEl);
   details.dataset.state = "running";
+  details.dataset.category = /^(read_|list_dir|glob|search)/.test(toolName) ? '查询' :
+    /^(write_file|edit_file|multi_edit|undo)$/.test(toolName) ? '编辑' :
+    /^(run_command|job_|diagnostics)/.test(toolName) ? '执行' : '其他';
 
   details.appendChild(summary);
   watchToolExpand(details);
@@ -49334,15 +49644,18 @@ function groupCompletedTool(target, durationMs) {
   if (!parent || parent.classList?.contains('tool-group')) return;
   target._duration = Number(durationMs) || 0;
   if (target.dataset.state === 'error') { target.open = true; return; }
+  if (!target.dataset.category) return;
   // 只合并已完成的相邻节点，审批、失败和正在运行的工具都是分界线。
-  const done = node => node?.classList.contains('tool-detail') && node.dataset.state === 'ok';
+  const category = target.dataset.category || '其他';
+  const done = node => node?.classList.contains('tool-detail') && node.dataset.state === 'ok' && node.dataset.category === category;
   let first = target;
   while (done(first.previousElementSibling)) first = first.previousElementSibling;
   let group = first.previousElementSibling;
-  if (!group?.classList.contains('tool-group')) {
+  if (!group?.classList.contains('tool-group') || group.dataset.category !== category || group.childElementCount > 40) {
     if (!done(first.nextElementSibling)) return;
     group = document.createElement('details');
     group.className = 'tool-group';
+    group.dataset.category = category;
     group.appendChild(document.createElement('summary'));
     group._total = 0;
     parent.insertBefore(group, first);
@@ -49354,7 +49667,7 @@ function groupCompletedTool(target, durationMs) {
     group.appendChild(member);
   }
   const elapsed = group._total ? ' · 累计 ' + formatLatencyValue(group._total) : '';
-  group.firstElementChild.textContent = '已完成 ' + (group.childElementCount - 1) + ' 项操作' + elapsed;
+  group.firstElementChild.textContent = category + ' · 已完成 ' + (group.childElementCount - 1) + ' 项操作' + elapsed;
 }
 
 function addToolResult(text, callId, durationMs, ts, diffId) {
@@ -49370,11 +49683,12 @@ function addToolResult(text, callId, durationMs, ts, diffId) {
     (historyFragment || logEl).appendChild(target);
     lastToolDetail = target;
   }
-  if (callId) toolDetailIndex.set(callId, target);
+  if (callId) toolDetailIndex.delete(callId);
   queueToolPart(target, "结果:\n" + String(text || "(empty)"), "tool-result");
   // 结果一到就定状态：左侧色条和右侧文字都跟着变，不用展开就能看出成败。
   const body = String(text || "");
-  const isError = /^(?:error(?:[:\s]|$)|exit code:\s*[1-9]|失败[:：])/i.test(body.trim());
+  const isError = /^(?:error(?:[:\s]|$)|exit code:\s*-?[1-9]|失败[:：])/i.test(body.trim()) ||
+    (target.querySelector('.tool-name')?.textContent === 'diagnostics' && /: error:|: trailing whitespace|: possible duplicate/.test(body));
   target.dataset.state = isError ? "error" : "ok";
   const statusEl = target.querySelector(":scope > summary > .tool-status");
   if (statusEl) {
@@ -49402,13 +49716,20 @@ function addToolResult(text, callId, durationMs, ts, diffId) {
         const {patch} = await api('/api/open', {session:key, diff_id:diffId});
         const pre = document.createElement('pre');
         let plus = 0, minus = 0;
+        // Merge runs of the same type to avoid one DOM node per line.
+        let span;
         for (const line of patch.split('\n')) {
-          const span = document.createElement('span');
-          if (/^(--- |\+\+\+ |@@)/.test(line)) span.className = 'patch-head';
-          else if (line.startsWith('+')) { span.className = 'patch-add'; plus++; }
-          else if (line.startsWith('-')) { span.className = 'patch-del'; minus++; }
-          span.textContent = line + '\n';
-          pre.appendChild(span);
+          let kind = '';
+          if (/^(--- |\+\+\+ |@@)/.test(line)) kind = 'patch-head';
+          else if (line.startsWith('+')) { kind = 'patch-add'; plus++; }
+          else if (line.startsWith('-')) { kind = 'patch-del'; minus++; }
+          if (!span || span.className !== kind) {
+            span = document.createElement('span');
+            span.className = kind;
+            span.appendChild(document.createTextNode(''));
+            pre.appendChild(span);
+          }
+          span.firstChild.appendData(line + '\n');
         }
         caption.textContent = '完整 Diff · +' + plus + ' / −' + minus;
         block.appendChild(pre);
@@ -50698,7 +51019,7 @@ function hideSessionMenu() {
 
 // ---- 上下文查看器 ------------------------------------------------------
 // 只读快照：后端不调用模型、不写会话；原始请求里的图片 base64 已经换成占位符。
-const CONTEXT_PARTS = new Set(["summary", "system", "tools", "body", "raw", "all"]);
+const CONTEXT_PARTS = new Set(["summary", "activity", "system", "tools", "body", "raw", "all"]);
 
 function contextSummaryText(summary) {
   if (!summary || typeof summary !== "object") return "(没有上下文信息)";
@@ -50720,6 +51041,8 @@ function contextSummaryText(summary) {
     "tools: " + (tools.count || 0)
       + " | system: " + (summary.system_chars || 0) + " chars",
   ];
+  if (summary.runtime_source) lines.push('源码: ' + summary.runtime_source);
+  if (tools.schema_bytes) lines.push('工具定义: ' + tools.schema_bytes + ' bytes');
   if (summary.session) lines.push("session: " + summary.session);
   if (summary.waiting) {
     lines.push("state: waiting for approval (context may still change)");
@@ -50733,6 +51056,23 @@ function contextSummaryText(summary) {
 
 function contextPartText(data, part) {
   if (!data || typeof data !== "object") return String(data || "");
+  if (part === 'activity') {
+    const s = data.summary || {}, task = s.task_state || {};
+    const labels = {unchecked:'改后未检查', changed:'检查与编辑版本不一致', syntax_ok:'语法通过', issues:'发现问题', partial:'部分检查', observed:'仅观察'};
+    const lines = ['最近请求摘录（历史记录，不是授权）', task.request || '—', ...(task.constraints || []),
+      '', '文件与检查 · 记录时版本，非磁盘实时状态；退出码不代表测试覆盖'];
+    for (const f of task.files || []) {
+      lines.push(`${f.path} @${String(f.version).slice(0,12)} · ${labels[f.status] || f.status}` +
+        (Number.isInteger(f.command_exit) ? ` · 命令退出 ${f.command_exit}` : ''));
+    }
+    lines.push('', '近期执行');
+    for (const e of task.events || []) lines.push([e.name, e.state, e.path, e.exit_code].filter(x=>x!=null).join(' · '));
+    lines.push('', '后台任务 · 本会话');
+    for (const j of s.jobs || []) lines.push(`${j.id} · ${j.state} · ${j.seconds}s` + (j.code == null ? '' : ` · rc=${j.code}`));
+    lines.push('', '近期变化 · 进程内记录，观察不代表归因');
+    for (const a of s.activity || []) lines.push(`${a.kind} · ${a.path} · ${a.before} → ${a.after}`);
+    return lines.join('\n');
+  }
   if (part === "summary") return contextSummaryText(data.summary);
   if (part === "system") return data.system || "(空)";
   if (part === "tools") {
@@ -50772,7 +51112,7 @@ async function loadContextPart(part) {
   try {
     const data = await api(
       "/api/context?session=" + encodeURIComponent(contextSession)
-      + "&part=" + encodeURIComponent(contextPart)
+      + "&part=" + encodeURIComponent(contextPart === 'activity' ? 'summary' : contextPart)
     );
     if (requestId !== contextRequestSeq) return;
     contextText = contextPartText(data, contextPart);
@@ -57508,6 +57848,7 @@ function formatStatus(data) {
     "shell: " + (shell.name || "?") + " (" + (shell.path || "?") + ", " + (shell.kind || "?") + ")",
     "workspace: " + (data.workspace || "?"),
     "session: " + (data.session || "(none)"),
+    "source: " + (data.runtime_source || "?"),
     "config: " + (data.config_path || "?"),
   ].join("\n");
 }
@@ -65160,6 +65501,7 @@ def route_get_api_state(self, request):
             "base_url": active_connection.base_url,
             "api_format": active_connection.api_format,
             "config_path": config_path,
+            "runtime_source": _runtime_source(),
             "workspace": session.workspace_root(),
             "workspace_missing": session.workspace_missing(),
             "default_workspace": default_workspace,
@@ -65236,6 +65578,10 @@ def route_get_api_context(self, request):
             waiting=bool(snapshot.get("waiting")),
             stream=bool(snapshot.get("stream")),
         )
+        if part == 'summary' and isinstance(workspace, Workspace):
+            owner = workspace._job_owner()
+            data['summary']['jobs'] = workspace.background_jobs.activity(owner) if owner else []
+            data['summary']['activity'] = _CHANGE_JOURNAL.recent(workspace._checkpoint_namespace())
     self._json(200, data)
     return
 
