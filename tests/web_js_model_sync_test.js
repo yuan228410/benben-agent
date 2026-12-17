@@ -127,7 +127,11 @@ const MODEL_LISTS = {
 
 const calls = [];
 // 记下服务端侧的"当前状态"，模拟 config.json 真的被改了。
-const server = { active: "minimax", models: { deepseek: "deepseek-flash", minimax: "deepseek-flash" } };
+const server = {
+  active: "minimax",
+  models: { deepseek: "deepseek-flash", minimax: "deepseek-flash" },
+  session: { connection: "minimax", model: "deepseek-flash" },
+};
 
 function jsonResponse(body) {
   return Promise.resolve({
@@ -206,11 +210,44 @@ function fetchStub(url, options) {
               context_window: 128000, max_output_tokens: 8192,
               input: ["text"], output: ["text"], input_known: false, output_known: false,
               supports_tools: true, supports_reasoning: null,
+              api_format: "openai-responses",
               notes: "", source: "fallback", updated: "2026-01-01",
             },
           },
         ],
       }],
+      errors: [],
+    });
+  }
+  if (target.indexOf("/api/session/models") >= 0) {
+    const rows = [];
+    for (const name of Object.keys(MODEL_LISTS)) {
+      const provider = name;
+      for (const model of MODEL_LISTS[name]) {
+        const configured = model === "deepseek-chat" || model === "MiniMax-M2";
+        rows.push({
+          connection: name,
+          provider: provider,
+          model: model,
+          configured: configured,
+          needs_model_info: !configured,
+          has_key: true,
+          source: configured ? "models.json" : "remote",
+        });
+      }
+    }
+    rows.push({
+      connection: "gwm",
+      provider: "custom",
+      model: "gwm-fast",
+      configured: true,
+      needs_model_info: false,
+      has_key: true,
+      source: "models.json",
+    });
+    return jsonResponse({
+      models: rows,
+      current: server.session,
       errors: [],
     });
   }
@@ -244,6 +281,18 @@ function fetchStub(url, options) {
   if (target.indexOf("/api/state") >= 0) return jsonResponse({ session: "aaaaaaaa", model: server.models[server.active] });
   if (target.indexOf("/api/model/info") >= 0) {
     return jsonResponse({ provider: "minimax", connection: "minimax", model: "x", info: {}, needs_model_info: false });
+  }
+  if (target.indexOf("/api/model") >= 0 && method === "POST") {
+    server.session = {
+      connection: body.connection || server.session.connection,
+      model: body.model,
+    };
+    return jsonResponse({
+      connection: server.session.connection,
+      model: server.session.model,
+      info: {},
+      needs_model_info: false,
+    });
   }
   return jsonResponse({});
 }
@@ -370,23 +419,75 @@ function labels() { return modelEl.children.map((o) => o.textContent); }
     JSON.stringify(labels()),
   );
 
-  // ---- 6. 主页底部的会话级选择器用同一套纠正 -------------------------
-  server.models.minimax = "deepseek-flash";
-  await ctx.refreshConnections();
-  const sessionConnEl = el("session-connection");
+  // ---- 6. 主页底部的单一模型下拉：提供者、能力状态和切换请求 --------
+  vm.runInContext("currentSession = 'aaaaaaaa'", ctx);
+  server.session = { connection: "minimax", model: "MiniMax-M4" };
+  await ctx.loadSessionPicker();
   const sessionModelEl = el("session-model");
-  ctx.renderSessionConnections(connectionsPayload().connections, "minimax");
-  await ctx.switchSessionConnection("minimax");
-  await new Promise((r) => setTimeout(r, 50));
+  const sessionOptions = [];
+  for (const group of sessionModelEl.children) {
+    for (const option of group.children || []) {
+      sessionOptions.push({
+        value: option.value,
+        label: option.textContent,
+        group: group.label,
+      });
+    }
+  }
+  const sessionLabels = sessionOptions.map((item) => item.label);
   check(
-    "主页底部也把无效模型换掉了",
-    server.models.minimax === minimaxModels[0],
-    "配置里还是 " + server.models.minimax,
+    "会话模型下拉按连接分组",
+    sessionModelEl.children.length === 3
+      && sessionModelEl.children[0].label === "deepseek"
+      && sessionModelEl.children[1].label === "minimax"
+      && sessionModelEl.children[2].label === "gwm",
+    JSON.stringify(sessionModelEl.children.map((group) => group.label)),
   );
   check(
-    "主页底部的模型下拉里没有无效模型",
-    sessionModelEl.children.map((o) => o.value).indexOf("deepseek-flash") < 0,
-    JSON.stringify(sessionModelEl.children.map((o) => o.value)),
+    "会话模型选项体现提供者",
+    sessionLabels.some((text) => text.indexOf("deepseek / deepseek-chat") >= 0)
+      && sessionLabels.some((text) => text.indexOf("minimax / MiniMax-M4") >= 0),
+    JSON.stringify(sessionLabels),
+  );
+  check(
+    "自定义连接不显示 custom",
+    sessionLabels.some((text) => text.indexOf("gwm / gwm-fast") >= 0)
+      && !sessionLabels.some((text) => text.indexOf("gwm · custom") >= 0)
+      && !sessionLabels.some((text) => text.indexOf("gwm (custom)") >= 0),
+    JSON.stringify(sessionLabels),
+  );
+  check(
+    "会话模型用图标区分已配置和未配置",
+    sessionLabels.some((text) => text.indexOf("✓") >= 0)
+      && sessionLabels.some((text) => text.indexOf("○") >= 0)
+      && !sessionLabels.some((text) =>
+        text.indexOf("已配置") >= 0 || text.indexOf("未配置") >= 0),
+    JSON.stringify(sessionLabels),
+  );
+  check(
+    "会话模型下拉选中当前模型",
+    sessionModelEl.value === JSON.stringify(["minimax", "MiniMax-M4"]),
+    JSON.stringify(sessionModelEl.value),
+  );
+
+  calls.length = 0;
+  sessionModelEl.value = JSON.stringify(["deepseek", "deepseek-chat"]);
+  await sessionModelEl.onchange();
+  await new Promise((r) => setTimeout(r, 50));
+  const sessionSwap = calls.find((c) =>
+    c.method === "POST" && c.url.indexOf("/api/model") >= 0);
+  check(
+    "切换会话模型同时提交连接和模型",
+    sessionSwap && sessionSwap.body
+      && sessionSwap.body.connection === "deepseek"
+      && sessionSwap.body.model === "deepseek-chat"
+      && sessionSwap.body.session === "aaaaaaaa",
+    JSON.stringify(sessionSwap),
+  );
+  check(
+    "切换会话模型不写回连接配置",
+    !calls.some((c) => c.url.indexOf("/api/connections/update-model") >= 0),
+    JSON.stringify(calls.filter((c) => c.url.indexOf("update-model") >= 0)),
   );
 
   // ---- 7. 模型能力表格按 provider 分组，未设置需先加入，移除需保存 ----
@@ -411,6 +512,12 @@ function labels() { return modelEl.children.map((o) => o.textContent); }
       && savedRow.included === true && newRow.included === false,
     JSON.stringify([savedRow.configured, newRow.configured, savedRow.included, newRow.included]),
   );
+  check(
+    "模型协议草稿来自模型能力",
+    savedRow.draft.api_format === ""
+      && newRow.draft.api_format === "openai-responses",
+    JSON.stringify([savedRow.draft.api_format, newRow.draft.api_format]),
+  );
   ctx.capAddRow(newRow);
   check(
     "未设置模型加入后进入已设置",
@@ -424,9 +531,20 @@ function labels() { return modelEl.children.map((o) => o.textContent); }
     "只保存加入的模型",
     addBatch && addBatch.body.items.length === 1
       && addBatch.body.items[0].model === "deepseek-new"
+      && addBatch.body.items[0].api_format === "openai-responses"
       && !addBatch.body.items[0].remove,
     JSON.stringify(addBatch),
   );
+  ctx.openModelInfoModal({
+    context_window: 64000, max_output_tokens: 4096,
+    input: ["text"], output: ["text"], api_format: "anthropic-messages",
+  }, "deepseek", "deepseek-new", "deepseek");
+  check(
+    "模型能力弹窗回填协议",
+    el("mi-api-format").value === "anthropic-messages",
+    JSON.stringify(el("mi-api-format").value),
+  );
+  ctx.closeModelInfoModal();
   check(
     "保存后转为已配置",
     newRow.configured === true && newRow.dirty === false,
@@ -447,6 +565,66 @@ function labels() { return modelEl.children.map((o) => o.textContent); }
       && removeBatch.body.items[0].model === "deepseek-new"
       && removeBatch.body.items[0].remove === true,
     JSON.stringify(removeBatch),
+  );
+
+  // ---- 8. 模型列表原始数据汇总表 --------------------------------
+  const openaiLike = ctx.rawModelSummaryRow({
+    id: "C6-Carbon-4", object: "model", created: 1626777600,
+    owned_by: "openai", supported_endpoint_types: ["openai", "gemini"],
+  });
+  check(
+    "原始模型表提取 OpenAI 风格字段",
+    openaiLike.id === "C6-Carbon-4"
+      && openaiLike.owner === "openai"
+      && openaiLike.endpoints === "openai, gemini"
+      && /^\d{4}-\d{2}-\d{2}$/.test(openaiLike.created)
+      && openaiLike.name === "none"
+      && openaiLike.inputLimit === "none"
+      && openaiLike.outputLimit === "none",
+    JSON.stringify(openaiLike),
+  );
+  const minimaxLike = ctx.rawModelSummaryRow({
+    id: "MiniMax-M3.1-Flash", object: "model", created: 1789556118,
+    owned_by: "minimax",
+  });
+  check(
+    "原始模型表缺失字段显示 none",
+    minimaxLike.endpoints === "none"
+      && minimaxLike.name === "none"
+      && minimaxLike.inputLimit === "none",
+    JSON.stringify(minimaxLike),
+  );
+  const geminiLike = ctx.rawModelSummaryRow({
+    name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro",
+    supportedGenerationMethods: ["generateContent", "countTokens"],
+    inputTokenLimit: 1048576, outputTokenLimit: 65536,
+  });
+  check(
+    "原始模型表提取 Gemini 风格字段",
+    geminiLike.id === "models/gemini-2.5-pro"
+      && geminiLike.name === "Gemini 2.5 Pro"
+      && geminiLike.endpoints === "generateContent, countTokens"
+      && geminiLike.created === "none"
+      && geminiLike.inputLimit === "1048576"
+      && geminiLike.outputLimit === "65536",
+    JSON.stringify(geminiLike),
+  );
+  check(
+    "原始模型表识别 models 数组",
+    ctx.extractRawModelRows({ models: [{ name: "models/gemini-2" }] }).length === 1,
+  );
+  const rawCount = ctx.renderRawModelsTable({ data: [
+    { id: "z-model", owned_by: "openai", created: 1626777600 },
+    { id: "a-model", owned_by: "openai" },
+  ] });
+  check(
+    "原始模型表渲染行并按 ID 排序",
+    rawCount === 2
+      && el("raw-models-tbody").children.length === 2
+      && el("raw-models-tbody").children[0].children[0].textContent === "a-model"
+      && el("raw-models-table-wrap").hidden === false
+      && el("raw-models-summary").textContent === "共 2 个模型",
+    JSON.stringify([rawCount, el("raw-models-tbody").children.length]),
   );
 
   console.log();

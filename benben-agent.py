@@ -21,7 +21,8 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     --api-format FORMAT     接口协议：
                             openai-chat-completions（/chat/completions）、
                             openai-responses（/responses）、
-                            anthropic-messages（/v1/messages）
+                            anthropic-messages（/v1/messages）、
+                            gemini-generate-content（Gemini 原生 generateContent）
                             默认 DEFAULT_API_FORMAT（当前 openai-chat-completions）
     --anthropic-version V   Anthropic API 版本头，默认 2023-06-01
     --anthropic-auth MODE   Anthropic 认证：x-api-key 或 bearer，默认 x-api-key
@@ -262,6 +263,7 @@ from collections import deque, OrderedDict
 import contextlib
 import weakref
 import io
+import itertools
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timedelta
@@ -372,7 +374,12 @@ API_FORMATS = (
     "openai-chat-completions",
     "openai-responses",
     "anthropic-messages",
+    "gemini-generate-content",
 )
+# Presets that historically offered the OpenAI/Anthropic-compatible trio keep
+# that list; Gemini native is selected explicitly for custom connections or
+# per-model protocol overrides.
+PRESET_API_FORMATS = API_FORMATS[:3]
 DEFAULT_API_FORMAT = "openai-chat-completions"
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 # DeepSeek 当前的模型名。原名 deepseek-chat / deepseek-reasoner 已废弃，
@@ -588,7 +595,7 @@ DEFAULT_ANTHROPIC_AUTH = "x-api-key"
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "label": "DeepSeek",
-        "formats": API_FORMATS,
+        "formats": PRESET_API_FORMATS,
         "default_format": "openai-chat-completions",
         # 三种协议的根不一样，这是唯一不能靠改后缀推出来的地方。
         # Responses 用 /v1（客户端还会再补一层，实测多一层也认）。
@@ -603,7 +610,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
     "minimax": {
         "label": "MiniMax",
-        "formats": API_FORMATS,
+        "formats": PRESET_API_FORMATS,
         "default_format": "openai-chat-completions",
         "base_urls": {
             "openai-chat-completions": "https://api.minimaxi.com/v1",
@@ -619,7 +626,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
     "kimi": {
         "label": "Kimi",
-        "formats": API_FORMATS,
+        "formats": PRESET_API_FORMATS,
         "default_format": "openai-chat-completions",
         "base_urls": {
             "openai-chat-completions": "https://api.moonshot.cn/v1",
@@ -635,7 +642,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
     "qwen": {
         "label": "千问 Qwen",
-        "formats": API_FORMATS,
+        "formats": PRESET_API_FORMATS,
         "default_format": "openai-chat-completions",
         # 百炼的 Anthropic 兼容端点不是 /anthropic 后缀，而是一个独立路径，
         # 且必须以 Bearer 认证。预置里只能写通用域名；用业务空间专属域名
@@ -1269,7 +1276,7 @@ GOAL_CREATION_NOTE = 'Use create_goal only for explicit requests for persistent 
 SHELL_PROMPT_SECTION = """## Commands
 Use installed project tools; verify versions and current time when relevant. Choose the shell parameter and match its syntax. Keep temporary files local."""
 WRITE_PROMPT_SECTION = """## Editing
-Apply requested changes with file tools. Group related edits atomically where possible."""
+Apply requested changes with file tools. Group related edits atomically. Use short unique anchors; split unrelated changes. Retry a failed batch by ID rather than copying unchanged edits."""
 NETWORK_PROMPT_SECTION = """## Public lookup
 Public reads need no separate approval within policy. Check volatile facts against trusted sources; cite publication and lookup dates."""
 READ_ONLY_PROMPT_SECTION = "Read-only workspace: do not modify files or run mutating commands. Suggest changes instead."
@@ -1297,6 +1304,33 @@ class WorkspaceError(Exception):
 
 class ToolError(Exception):
     """Raised when a tool call fails; the message is shown back to the model."""
+
+
+def _tool_failure_kind(exc):
+    text = str(exc).lower()
+    if text.startswith('conflict:'):
+        return 'stale_file'
+    if text.startswith('unknown or expired batch_id'):
+        return 'stale_batch'
+    if 'ambiguous symbol' in text:
+        return 'ambiguous_symbol'
+    if 'symbol not found' in text:
+        return 'not_found'
+    if text.startswith('invalid python symbol edit'):
+        return 'syntax_error'
+    if 'unexpected fields' in text or 'must preserve definition indentation' in text:
+        return 'invalid_arguments'
+    if 'old_string occurs' in text:
+        return 'ambiguous_match'
+    if 'old_string not found' in text:
+        return 'whitespace_mismatch' if 'check indentation, tabs' in text else 'not_found'
+    if text.startswith(('conflicting ', 'choose ')):
+        return 'conflicting_arguments'
+    if isinstance(exc, (TypeError, ValueError)) or 'must be' in text or text.startswith(('expected ', 'unexpected ', 'retry needs', 'retry edits')):
+        return 'invalid_arguments'
+    if isinstance(exc, FileNotFoundError) or text.startswith(('not a file:', 'not a directory:')):
+        return 'not_found'
+    return 'execution_error'
 
 
 class ImageError(Exception):
@@ -1584,14 +1618,11 @@ def _merge_tool_arguments(existing: str, fragment: str) -> str:
     """
     if not fragment:
         return existing
-    if not existing or fragment == existing:
+    if not existing:
         return fragment
-    if _arguments_complete(fragment) and len(fragment) >= len(existing):
-        accumulated = (existing + fragment).strip()
-        if accumulated != fragment.strip() and not _arguments_complete(accumulated):
-            return fragment
-        if accumulated == fragment.strip():
-            return fragment
+    # A nested object can be a complete fragment without being a snapshot.
+    if fragment.startswith(existing) and _arguments_complete(fragment):
+        return fragment
     return existing + fragment
 
 
@@ -1626,6 +1657,55 @@ def _unsupported_option(detail: str, field: str) -> bool:
 
 class _CacheOptionRejected(ChatError):
     """仅由尚未接收响应正文的 HTTP 参数拒绝触发。"""
+
+
+_PROTOCOL_FIELDS = frozenset({
+    '_protocol_scope', '_thinking_blocks', '_anthropic_order', '_responses_order',
+    '_gemini_text_signature', '_gemini_call_signatures', '_gemini_order', '_chat_reasoning',
+})
+
+
+class ModelResult(NamedTuple):
+    finish_reason: str
+    raw_reason: str
+    incomplete: bool
+    tool_error: str
+
+    @property
+    def completed(self):
+        return not self.incomplete and not self.tool_error and self.finish_reason in ('stop', 'tool_calls')
+
+
+def _tool_batch_error(message, finish):
+    """Validate before any history-only repair. Reject the entire batch."""
+    calls = message.get('tool_calls')
+    if not calls:
+        return ''
+    if not isinstance(calls, list):
+        raise ChatError('invalid tool call list')
+    seen = set()
+    error = '' if finish in (None, '', 'stop', 'tool_calls') else f'incomplete tool batch ({finish})'
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            raise ChatError('invalid tool call structure')
+        ident = call.get('id') or f'call_{index}'
+        if not isinstance(ident, str) or ident in seen:
+            raise ChatError('invalid or duplicate tool call id')
+        seen.add(ident)
+        function = call.get('function')
+        if not isinstance(function, dict) or not isinstance(function.get('name'), str) or function['name'] in ('', 'unknown'):
+            error = error or 'missing tool name'
+            continue
+        args = function.get('arguments')
+        if not isinstance(args, dict) and not (isinstance(args, str) and _arguments_complete(args)):
+            error = error or 'expected complete JSON object for tool arguments'
+    return error
+
+
+class _ModelOptionRejected(ChatError):
+    def __init__(self, option, detail):
+        super().__init__(detail)
+        self.option = option
 
 
 class BaseChatClient:
@@ -1687,6 +1767,53 @@ class BaseChatClient:
         self.cache_key = ""
         self.supports_prompt_cache_key = True
         self._cache_connection = ''
+        self.last_result = None
+        self._unsupported = set()
+        self.replay_reasoning = 'deepseek' in model.lower() or 'deepseek.com' in self.base_url.lower()
+
+    def _state_scope(self):
+        key = (type(self).__name__, self.base_url, self.model, self._cache_connection)
+        return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+    def _scoped_history(self, messages):
+        scope = self._state_scope()
+        for msg in as_messages(messages):
+            if msg.extra.get('_protocol_scope', scope) != scope:
+                msg = copy.copy(msg)
+                msg.extra = {k: v for k, v in msg.extra.items() if k not in _PROTOCOL_FIELDS}
+            yield msg
+
+    def _record_result(self, message, finish, raw):
+        if not isinstance(message, dict):
+            raise ChatError('expected assistant message')
+        if finish == 'stop' and message.get('tool_calls'):
+            finish = 'tool_calls'
+        finish = finish or ('tool_calls' if message.get('tool_calls') else 'stop')
+        if finish not in ('tool_calls', 'stop', 'length', 'pause', 'refusal', 'content_filter'):
+            raise ChatError(f'unexpected model finish reason: {finish}')
+        if finish == 'tool_calls' and not message.get('tool_calls'):
+            raise ChatError('model reported tool calls without a call')
+        if finish in ('refusal', 'content_filter') and not message.get('content'):
+            message['content'] = '模型拒绝回答' if finish == 'refusal' else '模型返回内容被过滤'
+        self.last_finish_reason = finish
+        error = _tool_batch_error(message, finish)
+        if self.last_stream_incomplete and message.get('tool_calls'):
+            error = error or 'incomplete stream'
+        if finish == 'stop' and self.last_stream_incomplete:
+            finish = self.last_finish_reason = 'interrupted'
+        self.last_result = ModelResult(finish, str(raw or ''), self.last_stream_incomplete, error)
+        if error:
+            message['_tool_error'] = error
+        if any(field in message for field in _PROTOCOL_FIELDS):
+            message['_protocol_scope'] = self._state_scope()
+        return message
+
+    def _retry_empty(self, reply):
+        details = self.last_usage.get('completion_tokens_details')
+        return (not self.last_stream_incomplete and self.last_finish_reason in (None, 'stop')
+                and not reply.get('reasoning_content') and not reply.get('reasoning')
+                and not (isinstance(details, dict) and details.get('reasoning_tokens'))
+                and ChatClient._stream_returned_nothing(reply))
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -1701,6 +1828,10 @@ class BaseChatClient:
         return (self._cache_connection, self.base_url, type(self), self.model)
 
     def _chat_cache_aware(self, messages, tools, on_delta, cancel_event):
+        self.last_stream_incomplete = self.last_reasoning_ignored = False
+        self.last_finish_reason = self.last_result = None
+        self.last_usage = {}
+        history = list(self._scoped_history(messages))
         attr = 'supports_cache_control' if isinstance(self, AnthropicClient) else 'supports_prompt_cache_key'
         scope = self._cache_scope()
         if self._cache_connection:
@@ -1717,25 +1848,52 @@ class BaseChatClient:
             emitted = True
             return on_delta(kind, text)
 
-        try:
-            return self._chat_with_mode(messages, tools, forward if on_delta else None, cancel_event)
-        except _CacheOptionRejected:
-            if emitted or not getattr(self, attr):
+        while True:
+            try:
+                return self._chat_with_mode(history, tools, forward if on_delta else None, cancel_event)
+            except (_CacheOptionRejected, _ModelOptionRejected) as exc:
+                if emitted:
+                    raise
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatCancelled()
+                if isinstance(exc, _ModelOptionRejected):
+                    if exc.option in self._unsupported:
+                        raise
+                    self._unsupported.add(exc.option)
+                    self._stream_debug(f'retry without unsupported option {exc.option}')
+                    continue
+                if not getattr(self, attr):
+                    raise
+                setattr(self, attr, False)
+                if self._cache_connection:
+                    with _CACHE_REJECTION_LOCK:
+                        _CACHE_REJECTIONS[scope] = time.monotonic() + _CACHE_REJECTION_TTL
+                        _CACHE_REJECTIONS.move_to_end(scope)
+                        while len(_CACHE_REJECTIONS) > 256:
+                            _CACHE_REJECTIONS.popitem(last=False)
+            except ChatError:
+                if emitted:
+                    self.last_stream_incomplete = True
                 raise
-            if cancel_event is not None and cancel_event.is_set():
-                raise ChatCancelled()
-            setattr(self, attr, False)
-            if self._cache_connection:
-                with _CACHE_REJECTION_LOCK:
-                    _CACHE_REJECTIONS[scope] = time.monotonic() + _CACHE_REJECTION_TTL
-                    _CACHE_REJECTIONS.move_to_end(scope)
-                    while len(_CACHE_REJECTIONS) > 256:
-                        _CACHE_REJECTIONS.popitem(last=False)
-            return self._chat_with_mode(messages, tools, on_delta, cancel_event)
 
     def _check_cache_rejection(self, status, detail, payload):
         if status not in (400, 422) or not payload:
             return
+        generation = payload.get('generationConfig') or {}
+        if generation:
+            for key in ('temperature', 'thinkingConfig', 'thinkingLevel'):
+                if (key in generation or key in generation.get('thinkingConfig', {})) and _unsupported_option(detail, key):
+                    raise _ModelOptionRejected(key, f'HTTP {status}: {detail}')
+        if isinstance(self, ChatClient) and self.replay_reasoning and 'reasoning_content' not in self._unsupported:
+            if _unsupported_option(detail, 'reasoning_content') and any('reasoning_content' in m for m in payload.get('messages', [])):
+                raise _ModelOptionRejected('reasoning_content', f'HTTP {status}: {detail}')
+        for field in ('temperature', 'max_tokens', 'include', 'reasoning_effort', 'reasoning'):
+            if field not in payload or field in self._unsupported:
+                continue
+            if field == 'max_tokens' and not isinstance(self, ChatClient):
+                continue
+            if _unsupported_option(detail, field):
+                raise _ModelOptionRejected(field, f'HTTP {status}: {detail}')
         if isinstance(self, AnthropicClient):
             if not self.supports_cache_control or not _unsupported_option(detail, 'cache_control'):
                 return
@@ -1795,7 +1953,10 @@ class BaseChatClient:
                 raise error
             delay = _retry_delay(retry_after, attempt)
             print(f"[retry] {error}; retrying in {delay:.1f}s", file=sys.stderr)
-            time.sleep(delay)
+            if cancel_event is None:
+                time.sleep(delay)
+            elif cancel_event.wait(delay):
+                raise ChatCancelled()
 
     def _open_with_cancel(
         self,
@@ -1924,7 +2085,7 @@ class BaseChatClient:
         if self.debug_stream:
             print(f"[stream] {text}", file=sys.stderr, flush=True)
 
-    def _direct_json_response(self, response: Any) -> dict[str, Any] | None:
+    def _direct_json_response(self, response: Any, cancel_event=None) -> dict[str, Any] | None:
         """Some gateways ignore stream=true and return one JSON document."""
         content_type = ""
         headers = getattr(response, "headers", None)
@@ -1935,14 +2096,15 @@ class BaseChatClient:
         if "application/json" not in content_type:
             return None
         try:
-            raw = response.read()
-        except (TimeoutError, OSError, HTTPException):
-            return None
-        try:
-            data = json.loads(raw.decode("utf-8", "replace"))
-        except (ValueError, AttributeError):
-            return None
-        return data if isinstance(data, dict) else None
+            raw = self._read_response(response, cancel_event)
+            data = json.loads(raw.decode('utf-8-sig'))
+        except (OSError, HTTPException, ValueError) as exc:
+            raise ChatError(f'invalid streaming JSON response: {exc}') from exc
+        if not isinstance(data, dict):
+            raise ChatError('expected a JSON object in stream response')
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChatCancelled()
+        return data
 
     def _open_stream(
         self,
@@ -2038,90 +2200,126 @@ class BaseChatClient:
         except (OSError, AttributeError, ValueError):
             pass
 
-    def _sse_events(
-        self,
-        line: str,
-    ) -> list[Any]:
-        line = line.rstrip("\r")
-        if not line or line.startswith(":") or not line.startswith("data:"):
-            return []
-        data = line[len("data:"):].strip()
-        if not data:
-            return []
-        if data == "[DONE]":
-            return [_SSE_DONE]
-        try:
-            event = json.loads(data)
-        except json.JSONDecodeError:
-            self._stream_debug("bad-json")
-            return []
-        if not isinstance(event, dict):
-            return []
-        self._stream_debug(str(event.get("type") or "data"))
-        return [event]
-
-    def _iter_sse(
-        self,
-        response: Any,
-        cancel_event: "threading.Event | None" = None,
-    ) -> Any:
-        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    def _stream_chunks(self, response, cancel_event):
+        # Only one thread owns the buffered reader (including close). Poll the
+        # queue, not the socket: HTTP/TLS may already have buffered the next event.
+        chunks = queue.Queue(maxsize=16)
         stop = threading.Event()
-        watcher: threading.Thread | None = None
 
-        def watch() -> None:
-            while not stop.wait(0.2):
-                if cancel_event is not None and cancel_event.is_set():
-                    _abort_response(response)
+        def send(value):
+            while not stop.is_set():
+                try:
+                    chunks.put(value, timeout=0.1)
                     return
+                except queue.Full:
+                    continue
 
-        # Windows cannot interrupt a blocked recv from another thread: the
-        # socket shutdown the watcher performs does not wake the reader, so a
-        # stop request only lands once the socket timeout expires. Instead of
-        # waiting on the socket, the loop waits for it to become readable and
-        # only then reads. A cancel is noticed within one poll interval, the
-        # idle timeout keeps its meaning (the socket timeout is untouched),
-        # and a read that has data available returns immediately.
-        sock = _response_socket(response)
+        def read():
+            try:
+                read1 = getattr(response, 'read1', None)
+                while not stop.is_set():
+                    chunk = read1(65536) if read1 else response.readline()
+                    send(chunk)
+                    if not chunk:
+                        break
+            except Exception as exc:
+                send(exc)
+            finally:
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
-        if cancel_event is not None:
-            watcher = threading.Thread(target=watch, daemon=True)
-            watcher.start()
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
         try:
             while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ChatCancelled()
-                if sock is not None:
-                    try:
-                        ready = select.select([sock], [], [], STREAM_POLL_INTERVAL)[0]
-                    except (OSError, ValueError):
-                        ready = [sock]
-                    if not ready:
-                        continue
-                try:
-                    raw_line = response.readline()
-                except (TimeoutError, OSError, ValueError, HTTPException) as exc:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise ChatCancelled() from exc
-                    raise ChatError(f"stream read failed: {exc}") from exc
-                if not raw_line:
-                    # A stop request shuts the socket down, which makes readline()
-                    # return b"" instead of raising, so the cancel has to be
-                    # re-checked here or it is reported as a truncated stream.
+                deadline = time.monotonic() + self.stream_idle_timeout
+                while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise ChatCancelled()
-                    break
-                line = decoder.decode(raw_line)
-                for event in self._sse_events(line):
-                    yield event
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ChatError('stream idle timeout')
+                    try:
+                        chunk = chunks.get(timeout=min(0.1, remaining))
+                        break
+                    except queue.Empty:
+                        pass
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatCancelled()
+                if isinstance(chunk, Exception):
+                    raise ChatError(f'stream read failed: {chunk}') from chunk
+                if not chunk:
+                    return
+                yield chunk
         finally:
             stop.set()
-            if watcher is not None:
-                watcher.join(timeout=0.5)
-            try:
-                response.close()
-            except Exception:
-                pass
+            if reader.is_alive():
+                _abort_response(response)
+                reader.join(timeout=0.15)
+
+    def _iter_sse(self, response: Any, cancel_event=None) -> Any:
+        # Split SSE records only at blank lines. UTF-8, CRLF and the data
+        # itself may be split across network reads. Never drop corrupt JSON.
+        decoder = codecs.getincrementaldecoder('utf-8-sig')()
+        fields = []
+        event_name = ''
+        tail = []
+        after_cr = False
+        chunks = self._stream_chunks(response, cancel_event)
+        try:
+            for raw in itertools.chain(chunks, (b'',)):
+                text = decoder.decode(raw, final=not raw)
+                if not raw:
+                    text += '\n\n'
+                if after_cr and text.startswith('\n'):
+                    text = text[1:]
+                after_cr = text.endswith('\r')
+                start = 0
+                for match in re.finditer(r'\r\n|\r|\n', text):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ChatCancelled()
+                    tail.append(text[start:match.start()])
+                    line = ''.join(tail)
+                    tail.clear()
+                    start = match.end()
+                    if line:
+                        name, _, value = line.partition(':')
+                        if value.startswith(' '):
+                            value = value[1:]
+                        if name == 'data':
+                            fields.append(value)
+                        elif name == 'event':
+                            event_name = value
+                        continue
+                    data = '\n'.join(fields).strip()
+                    fields.clear()
+                    name, event_name = event_name, ''
+                    if not data or name in ('ping', 'keepalive'):
+                        continue
+                    if data == '[DONE]':
+                        yield _SSE_DONE
+                        return
+                    try:
+                        event = json.loads(data)
+                    except ValueError as exc:
+                        raise ChatError(f'invalid SSE JSON: {exc}') from exc
+                    if not isinstance(event, dict):
+                        raise ChatError('expected an SSE object')
+                    if name and name != 'message':
+                        event.setdefault('type', name)
+                    self._stream_debug(str(event.get('type') or 'data'))
+                    yield event
+                if start < len(text):
+                    tail.append(text[start:])
+        except UnicodeError as exc:
+            raise ChatError('invalid SSE UTF-8') from exc
+        finally:
+            chunks.close()
+
+    def _models_page_url(self, current_url: str, payload: Any) -> str | None:
+        return model_page_url(current_url, payload)
 
     def list_models(self) -> list[str]:
         url = f"{self._models_root()}/models"
@@ -2129,7 +2327,7 @@ class BaseChatClient:
         payload = self._request(url, timeout=timeout)
         pages: list[Any] = [payload]
         visited = {url}
-        next_url = model_page_url(url, payload)
+        next_url = self._models_page_url(url, payload)
         while (
             next_url
             and next_url not in visited
@@ -2138,7 +2336,7 @@ class BaseChatClient:
             visited.add(next_url)
             page = self._request(next_url, timeout=timeout)
             pages.append(page)
-            next_url = model_page_url(next_url, page)
+            next_url = self._models_page_url(next_url, page)
         if len(pages) > 1:
             items: list[Any] = []
             for page in pages:
@@ -2176,11 +2374,18 @@ class ChatClient(BaseChatClient):
                 for message in messages
             ],
         }
-        if self.temperature is not None:
+        if self.temperature is not None and 'temperature' not in self._unsupported:
             payload["temperature"] = self.temperature
+        if self.replay_reasoning and 'reasoning_content' not in self._unsupported:
+            for msg, wire in zip(reversed(messages), reversed(payload['messages'])):
+                if msg.role == 'user' and not msg.extra.get('_tool_image'):
+                    break
+                if msg.tool_calls and msg.extra.get('_chat_reasoning'):
+                    wire['reasoning_content'] = msg.extra['_chat_reasoning']
         if self.max_tokens is not None:
-            payload["max_tokens"] = self.max_tokens
-        if self.reasoning is not None:
+            modern = 'max_tokens' in self._unsupported or re.match(r'^(o[134]|gpt-5)(?:[-.]|$)', self.model, re.I)
+            payload['max_completion_tokens' if modern else 'max_tokens'] = self.max_tokens
+        if self.reasoning is not None and 'reasoning_effort' not in self._unsupported:
             payload.update(reasoning_payload(self.reasoning))
         if self.cache_key and self.supports_prompt_cache_key:
             payload["prompt_cache_key"] = self.cache_key
@@ -2219,7 +2424,16 @@ class ChatClient(BaseChatClient):
                 isinstance(reasoning_text, str) and reasoning_text.strip()
             ):
                 self.last_reasoning_ignored = True
-        return message
+        if message.get('refusal'):
+            message['content'] = message.get('content') or str(message['refusal'])
+            self.last_finish_reason = 'refusal'
+        if self.replay_reasoning and message.get('tool_calls') and message.get('reasoning_content'):
+            message['_chat_reasoning'] = message['reasoning_content']
+        # Some gateways omit the optional marker on a complete JSON body.
+        # An explicit null is different; SSE must always supply a terminal reason.
+        if message.get('tool_calls') and 'finish_reason' in choice and not finish_reason:
+            raise ChatError('tool response missing finish_reason')
+        return self._record_result(message, self.last_finish_reason, finish_reason)
 
     def _chat_once(
         self,
@@ -2246,6 +2460,7 @@ class ChatClient(BaseChatClient):
         self.last_stream_incomplete = False
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        refused = False
         tool_slots: dict[int, dict[str, Any]] = {}
         # 图文生成模型的流式 delta 可能直接夹带 image part，先收在这里。
         image_parts: list[dict[str, Any]] = []
@@ -2257,7 +2472,7 @@ class ChatClient(BaseChatClient):
         response = self._open_stream(
             f"{self.base_url}/chat/completions", payload, cancel_event=cancel_event
         )
-        direct = self._direct_json_response(response)
+        direct = self._direct_json_response(response, cancel_event)
         if direct is not None:
             self._stream_debug("direct-json")
             return self._finalize(direct)
@@ -2266,11 +2481,10 @@ class ChatClient(BaseChatClient):
                 saw_done = True
                 break
             saw_event = True
-            error = event.get("error")
-            if isinstance(error, dict):
-                raise ChatError(
-                    f"stream error: {error.get('message') or json.dumps(error)[:500]}"
-                )
+            error = event.get('error')
+            if error or event.get('type') == 'error':
+                detail = error.get('message') if isinstance(error, dict) else error
+                raise ChatError(f"stream error: {detail or event.get('message') or 'unknown'}")
             choices = event.get("choices")
             if isinstance(choices, list) and choices:
                 choice = choices[0]
@@ -2278,7 +2492,11 @@ class ChatClient(BaseChatClient):
                     continue
                 delta = choice.get("delta")
                 if isinstance(delta, dict):
-                    text = delta.get("content")
+                    if delta.get('refusal'):
+                        refused = True
+                        text = delta['refusal']
+                    else:
+                        text = delta.get('content')
                     if isinstance(text, list):
                         # 图像生成模型的流式 delta 可能直接带 image part。
                         # 顺手收起来：不处理的话它既不进 content_parts，
@@ -2299,7 +2517,7 @@ class ChatClient(BaseChatClient):
                         on_delta("thinking", reasoning)
                     for index, raw_call in enumerate(delta.get("tool_calls") or []):
                         if not isinstance(raw_call, dict):
-                            continue
+                            raise ChatError('invalid streaming tool call')
                         slot_index = raw_call.get("index")
                         if not isinstance(slot_index, int):
                             slot_index = index
@@ -2309,7 +2527,9 @@ class ChatClient(BaseChatClient):
                         )
                         call_id = raw_call.get("id")
                         if isinstance(call_id, str) and call_id:
-                            slot["id"] = call_id
+                            if slot['id'] and slot['id'] != call_id:
+                                raise ChatError('conflicting streaming tool call ids')
+                            slot['id'] = call_id
                         function = raw_call.get("function")
                         if isinstance(function, dict):
                             name = function.get("name")
@@ -2329,7 +2549,8 @@ class ChatClient(BaseChatClient):
 
         if not saw_event and not content_parts and not tool_slots:
             raise ChatError("stream ended without any response data")
-        if (content_parts or reasoning_parts or tool_slots) and finish_reason is None:
+        if (content_parts or reasoning_parts or tool_slots or image_parts) and finish_reason is None:
+            self.last_stream_incomplete = True
             raise ChatError("stream ended before finish_reason")
         # OpenAI 的 chat completions 用 [DONE] 标记流正常结束。只拿到
         # finish_reason 而没有 [DONE]，说明连接可能是被网关中途断开的
@@ -2353,6 +2574,8 @@ class ChatClient(BaseChatClient):
                 )
         if reasoning_parts:
             message["reasoning_content"] = "".join(reasoning_parts)
+        if refused:
+            message['refusal'] = message['content']
         if tool_slots:
             message["tool_calls"] = [
                 {
@@ -2360,7 +2583,7 @@ class ChatClient(BaseChatClient):
                     "type": "function",
                     "function": {
                         "name": slot["name"] or "unknown",
-                        "arguments": slot["arguments"] or "{}",
+                        "arguments": slot["arguments"],
                     },
                 }
                 for index, slot in sorted(tool_slots.items())
@@ -2403,7 +2626,7 @@ class ChatClient(BaseChatClient):
             # 这样：choices 为空，图完全不出现）。这种情况下流式拿到的东西
             # 比非流式少，而且用户会以为模型什么都没说。重试一次非流式，
             # 图就在那里。
-            if self._stream_returned_nothing(reply):
+            if self._retry_empty(reply):
                 self._stream_debug("empty stream; retrying without stream")
                 payload.pop("stream", None)
                 payload.pop("stream_options", None)
@@ -2433,8 +2656,9 @@ ANTHROPIC_STOP_REASONS = {
     "stop_sequence": "stop",
     "tool_use": "tool_calls",
     "max_tokens": "length",
-    "pause_turn": "stop",
-    "refusal": "stop",
+    "pause_turn": "pause",
+    "refusal": "refusal",
+    "model_context_window_exceeded": "length",
 }
 
 
@@ -2620,6 +2844,14 @@ def _anthropic_user_blocks(content: Any) -> list[dict[str, Any]]:
     return blocks
 
 
+def _ordered_replay(order, calls):
+    """Replay signed items in wire order; never reuse raw tool arguments."""
+    if not isinstance(order, list) or sum(item is None for item in order) != len(calls):
+        return None
+    pending = iter(calls)
+    return [next(pending) if item is None else copy.deepcopy(item) for item in order]
+
+
 def _anthropic_assistant_blocks(message: "Message | dict[str, Any]") -> list[dict[str, Any]]:
     message = message if isinstance(message, Message) else Message.from_wire(message)
     blocks: list[dict[str, Any]] = []
@@ -2653,7 +2885,8 @@ def _anthropic_assistant_blocks(message: "Message | dict[str, Any]") -> list[dic
             "name": function.get("name") or "unknown",
             "input": arguments,
         })
-    return blocks
+    return _ordered_replay(message.extra.get('_anthropic_order'),
+                           [b for b in blocks if b['type'] == 'tool_use']) or blocks
 
 
 def _anthropic_tool_result(message: "Message | dict[str, Any]") -> dict[str, Any]:
@@ -2789,7 +3022,7 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
                 "type": "function",
                 "function": {
                     "name": block.get("name") or "unknown",
-                    "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False),
+                    "arguments": json.dumps(block.get('input', {}), ensure_ascii=False),
                 },
             })
     message: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
@@ -2798,7 +3031,12 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
     if thinking_texts:
         message["reasoning_content"] = "\n".join(thinking_texts)
     if thinking_blocks:
-        message["_thinking_blocks"] = thinking_blocks
+        message['_thinking_blocks'] = thinking_blocks
+    if tool_calls or (thinking_blocks and len(texts) > 1):
+        message['_anthropic_order'] = [
+            None if b['type'] == 'tool_use' else b for b in content
+            if isinstance(b, dict) and b.get('type') in ('thinking', 'redacted_thinking', 'text', 'tool_use')
+        ]
     if image_blocks:
         _attach_generated_images(message, image_blocks[:MAX_GENERATED_IMAGES])
     stop_reason = data.get("stop_reason")
@@ -2887,7 +3125,7 @@ class AnthropicClient(BaseChatClient):
             payload["system"] = _anthropic_system_blocks(
                 system, cache=self.supports_cache_control
             )
-        if self.temperature is not None:
+        if self.temperature is not None and 'temperature' not in self._unsupported:
             payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = _anthropic_tools(
@@ -2897,6 +3135,11 @@ class AnthropicClient(BaseChatClient):
         if self.reasoning is not None:
             if self.reasoning.level == "off":
                 payload["thinking"] = {"type": "disabled"}
+            elif re.search(r'claude[-.](?:opus|sonnet)[-.]4[-.][6-9]', self.model, re.I):
+                payload['thinking'] = {'type': 'adaptive'}
+                level = self.reasoning.level
+                payload['output_config'] = {'effort': {'minimal': 'low', 'max': 'high'}.get(level, level)}
+                payload.pop('temperature', None)
             else:
                 max_tokens = self.max_tokens or 8192
                 if max_tokens <= 1024:
@@ -2905,12 +3148,8 @@ class AnthropicClient(BaseChatClient):
                     )
                 budget = min(
                     _ANTHROPIC_THINKING_BUDGETS.get(self.reasoning.level, 4096),
-                    max_tokens - 1024,
+                    max_tokens - 1,
                 )
-                if budget < 1024:
-                    raise ChatError(
-                        "max_tokens is too small for the requested thinking budget"
-                    )
                 payload["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": budget,
@@ -2941,8 +3180,10 @@ class AnthropicClient(BaseChatClient):
         )
         if isinstance(thinking_tokens, int) and thinking_tokens > 0:
             self.last_usage["completion_tokens_details"] = {"reasoning_tokens": thinking_tokens}
-        self.last_finish_reason = ANTHROPIC_STOP_REASONS.get(stop_reason or "", "stop")
-        return message
+        if message.get('tool_calls') and not stop_reason:
+            raise ChatError('Anthropic tool response missing stop_reason')
+        finish = ANTHROPIC_STOP_REASONS.get(stop_reason, stop_reason)
+        return self._record_result(message, finish, stop_reason)
 
     def _chat_once(
         self,
@@ -2968,6 +3209,7 @@ class AnthropicClient(BaseChatClient):
         self.last_reasoning_ignored = False
         blocks: dict[int, dict[str, Any]] = {}
         partial_json: dict[int, str] = {}
+        signature_streamed: set[int] = set()
         usage: dict[str, Any] = {}
         stop_reason: str | None = None
         saw_event = False
@@ -2976,7 +3218,7 @@ class AnthropicClient(BaseChatClient):
         response = self._open_stream(
             f"{self._root()}/messages", payload, cancel_event=cancel_event
         )
-        direct = self._direct_json_response(response)
+        direct = self._direct_json_response(response, cancel_event)
         if direct is not None:
             self._stream_debug("direct-json")
             return self._finalize(direct)
@@ -3004,7 +3246,7 @@ class AnthropicClient(BaseChatClient):
                     blocks[index] = copy.deepcopy(block)
                     if block.get("type") == "tool_use":
                         partial_json[index] = ""
-                        blocks[index]["input"] = {}
+                        blocks[index].setdefault('input', {})
                     elif block.get("type") == "text" and block.get("text"):
                         on_delta("content", str(block["text"]))
                     elif block.get("type") == "thinking" and block.get("thinking"):
@@ -3030,7 +3272,11 @@ class AnthropicClient(BaseChatClient):
                 elif delta_type == "signature_delta":
                     signature = delta.get("signature") or ""
                     if isinstance(signature, str) and signature:
-                        block["signature"] = (block.get("signature") or "") + signature
+                        if index in signature_streamed:
+                            block["signature"] = (block.get("signature") or "") + signature
+                        else:
+                            block["signature"] = signature
+                            signature_streamed.add(index)
                 elif delta_type == "input_json_delta":
                     fragment = delta.get("partial_json") or ""
                     if isinstance(fragment, str) and fragment:
@@ -3042,12 +3288,11 @@ class AnthropicClient(BaseChatClient):
                     continue
                 block = blocks.get(index)
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    raw = partial_json.get(index, "")
+                    raw = partial_json.pop(index, '')
                     if raw:
-                        try:
-                            block["input"] = json.loads(raw)
-                        except json.JSONDecodeError:
-                            block["input"] = {"_raw": raw}
+                        if not _arguments_complete(raw):
+                            raise ChatError('invalid Anthropic tool input JSON; no tools executed')
+                        block['input'] = json.loads(raw)
                 continue
             if event_type == "message_delta":
                 delta = event.get("delta")
@@ -3060,14 +3305,18 @@ class AnthropicClient(BaseChatClient):
                     usage.update(event_usage)
                 continue
             if event_type in ("message_stop", "ping"):
-                if event_type == "message_stop":
+                if event_type == 'message_stop':
                     saw_stop = True
+                    break
                 continue
 
+        if partial_json:
+            raise ChatError('stream ended before tool content_block_stop')
         if not saw_event and not blocks:
             raise ChatError("stream ended without an Anthropic message")
-        if blocks and not saw_stop and stop_reason is None:
-            raise ChatError("stream ended before message_stop")
+        if not saw_stop and stop_reason is None:
+            raise ChatError('stream ended before message_stop')
+        self.last_stream_incomplete = not saw_stop
         data = {
             "content": [blocks[index] for index in sorted(blocks)],
             "stop_reason": stop_reason,
@@ -3103,7 +3352,7 @@ class AnthropicClient(BaseChatClient):
             return self._chat_once(messages, tools, cancel_event)
         # 出图模型在流式下可能什么都不发。非流式还能拿到图，重试一次，
         # 比让用户盯着空白强。
-        if ChatClient._stream_returned_nothing(reply):
+        if self._retry_empty(reply):
             self._stream_debug("empty stream; retrying without stream")
             payload.pop("stream", None)
             return self._chat_once(messages, tools, cancel_event)
@@ -3176,7 +3425,8 @@ def _responses_assistant_items(message: "Message | dict[str, Any]") -> list[dict
             "name": function.get("name") or "unknown",
             "arguments": arguments,
         })
-    return items
+    return _ordered_replay(message.extra.get('_responses_order'),
+                           [i for i in items if i.get('type') == 'function_call']) or items
 
 
 def _responses_tool_item(message: "Message | dict[str, Any]") -> dict[str, Any]:
@@ -3230,15 +3480,22 @@ def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "name": function.get("name") or "unknown",
             "description": function.get("description") or "",
             "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+            'strict': function.get('strict') is True,
         })
     return converted
 
 
 def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    status = data.get('status')
+    if data.get('error') or status not in (None, 'completed', 'incomplete'):
+        detail = data.get('error') or status
+        if isinstance(detail, dict):
+            detail = detail.get('message') or detail.get('code')
+        raise ChatError(f'Responses {status or "error"}: {str(detail)[:500]}')
     output = data.get("output")
     if isinstance(output, str):
         output = [{"type": "message", "content": [{"type": "output_text", "text": output}]}]
-    if not isinstance(output, list):
+    if not isinstance(output, list) or (not output and data.get('output_text')):
         output_text = data.get("output_text")
         if isinstance(output_text, str):
             output = [{"type": "message", "content": [{"type": "output_text", "text": output_text}]}]
@@ -3248,19 +3505,23 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
     thinking_texts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     image_blocks: list[dict[str, Any]] = []
+    order = []
+    refused = False
     for item in output:
         if not isinstance(item, dict):
             continue
-        item_type = item.get("type")
-        if item_type == "message":
+        item_type = item.get('type')
+        if item_type == 'message':
+            item_text = []
             for block in item.get("content") or []:
                 if not isinstance(block, dict):
                     continue
                 block_type = block.get("type")
                 if block_type in ("output_text", "input_text"):
-                    texts.append(block.get("text") or "")
-                elif block_type == "refusal":
-                    texts.append(block.get("refusal") or "")
+                    item_text.append(block.get('text') or '')
+                elif block_type == 'refusal':
+                    refused = True
+                    item_text.append(block.get('refusal') or '')
                 elif block_type in ("output_image", "input_image", "image_url"):
                     # 出图模型的回复里图就是 message 内容块之一。
                     url = _image_url_from_part(block)
@@ -3268,6 +3529,9 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
                         image_blocks.append(
                             {"type": "image_url", "image_url": {"url": url}}
                         )
+            texts.extend(item_text)
+            if item_text:
+                order.append({'role': 'assistant', 'content': '\n'.join(item_text)})
         elif item_type in ("image_generation_call", "output_image", "image"):
             # 有的网关把出图放在顶层 item 上，图放在 result 里
             # （base64 裸串或 data URL，两种写法都见过）。
@@ -3285,8 +3549,13 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
                 image_blocks.append(
                     {"type": "image_url", "image_url": {"url": url}}
                 )
-        elif item_type == "function_call":
-            arguments = item.get("arguments") or "{}"
+        elif item_type == 'function_call':
+            if item.get('status') not in (None, 'completed') and status != 'incomplete':
+                raise ChatError('incomplete Responses function call')
+            if not item.get('call_id'):
+                raise ChatError('Responses function call missing call_id')
+            order.append(None)
+            arguments = item.get('arguments')
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments, ensure_ascii=False)
             tool_calls.append({
@@ -3297,10 +3566,22 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
                     "arguments": arguments,
                 },
             })
-        elif item_type == "reasoning":
+        elif item_type == 'reasoning':
+            if item.get('encrypted_content'):
+                order.append({k: item[k] for k in ('type', 'id', 'summary', 'encrypted_content') if k in item})
+                order[-1].setdefault('summary', [])
             for block in item.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "reasoning_text":
-                    thinking_texts.append(block.get("text") or "")
+                if isinstance(block, dict) and block.get("type") in (
+                    "reasoning_text", "summary_text", "text",
+                ):
+                    text = block.get("text")
+                    if isinstance(text, str) and text:
+                        thinking_texts.append(text)
+            for block in item.get("summary") or []:
+                if isinstance(block, dict):
+                    text = block.get("text")
+                    if isinstance(text, str) and text:
+                        thinking_texts.append(text)
     message: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -3308,10 +3589,18 @@ def _responses_response(data: dict[str, Any]) -> tuple[dict[str, Any], str, dict
         message["reasoning_content"] = "\n".join(thinking_texts)
     if image_blocks:
         _attach_generated_images(message, image_blocks[:MAX_GENERATED_IMAGES])
+    if any(i and i.get('encrypted_content') for i in order):
+        message['_responses_order'] = order
     incomplete = data.get("incomplete_details")
     reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
     if reason == "max_output_tokens":
         finish_reason = "length"
+    elif reason == "content_filter":
+        finish_reason = "content_filter"
+    elif status == 'incomplete' or reason:
+        raise ChatError(f'incomplete Responses result: {reason or "unknown reason"}')
+    elif refused:
+        finish_reason = 'refusal'
     elif tool_calls:
         finish_reason = "tool_calls"
     else:
@@ -3389,12 +3678,14 @@ class ResponsesClient(BaseChatClient):
             payload["prompt_cache_key"] = self.cache_key
         if instructions:
             payload["instructions"] = instructions
-        if self.temperature is not None:
+        if self.temperature is not None and 'temperature' not in self._unsupported:
             payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = _responses_tools(tools)
             payload["tool_choice"] = "auto"
-        if self.reasoning is not None:
+        if 'include' not in self._unsupported and (tools or self.reasoning):
+            payload['include'] = ['reasoning.encrypted_content']
+        if self.reasoning is not None and 'reasoning' not in self._unsupported:
             payload["reasoning"] = {
                 "effort": generic_reasoning_effort(self.reasoning.level)
             }
@@ -3403,8 +3694,9 @@ class ResponsesClient(BaseChatClient):
     def _finalize(self, data: dict[str, Any]) -> dict[str, Any]:
         message, finish_reason, usage = _responses_response(data)
         self.last_usage = usage
-        self.last_finish_reason = finish_reason
-        return message
+        details = data.get('incomplete_details')
+        raw = (details.get('reason') if isinstance(details, dict) else None) or data.get('status')
+        return self._record_result(message, finish_reason, raw)
 
     def _chat_once(
         self,
@@ -3428,150 +3720,117 @@ class ResponsesClient(BaseChatClient):
         cancel_event: "threading.Event | None",
     ) -> dict[str, Any]:
         self.last_reasoning_ignored = False
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
         items: dict[int, dict[str, Any]] = {}
-        final: dict[str, Any] | None = None
-        saw_event = False
-
+        fragments = {}
+        finished = set()
+        final = None
+        terminal = False
         response = self._open_stream(
             f"{self._v1_root()}/responses", payload, cancel_event=cancel_event
         )
-        direct = self._direct_json_response(response)
+        direct = self._direct_json_response(response, cancel_event)
         if direct is not None:
             self._stream_debug("direct-json")
             return self._finalize(direct)
         for event in self._iter_sse(response, cancel_event):
             if event is _SSE_DONE:
+                terminal = True
                 break
-            saw_event = True
-            event_type = event.get("type")
-            if event_type in (
-                "response.completed",
-                "response.done",
-                "response.incomplete",
-            ):
-                candidate = event.get("response")
-                if isinstance(candidate, dict):
-                    final = candidate
+            if not isinstance(event.get('type', ''), str):
+                raise ChatError('invalid Responses event type')
+            kind = event.get('type') or ''
+            if kind in ('response.completed', 'response.done', 'response.incomplete'):
+                terminal = True
+                candidate = event.get('response')
+                final = dict(candidate) if isinstance(candidate, dict) else {}
+                if kind == 'response.incomplete':
+                    final['status'] = 'incomplete'
                 break
-            if event_type == "response.failed":
-                detail = event.get("response")
+            if kind in ('response.failed', 'response.cancelled', 'response.canceled', 'error') or event.get('error'):
+                detail = event.get('response') or event
                 if isinstance(detail, dict):
-                    detail = (detail.get("error") or {}).get("message") or json.dumps(detail)[:500]
-                raise ChatError(f"stream error: {detail}")
-            if event_type == "error":
-                detail = event.get("error")
+                    detail = detail.get('error') or detail.get('message') or kind
                 if isinstance(detail, dict):
-                    detail = detail.get("message") or json.dumps(detail)[:500]
-                raise ChatError(f"stream error: {detail}")
-            if event_type == "response.output_item.added":
-                index = event.get("output_index")
-                item = event.get("item")
-                if isinstance(index, int) and isinstance(item, dict):
-                    if item.get("type") == "function_call":
-                        items[index] = {
-                            "type": "function_call",
-                            "call_id": item.get("call_id") or "",
-                            "name": item.get("name") or "",
-                            "arguments": item.get("arguments") or "",
-                        }
-                    elif item.get("type") in (
-                        "image_generation_call", "output_image", "image",
-                    ):
-                        # 出图类 item 原样存下来，结尾交给 _responses_response 解。
-                        items[index] = copy.deepcopy(item)
+                    detail = detail.get('message') or detail.get('code') or kind
+                raise ChatError(f'stream error: {str(detail)[:500]}')
+            index = event.get('output_index', -1)
+            if not isinstance(index, int):
+                raise ChatError('invalid Responses output index')
+            if kind in ('response.output_item.added', 'response.output_item.done'):
+                item = event.get('item')
+                if not isinstance(item, dict):
+                    raise ChatError('invalid Responses output item')
+                items.setdefault(index, {}).update(item)
+                if kind.endswith('.done'):
+                    finished.add(index)
                 continue
-            if event_type == "response.function_call_arguments.delta":
-                index = event.get("output_index")
-                fragment = event.get("delta") or ""
-                if isinstance(index, int) and isinstance(fragment, str):
-                    slot = items.setdefault(
-                        index,
-                        {
-                            "type": "function_call",
-                            "call_id": event.get("item_id") or "",
-                            "name": "",
-                            "arguments": "",
-                        },
-                    )
-                    slot["arguments"] = _merge_tool_arguments(
-                        slot.get("arguments") or "", fragment
-                    )
+            if kind in ('response.function_call_arguments.delta', 'response.function_call_arguments.done'):
+                slot = items.setdefault(index, {'type': 'function_call'})
+                if kind.endswith('.done'):
+                    if 'arguments' in event:
+                        slot['arguments'] = event['arguments']
+                    for field in ('name', 'call_id'):
+                        if event.get(field):
+                            slot[field] = event[field]
+                    finished.add(index)
+                else:
+                    slot['arguments'] = _merge_tool_arguments(slot.get('arguments') or '', event.get('delta') or '')
                 continue
-            if event_type == "response.function_call_arguments.done":
-                index = event.get("output_index")
-                arguments = event.get("arguments")
-                if isinstance(index, int) and isinstance(arguments, str):
-                    slot = items.setdefault(
-                        index,
-                        {
-                            "type": "function_call",
-                            "call_id": event.get("item_id") or "",
-                            "name": "",
-                            "arguments": "",
-                        },
-                    )
-                    slot["arguments"] = arguments
-                continue
-            if event_type == "response.output_item.done":
-                index = event.get("output_index")
-                item = event.get("item")
-                if isinstance(index, int) and isinstance(item, dict):
-                    if item.get("type") == "function_call":
-                        items[index] = {
-                            "type": "function_call",
-                            "call_id": item.get("call_id") or "",
-                            "name": item.get("name") or "",
-                            "arguments": item.get("arguments") or "",
-                        }
-                    elif item.get("type") in (
-                        "image_generation_call", "output_image", "image",
-                    ):
-                        # 图只会在 done 事件里才完整（added 时常常还没有
-                        # result），所以以这一份为准覆盖。
-                        items[index] = copy.deepcopy(item)
-                continue
-            if event_type == "response.output_text.delta":
-                text = event.get("delta") or ""
-                if isinstance(text, str) and text:
-                    text_parts.append(text)
-                    on_delta("content", text)
-                continue
-            if event_type in (
-                "response.reasoning_text.delta",
-                "response.reasoning_summary_text.delta",
+            prefix, _, suffix = kind.rpartition('.')
+            if suffix not in ('delta', 'done') or prefix not in (
+                'response.output_text', 'response.refusal', 'response.reasoning_text',
+                'response.reasoning_summary_text', 'response.reasoning_summary_part', 'response.content_part',
             ):
-                text = event.get("delta") or ""
-                if isinstance(text, str) and text:
-                    reasoning_parts.append(text)
-                    on_delta("thinking", text)
                 continue
+            part = event.get('part') or event
+            subtype = {'response.refusal': 'refusal', 'response.reasoning_text': 'reasoning_text',
+                       'response.reasoning_summary_text': 'summary_text',
+                       'response.reasoning_summary_part': 'summary_text'}.get(prefix, 'output_text')
+            if prefix == 'response.content_part':
+                subtype = part.get('type', 'output_text')
+            pos = event.get('content_index', event.get('summary_index', 0))
+            if not isinstance(pos, int):
+                raise ChatError('invalid Responses content index')
+            key = (index, pos, subtype)
+            field = 'refusal' if subtype == 'refusal' else 'text'
+            text = part.get(field if suffix == 'done' else 'delta')
+            if isinstance(text, str) and text:
+                parts = fragments.setdefault(key, [])
+                if suffix == 'done':
+                    parts[:] = [text]
+                else:
+                    parts.append(text)
+                    on_delta('thinking' if subtype in ('summary_text', 'reasoning_text') else 'content', text)
 
+        # Terminal snapshots override deltas. A gateway can omit the snapshot
+        # but plain EOF is never sufficient evidence to dispatch a function.
         if final is None:
-            if not saw_event and not text_parts and not items:
-                raise ChatError("stream ended without a Responses payload")
-            output: list[dict[str, Any]] = []
-            if text_parts:
-                output.append({
-                    "type": "message",
-                    "content": [
-                        {"type": "output_text", "text": "".join(text_parts)}
-                    ],
-                })
-            for index in sorted(items):
-                output.append(items[index])
-            if reasoning_parts:
-                output.append({
-                    "type": "reasoning",
-                    "content": [
-                        {
-                            "type": "reasoning_text",
-                            "text": "".join(reasoning_parts),
-                        }
-                    ],
-                })
-            final = {"output": output}
+            final = {}
+        if not final.get('output') and not final.get('output_text'):
+            rebuilt = {}
+            for (idx, _, subtype), parts in sorted(fragments.items()):
+                thinking = subtype in ('reasoning_text', 'summary_text')
+                item_type = 'reasoning' if thinking else 'message'
+                key = 'summary' if subtype == 'summary_text' else 'content'
+                field = 'refusal' if subtype == 'refusal' else 'text'
+                item = rebuilt.setdefault((idx, item_type), {'type': item_type})
+                item.setdefault(key, []).append({'type': subtype, field: ''.join(parts)})
+            for (idx, item_type), item in rebuilt.items():
+                # Without output_index, text and reasoning are separate from indexed items.
+                if idx == -1:
+                    idx = -2 if item_type == 'reasoning' else -1
+                target = items.setdefault(idx, {'type': item_type})
+                for key in ('content', 'summary'):
+                    if key in item and not target.get(key):
+                        target[key] = item[key]
+            if not terminal:
+                self.last_stream_incomplete = True
+                if not items or any(i.get('type') == 'function_call' for i in items.values()):
+                    raise ChatError('stream ended before response.completed')
+            for idx, item in items.items():
+                if item.get('type') == 'function_call' and idx not in finished:
+                    raise ChatError('stream ended before function_call_arguments.done')
+            final['output'] = [items[idx] for idx in sorted(items)]
         return self._finalize(final)
 
     def chat(
@@ -3597,11 +3856,782 @@ class ResponsesClient(BaseChatClient):
             return self._chat_once(messages, tools, cancel_event)
         # 出图模型在流式下可能什么都不发（只有一个 completed 事件）。这时
         # 非流式还能拿到图，重试一次比让用户看着空白强。
-        if ChatClient._stream_returned_nothing(reply):
+        if self._retry_empty(reply):
             self._stream_debug("empty stream; retrying without stream")
             payload.pop("stream", None)
             return self._chat_once(messages, tools, cancel_event)
         return reply
+
+
+# --------------------------------------------------------------------------- #
+# Gemini generateContent protocol
+# --------------------------------------------------------------------------- #
+
+GEMINI_IMAGE_TYPES = {
+    "image/png", "image/jpeg", "image/jpg", "image/webp",
+    "image/gif", "image/heic", "image/heif",
+}
+GEMINI_FINISH_REASONS = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+    "IMAGE_SAFETY": "content_filter",
+    "IMAGE_PROHIBITED_CONTENT": "content_filter",
+    "IMAGE_RECITATION": "content_filter",
+    "MODEL_ARMOR": "content_filter",
+    "LANGUAGE": "content_filter",
+}
+_GEMINI_BLOCKED_REASONS = {
+    "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+    "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION",
+    "MODEL_ARMOR", "LANGUAGE",
+}
+_GEMINI_SCHEMA_KEYS = {
+    "type", "description", "enum", "items", "properties", "required",
+    "nullable", "minimum", "maximum", "minItems", "maxItems", "minLength",
+    "maxLength", "pattern", "format", "anyOf", "allOf", "oneOf",
+}
+
+
+def _gemini_includes_call_ids(model: str) -> bool:
+    """Gemini 3+ accepts function-call ids; older Gemini models omit them."""
+    match = re.match(r"^gemini(?:-live)?-(\d+)", (model or "").strip(), re.I)
+    return not (match and int(match.group(1)) < 3)
+
+
+def _gemini_blocked_message(reason: Any, detail: Any = "") -> str:
+    message = f"Gemini request blocked: {reason}"
+    if isinstance(detail, str) and detail.strip():
+        message += f" ({detail.strip()})"
+    return message
+
+
+def _gemini_image_url_from_part(part: dict[str, Any]) -> str:
+    inline = part.get("inlineData") or part.get("inline_data")
+    if isinstance(inline, dict):
+        mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+        data = inline.get("data")
+        if isinstance(mime, str) and isinstance(data, str) and data:
+            return f"data:{mime};base64,{data}"
+    file_data = part.get("fileData") or part.get("file_data")
+    if isinstance(file_data, dict):
+        uri = (
+            file_data.get("fileUri")
+            or file_data.get("file_uri")
+            or file_data.get("uri")
+        )
+        if isinstance(uri, str) and uri.startswith(("http://", "https://", "data:image/")):
+            return uri
+    return ""
+
+
+def _gemini_image_part(url: str) -> dict[str, Any]:
+    if url.startswith(("http://", "https://")):
+        path = urlparse(url).path.lower()
+        mime = "image/jpeg"
+        for suffix, kind in (
+            (".png", "image/png"),
+            (".jpg", "image/jpeg"),
+            (".jpeg", "image/jpeg"),
+            (".gif", "image/gif"),
+            (".webp", "image/webp"),
+            (".heic", "image/heic"),
+            (".heif", "image/heif"),
+        ):
+            if path.endswith(suffix):
+                mime = kind
+                break
+        return {"fileData": {"mimeType": mime, "fileUri": url}}
+    prefix, separator, payload = url.partition(",")
+    if not separator or not prefix.startswith("data:image/") or not prefix.endswith(";base64"):
+        raise ImageError("unsupported image URL for the Gemini protocol")
+    media_type = prefix[len("data:"):-len(";base64")]
+    if media_type == "image/jpg":
+        media_type = "image/jpeg"
+    if media_type not in GEMINI_IMAGE_TYPES:
+        raise ImageError(
+            f"Gemini does not support {media_type}; use PNG, JPEG, WEBP, GIF or HEIC/HEIF"
+        )
+    return {"inlineData": {"mimeType": media_type, "data": payload}}
+
+
+def _gemini_schema(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {"type": "object", "properties": {}}
+    result: dict[str, Any] = {}
+    for key in _GEMINI_SCHEMA_KEYS:
+        if key not in value:
+            continue
+        item = value[key]
+        if key == "properties" and isinstance(item, dict):
+            result[key] = {
+                str(name): _gemini_schema(schema)
+                for name, schema in item.items()
+                if isinstance(schema, dict)
+            }
+        elif key == "items" and isinstance(item, dict):
+            result[key] = _gemini_schema(item)
+        elif key in ("anyOf", "allOf", "oneOf") and isinstance(item, list):
+            result[key] = [
+                _gemini_schema(part)
+                for part in item
+                if isinstance(part, dict)
+            ]
+        elif key == "required" and isinstance(item, list):
+            result[key] = [name for name in item if isinstance(name, str)]
+        else:
+            result[key] = copy.deepcopy(item)
+    type_value = result.get("type")
+    if isinstance(type_value, list):
+        types = [item.lower() for item in type_value if isinstance(item, str)]
+        non_null = [item for item in types if item != "null"]
+        if len(non_null) > 1:
+            result.pop('type', None)
+            result['anyOf'] = [{'type': name} for name in non_null]
+        else:
+            result['type'] = non_null[0] if non_null else 'null'
+        if "null" in types:
+            result["nullable"] = True
+    elif isinstance(type_value, str):
+        result["type"] = type_value.lower()
+    if "type" not in result and "properties" in result:
+        result["type"] = "object"
+    return result
+
+
+def _gemini_needs_json_schema(schema):
+    # Native Schema is a subset. Do not flatten refs, intersections, maps or unions.
+    if isinstance(schema, list):
+        return any(_gemini_needs_json_schema(s) for s in schema)
+    if not isinstance(schema, dict):
+        return False
+    if any(k in schema for k in ('$ref', '$defs', 'definitions', 'oneOf', 'allOf', 'const')):
+        return True
+    if isinstance(schema.get('type'), list) or isinstance(schema.get('additionalProperties'), dict):
+        return True
+    return any(_gemini_needs_json_schema(v) for v in schema.values())
+
+
+def _gemini_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    declarations: list[dict[str, Any]] = []
+    for tool in tools:
+        function = tool.get("function") or {}
+        parameters = function.get("parameters") or {
+            "type": "object", "properties": {},
+        }
+        declaration = {
+            'name': function.get('name') or 'unknown',
+            'description': function.get('description') or '',
+        }
+        if _gemini_needs_json_schema(parameters):
+            declaration['parametersJsonSchema'] = copy.deepcopy(parameters)
+        else:
+            declaration['parameters'] = _gemini_schema(parameters)
+        declarations.append(declaration)
+    return [{"functionDeclarations": declarations}] if declarations else []
+
+
+def _gemini_user_parts(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"text": content}] if content else []
+    if not isinstance(content, list):
+        return []
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        part_type = part.get("type")
+        if part_type == "text":
+            text = part.get("text") or ""
+            if text:
+                parts.append({"text": str(text)})
+            continue
+        url = ""
+        if part_type in ("image_url", "input_image", "output_image", "image"):
+            url = _image_url_from_part(part)
+        elif part_type == "image_ref" and isinstance(part.get("ref"), str):
+            try:
+                url = image_data_url(part["ref"])
+            except Exception:
+                url = ""
+        if url:
+            parts.append(_gemini_image_part(url))
+    return parts
+
+
+def _gemini_tool_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+    if raw is None:
+        return {}
+    return {"value": raw}
+
+
+def _gemini_assistant_parts(
+    message: "Message | dict[str, Any]",
+    *,
+    include_call_ids: bool = True,
+) -> list[dict[str, Any]]:
+    message = message if isinstance(message, Message) else Message.from_wire(message)
+    parts: list[dict[str, Any]] = []
+    text = _plain_text(message.content)
+    if text.strip():
+        part: dict[str, Any] = {"text": text}
+        signature = message.extra.get("_gemini_text_signature")
+        if isinstance(signature, str) and signature:
+            part["thoughtSignature"] = signature
+        parts.append(part)
+    signatures = message.extra.get("_gemini_call_signatures")
+    for index, call in enumerate(message.tool_calls):
+        function = call.get("function") or {}
+        call_id = str(call.get("id") or f"call_{index}")
+        call_payload: dict[str, Any] = {
+            "name": function.get("name") or "unknown",
+            "args": _gemini_tool_args(function.get("arguments") or "{}"),
+        }
+        if include_call_ids:
+            call_payload["id"] = call_id
+        part = {"functionCall": call_payload}
+        if isinstance(signatures, list) and index < len(signatures):
+            signature = signatures[index]
+            if isinstance(signature, str) and signature:
+                part["thoughtSignature"] = signature
+        parts.append(part)
+    return _ordered_replay(message.extra.get('_gemini_order'),
+                           [p for p in parts if 'functionCall' in p]) or parts
+
+
+def _gemini_tool_part(
+    message: "Message | dict[str, Any]",
+    tool_names: dict[str, str],
+    *,
+    include_call_ids: bool = True,
+) -> dict[str, Any]:
+    message = message if isinstance(message, Message) else Message.from_wire(message)
+    content = message.content
+    if isinstance(content, list):
+        text = _plain_text(content)
+    elif isinstance(content, str):
+        text = content
+    else:
+        text = json.dumps(content, ensure_ascii=False)
+    name = (
+        tool_names.get(message.tool_call_id)
+        or message.name
+        or "unknown"
+    )
+    response = {"error": text} if text.startswith("error:") else {"result": text}
+    payload: dict[str, Any] = {"name": name, "response": response}
+    if include_call_ids and message.tool_call_id:
+        payload["id"] = str(message.tool_call_id)
+    return {"functionResponse": payload}
+
+
+def _append_gemini_content(
+    contents: list[dict[str, Any]],
+    role: str,
+    parts: list[dict[str, Any]],
+) -> None:
+    if not parts:
+        return
+    if contents and contents[-1].get("role") == role:
+        contents[-1]["parts"].extend(parts)
+    else:
+        contents.append({"role": role, "parts": parts})
+
+
+def _to_gemini_contents(
+    messages: "list[dict[str, Any]] | list[Message]",
+    *,
+    include_call_ids: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
+    messages = as_messages(messages)
+    system_parts: list[str] = []
+    contents: list[dict[str, Any]] = []
+    tool_names: dict[str, str] = {}
+    for message in messages:
+        role = message.role
+        if role == "system":
+            text = _plain_text(message.content)
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "user":
+            _append_gemini_content(contents, "user", _gemini_user_parts(message.content))
+            continue
+        if role == "assistant":
+            for index, call in enumerate(message.tool_calls):
+                call_id = call.get("id") or f"call_{index}"
+                function = call.get("function") or {}
+                tool_names[call_id] = function.get("name") or "unknown"
+            _append_gemini_content(
+                contents,
+                "model",
+                _gemini_assistant_parts(
+                    message, include_call_ids=include_call_ids
+                ),
+            )
+            continue
+        if role == "tool":
+            _append_gemini_content(
+                contents,
+                "user",
+                [_gemini_tool_part(
+                    message, tool_names, include_call_ids=include_call_ids
+                )],
+            )
+    return "\n\n".join(system_parts), contents
+
+
+def _gemini_parse_parts(parts: Any) -> dict[str, Any]:
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    call_signatures: list[str] = []
+    image_blocks: list[dict[str, Any]] = []
+    text_signature = ""
+    order = []
+    if not isinstance(parts, list):
+        parts = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        signature = part.get('thoughtSignature') or part.get('thought_signature')
+        if 'functionCall' in part or 'function_call' in part:
+            order.append(None)
+        elif signature or (isinstance(part.get('text'), str) and part['text'].strip() and not part.get('thought')):
+            saved = {k: part[k] for k in ('text', 'thought') if k in part}
+            if signature:
+                saved['thoughtSignature'] = signature
+            order.append(saved)
+        if part.get("thought") is True:
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                thinking_parts.append(text)
+            continue
+        function_call = part.get('functionCall', part.get('function_call'))
+        if isinstance(function_call, dict):
+            if function_call.get('partialArgs') or function_call.get('willContinue'):
+                raise ChatError('incomplete Gemini function arguments')
+            name = function_call.get('name') or 'unknown'
+            arguments = function_call.get('args', {})
+            if isinstance(arguments, str) and _arguments_complete(arguments):
+                arguments = json.loads(arguments)
+            call_id = (
+                part.get("id")
+                or function_call.get("id")
+                or f"call_{len(tool_calls)}"
+            )
+            tool_calls.append({
+                "id": str(call_id),
+                "type": "function",
+                "function": {
+                    "name": str(name),
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                },
+            })
+            signature = (
+                part.get("thoughtSignature")
+                or part.get("thought_signature")
+                or function_call.get("thoughtSignature")
+                or ""
+            )
+            call_signatures.append(str(signature) if isinstance(signature, str) else "")
+            continue
+        if any(
+            key in part
+            for key in ("inlineData", "inline_data", "fileData", "file_data")
+        ):
+            url = _gemini_image_url_from_part(part)
+            if url:
+                image_blocks.append(
+                    {"type": "image_url", "image_url": {"url": url}}
+                )
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            text_parts.append(text)
+        signature = part.get("thoughtSignature") or part.get("thought_signature")
+        if isinstance(signature, str) and signature and not text_signature:
+            text_signature = signature
+    return {
+        "text_parts": text_parts,
+        "thinking_parts": thinking_parts,
+        "tool_calls": tool_calls,
+        "call_signatures": call_signatures,
+        "image_blocks": image_blocks,
+        'order': order,
+        "text_signature": text_signature,
+    }
+
+
+def _gemini_usage(raw: Any) -> dict[str, Any]:
+    usage = raw if isinstance(raw, dict) else {}
+    prompt = int(usage.get("promptTokenCount") or 0)
+    tool_prompt = int(usage.get("toolUsePromptTokenCount") or 0)
+    prompt += tool_prompt
+    candidates = int(usage.get("candidatesTokenCount") or 0)
+    thoughts = int(usage.get("thoughtsTokenCount") or 0)
+    completion = candidates + thoughts
+    total = usage.get("totalTokenCount")
+    if not isinstance(total, int):
+        total = prompt + completion
+    converted: dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+    cached = usage.get("cachedContentTokenCount")
+    if isinstance(cached, int) and cached > 0:
+        converted["prompt_tokens_details"] = {"cached_tokens": cached}
+    if thoughts > 0:
+        converted["completion_tokens_details"] = {"reasoning_tokens": thoughts}
+    return converted
+
+
+def _gemini_finish_reason(raw: Any, has_tool_calls: bool) -> str:
+    mapped = GEMINI_FINISH_REASONS.get(str(raw or "").upper())
+    if raw and mapped is None:
+        raise ChatError(f'Gemini generation failed: {raw}')
+    if has_tool_calls and mapped in (None, "stop"):
+        return "tool_calls"
+    return mapped or ("tool_calls" if has_tool_calls else "stop")
+
+
+def _gemini_message(
+    parsed: dict[str, Any],
+) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(parsed.get("text_parts") or []),
+    }
+    thinking = "".join(parsed.get("thinking_parts") or [])
+    if thinking:
+        message["reasoning_content"] = thinking
+    if parsed.get("tool_calls"):
+        message["tool_calls"] = parsed["tool_calls"]
+    images = parsed.get("image_blocks") or []
+    if images:
+        _attach_generated_images(message, images[:MAX_GENERATED_IMAGES])
+    order = parsed.get('order') or []
+    interleaved = None in order and any(p for p in order[order.index(None) + 1:])
+    if interleaved or any(p and p.get('thoughtSignature') for p in order):
+        message['_gemini_order'] = order
+    signature = parsed.get("text_signature")
+    if isinstance(signature, str) and signature:
+        message["_gemini_text_signature"] = signature
+    call_signatures = parsed.get("call_signatures") or []
+    if any(isinstance(item, str) and item for item in call_signatures):
+        message["_gemini_call_signatures"] = call_signatures
+    return message
+
+
+def _gemini_response(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        feedback = data.get("promptFeedback") or data.get("prompt_feedback")
+        if isinstance(feedback, dict):
+            reason = feedback.get("blockReason") or feedback.get("block_reason")
+            if reason:
+                raise ChatError(_gemini_blocked_message(
+                    reason,
+                    feedback.get("blockReasonMessage")
+                    or feedback.get("block_reason_message")
+                    or "",
+                ))
+        raise ChatError(
+            f"Unexpected Gemini response: {json.dumps(data)[:1000]}"
+        )
+    candidate = next(
+        (item for item in candidates if isinstance(item, dict)), None
+    )
+    if candidate is None:
+        raise ChatError(
+            f"Unexpected Gemini response: {json.dumps(data)[:1000]}"
+        )
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else []
+    parsed = _gemini_parse_parts(parts)
+    raw_finish = (
+        candidate.get("finishReason")
+        or candidate.get("finish_reason")
+        or data.get("finishReason")
+    )
+    finish = _gemini_finish_reason(raw_finish, bool(parsed["tool_calls"]))
+    if (
+        not parsed["text_parts"]
+        and not parsed["tool_calls"]
+        and not parsed["image_blocks"]
+        and isinstance(raw_finish, str)
+        and raw_finish.upper() in _GEMINI_BLOCKED_REASONS
+    ):
+        raise ChatError(f"Gemini response blocked: {raw_finish}")
+    usage = _gemini_usage(
+        data.get("usageMetadata") or data.get("usage_metadata")
+    )
+    if not raw_finish and parsed['tool_calls']:
+        raise ChatError('Gemini tool response missing finishReason')
+    return _gemini_message(parsed), finish, usage
+
+
+class GeminiClient(BaseChatClient):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float = 120.0,
+        max_retries: int = 3,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning: ReasoningConfig | None = None,
+    ) -> None:
+        super().__init__(
+            base_url,
+            api_key,
+            model,
+            timeout,
+            max_retries,
+            temperature,
+            reasoning=reasoning,
+            max_tokens=max_tokens if max_tokens else 8192,
+        )
+        self.supports_reasoning_config = True
+        self.supports_prompt_cache_key = False
+
+    def _models_root(self) -> str:
+        return self.base_url
+
+    def _models_page_url(self, current_url: str, payload: Any) -> str | None:
+        if isinstance(payload, dict):
+            for key in ("nextPageToken", "next_page_token"):
+                token = payload.get(key)
+                if isinstance(token, str) and token.strip():
+                    return _with_query(current_url, "pageToken", token.strip())
+        return super()._models_page_url(current_url, payload)
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            if "aiplatform.googleapis.com" in self.base_url:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            else:
+                headers["x-goog-api-key"] = self.api_key
+        return headers
+
+    def _model_path(self) -> str:
+        model = self.model.strip()
+        if model.startswith("models/"):
+            model = model[len("models/"):]
+        return model
+
+    def _generate_url(self, stream: bool = False) -> str:
+        suffix = (
+            "streamGenerateContent?alt=sse"
+            if stream else "generateContent"
+        )
+        return f"{self.base_url}/models/{self._model_path()}:{suffix}"
+
+    def _thinking_config(self) -> dict[str, Any]:
+        level = self.reasoning.level if self.reasoning else 'off'
+        model = self._model_path().lower()
+        show = level != 'off'
+        if model.startswith('gemini-3') and 'thinkingLevel' not in self._unsupported:
+            effort = {'off': 'minimal', 'max': 'high'}.get(level, level)
+            if 'pro' in model:
+                if effort == 'minimal':
+                    effort = 'low'
+                if effort == 'medium' and model.startswith('gemini-3-pro'):
+                    effort = 'high'
+            return {'thinkingLevel': effort.upper(), 'includeThoughts': show}
+        minimum = 128 if model.startswith('gemini-2.5-pro') else 0
+        budget = {'off': 0, 'minimal': 512, 'low': 2048, 'medium': 4096,
+                  'high': 6144, 'max': 8192}[level]
+        limit = max(0, int(self.max_tokens or 8192) - 1)
+        return {'thinkingBudget': max(minimum, min(budget, limit)), 'includeThoughts': show}
+
+    def _build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        try:
+            system, contents = _to_gemini_contents(
+                messages,
+                include_call_ids=_gemini_includes_call_ids(self._model_path()),
+            )
+        except ImageError as exc:
+            raise ChatError(str(exc)) from exc
+        payload: dict[str, Any] = {"contents": contents}
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        generation: dict[str, Any] = {
+            "maxOutputTokens": int(self.max_tokens or 8192),
+        }
+        if self.temperature is not None and 'temperature' not in self._unsupported:
+            generation['temperature'] = self.temperature
+        if self.reasoning is not None and 'thinkingConfig' not in self._unsupported:
+            generation["thinkingConfig"] = self._thinking_config()
+        payload["generationConfig"] = generation
+        converted_tools = _gemini_tools(tools) if tools else []
+        if converted_tools:
+            payload["tools"] = converted_tools
+            payload["toolConfig"] = {
+                "functionCallingConfig": {"mode": "AUTO"}
+            }
+        return payload
+
+    def _finalize(self, data: dict[str, Any]) -> dict[str, Any]:
+        message, finish, usage = _gemini_response(data)
+        self.last_usage = usage
+        self.last_finish_reason = finish
+        if self.reasoning is not None and self.reasoning.level == "off":
+            details = usage.get("completion_tokens_details")
+            reasoning_tokens = (
+                details.get("reasoning_tokens")
+                if isinstance(details, dict) else 0
+            )
+            reasoning_text = message.get("reasoning_content") or ""
+            if (isinstance(reasoning_tokens, int) and reasoning_tokens > 0) or (
+                isinstance(reasoning_text, str) and reasoning_text.strip()
+            ):
+                self.last_reasoning_ignored = True
+        candidate = next(c for c in data['candidates'] if isinstance(c, dict))
+        raw = candidate.get('finishReason') or candidate.get('finish_reason') or data.get('finishReason')
+        return self._record_result(message, finish, raw)
+
+    def _chat_once(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        cancel_event: "threading.Event | None" = None,
+    ) -> dict[str, Any]:
+        self.last_reasoning_ignored = False
+        payload = self._build_payload(messages, tools)
+        data = self._request(
+            self._generate_url(stream=False),
+            payload,
+            cancel_event=cancel_event,
+        )
+        return self._finalize(data)
+
+    def _stream_chat(
+        self,
+        payload: dict[str, Any],
+        on_delta: Callable[[str, str], None],
+        cancel_event: "threading.Event | None",
+    ) -> dict[str, Any]:
+        self.last_reasoning_ignored = False
+        self.last_stream_incomplete = False
+        collected = []
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+        saw_event = False
+
+        response = self._open_stream(
+            self._generate_url(stream=True), payload, cancel_event=cancel_event
+        )
+        direct = self._direct_json_response(response, cancel_event)
+        if direct is not None:
+            self._stream_debug("direct-json")
+            return self._finalize(direct)
+        for event in self._iter_sse(response, cancel_event):
+            if event is _SSE_DONE:
+                break
+            saw_event = True
+            error = event.get('error')
+            if error or event.get('type') == 'error':
+                detail = error.get('message') if isinstance(error, dict) else error
+                raise ChatError(f"stream error: {detail or event.get('message') or 'unknown'}")
+            feedback = event.get("promptFeedback") or event.get("prompt_feedback")
+            if isinstance(feedback, dict):
+                reason = feedback.get("blockReason") or feedback.get("block_reason")
+                if reason:
+                    raise ChatError(_gemini_blocked_message(
+                        reason,
+                        feedback.get("blockReasonMessage")
+                        or feedback.get("block_reason_message")
+                        or "",
+                    ))
+            event_usage = event.get("usageMetadata") or event.get("usage_metadata")
+            if isinstance(event_usage, dict):
+                usage.update(event_usage)
+            candidates = event.get("candidates")
+            if not isinstance(candidates, list) or not candidates:
+                continue
+            candidate = candidates[0]
+            if not isinstance(candidate, dict):
+                continue
+            raw_finish = candidate.get("finishReason") or candidate.get("finish_reason")
+            if isinstance(raw_finish, str) and raw_finish:
+                finish_reason = raw_finish
+            content = candidate.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else []
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                collected.append(part)
+                text = part.get('text')
+                if isinstance(text, str) and text:
+                    on_delta('thinking' if part.get('thought') else 'content', text)
+
+        if not saw_event:
+            raise ChatError('stream ended without any Gemini response data')
+        if not finish_reason:
+            self.last_stream_incomplete = True
+            if not collected or any('functionCall' in p or 'function_call' in p for p in collected):
+                raise ChatError('stream ended before Gemini finishReason')
+        return self._finalize({'candidates': [{'content': {'parts': collected}, 'finishReason': finish_reason}],
+                               'usageMetadata': usage})
+
+    def chat(
+        self,
+        messages: "list[dict[str, Any]] | list[Message]",
+        tools: list[dict[str, Any]],
+        on_delta: Callable[[str, str], None] | None = None,
+        cancel_event: "threading.Event | None" = None,
+    ) -> dict[str, Any]:
+        return self._chat_cache_aware(as_messages(messages), tools, on_delta, cancel_event)
+
+    def _chat_with_mode(self, messages, tools, on_delta, cancel_event):
+        messages = as_messages(messages)
+        if on_delta is None or not self.supports_stream:
+            return self._chat_once(messages, tools, cancel_event)
+        payload = self._build_payload(messages, tools)
+        try:
+            reply = self._stream_chat(payload, on_delta, cancel_event)
+        except StreamNotSupported:
+            self.supports_stream = False
+            self._stream_debug("fallback to non-streaming")
+            return self._chat_once(messages, tools, cancel_event)
+        if self._retry_empty(reply):
+            self._stream_debug("empty stream; retrying without stream")
+            return self._chat_once(messages, tools, cancel_event)
+        return reply
+
+    def list_models(self) -> list[str]:
+        models = super().list_models()
+        cleaned: list[str] = []
+        for name in models:
+            if not isinstance(name, str):
+                continue
+            value = name[len("models/"):] if name.startswith("models/") else name
+            if value and value not in cleaned:
+                cleaned.append(value)
+        return sorted(cleaned, key=_natural_key)
 
 
 def _natural_key(name: str) -> list[Any]:
@@ -4805,6 +5835,7 @@ class ModelInfo(NamedTuple):
     supports_parallel_tools: bool | None
     supports_reasoning: bool | None
     api_formats: tuple[str, ...]
+    api_format: str
     notes: str
     source: str
     updated: str
@@ -4823,6 +5854,7 @@ class ModelInfo(NamedTuple):
             "supports_parallel_tools": self.supports_parallel_tools,
             "supports_reasoning": self.supports_reasoning,
             "api_formats": list(self.api_formats),
+            "api_format": self.api_format,
             "notes": self.notes,
             "source": self.source,
             "updated": self.updated,
@@ -4838,6 +5870,7 @@ def default_model_fallback_raw() -> dict[str, Any]:
         "supports_parallel_tools": None,
         "supports_reasoning": None,
         "api_formats": [],
+        "api_format": "",
         "notes": "Used when the model is not listed in models.json",
         "updated": time.strftime("%Y-%m-%d"),
     }
@@ -4866,6 +5899,7 @@ def _fallback_model_info() -> ModelInfo:
         supports_parallel_tools=None,
         supports_reasoning=None,
         api_formats=(),
+        api_format="",
         notes=str(raw["notes"]),
         source="fallback",
         updated=str(raw["updated"]),
@@ -4939,6 +5973,12 @@ def _normalize_model_info(
     else:
         api_formats = fallback.api_formats
 
+    api_format = raw.get("api_format")
+    if not isinstance(api_format, str) or api_format.strip() not in API_FORMATS:
+        api_format = ""
+    else:
+        api_format = api_format.strip()
+
     notes = raw.get("notes")
     updated = raw.get("updated")
     return ModelInfo(
@@ -4958,6 +5998,7 @@ def _normalize_model_info(
             "supports_reasoning", fallback.supports_reasoning
         ),
         api_formats=api_formats,
+        api_format=api_format,
         notes=str(notes) if isinstance(notes, str) else fallback.notes,
         source=source,
         updated=str(updated) if isinstance(updated, str) else fallback.updated,
@@ -5074,7 +6115,7 @@ def extract_remote_model_info(payload: Any) -> dict[str, dict[str, Any]]:
         # 有些网关（例如阿里系的中转）用 supported_endpoint_types 标明模型
         # 能干什么，而不是用 modalities。看到 image-generation 就记下
         # “输出含图像”，界面上才能把这类模型和纯对话模型区分开。
-        endpoints = item.get("supported_endpoint_types")
+        endpoints = item.get('supported_endpoint_types') or item.get('supportedEndpointTypes') or item.get('api_formats')
         if isinstance(endpoints, list):
             names = {
                 str(value).strip().lower()
@@ -5082,7 +6123,16 @@ def extract_remote_model_info(payload: Any) -> dict[str, dict[str, Any]]:
                 if isinstance(value, str)
             }
             if names & IMAGE_GENERATION_ENDPOINTS:
-                info["output"] = ["text", "image"]
+                info['output'] = ['text', 'image']
+            aliases = {
+                'openai-chat-completions': {'openai', 'chat-completions', 'chat/completions'},
+                'openai-responses': {'responses', 'openai-response', 'response'},
+                'anthropic-messages': {'anthropic', 'messages', 'claude'},
+                'gemini-generate-content': {'gemini', 'generatecontent'},
+            }
+            formats = [fmt for fmt, labels in aliases.items() if fmt in names or labels & names]
+            if formats:
+                info['api_formats'] = formats
         if info:
             result[model_name.strip().lower()] = info
     return result
@@ -5137,9 +6187,12 @@ def upsert_model_info(
             merged.pop(field, None)
         else:
             merged[field] = value
-    if api_format:
+    effective_format = merged.get("api_format")
+    if not isinstance(effective_format, str) or effective_format not in API_FORMATS:
+        effective_format = api_format
+    if effective_format:
         previous = merged.get("api_formats")
-        merged["api_formats"] = _merge_api_formats(previous, api_format)
+        merged["api_formats"] = _merge_api_formats(previous, effective_format)
     merged["updated"] = time.strftime("%Y-%m-%d")
     models[key] = merged
     save_models_config(payload, path)
@@ -5183,6 +6236,19 @@ def _parse_model_info_fields(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(value, str):
             raise ValueError("notes must be a string")
         fields["notes"] = value
+    if "api_format" in payload:
+        value = payload["api_format"]
+        if value is None:
+            fields["api_format"] = None
+        elif isinstance(value, str):
+            value = value.strip()
+            if value and value not in API_FORMATS:
+                raise ValueError(
+                    "api_format must be one of: " + ", ".join(API_FORMATS)
+                )
+            fields["api_format"] = value or None
+        else:
+            raise ValueError("api_format must be a string or null")
     return fields
 
 
@@ -5225,10 +6291,12 @@ def upsert_model_info_batch(
                 merged.pop(field, None)
             else:
                 merged[field] = value
-        api_format = str(entry.get("api_format") or "").strip()
-        if api_format:
+        effective_format = merged.get("api_format")
+        if not isinstance(effective_format, str) or effective_format not in API_FORMATS:
+            effective_format = str(entry.get("api_format") or "").strip()
+        if effective_format:
             merged["api_formats"] = _merge_api_formats(
-                merged.get("api_formats"), api_format
+                merged.get("api_formats"), effective_format
             )
         merged["updated"] = time.strftime("%Y-%m-%d")
         models[key] = merged
@@ -5410,6 +6478,109 @@ def collect_model_capabilities(
     }
 
 
+def collect_session_models(
+    config: dict[str, Any],
+    registry: ModelRegistry,
+    *,
+    extra_connection: Connection | None = None,
+    probe_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Return per-connection model rows for the session model picker.
+
+    Rows stay separate by connection because switching a session model must
+    send both the connection and model name. A failed probe still keeps the
+    connection's saved model so the current selection remains visible. The
+    runtime default connection is included even when it is not saved in config.
+    """
+    raw_connections = config.get("connections")
+    if not isinstance(raw_connections, dict):
+        raw_connections = {}
+
+    entries: list[tuple[str, Any, Connection | None]] = [
+        (name, raw_connections[name], None)
+        for name in sorted(raw_connections, key=_natural_key)
+    ]
+    if extra_connection is not None:
+        extra_name = extra_connection.name or ""
+        if not extra_name or extra_name not in raw_connections:
+            entries.append((extra_name, None, extra_connection))
+
+    def probe_one(
+        name: str,
+        raw: Any,
+        ready: Connection | None,
+    ) -> tuple[Any, list[str], str]:
+        connection = ready
+        if connection is None:
+            try:
+                connection = connection_from_profile(name, raw)
+            except Exception as exc:
+                return None, [], str(exc)
+        try:
+            models = fetch_model_ids(connection, timeout=probe_timeout)
+            error = ""
+        except Exception as exc:
+            models = []
+            error = str(exc)
+        return connection, models, error
+
+    results: dict[int, tuple[Any, list[str], str]] = {}
+    if entries:
+        workers = min(8, len(entries))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(probe_one, name, raw, ready): index
+                for index, (name, raw, ready) in enumerate(entries)
+            }
+            for future in futures:
+                results[futures[future]] = future.result()
+
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for index, (name, _raw, _ready) in enumerate(entries):
+        connection, probed_models, error = results.get(index, (None, [], ""))
+        if error:
+            errors.append({"connection": name, "error": error})
+        if connection is None:
+            continue
+        provider = connection.provider or "custom"
+        probed = list(dict.fromkeys(
+            str(item).strip()
+            for item in (probed_models or [])
+            if isinstance(item, str) and item.strip()
+        ))
+        models = list(probed)
+        missing_models: set[str] = set()
+        if connection.model and connection.model not in models:
+            models.append(connection.model)
+            if not error and probed:
+                missing_models.add(connection.model)
+        for model_name in models:
+            override = (
+                connection.model_info
+                if connection.model_info and model_name == connection.model
+                else None
+            )
+            info = registry.resolve(
+                provider,
+                model_name,
+                connection.api_format,
+                override,
+            )
+            configured = info.source not in ("fallback", "remote")
+            items.append({
+                "connection": name,
+                "provider": provider,
+                "model": model_name,
+                "configured": configured,
+                "needs_model_info": not configured,
+                "has_key": bool(connection.api_key),
+                "source": info.source,
+                "missing": model_name in missing_models,
+            })
+    return {"models": items, "errors": errors}
+
+
 class ModelRegistry:
     """Model capability lookup, shared by every session.
 
@@ -5562,6 +6733,54 @@ def _merge_api_formats(existing: Any, api_format: str) -> list[str]:
     if current in API_FORMATS and current not in merged:
         merged.append(current)
     return merged
+
+
+def effective_api_format(
+    connection: Connection,
+    info: ModelInfo | None = None,
+) -> str:
+    """Protocol for this model, falling back to the connection's protocol."""
+    override = info.api_format if isinstance(info, ModelInfo) else ""
+    if override in API_FORMATS:
+        return override
+    return connection.api_format
+
+
+def connection_for_model(
+    connection: Connection,
+    model: str = "",
+    info: ModelInfo | None = None,
+) -> Connection:
+    """Copy a connection with the model and its effective protocol applied."""
+    target = (model or "").strip() or connection.model
+    api_format = effective_api_format(connection, info)
+    result = copy.copy(connection)
+    result.model = target
+    result.api_format = api_format
+    if target != connection.model:
+        result.model_info = {}
+    return result
+
+
+def resolve_model_connection(
+    connection: Connection,
+    model: str,
+    registry: ModelRegistry,
+) -> tuple[Connection, ModelInfo]:
+    """Resolve model metadata and return a connection honoring its protocol."""
+    target = (model or "").strip() or connection.model
+    override = (
+        connection.model_info
+        if connection.model_info and target == connection.model
+        else None
+    )
+    info = registry.resolve(
+        connection.provider,
+        target,
+        connection.api_format,
+        override,
+    )
+    return connection_for_model(connection, target, info), info
 
 
 def model_supports_images(info: ModelInfo) -> bool | None:
@@ -5912,6 +7131,72 @@ def _context_raw_payload(
     return _sanitize_context_payload(raw)
 
 
+def _reuse_visible_reads(messages):
+    """Shorten only outbound copies. Never store references in session history."""
+    visible = {}
+    result = list(messages)
+    for i, message in enumerate(messages):
+        if message.get('_compact') or message.get('role') == 'user':
+            visible.clear()
+        status = message.get('_tool_status')
+        text = message.get('content')
+        if (message.get('role') != 'tool' or not isinstance(status, dict) or not status.get('ok')
+                or status.get('name') not in ('read_file', 'read_files', 'read_symbol', 'read_file_outline')
+                or not isinstance(text, str) or len(text) < 512 or status.get('source_chars') != len(text)
+                or status.get('artifact') or status.get('upstream_truncated')):
+            continue
+        key = status.get('request_hash')
+        if not isinstance(key, str) or not key:
+            continue
+        previous = visible.get(key)
+        if previous is not None and messages[previous]['content'] == text:
+            result[i] = dict(message, content=f'[Unchanged read result; identical to tool result {i-previous} messages above.]')
+        else:
+            visible[key] = i
+    return result
+
+
+def _tool_quality(messages):
+    """Last 1000 observed attempts in this context. No raw arguments or output."""
+    groups = {}
+    recent = deque(maxlen=1000)
+    for msg in messages:
+        status = msg.get('_tool_status')
+        if msg.get('role') == 'tool' and isinstance(status, dict) and type(status.get('ok')) is bool and 'protocol' in status:
+            recent.append((msg, status))
+    for msg, s in recent:
+        key = tuple(str(s.get(k) or '?')[:128] for k in ('model','protocol','name'))
+        row = groups.setdefault(key, dict(model=key[0], protocol=key[1], tool=key[2], attempts=0,
+            first=0, first_ok=0, retries=0, failures={}, ms=0, chars=0, estimated_tokens=0, suppressed=0))
+        row['attempts'] += 1
+        if s.get('retry'):
+            row['retries'] += 1
+        else:
+            row['first'] += 1
+            row['first_ok'] += int(s['ok'])
+        if not s['ok']:
+            kind = str(s.get('error_kind') or 'execution_error')[:64]
+            row['failures'][kind] = row['failures'].get(kind, 0) + 1
+        row['suppressed'] += int(bool(s.get('suppressed')))
+        for field, value in (('ms', msg.get('_duration_ms')), ('chars', s.get('retained_chars')), ('estimated_tokens', s.get('result_tokens'))):
+            if type(value) in (float, int) and 0 <= value < 1e12:
+                row[field] += value
+    for row in groups.values():
+        row['avg_ms'] = round(row.pop('ms') / row['attempts'], 1)
+        row['first_pct'] = round(100 * row['first_ok'] / row['first'], 1) if row['first'] else None
+        row['avg_retries'] = round(row['retries'] / row['first'], 2) if row['first'] else None
+    return list(groups.values())
+
+
+def _quality_lines(rows):
+    for row in rows:
+        rate = str(row['first_pct']) + '%' if row['first_pct'] is not None else '-'
+        failures = ', '.join(f'{k}:{v}' for k, v in row['failures'].items())
+        yield (f"{row['model']}/{row['protocol']} {row['tool']}: {row['attempts']} 次 | 首次成功 {rate}"
+               f" | 重试 {row['retries']} | 抑制 {row['suppressed']} | 平均 {row['avg_ms']}ms"
+               f" | 结果约 {row['estimated_tokens']} tokens" + (f' | {failures}' if failures else ''))
+
+
 def build_context_inspection(
     workspace: "Workspace",
     client: "BaseChatClient",
@@ -5938,7 +7223,7 @@ def build_context_inspection(
         raise ValueError(
             "part must be one of: " + ", ".join(CONTEXT_INSPECT_PARTS)
         )
-    wire_messages = _context_wire_messages(messages)
+    wire_messages = _reuse_visible_reads(_context_wire_messages(messages))
     if tools is None:
         tools = tool_schemas(workspace)
     system_text = _context_system_text(wire_messages)
@@ -5950,7 +7235,10 @@ def build_context_inspection(
         role_counts[role] = role_counts.get(role, 0) + 1
         if message.get("_compact"):
             compact_count += 1
+    quality = _tool_quality(wire_messages)
     summary = {
+        'tool_quality': quality,
+        'tool_quality_lines': list(_quality_lines(quality)),
         "session": session,
         "workspace": workspace.root,
         "model": info.name,
@@ -6051,6 +7339,7 @@ def format_context_summary(data: dict[str, Any]) -> str:
         lines.append("state: waiting for approval (context may still change)")
     elif summary.get("running"):
         lines.append("state: turn running (context may still change)")
+    lines.extend(summary.get('tool_quality_lines') or [])
     lines.append("parts: summary | system | tools | body | raw | all")
     return "\n".join(lines)
 
@@ -6996,6 +8285,15 @@ def _make_chat_client(connection: Connection, **kwargs: Any) -> BaseChatClient:
     )
 
 
+def _make_gemini_client(connection: Connection, **kwargs: Any) -> BaseChatClient:
+    return GeminiClient(
+        connection.base_url,
+        connection.api_key,
+        connection.model,
+        **kwargs,
+    )
+
+
 def _make_anthropic_client(connection: Connection, **kwargs: Any) -> BaseChatClient:
     return AnthropicClient(
         connection.base_url,
@@ -7020,6 +8318,7 @@ CLIENT_FACTORIES: dict[str, Callable[..., BaseChatClient]] = {
     "openai-chat-completions": _make_chat_client,
     "openai-responses": _make_responses_client,
     "anthropic-messages": _make_anthropic_client,
+    "gemini-generate-content": _make_gemini_client,
 }
 
 
@@ -7045,6 +8344,10 @@ def build_client(
         reasoning=effective_reasoning,
     )
     client._cache_connection = connection.name
+    if isinstance(client, ChatClient):
+        replay = connection.model_info.get('replay_reasoning_content')
+        if isinstance(replay, bool):
+            client.replay_reasoning = replay
     return client
 
 
@@ -8138,13 +9441,7 @@ def _repair_tool_arguments(text: str) -> str | None:
 
 
 def _safe_tool_arguments(arguments: str) -> str:
-    """Return arguments that are guaranteed to parse as JSON.
-
-    Truncated payloads are repaired when possible; anything still broken
-    becomes ``{}``. An empty object lets the tool itself report the missing
-    parameter to the model, which is recoverable, while invalid JSON on the
-    wire is not.
-    """
+    """Make a history-only representation. Never execute the repaired value."""
     try:
         json.loads(arguments)
         return arguments
@@ -8160,7 +9457,7 @@ def _safe_tool_arguments(arguments: str) -> str:
         )
         return repaired
     print(
-        f"[tools] replaced unparseable arguments with {{}}: {arguments[:120]}",
+        f"[tools] replaced unparseable arguments with {{}} ({len(arguments)} chars)",
         file=sys.stderr,
     )
     return "{}"
@@ -8257,10 +9554,21 @@ def clean_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
             })
         if cleaned_calls:
             cleaned["tool_calls"] = cleaned_calls
+    for key in ('_protocol_scope', '_anthropic_order', '_responses_order', '_gemini_order', '_chat_reasoning'):
+        if message.get(key):
+            cleaned[key] = message[key]
     thinking_blocks = message.get("_thinking_blocks")
     if isinstance(thinking_blocks, list) and thinking_blocks:
         # Anthropic requires signed thinking blocks to be sent back with tool results.
         cleaned["_thinking_blocks"] = thinking_blocks
+    gemini_text_signature = message.get("_gemini_text_signature")
+    if isinstance(gemini_text_signature, str) and gemini_text_signature:
+        cleaned["_gemini_text_signature"] = gemini_text_signature
+    gemini_call_signatures = message.get("_gemini_call_signatures")
+    if isinstance(gemini_call_signatures, list) and any(
+        isinstance(item, str) and item for item in gemini_call_signatures
+    ):
+        cleaned["_gemini_call_signatures"] = list(gemini_call_signatures)
     latency = message.get("_latency")
     if isinstance(latency, dict) and latency:
         cleaned["_latency"] = latency
@@ -8856,10 +10164,6 @@ class ToolImage(NamedTuple):
 
 SCREENSHOT_DIR = os.path.join(SESSION_DIR, "screens")
 SCREENSHOT_MAX_EDGE = 0
-# 流式读取时的 socket 轮询间隔。Windows 上没法从别的线程打断阻塞中的
-# recv，只能靠 socket 自己超时把读线程叫醒，所以这个值决定了"停止"
-# 最快要多久才生效。
-STREAM_POLL_INTERVAL = 0.5
 GUI_IMAGE_FORMATS = ("png", "jpeg")
 GUI_SENSITIVE_PATTERNS = (
     "1password", "bitwarden", "keepass", "lastpass", "dashlane",
@@ -13663,7 +14967,8 @@ def compact_history(
                 file=sys.stderr,
             )
         merge_usage(usage, client.last_usage)
-        if (client.last_finish_reason not in (None, '', 'stop', 'end_turn')
+        if (getattr(client, 'last_stream_incomplete', False)
+                or client.last_finish_reason not in (None, '', 'stop', 'end_turn')
                 or reply.get('tool_calls') or reply.get('function_call') or reply.get('refusal')
                 or reply.get('role', 'assistant') != 'assistant'):
             raise CompactError('incomplete or invalid summary; original messages retained')
@@ -20011,6 +21316,10 @@ def _register_code_tools():
         return functions[name]['parameters']['properties']
     props('list_dir').update(depth=integer, max_entries=integer, exclude=strings)
     props('job_output')['cursor'] = dict(integer, description='Absolute character offset, start 0; returns next_cursor and dropped.')
+    props('job_output')['wait_for'] = dict(string, enum=['auto','exit','output','either'], description='exit ignores unread output. output returns buffered data. either waits for new data without cursor. auto: exit without cursor, either with cursor.')
+    props('read_file_outline').update(query=dict(string, description='Qualified name substring'), prefix=string, kind=dict(string, enum=['all','class','function','method']), class_name=string, line=dict(integer, description='1-based enclosing declarations'))
+    for tool in ('edit_file','multi_edit'):
+        props(tool)['output'] = dict(string, enum=['auto','summary','compact','full'], description='Auto shortens large diffs. Summary: hunk locations and counts; compact adds preview; full: all hunks.')
     props('read_file')['ranges'] = ranges
     props('read_files')['ranges_by_path'] = {'type':'array','items':ranges,'description':'One range list per path; [] uses offset.'}
     props('http_request')['select'] = {'type':'string','description':'JSON field path, e.g. data[*].id'}
@@ -20025,9 +21334,21 @@ def _register_code_tools():
         return value
 
     functions['read_files']['description'] = 'Read up to 20 files together, sharing 3000 lines. Errors inline.'
-    functions['read_file']['description'] = 'Choose one: lines (offset/limit), ranges (optional line limit), or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines. For multiple files use read_files.'
+    functions['read_file']['description'] = 'Choose lines (offset/limit), ranges (limit caps total lines), or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines. For multiple files use read_files.'
+    props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix a version for edit_file line replacement. Hashes the whole file; default false.'}
+    functions['edit_file']['parameters']['required'] = ['path', 'new_string']
+    props('edit_file').update(version=string, start_line=integer, end_line=integer,
+        symbol=dict(string, description='Unique Python name or Class.method + version from read_symbol(with_version=true) instead of line range. Replace whole definition including decorators and indentation.'))
+    functions['edit_file']['description'] = ('Replace exact old_string OR supply version and either Python symbol OR inclusive start_line/end_line (1-based). '
+                                             'Line mode replaces whole lines, keeps the final line ending, empty new_string deletes lines. Never mix modes.')
     functions['read_file_outline']['description'] = 'List nested declarations with line numbers. Python AST, heuristics elsewhere. Use read_symbol for Python bodies.'
-    functions['multi_edit']['description'] = 'Atomic exact replacements. Each old_string must match once after earlier edits unless replace_all=true. Failure hints are candidates only; no partial edits on mismatch.'
+    functions['multi_edit']['description'] = ('Atomic exact replacements, in order. Use unique text unless replace_all=true. '
+                                              'On mismatch use returned batch_id with only corrected edits; files must be unchanged.')
+    props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only.')
+    batch = props('multi_edit')['edits']
+    batch['description'] = 'Fresh: [{old_string,new_string,...}]. Retry: [{index,old_string}].'
+    batch['items']['properties']['index'] = integer
+    batch['items']['required'] = ['old_string']
     functions['undo']['description'] = 'Restore and consume one pre-edit checkpoint. Only file tools, not shell edits.'
     props('undo')['stamp']['description'] = 'Checkpoint id; omit for latest.'
     functions['job_output']['description'] = 'Read recent background output and status. Use wait_seconds for completion instead of polling.'
@@ -20055,6 +21376,7 @@ def _register_code_tools():
         if fn['name'] in ('read_symbol','read_file_outline','diagnostics'):
             fn['parameters']['properties']['language'] = string
         if fn['name'] == 'read_symbol':
+            fn['parameters']['properties'].update(with_version={'type':'boolean'}, calls_only={'type':'boolean', 'description':'Python direct call sites only, not resolved targets. Excludes nested scopes.'})
             fn['description'] = 'Read named definitions: Python AST; other languages approximate (C#, JS, Go, Bash, PowerShell etc.).'
         if fn['name'] == 'diagnostics':
             fn['description'] = 'Static checks: syntax, whitespace, embedded_js, duplicate_definitions. Reports missing runtimes.'
@@ -26259,6 +27581,11 @@ def _track_read(fn):
         full = self._resolve(path)
         version = _file_version(full)
         result = fn(self, path, *args, **kwargs)
+        if kwargs.get('with_version'):
+            digest = _disk_digest(full)
+            if not digest:
+                raise ToolError('file changed while reading; retry')
+            result = f'version: {_edit_version(full, digest)}\n{result}'
         if version != _file_version(full):
             raise ToolError('file changed while reading; retry')
         self._remember_version(full, version)
@@ -26284,6 +27611,151 @@ def _lock_files(paths):
         for i in sorted(ids):
             stack.enter_context(_COMMIT_LOCKS[i])
         yield
+
+
+def _edit_version(path, digest):
+    # Bind the content hash to a resolved path: identical files are not interchangeable.
+    return hashlib.sha256(os.fsencode(os.path.normcase(path)) + b'\0' + digest.encode('ascii')).hexdigest()[:32]
+
+
+def _replace_lines(original, start, end, replacement):
+    if type(start) is not int or type(end) is not int or not 1 <= start <= end <= sys.maxsize:
+        raise ToolError('expected inclusive 1-based start_line and end_line')
+    if '\x00' in original:
+        raise ToolError('binary input')
+    # Match open(newline=None) numbering, not str.splitlines() (which splits e.g. U+2028).
+    lines = io.StringIO(original, newline='')
+    before = sum(len(line) for line in islice(lines, start - 1))
+    old = ''.join(islice(lines, end - start + 1))
+    if not old or sum(1 for _ in io.StringIO(old, newline='')) != end - start + 1:
+        raise ToolError('line range extends past end of file; read again')
+    ending = re.search(r'(\r\n|\n|\r)\Z', old)
+    style = re.search(r'\r\n|\n|\r', old) or re.search(r'\r\n|\n|\r', original)
+    new = re.sub(r'\r\n|\n|\r', style.group() if style else '\n', replacement)
+    if new and ending and not new.endswith(('\r', '\n')):
+        new += ending.group()
+    return original[:before] + new + original[before + len(old):], 1, old, new
+
+
+def _python_declarations(tree):
+    """Yield qualified name, kind, first physical line and node, including nested scopes."""
+    import ast
+    def walk(node, parent='', owner=''):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            parent = (parent + '.' if parent else '') + node.name
+            owner = 'class' if isinstance(node, ast.ClassDef) else ('method' if owner == 'class' else 'function')
+            start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            yield parent, owner, start, node
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child, parent, owner)
+    yield from walk(tree)
+
+
+def _direct_calls(node):
+    import ast
+    sites = []
+    def visit(n):
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        if isinstance(n, ast.Call):
+            target, parts = n.func, []
+            while isinstance(target, ast.Attribute):
+                parts.append(target.attr)
+                target = target.value
+            parts.append(target.id if isinstance(target, ast.Name) else '<expression>')
+            sites.append((n.lineno, n.col_offset, '.'.join(reversed(parts))))
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+    for statement in node.body:
+        visit(statement)
+    return [f'{line:>5} | {name}' for line, _, name in sorted(sites)]
+
+
+def _filtered_outline(full, language, root, query, prefix, kind, class_name, line, limit):
+    if not all(isinstance(x, str) for x in (query, prefix, class_name)) or kind not in ('', 'all', 'class', 'method', 'function'):
+        raise ToolError('expected string filters and kind all/class/method/function')
+    if type(line) is not int or line < 0:
+        raise ToolError('line must be a positive integer (0 disables filtering)')
+    with open(full, encoding='utf-8-sig') as f:
+        source = f.read()
+    lang = _source_language(full, source, language)
+    if lang == 'python':
+        try:
+            tree = _source_ast(source)
+        except (SyntaxError, ValueError, RecursionError) as exc:
+            raise ToolError(f'cannot filter invalid Python: {exc}') from exc
+        lines = source.split('\n')
+        entries = ((name, start, node.end_lineno, lines[node.lineno-1].strip(), k)
+                   for name, k, start, node in _python_declarations(tree))
+        issues = ['[python AST]']
+    else:
+        mode = _node_mode(full, root) if lang == 'js' else ''
+        rows, warnings = _source_index(full, source, lang, mode) if lang else ([], [])
+        entries = ((name, start, end, label, 'class' if re.search(r'\b(class|struct|interface)\b', label) else
+                    ('method' if '.' in name else 'function')) for name, start, end, label in rows)
+        issues = [f'[{lang or "unknown"}: heuristic; verify boundaries]'] + warnings
+    out = []
+    for name, start, end, label, k in entries:
+        parent, _, short = name.rpartition('.')
+        if line and not start <= line <= end:
+            continue
+        if kind not in ('', 'all', k) and not (kind == 'function' and k == 'method'):
+            continue
+        if class_name and (k != 'method' or class_name not in (parent, parent.split('.')[-1])):
+            continue
+        if query.casefold() not in name.casefold() or not short.startswith(prefix):
+            continue
+        if len(out) == limit:
+            out.append('... (truncated)')
+            break
+        out.append(f'{start}-{end} | {k} {name} | {label[:180]}')
+    return '\n'.join(issues + (out or ['no matching declarations']))
+
+
+def _replace_python_symbol(full, original, symbol, replacement):
+    if not full.lower().endswith(_PY_SUFFIXES) or len(original.encode('utf-8')) > 10 * 1024 * 1024:
+        raise ToolError('symbol requires a Python .py/.pyi file up to 10 MiB')
+    bom = '\ufeff' if original.startswith('\ufeff') else ''
+    source = original[len(bom):]
+    try:
+        matches = [(start, node) for name, _, start, node in _python_declarations(_source_ast(source))
+                   if symbol in (name, node.name)]
+        if len(matches) != 1:
+            raise ToolError('ambiguous symbol; use a qualified name or line range' if matches else 'symbol not found')
+        start, node = matches[0]
+        lines = list(io.StringIO(source, newline=''))
+        if node.decorator_list and not lines[start-1].lstrip().startswith('@'):
+            raise ToolError('uncertain decorator boundary; use a line range')
+        updated, count, old, new = _replace_lines(source, start, node.end_lineno, replacement)
+        if new and re.match(r'[ \t]*', new).group() != re.match(r'[ \t]*', old).group():
+            raise ToolError('replacement must preserve definition indentation')
+        compile(updated, full, 'exec', dont_inherit=True)
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        raise ToolError(f'invalid Python symbol edit: {exc}') from exc
+    return bom + updated, count, old, new
+
+
+def _edit_output_mode(output):
+    if output not in ('auto', 'compact', 'summary', 'full'):
+        raise ToolError('output must be auto, summary, compact or full')
+    return output
+
+
+def _edit_report(header, patches, output):
+    size = sum(map(len, patches))
+    if not patches or output == 'full' or (output == 'auto' and size <= 1600):
+        return '\n'.join([header] + patches)
+    rows = [header]
+    for patch in patches:
+        lines = patch.split('\n')
+        hunks = [line.split(' @@')[0][3:] for line in lines[2:] if line.startswith('@@ ')]
+        added = sum(line.startswith('+') for line in lines[2:])
+        removed = sum(line.startswith('-') for line in lines[2:])
+        more = f' ... ({len(hunks)} hunks)' if len(hunks) > 6 else ''
+        rows.append(f'{lines[0][6:]} +{added} -{removed} | ' + '; '.join(hunks[:6]) + more)
+    if output == 'compact' or (output == 'auto' and len(patches) == 1):
+        rows.append(patches[0][:700] + ('\n... (preview)' if len(patches[0]) > 700 else ''))
+    return '\n'.join(rows)
 
 
 class FileToolsMixin:
@@ -26356,7 +27828,7 @@ class FileToolsMixin:
         return "\n".join(entries) or "(empty directory)"
 
     @_track_read
-    def read_file_outline(self, path: str, max_items: int = 400, language='') -> str:
+    def read_file_outline(self, path: str, max_items: int = 400, language='', *, query='', prefix='', kind='all', class_name='', line=0) -> str:
         """Return the structural skeleton of a file with line numbers.
 
         Python files are parsed with ``ast`` so nesting and signatures are
@@ -26377,6 +27849,8 @@ class FileToolsMixin:
             raise ToolError(str(exc)) from exc
         if stat.st_size > 10 * 1024 * 1024:
             raise ToolError('outline exceeds 10 MiB; use search')
+        if query or prefix or kind not in ('', 'all') or class_name or line or type(line) is not int:
+            return _filtered_outline(full, language, self.root, query, prefix, kind, class_name, line, limit)
         cache_key = (full, stat.st_mtime_ns, stat.st_size, language) if language else (full, stat.st_mtime_ns, stat.st_size)
         parsed = _outline_cache_get(cache_key)
         if parsed is None:
@@ -26447,8 +27921,10 @@ class FileToolsMixin:
         limit: int = MAX_FILE_LINES,
         numbered: bool = True,
         header: bool = False,
-        ranges=None, char_offset=None, char_limit=16000,
+        ranges=None, char_offset=None, char_limit=16000, *, with_version=False,
     ) -> str:
+        if type(with_version) is not bool or type(numbered) is not bool:
+            raise ToolError('with_version and numbered must be boolean')
         full = self._resolve(path)
         for field, value in (('offset', offset), ('limit', limit)):
             if value is not None and type(value) is not int:
@@ -26463,7 +27939,9 @@ class FileToolsMixin:
         # A lone char_offset=0 still explicitly requests the first character page.
         line_page = offset not in (None, 0, 1) or limit not in (None, 0, MAX_FILE_LINES)
         if ranges and offset not in (None, 0, 1):
-            raise ToolError('ranges already specify line positions; omit offset')
+            first = ranges[0]
+            if not isinstance(first, list) or not first or first[0] != offset:
+                raise ToolError('conflicting arguments: ranges already specify line positions; omit offset')
         if char_offset == 0 and (ranges or line_page or char_limit == 0):
             if char_limit not in (None, 0, 16000):
                 raise ToolError('choose line ranges/offset/limit OR char_offset/char_limit, not both')
@@ -26524,8 +28002,9 @@ class FileToolsMixin:
         return result
 
     @_track_read
-    def read_symbol(self, path, symbols, signatures_only=False, limit=MAX_FILE_LINES, language=''):
-        import ast
+    def read_symbol(self, path, symbols, signatures_only=False, limit=MAX_FILE_LINES, language='', *, calls_only=False, with_version=False):
+        if calls_only and signatures_only:
+            raise ToolError('choose calls_only or signatures_only')
         if not isinstance(symbols, list) or not 1 <= len(symbols) <= 32 or not all(isinstance(x, str) and x for x in symbols):
             raise ToolError('symbols must be a list of 1-32 names')
         full = self._resolve(path)
@@ -26539,37 +28018,41 @@ class FileToolsMixin:
             lang = _source_language(full, source, language)
             if lang != 'python':
                 mode = _node_mode(full, self.root) if lang == 'js' else ''
+                if calls_only:
+                    raise ToolError('calls_only requires Python')
                 return _read_indexed_symbols(full, source, lang, symbols, signatures_only, limit, mode)
             tree = _source_ast(source)
         except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError) as exc:
             raise ToolError(str(exc)) from exc
         lines = source.split('\n')
         found = {key: [] for key in symbols}
-        def visit(node, prefix):
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                name = prefix + node.name
-                for key in {name, node.name} & found.keys():
-                    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                    end = node.body[0].lineno if signatures_only else node.end_lineno
-                    column = node.body[0].col_offset if signatures_only else None
-                    if column is not None and not lines[end-1].encode('utf-8')[:column].strip():
-                        end -= 1
-                        column = None
-                    found[key].append((name, start, end, column))
-                prefix = name + '.'
-            for child in ast.iter_child_nodes(node):
-                visit(child, prefix)
-        visit(tree, '')
+        for name, _, start, node in _python_declarations(tree):
+            for key in {name, node.name} & found.keys():
+                end = node.body[0].lineno if signatures_only else node.end_lineno
+                column = node.body[0].col_offset if signatures_only else None
+                if column is not None and not lines[end-1].encode('utf-8')[:column].strip():
+                    end -= 1
+                    column = None
+                found[key].append((name, start, end, column, node))
         left = max(1, min(int(limit), MAX_FILE_LINES))
         out = []
         for key, matches in found.items():
             if not matches:
                 out.append(f'{key}: not found')
             elif len(matches) > 1:
-                out.append(f'{key}: ambiguous; ' + ', '.join(f'{n}:{i}' for n, i, _, _ in matches[:30]))
+                out.append(f'{key}: ambiguous; ' + ', '.join(f'{n}:{i}' for n, i, _, _, _ in matches[:30]))
             else:
-                name, start, end, column = matches[0]
+                name, start, end, column, node = matches[0]
                 out.append(f'=== {name} [{start}-{end}] ===')
+                if calls_only:
+                    sites = _direct_calls(node) or ['(no direct calls)']
+                    out.extend(sites[:left])
+                    left -= len(sites)
+                    if left <= 0:
+                        if left < 0 or key != symbols[-1]:
+                            out.append('... (line budget exhausted)')
+                        break
+                    continue
                 for i in range(start, min(end + 1, start + left)):
                     line = lines[i-1]
                     if i == end and column is not None:
@@ -26763,7 +28246,9 @@ class FileToolsMixin:
             raise ToolError(
                 f"too many paths ({len(paths)}); at most {MAX_READ_FILES} per call"
             )
-        offset = max(1, int(offset))
+        if type(offset) is not int or (limit is not None and type(limit) is not int):
+            raise ToolError('offset and limit must be integers')
+        offset = max(1, offset)
         # 所有文件合计不超过 MAX_FILE_LINES。不传 limit 时把预算均分给各文件，
         # 每文件至少 READ_FILES_MIN_LINES 行；否则 3 个文件各 100 行只用掉
         # 300 行，白白浪费掉剩下的预算。
@@ -27375,15 +28860,26 @@ class FileToolsMixin:
     def edit_file(
         self,
         path: str,
-        old_string: str,
-        new_string: str,
+        old_string: str | None = None,
+        new_string: str | None = None,
         replace_all: bool = False,
+        *, version=None, start_line=None, end_line=None, symbol='', output='auto',
     ) -> str:
+        _edit_output_mode(output)
+        if not isinstance(symbol, str):
+            raise ToolError('symbol must be a string')
+        if symbol and any(v is not None and (type(v) is not int or v != 0) for v in (start_line, end_line)):
+            raise ToolError('choose symbol or line range, not both')
         full = self._resolve(path)
         if not os.path.isfile(full):
-            raise ToolError(f"not a file: {path}")
-        if not old_string:
-            raise ToolError("old_string must not be empty")
+            raise ToolError(f'not a file: {path}')
+        if not isinstance(new_string, str):
+            raise ToolError('new_string must be a string; use an empty string to delete')
+        by_line = bool(symbol) or any(x is not None for x in (version, start_line, end_line))
+        if by_line and (old_string is not None or replace_all is not False):
+            raise ToolError('conflicting arguments: choose exact old_string OR version and line range')
+        if not by_line and not old_string:
+            raise ToolError('old_string must not be empty')
         try:
             with open(full, "r", encoding="utf-8", newline="") as handle:
                 original = handle.read()
@@ -27392,15 +28888,23 @@ class FileToolsMixin:
         except OSError as exc:
             raise ToolError(str(exc)) from exc
 
-        updated, replaced, applied_old, applied_new = _apply_edit(
-            original, old_string, new_string, replace_all, label="edit"
-        )
+        if by_line:
+            if version != _edit_version(full, _digest_text(original)):
+                raise ToolError('conflict: missing or stale version; read_file with with_version=true again')
+            if symbol:
+                updated, replaced, applied_old, applied_new = _replace_python_symbol(full, original, symbol, new_string)
+            else:
+                updated, replaced, applied_old, applied_new = _replace_lines(original, start_line, end_line, new_string)
+        else:
+            updated, replaced, applied_old, applied_new = _apply_edit(
+                original, old_string, new_string, replace_all, label='edit', source_path=full
+            )
         suffix = "s" if replaced > 1 else ""
         # 审批框里给完整 diff，而不是只给改动的那两段文字：只看 -/+ 两行
         # 看不出改在文件的什么位置、前后是什么代码，而这个判断正是审批要
         # 做的。diff 本来就要在返回时算一次，提前到这里不增加成本。
         patch = unified_diff_text(
-            original, updated, self._display(full), context=DIFF_CONTEXT_LINES
+            original, updated, self._display(full), context=DIFF_CONTEXT_LINES, max_chars=sys.maxsize
         )
         detail = f"{self._display(full)} ({replaced} replacement{suffix})"
         if patch:
@@ -27413,20 +28917,64 @@ class FileToolsMixin:
         # original 已经在上面读出来了，直接复用它做快照，不用再读一遍。
         self._commit_edits([(full, original, updated)])
         summary = f"edited {self._display(full)} ({replaced} replacement{suffix})"
-        return f"{summary}\n{patch}" if patch else summary
+        return _edit_report(summary, [patch] if patch else [], output)
 
-    def multi_edit(
-        self,
-        path: str = "",
-        edits: list[dict[str, Any]] | None = None,
-    ) -> str:
+    def _batch_owner(self):
+        session = self._plan_owner
+        return (getattr(session, 'uuid', '') or self.session_uuid or id(session), self.root)
+
+    def _save_batch(self, edits, versions, failed):
+        # Only retain edits, never source files. Bound both lifetime and memory.
+        if len(edits) > 256 or len(json.dumps((edits, versions[0]), ensure_ascii=True)) > 512 * 1024:
+            return ''
+        now = time.monotonic()
+        token = secrets.token_hex(12)
+        with self._edit_batch_lock:
+            while self._edit_batches and (len(self._edit_batches) >= 16 or next(iter(self._edit_batches.values()))[0] <= now):
+                self._edit_batches.popitem(last=False)
+            self._edit_batches[token] = (now + 600, self._batch_owner(), edits, versions, failed)
+        return token
+
+    def _resume_batch(self, batch_id, path, edits):
+        if path or not isinstance(batch_id, str) or not isinstance(edits, list) or not edits:
+            raise ToolError('retry needs batch_id and non-empty edits [{index,old_string}], no path')
+        with self._edit_batch_lock:
+            entry = self._edit_batches.get(batch_id)
+            if not entry or entry[1] != self._batch_owner() or entry[0] <= time.monotonic():
+                raise ToolError('unknown or expired batch_id; read again and send a fresh batch')
+            _, _, saved, versions, failed = entry
+            corrected = list(saved)
+            seen = set()
+            for item in edits:
+                if not isinstance(item, dict) or set(item) != {'index', 'old_string'}:
+                    raise ToolError('retry edits accept only index and old_string')
+                i, old = item['index'], item['old_string']
+                if type(i) is not int or i not in failed or i in seen or not isinstance(old, str) or not old:
+                    raise ToolError(f'expected a failed 1-based index and nonempty old_string; failed: {sorted(failed)}')
+                seen.add(i)
+                corrected[i-1] = dict(saved[i-1], old_string=old)
+            if seen != failed:
+                raise ToolError(f'correct all failed indices: {sorted(failed)}')
+            # Claim once before hooks/approval so concurrent retries cannot both commit.
+            del self._edit_batches[batch_id]
+        return corrected, versions
+
+    def multi_edit(self, path: str = '', edits=None, batch_id='', output='auto') -> str:
+        _edit_output_mode(output)
+        versions = None
+        if batch_id:
+            edits, versions = self._resume_batch(batch_id, path, edits)
+        return self._apply_batch(path, edits, versions, output)
+
+    def _apply_batch(self, path, edits, expected, output='auto'):
         if not isinstance(edits, list) or not edits:
-            raise ToolError("edits must be a non-empty list")
+            raise ToolError('edits must be a non-empty list')
 
         # Group edits per file, preserving order. A batch may target several
         # files; every file is validated and applied in memory first, so a
         # failure anywhere leaves every file untouched.
         grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        resolved = []
         for index, edit in enumerate(edits, start=1):
             if not isinstance(edit, dict):
                 raise ToolError(f"edit {index}: must be an object")
@@ -27438,9 +28986,20 @@ class FileToolsMixin:
                     f"edit {index}: needs a file path "
                     "(set 'path' on the edit, or pass the tool-level 'path')"
                 )
+            if set(edit) - {'path', 'old_string', 'new_string', 'replace_all'}:
+                raise ToolError(f'unexpected fields in edit {index}; for a fresh batch omit index or use {index}; retry needs batch_id')
+            if type(edit.get('replace_all', False)) is not bool:
+                raise ToolError(f'edit {index}: replace_all must be a boolean')
             full = self._resolve(target.strip())
+            resolved.append(dict(edit, path=full))
             grouped.setdefault(full, []).append((index, edit))
-
+        if expected is not None:
+            paths, hashes = expected
+            if [self._resolve(p) for p in paths] != [e['path'] for e in resolved] or set(grouped) != set(hashes):
+                raise ToolError('conflict: batch target changed; read again')
+        else:
+            paths = [(e.get('path') or path).strip() for e in edits]
+        errors, blocked, candidates = {}, [], {}
         pending: list[tuple[str, str, str]] = []  # (full, original, updated)
         summaries: list[str] = []
         total = 0
@@ -27456,9 +29015,12 @@ class FileToolsMixin:
             except OSError as exc:
                 raise ToolError(str(exc)) from exc
 
+            if expected is not None and hashes[full] != _digest_text(original):
+                raise ToolError(f'conflict: {target} changed since preflight; read again')
             working = original
             shown = self._display(full)
             file_total = 0
+            failed = False
             for index, edit in file_edits:
                 old_string = edit.get("old_string")
                 new_string = edit.get("new_string")
@@ -27468,14 +29030,21 @@ class FileToolsMixin:
                     )
                 if not isinstance(new_string, str):
                     raise ToolError(f"{shown} edit {index}: new_string must be a string")
+                if failed:
+                    blocked.append(index)
+                    continue
                 try:
                     working, replaced, applied_old, applied_new = _apply_edit(
                         working, old_string, new_string, edit.get('replace_all', False),
-                        label=f'{shown} edit {index}/{len(edits)}',
+                        label=f'{shown} edit {index}/{len(edits)}', hints=len(errors) < 3, source_path=full,
                     )
                 except ToolError as exc:
                     note = ' Compared against earlier edits in this file.' if file_total else ''
-                    raise ToolError(f'{exc}\nNo files were modified.{note}') from exc
+                    errors[index] = str(exc) + note
+                    if getattr(exc, 'details', None):
+                        candidates[index] = exc.details
+                    failed = True
+                    continue
                 file_total += replaced
                 suffix = "s" if replaced > 1 else ""
                 summaries.append(
@@ -27485,6 +29054,18 @@ class FileToolsMixin:
             total += file_total
             pending.append((full, original, working))
 
+        if errors:
+            hashes = {p: _digest_text(original) for p, original, _ in pending}
+            token = self._save_batch(resolved, (paths, hashes), set(errors))
+            status = f'No files were modified. Failed: {sorted(errors)}; blocked by earlier edit: {sorted(blocked)}.'
+            if token:
+                status += f' Retry multi_edit with batch_id={token} and edits=[{{"index":{min(errors)},"old_string":"..."}}] for all failed indices only.'
+            failure = ToolError(status + '\n' + '\n'.join(errors[i] for i in sorted(errors)))
+            failure.details = {'failed_indices': sorted(errors), 'blocked_indices': sorted(blocked), 'batch_id': token}
+            if candidates:
+                failure.details['candidates'] = candidates
+            raise failure
+
         file_count = len(pending)
         # 审批框里给每个文件的完整 diff。原来的做法是每条编辑列一行
         # 「- 旧片段 + 新片段」，看不出改动在文件里的位置；一批改好几个
@@ -27492,7 +29073,7 @@ class FileToolsMixin:
         patches = []
         for full, original, working in pending:
             patch = unified_diff_text(
-                original, working, self._display(full), context=DIFF_CONTEXT_LINES
+                original, working, self._display(full), context=DIFF_CONTEXT_LINES, max_chars=sys.maxsize
             )
             if patch:
                 patches.append(patch)
@@ -27522,7 +29103,7 @@ class FileToolsMixin:
             if file_count == 1
             else f"edited {file_count} files ({len(edits)} edits, {total} replacements)"
         )
-        return head + ("\n" + "\n".join(patches) if patches else "")
+        return _edit_report(head, patches, output)
 
     def save_text(self, path: str, text: str) -> str:
         """Write text anywhere for an explicit user command."""
@@ -30355,8 +31936,11 @@ class ShellToolsMixin:
         )
 
     def job_output(
-        self, id: str = "", tail_chars: int = 4000, wait_seconds: float = 0, cursor=None
+        self, id: str = "", tail_chars: int = 4000, wait_seconds: float = 0, cursor=None, wait_for='auto'
     ) -> str:
+        mode = ('exit' if cursor is None else 'either') if wait_for in ('auto','') else wait_for
+        if mode not in ('exit','output','either'):
+            raise ToolError('wait_for must be auto, exit, output or either')
         if not isinstance(id, str) or not id.strip():
             raise ToolError("id must be a non-empty job id")
         limit = max(200, min(int(tail_chars or 4000), BACKGROUND_JOB_OUTPUT_CHARS))
@@ -30365,19 +31949,20 @@ class ShellToolsMixin:
         # 模型调用。让工具自己等一会儿（有上限、可被停止），多数情况下
         # 一次调用就能拿到最终状态。
         try:
-            wait_for = max(0.0, min(float(wait_seconds or 0), JOB_OUTPUT_MAX_WAIT))
+            wait_budget = max(0.0, min(float(wait_seconds or 0), JOB_OUTPUT_MAX_WAIT))
         except (TypeError, ValueError):
-            wait_for = 0.0
+            wait_budget = 0.0
         if cursor is not None and type(cursor) is not int:
             raise ToolError('cursor must be an integer')
-        deadline = time.monotonic() + wait_for
-        if wait_for > 0 and cursor is not None:
-            while job.running() and not job.page(cursor, 1)[0] and time.monotonic() < deadline:
+        deadline = time.monotonic() + wait_budget
+        if wait_budget > 0 and mode != 'exit':
+            baseline = cursor if cursor is not None else (0 if mode == 'output' else job.page(0, 0)[3])
+            while job.running() and not job.page(baseline, 1)[0] and time.monotonic() < deadline:
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     break
                 time.sleep(min(.05, max(0, deadline - time.monotonic())))
                 self.background_jobs.reap()
-        elif wait_for > 0 and job.running():
+        elif wait_budget > 0 and job.running():
             process = job.process
             if process is not None:
                 while True:
@@ -31989,6 +33574,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         allow_gui: bool = False,
     ) -> None:
         self._root_default = os.path.realpath(root)
+        self._edit_batches = OrderedDict()
+        self._edit_batch_lock = threading.Lock()
         self.confirm = confirm
         # Writes under these directories skip the confirmation prompt. Empty
         # means every write asks, which is what an explicit [] in the config
@@ -32356,8 +33943,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
     # -- helpers ---------------------------------------------------------- #
 
     def _resolve(self, path: str) -> str:
-        if not path:
-            raise ToolError("path must not be empty")
+        if not isinstance(path, (str, os.PathLike)) or not path:
+            raise ToolError('path must be a non-empty string')
         value = _expand_user(str(path))
         if os.path.isabs(value):
             return os.path.realpath(value)
@@ -32459,7 +34046,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         except (ToolError, TypeError, ValueError, KeyError, OSError) as exc:
             return ToolOutcome(
                 text=f"error: {exc}",
-                data={"tool": name},
+                data={'tool': name, 'error_kind': _tool_failure_kind(exc), **getattr(exc, 'details', {})},
                 error=str(exc),
                 duration_ms=(time.monotonic() - started) * 1000,
             )
@@ -32626,6 +34213,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         return "\n\n".join(rows) + suffix
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
+        if not isinstance(arguments, dict):
+            raise ToolError('arguments must be an object')
         name, arguments = _normalize_tool_call(name, arguments)
         if self.memory_only and name not in MEMORY_TOOL_NAMES:
             raise ToolError(f"tool {name} is disabled for this memory task")
@@ -32739,6 +34328,14 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
             self._validate_gui_arguments(name, arguments)
         if name in SSH_TOOL_NAMES and isinstance(arguments, dict):
             self._validate_ssh_arguments(name, arguments)
+        # Authorization and hooks must see the entire write set, not just the corrections.
+        if name == 'multi_edit' and arguments.get('batch_id'):
+            output = _edit_output_mode(arguments.get('output', 'auto'))
+            if set(arguments) - {'path', 'batch_id', 'edits', 'output'}:
+                raise ToolError('unexpected batch retry arguments')
+            expanded, versions = self._resume_batch(arguments['batch_id'], arguments.get('path'), arguments.get('edits'))
+            arguments = {'edits': expanded}
+            handler = lambda edits: self._apply_batch('', edits, versions, output)
         self._run_hooks("pre_tool", {"name": name, "arguments": arguments}, block=True)
         try:
             result = handler(**arguments)
@@ -33001,15 +34598,30 @@ TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
 # Never discard user content, a task's permissions, a cursor or a boolean.
 _OPTIONAL_TOOL_FIELDS = {
     'list_dir': 'path sort_by depth max_entries exclude with_size',
-    'read_file': 'offset limit ranges numbered char_offset char_limit',
+    'read_file': 'offset limit ranges numbered char_offset char_limit with_version',
+    'multi_edit': 'batch_id path output', 'edit_file': 'version start_line end_line symbol output',
     'read_files': 'offset limit ranges_by_path numbered',
-    'read_file_outline': 'language max_items',
+    'read_file_outline': 'language max_items query prefix class_name kind line',
     'search': 'path pattern patterns output mode group_by start_line end_line max_per_pattern max_results context include exclude literal whole_word ignore_case',
-    'glob': 'path', 'read_symbol': 'language limit signatures_only',
+    'glob': 'path', 'read_symbol': 'language limit signatures_only with_version calls_only',
     'diagnostics': 'language checks', 'get_changes': 'paths scope output context',
     'run_command': 'shell output observe_paths tail_lines',
-    'job_output': 'cursor wait_seconds tail_chars', 'search_tools': 'query limit include_schemas',
+    'job_output': 'cursor wait_seconds tail_chars wait_for', 'search_tools': 'query limit include_schemas',
     'http_request': 'method headers select', 'spawn_task': 'profile model',
+}
+# Only positive caps treat generated zero values as omitted. Never drop
+# context, cursor, wait_seconds, timeout_seconds or empty replacement text.
+_ZERO_CAPS = {
+    'list_dir': ('depth', 'max_entries'), 'read_file_outline': ('max_items',),
+    'read_symbol': ('limit',), 'search': ('max_results', 'max_per_pattern'),
+    'run_command': ('tail_lines',), 'search_tools': ('limit',),
+}
+_TYPED_FLAGS = {
+    'list_dir': ('with_size',), 'read_file': ('numbered', 'with_version'),
+    'read_files': ('numbered',), 'read_symbol': ('signatures_only','with_version','calls_only'),
+    'search': ('ignore_case', 'literal', 'whole_word'), 'search_tools': ('include_schemas',),
+    'run_command': ('background',), 'http_request': ('follow_redirects',),
+    'edit_file': ('replace_all',),
 }
 _EMPTY_DEFAULT_FIELDS = frozenset('path sort_by output mode group_by language method shell profile model scope'.split())
 
@@ -33038,7 +34650,9 @@ def _normalize_tool_call(
             value = fixed.pop(wrong)
             if right not in fixed:
                 fixed[right] = value
-        if name == "run_command" and "timeout_ms" in arguments and "timeout_seconds" in fixed:
+            elif right in ('path', 'content', 'command', 'pattern') and value not in (None, '', fixed[right]):
+                raise ToolError(f'conflicting arguments: {wrong} and {right}; send only {right}')
+        if (canonical or name) == 'run_command' and 'timeout_ms' in arguments and 'timeout' not in arguments and 'timeout_seconds' in fixed:
             # 毫秒换算只在 timeout_ms 真的被用作 timeout_seconds 时才做。
             if "timeout_seconds" not in arguments:
                 value = fixed["timeout_seconds"]
@@ -33050,7 +34664,47 @@ def _normalize_tool_call(
         for key in defaults.split():
             if key in fixed and (fixed[key] is None or (fixed[key] == '' and key in _EMPTY_DEFAULT_FIELDS)):
                 del fixed[key]
-    return canonical or name, fixed
+    tool = canonical or name
+    for key in _ZERO_CAPS.get(tool, ()):
+        if type(fixed.get(key)) is bool:
+            raise ToolError(f'{key} must be an integer')
+        if type(fixed.get(key)) is int and fixed[key] == 0:
+            del fixed[key]
+    for key in _TYPED_FLAGS.get(tool, ()):
+        if key in fixed and type(fixed[key]) is not bool:
+            raise ToolError(f'{key} must be a boolean (true or false, not a string)')
+    if tool == 'run_command' and 'preapproved' in fixed:
+        raise ToolError('unexpected argument preapproved')
+    if tool == 'search' and isinstance(fixed.get('patterns'), list):
+        patterns = fixed['patterns']
+        if all(isinstance(p, str) and p for p in patterns):
+            fixed['patterns'] = list(dict.fromkeys(patterns))
+    # Only discard inert placeholders from clients that fill every optional field.
+    if tool == 'edit_file':
+        if fixed.get('old_string') and fixed.get('version', '') == '':
+            bounds = fixed.get('start_line', 0), fixed.get('end_line', 0)
+            if all(type(v) is int and v == 0 for v in bounds):
+                for key in ('version', 'start_line', 'end_line'):
+                    fixed.pop(key, None)
+        elif fixed.get('version') and fixed.get('old_string') == '':
+            fixed.pop('old_string')
+    if tool == 'multi_edit' and isinstance(fixed.get('edits'), list):
+        cleaned = []
+        for pos, item in enumerate(fixed['edits'], 1):
+            if isinstance(item, dict):
+                item = dict(item)
+                if fixed.get('batch_id'):
+                    # Retry always uses the original path, replacement and flags.
+                    for key in ('path', 'new_string'):
+                        if item.get(key) == '':
+                            item.pop(key)
+                    if item.get('replace_all') is False:
+                        item.pop('replace_all')
+                elif type(item.get('index')) is int and item['index'] in (0, pos):
+                    item.pop('index')
+            cleaned.append(item)
+        fixed['edits'] = cleaned
+    return tool, fixed
 
 
 # --------------------------------------------------------------------------- #
@@ -35067,10 +36721,12 @@ def _execution_segments(calls, workspace):
         read = name in PARALLEL_SAFE_TOOL_NAMES
         write = name in ('write_file','edit_file') and not getattr(workspace,'confirm',True)
         paths = None
-        if write or (read and name in ('read_file','read_files','read_file_outline','read_symbol')):
+        if write or (read and name in ('read_file','read_files','read_file_outline','read_symbol','diagnostics')):
             try:
                 args = json.loads(raw)
-                items = args['paths'] if name == 'read_files' else [args['path']]
+                items = args['paths'] if name in ('read_files','diagnostics') else [args['path']]
+                if name == 'diagnostics' and not all(str(p).lower().endswith(('.py','.pyi','.json','.xml')) for p in items):
+                    items = []  # Other syntax probes can also depend on package metadata.
                 if isinstance(items, list) and items:
                     paths = {os.path.normcase(os.path.realpath(workspace._resolve(p))) for p in items}
             except (TypeError,ValueError,KeyError,OSError,ToolError,AttributeError):
@@ -35144,7 +36800,18 @@ def _result_room(results, remaining_tokens):
 def _result_highlights(name, text, limit):
     if limit < 160 or name not in ('diagnostics','run_command','job_output','read_files','search','read_symbol'):
         return ''
-    rx = r'(?im)^.*?(?:error:|exception:|failed:|fatal:|traceback |错误[:：]).{0,180}' if name in ('diagnostics','run_command','job_output') else r'(?m)^=== [^\n]{1,180}'
+    if name == 'search':
+        # Sample across files instead of spending the highlight budget on the first one.
+        parts, seen = [], set()
+        for m in re.finditer(r'(?m)^(?![<>] )([^\n]{1,240}?):\d+(?::[^\n]{0,130}|$)', text[:1000000]):
+            if m[1] not in seen:
+                seen.add(m[1])
+                parts.append(m[0][:200])
+                if len(parts) == 8:
+                    break
+        return ('\n[highlights]\n' + '\n'.join(parts) + '\n')[:limit] if parts else ''
+    rx = (r'(?im)^.*?(?:error:|exception:|failed\b|fail:|fatal:|traceback |syntaxerror|duplicate definition|错误[:：]).{0,180}'
+          if name in ('diagnostics','run_command','job_output') else r'(?m)^=== [^\n]{1,180}')
     parts = []
     for m in re.finditer(rx, text[:1000000]):
         parts.append(m[0][:240])
@@ -35189,7 +36856,13 @@ def _budget_results(results, workspace, remaining=None, metadata=None):
             note += features
             room -= len(features)
             head = room//3 if name in ('run_command','job_output') else room*2//3
-            text = (text[:head] + note + (text[-(room-head):] if room>head else ''))[:available]
+            left, right = text[:head], text[-(room-head):] if room > head else ''
+            if name in ('read_file', 'read_files', 'read_symbol', 'read_file_outline'):
+                if '\n' in left:
+                    left = left.rsplit('\n', 1)[0]
+                if '\n' in right:
+                    right = right.split('\n', 1)[1]
+            text = (left + note + right)[:available]
             bounded[pos] = (name,call_id,text,image)
         total -= len(text)
     return bounded
@@ -35234,6 +36907,9 @@ def _run_turn_impl(
     workspace.pending_images = []
     reply_index = 0
     failed_calls = deque(maxlen=12)
+    invalid_edits = OrderedDict()
+    protocol = next((label for cls, label in ((ResponsesClient, 'responses'), (AnthropicClient, 'anthropic'),
+                    (GeminiClient, 'gemini'), (ChatClient, 'chat')) if isinstance(client, cls)), type(client).__name__)
     failure_lock = threading.Lock()
     turn_id = f"{int(time.time())}-{secrets.token_hex(4)}"
     turn_started = time.monotonic()
@@ -35353,6 +37029,7 @@ def _run_turn_impl(
     last_reply: dict[str, Any] | None = None
     call_count = 0
     truncated = False
+    hit_output_limit = False
     reasoning_warned = False
 
     # memo 化追踪 messages 的总 token 估算值。messages 在本轮里只追加（三处
@@ -35625,7 +37302,7 @@ def _run_turn_impl(
             try:
                 if stream:
                     reply = client.chat(
-                        wire_messages(),
+                        _reuse_visible_reads(wire_messages()),
                         tools if tools is not None else tool_schemas(workspace),
                         on_delta=on_delta,
                         cancel_event=cancel_event,
@@ -35633,13 +37310,13 @@ def _run_turn_impl(
                 else:
                     if getattr(client, "supports_cancel", False):
                         reply = client.chat(
-                            wire_messages(),
+                            _reuse_visible_reads(wire_messages()),
                             tools if tools is not None else tool_schemas(workspace),
                             cancel_event=cancel_event,
                         )
                     else:
                         reply = client.chat(
-                            wire_messages(),
+                            _reuse_visible_reads(wire_messages()),
                             tools if tools is not None else tool_schemas(workspace),
                         )
             except ChatCancelled:
@@ -35684,12 +37361,12 @@ def _run_turn_impl(
                     "warning",
                     f"网关忽略了关闭思考的请求（{label}）；响应仍包含 reasoning token",
                 )
-            # 流式回复没有以 [DONE] 收尾：多半是网关中途断了（502/503），
-            # 内容可能被截断。说清楚，免得用户把残缺的回答当成完整的。
-            if getattr(client, "last_stream_incomplete", False):
+            # 缺少协议结束标记和达到输出上限是两种不同的截断。
+            if getattr(client, 'last_stream_incomplete', False):
+                truncated = True
                 report(
                     "warning",
-                    "流式回复没有正常结束（缺少 [DONE]），内容可能不完整；"
+                    "流式回复没有正常结束（缺少协议结束标记），内容可能不完整；"
                     "如果是网关抖动，重发一次通常就好",
                 )
             add_usage(client.last_usage)
@@ -35700,9 +37377,14 @@ def _run_turn_impl(
             # 记录真实值与本地估算的基线，供下次调用前推算上下文占用
             client.last_prompt_tokens = turn_usage.get("prompt_tokens")
             client.last_prompt_estimate = context_tokens_now()
-            if client.last_finish_reason == "length":
-                truncated = True
+            if client.last_finish_reason == 'length':
+                hit_output_limit = truncated = True
             reasoning = reply.get("reasoning_content") or reply.get("reasoning") or ""
+            batch_error = reply.get('_tool_error') or _tool_batch_error(reply, client.last_finish_reason)
+            if batch_error:
+                report('warning', f'本批工具未执行：{batch_error}')
+            if client.last_finish_reason == 'pause':
+                report('warning', '模型暂停生成（pause_turn），本次回复尚未完成')
             reply = clean_assistant_message(reply)
             # generate_image 把图暂存在本轮作用域上（工具方法拿不到当前这条
             # assistant 消息）。在这里并进 reply，落盘和界面才看得到。
@@ -35775,6 +37457,8 @@ def _run_turn_impl(
 
             tool_calls = reply.get("tool_calls") or []
             if not tool_calls:
+                if client.last_finish_reason in ('pause', 'refusal', 'content_filter') or getattr(client, 'last_stream_incomplete', False):
+                    return False
                 goal_record = workspace.goal_result
                 if goal_is_active(goal_record):
                     goal_stalls += 1
@@ -35862,7 +37546,7 @@ def _run_turn_impl(
                     call_id = f"call_{index}"
                 calls.append((name, call_id, raw_arguments))
 
-            checkpointed = isinstance(session, Session) and any(n not in PARALLEL_SAFE_TOOL_NAMES for n, _, _ in calls)
+            checkpointed = not batch_error and isinstance(session, Session) and any(n not in PARALLEL_SAFE_TOOL_NAMES for n, _, _ in calls)
             if checkpointed:
                 conversation[-1].extra['_checkpointed'] = True
                 session.log(conversation)
@@ -35900,7 +37584,15 @@ def _run_turn_impl(
                     {"name": name, "arguments": arguments},
                     turn_id,
                 )
-                evidence = {'name': name, 'state': 'unknown'}
+                request_hash = _digest_text(name + '\0' + _call_key(name, raw_arguments)[1])
+                with failure_lock:
+                    retry = any(item[:2] == (name, request_hash) for item in failed_calls)
+                    cached_error = invalid_edits.get(request_hash)
+                evidence = {'name': name, 'state': 'unknown', 'model': str(getattr(client, 'model', ''))[:128],
+                            'protocol': protocol,
+                            'retry': retry or bool(name == 'multi_edit' and arguments.get('batch_id'))}
+                if name in ('read_file', 'read_files', 'read_symbol', 'read_file_outline'):
+                    evidence['request_hash'] = request_hash
                 if name in ('write_file','edit_file','multi_edit','read_file','diagnostics') and isinstance(arguments.get('path'), str):
                     evidence['path'] = arguments['path'][:160]
                 if checkpointed:
@@ -35910,7 +37602,14 @@ def _run_turn_impl(
                 edits = [] if name in ('write_file', 'edit_file', 'multi_edit') else None
                 edit_token = _EDIT_CAPTURE.set(edits)
                 try:
-                    outcome = workspace.run_tool(name, arguments)
+                    if cached_error is not None:
+                        evidence['suppressed'] = True
+                        hint = ('Use path + new_string + either old_string OR version with symbol/range.' if name == 'edit_file'
+                                else 'Fresh: edits=[{old_string,new_string}]. Retry: batch_id and edits=[{index,old_string}].')
+                        outcome = ToolOutcome(text=f'error: repeated invalid arguments; skipped. {cached_error[1]}\n{hint}',
+                                              error=cached_error[1], data={'error_kind': cached_error[0]})
+                    else:
+                        outcome = workspace.run_tool(name, arguments)
                 finally:
                     _EDIT_CAPTURE.reset(edit_token)
                     _OUTPUT_CAPTURE.reset(token)
@@ -35922,6 +37621,8 @@ def _run_turn_impl(
                         evidence['state'] = 'failed' if int(code[1]) else 'exited'
                 elif outcome.ok and name in ('write_file','edit_file','multi_edit','undo'):
                     evidence['state'] = 'committed'
+                if not outcome.ok:
+                    evidence['error_kind'] = outcome.data.get('error_kind', 'execution_error')
                 if checkpointed:
                     session._write({'_type':'execution','call_id':call_id,'status':dict(evidence)})
                 elapsed_ms = (time.monotonic() - started) * 1000
@@ -35930,6 +37631,7 @@ def _run_turn_impl(
                     "duration_ms": round(elapsed_ms, 3),
                 }
                 tool_end_payload = {
+                    **({'error_kind': evidence['error_kind']} if not outcome.ok else {}),
                     "name": name,
                     "ok": outcome.ok,
                     "error": outcome.error,
@@ -35941,15 +37643,25 @@ def _run_turn_impl(
                     emit_data("tool_end", "", tool_end_payload)
                 result_text = outcome.text
                 if not outcome.ok:
-                    failure = (name, _digest_text(_call_key(name, raw_arguments)[1]), _digest_text(result_text))
+                    failure = (name, request_hash,
+                               _digest_text(re.sub(r'batch_id=[a-f0-9]{24}', 'batch_id=<retry>', result_text)))
                     with failure_lock:
                         repeated = failed_calls.count(failure)
                         failed_calls.append(failure)
+                        # Only cache deterministic argument errors, never state-dependent failures.
+                        if (name in ('edit_file','multi_edit') and not arguments.get('batch_id') and not cached_error
+                                and evidence.get('error_kind') in ('conflicting_arguments','invalid_arguments')
+                                and str(outcome.error).startswith(('conflicting arguments:', 'choose symbol', 'unexpected argument',
+                                    'old_string must', 'new_string must', 'expected inclusive', 'output must', 'edits must', 'unexpected fields in edit'))):
+                            invalid_edits[request_hash] = (evidence['error_kind'], str(outcome.error)[:300])
+                            if len(invalid_edits) > 12:
+                                invalid_edits.popitem(last=False)
                     if repeated >= 2:
                         result_text += '\n[Repeated identical failure; check current state or change arguments before retrying.]'
                 elif name in WRITE_TOOL_NAMES:
                     with failure_lock:
                         failed_calls.clear()
+                        invalid_edits.clear()
                 if edits and outcome.ok and getattr(session, 'path', None):
                     try:
                         tool_meta[call_id]['diff_id'] = _save_edit_diff(session, edits)
@@ -36064,7 +37776,13 @@ def _run_turn_impl(
                            name, raw_arguments, call_id, _message_timestamp()
                        ))
 
-            segments = _execution_segments(calls, workspace)
+            if batch_error:
+                for name, call_id, _ in calls:
+                    tool_meta[call_id] = {'ok': False}
+                    results.append((name, call_id, f'error: {batch_error}; no tools ran. Resend complete calls.', None))
+                segments = []
+            else:
+                segments = _execution_segments(calls, workspace)
 
             def run_segment(segment: list[tuple[str, str, str]]) -> None:
                 # Mixed batches have at most one independent write. Only coalesce reads.
@@ -36201,6 +37919,7 @@ def _run_turn_impl(
                             "_duration_ms": meta.get("duration_ms", 0.0),
                             "_tool_status": {'name': _name, 'ok': meta.get('ok'), 'diff_id': meta.get('diff_id'), **meta.get('evidence', {}),
                                              **meta.get('output', {}),
+                                             'result_tokens': _estimate_text_tokens(result_text),
                                              'source_chars': meta.get('size'), 'retained_chars': len(result_text)},
                         },
                     )
@@ -36324,8 +38043,8 @@ def _run_turn_impl(
         client.last_turn_truncated = truncated
         if usage_total or last_call_usage or context_window or last_call_latency:
             report("usage", format_usage(include_total=True), usage_snapshot())
-        if truncated:
-            report("warning", "输出被 max_tokens 截断，回答可能不完整")
+        if hit_output_limit:
+            report('warning', '达到模型输出或上下文上限，回答可能被截断')
         if wire_mode:
             messages[:] = wire_messages()
         else:
@@ -36491,20 +38210,10 @@ class TaskSubagentRunner:
             connection = connection_from_profile(connection_name, raw)
         except ConfigError as exc:
             raise ToolError(str(exc)) from exc
-        if model and model != connection.model:
-            connection = Connection(
-                base_url=connection.base_url,
-                model=model,
-                api_format=connection.api_format,
-                api_key=connection.api_key,
-                provider=connection.provider,
-                name=connection.name,
-                anthropic_auth=connection.anthropic_auth,
-                anthropic_version=connection.anthropic_version,
-                sources=dict(connection.sources),
-                model_info=dict(connection.model_info),
-            )
-        return self._client_factory(connection)
+        effective_connection, _ = resolve_model_connection(
+            connection, model or connection.model, ModelRegistry()
+        )
+        return self._client_factory(effective_connection)
 
     def _build_tools(self, read_only: bool) -> list[dict[str, Any]]:
         """Tool list for the subtask.
@@ -36687,6 +38396,7 @@ class TaskSubagentRunner:
                 # Same cleaning as run_turn: the raw reply carries a
                 # reasoning_content field and no role, and some gateways
                 # reject that on the next request (Anthropic drops it).
+                batch_error = reply.get('_tool_error') or _tool_batch_error(reply, getattr(client, 'last_finish_reason', None))
                 reply = clean_assistant_message(reply)
                 messages.append(reply)
                 content = reply.get("content")
@@ -36698,8 +38408,9 @@ class TaskSubagentRunner:
                     break
                 tool_calls = reply.get("tool_calls") or []
                 if not tool_calls:
+                    completed = getattr(client, 'last_finish_reason', None) not in ('length', 'pause', 'refusal', 'content_filter')
                     return TaskSubagentResult(
-                        ok=True,
+                        ok=completed and not getattr(client, 'last_stream_incomplete', False),
                         text=final_text or "(子任务完成但无文本输出)",
                         steps=steps,
                         usage=usage_total,
@@ -36715,6 +38426,9 @@ class TaskSubagentRunner:
                     call_id = call.get("id") or f"call_{steps}"
                     func = call.get("function") or {}
                     name = str(func.get("name") or "")
+                    if batch_error:
+                        sub_results.append((name, call_id, f'error: {batch_error}; no tools ran. Resend complete calls.', None))
+                        continue
                     raw_args = func.get("arguments") or "{}"
                     try:
                         arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
@@ -37315,6 +39029,7 @@ def _apply_edit(
     new_string: str,
     replace_all: bool,
     label: str = "edit",
+    *, hints: bool = True, source_path='',
 ) -> tuple[str, int, str, str]:
     """Apply one exact-text edit, tolerating CRLF files.
 
@@ -37338,10 +39053,15 @@ def _apply_edit(
         old = old.replace('\r\n', '\n').replace('\n', '\r\n')
         new = new.replace('\r\n', '\n').replace('\n', '\r\n')
     count = text.count(old)
+    # str.count ignores overlapping occurrences ('aa' in 'aaa').
+    if count == 1 and not replace_all:
+        first = text.find(old)
+        if text.find(old, first + 1) >= 0:
+            raise ToolError(f'{label}: old_string occurs at overlapping positions; add unique context')
     if count == 0:
         raise ToolError(
             f"{label}: old_string not found in the file"
-            + _closest_line_hint(text, old)
+            + (_closest_line_hint(text, old) if hints else '')
         )
     if count > 1 and not replace_all:
         positions = []
@@ -37354,13 +39074,26 @@ def _apply_edit(
             positions.append(text.count("\n", 0, found) + 1)
             snippets.append(f'line {positions[-1]}: {text[max(0, found-36):found+70]!r}')
             start = found + len(old)
+        owners = {}
+        if hints and source_path.lower().endswith(_PY_SUFFIXES) and len(text) <= 10 * 1024 * 1024:
+            try:
+                for name, _, first, node in _python_declarations(_source_ast(text.lstrip('\ufeff'))):
+                    for number in positions:
+                        if first <= number <= node.end_lineno:
+                            owners[number] = name
+            except (ValueError, SyntaxError, RecursionError):
+                pass
         where = ", ".join(str(number) for number in positions)
-        raise ToolError(
+        if owners:
+            snippets.extend(f'L{number}: {owner}' for number, owner in owners.items())
+        failure = ToolError(
             f"{label}: old_string occurs {count} times "
             f"(around line {where}); "
             "add more context or set replace_all only if all matches are intended\n"
             + '\n'.join(snippets)
         )
+        failure.details = {'match_lines': positions, 'match_owners': owners}
+        raise failure
     replaced = count if replace_all else 1
     updated = text.replace(old, new, count if replace_all else 1)
     return updated, replaced, old, new
@@ -41668,6 +43401,31 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .theme-card[aria-pressed="true"] .caption { color: var(--text-strong); font-weight: 600; }
 @media (max-width: 700px) { .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .model-settings-page { max-width: 1500px; margin: 0 auto; padding: 6px 8px 52px; }
+.raw-models-page { padding-bottom: 24px; }
+.raw-models-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.raw-models-actions select { height: 32px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.raw-models-actions select:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
+#raw-models-status[data-state="error"] { color: var(--danger); }
+.raw-models-summary { margin: 10px 0 6px; color: var(--text-muted); font-size: var(--fs-xs); }
+.raw-models-summary[hidden] { display: none; }
+.raw-models-table-wrap { max-height: 42vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+.raw-models-table-wrap[hidden] { display: none; }
+.raw-models-table { width: 100%; min-width: 1000px; border-collapse: collapse; font-size: var(--fs-xs); }
+.raw-models-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--text-muted); font-weight: 600; text-align: left; white-space: nowrap; }
+.raw-models-table th, .raw-models-table td { padding: 7px 9px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.raw-models-table tbody tr:last-child td { border-bottom: 0; }
+.raw-models-table tbody tr:hover { background: var(--hover); }
+.raw-models-table .raw-model-id { color: var(--text-strong); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-word; }
+.raw-models-table .raw-model-time, .raw-models-table .raw-model-limit { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.raw-model-none { color: var(--text-faint); }
+.raw-models-json-title { margin: 14px 0 0; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
+.raw-models-json { margin: 6px 0 0; padding: 14px 16px; min-height: 220px; max-height: calc(100vh - 300px); overflow: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-body); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; white-space: pre; tab-size: 2; }
+.raw-models-json:empty::before { content: "尚未加载"; color: var(--text-faint); }
+@media (max-width: 760px) {
+  .raw-models-actions { justify-content: flex-start; }
+  .raw-models-actions select { flex: 1; min-width: 0; }
+  .raw-models-json { max-height: calc(100vh - 280px); }
+}
 .model-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .model-topbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .model-topbar-left h2 { margin: 0; color: var(--text-strong); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
@@ -41712,14 +43470,15 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-block-title { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
 .model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-faint); font-size: 10px; font-weight: 500; }
 .model-cap-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
-.model-cap-table { width: 100%; min-width: 1050px; border-collapse: collapse; font-size: var(--fs-xs); }
+.model-cap-table { width: 100%; min-width: 1220px; border-collapse: collapse; font-size: var(--fs-xs); }
 .model-cap-table th:nth-child(2), .model-cap-table td:nth-child(2) { min-width: 190px; max-width: 260px; }
-.model-cap-table th:nth-child(3), .model-cap-table td:nth-child(3),
-.model-cap-table th:nth-child(4), .model-cap-table td:nth-child(4) { width: 98px; min-width: 96px; }
-.model-cap-table th:nth-child(5), .model-cap-table td:nth-child(5),
-.model-cap-table th:nth-child(6), .model-cap-table td:nth-child(6) { width: 190px; min-width: 185px; }
-.model-cap-table th:nth-child(7), .model-cap-table td:nth-child(7),
-.model-cap-table th:nth-child(8), .model-cap-table td:nth-child(8) { width: 66px; }
+.model-cap-table th:nth-child(3), .model-cap-table td:nth-child(3) { width: 170px; min-width: 160px; }
+.model-cap-table th:nth-child(4), .model-cap-table td:nth-child(4),
+.model-cap-table th:nth-child(5), .model-cap-table td:nth-child(5) { width: 98px; min-width: 96px; }
+.model-cap-table th:nth-child(6), .model-cap-table td:nth-child(6),
+.model-cap-table th:nth-child(7), .model-cap-table td:nth-child(7) { width: 190px; min-width: 185px; }
+.model-cap-table th:nth-child(8), .model-cap-table td:nth-child(8),
+.model-cap-table th:nth-child(9), .model-cap-table td:nth-child(9) { width: 66px; }
 .model-cap-table.unconfigured th:last-child, .model-cap-table.unconfigured td:last-child { width: auto; min-width: 118px; }
 .model-cap-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--text-muted); font-weight: 600; white-space: nowrap; }
 .model-cap-table th, .model-cap-table td { padding: 6px 6px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
@@ -41838,14 +43597,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
 #ctx-meter:not([hidden]) ~ .scroll-bottom { bottom: 30px; }
 .scroll-bottom[hidden] { display: none; }
-/* 会话级连接/模型：只影响当前对话，和设置里的默认值分开。 */
-/* 连接名和模型名长度差别很大：连接通常短（gwm），模型名可能很长
-   （deepseek-v4-pro-0813-reasoner）。共用一个 150px 上限会让连接名被截断、
-   模型名也挤在一起。这里给两者各自定宽，并且都禁止 flex 压缩——
-   select 在 flex 容器里默认 flex-shrink:1，空间一紧就被压到看不清字。 */
+/* 会话级模型：只影响当前对话，和设置里的默认值分开；单个下拉同时展示
+   提供者、模型名和能力配置状态，禁止 flex 压缩，空间一紧时允许横向滚动。 */
 .session-model { font-size: var(--fs-sm); flex: 0 0 auto; text-overflow: ellipsis; }
-#session-connection { width: 96px; }
-#session-model { width: 190px; }
+#session-model { width: 240px; max-width: 60vw; }
 .session-model:disabled { opacity: 0.55; }
 /* 侧栏的状态圆点：跑着=强调色，等确认=琥珀，出错=红。 */
 .running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
@@ -42009,36 +43764,41 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   .empty-title { font-size: var(--fs-lg); }
   .empty-sub, .empty-tip { display: none; }
 }
-#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 0 0 3px; position: relative; }
+#composer { border-top: 1px solid var(--border); background: var(--surface); padding: 8px 0 3px; position: relative; }
 /* 输入区做成一张卡片：边框包住 textarea 和图片预览，聚焦时整张卡片亮起来，
    而不是只亮 textarea 自己那圈。 */
 .composer-box {
   border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   /* 输入区用纯白底，和页面的浅灰底形成层次：以前用 --surface-2 是灰底，
      在浅色主题下和周围几乎同色，输入区看起来塌进去了。白色配边框更清楚。 */
   background: var(--surface);
-  padding: 2px 3px 1px;
-  margin: 0 3px;
+  padding: 3px 3px 2px;
+  margin: 0 4px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px -14px rgba(15, 23, 42, 0.25);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer-box:focus-within {
   border-color: var(--accent-border);
-  box-shadow: 0 0 0 3px var(--accent-bg-2);
+  box-shadow: 0 0 0 3px var(--accent-bg-2), 0 6px 18px -14px rgba(79, 70, 229, 0.45);
 }
 #input {
   display: block;
   width: 100%;
-  min-height: 30px;
+  min-height: 48px;
   max-height: 40vh;
   resize: none;
-  padding: 4px 10px;
+  padding: 12px 14px;
   border: 0;
   background: transparent;
   font: inherit;
-  line-height: 1.45;
+  font-size: 14px;
+  line-height: 1.55;
+  caret-color: var(--accent);
   overflow-y: auto;
 }
+#input::placeholder { color: var(--text-faint); }
+.composer-box .previews { margin: 0; padding: 2px 12px 8px; }
 #input:focus-visible { outline: none; }
 /* 斜杠命令候选浮层。挂在 composer 上向上展开，位置由 JS 按输入行算，
    所以这里只管外观。 */
@@ -42115,7 +43875,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 .composer-left { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
 .composer-right { display: flex; align-items: center; gap: 8px; margin-left: auto; margin-right: 6px; }
-/* 图片入口用描边图标，不写字：一行里已经有模型/连接两个下拉，
+/* 图片入口用描边图标，不写字：一行里已经有模型/机器人两个下拉，
    再摆一句"选择图片"会把左侧撑得很长。 */
 .file {
   display: inline-flex;
@@ -44217,8 +45977,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
             </svg>
           </label>
           <span id="files-label"></span>
-          <select id="session-connection" class="session-model" title="这个会话使用的连接"></select>
-          <select id="session-model" class="session-model" title="这个会话使用的模型"></select>
+          <select id="session-model" class="session-model" title="这个会话使用的模型（含提供者与能力配置状态）"></select>
           <select id="session-bot" class="session-model" title="这个会话使用的机器人"></select>
           <label class="toggle plan-inline" title="计划模式：先出方案，确认后再动手">
             <input type="checkbox" id="plan-toggle"> 计划模式
@@ -44813,6 +46572,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <button type="button" id="prefs-launch" aria-label="搜索设置" aria-haspopup="dialog"><span>搜索设置</span><kbd>Ctrl K</kbd></button>
         <div class="settings-tab-group" role="presentation">基础</div>
         <button class="settings-tab active" type="button" role="tab" data-tab="model">连接与模型</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="models-raw">模型列表</button>
         <button class="settings-tab" type="button" role="tab" data-tab="defaults">默认设置</button>
         <button class="settings-tab" type="button" role="tab" data-tab="compact">上下文与压缩</button>
         <div class="settings-tab-group" role="presentation">能力</div>
@@ -44999,6 +46759,40 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
                 </div>
               </div>
             </div>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="models-raw" hidden>
+          <div class="model-settings-page raw-models-page">
+            <div class="model-topbar">
+              <div class="model-topbar-left">
+                <h2>模型列表</h2>
+                <div id="raw-models-meta" class="model-default-meta">/v1/models 原始返回</div>
+              </div>
+              <div class="raw-models-actions">
+                <select id="raw-models-connection" title="选择要查询的连接"></select>
+                <button id="raw-models-refresh" class="model-connect-button" type="button">刷新</button>
+              </div>
+            </div>
+            <div id="raw-models-status" class="modal-status" data-state=""></div>
+            <div id="raw-models-summary" class="raw-models-summary" hidden></div>
+            <div id="raw-models-table-wrap" class="raw-models-table-wrap" hidden>
+              <table class="raw-models-table">
+                <thead>
+                  <tr>
+                    <th>模型 ID</th>
+                    <th>名称</th>
+                    <th>来源</th>
+                    <th>端点 / 方法</th>
+                    <th>创建时间</th>
+                    <th>输入上限</th>
+                    <th>输出上限</th>
+                  </tr>
+                </thead>
+                <tbody id="raw-models-tbody"></tbody>
+              </table>
+            </div>
+            <div class="raw-models-json-title">原始 JSON</div>
+            <pre id="raw-models-json" class="raw-models-json" tabindex="0"></pre>
           </div>
         </section>
         <section class="settings-panel" data-panel="defaults" hidden>
@@ -45596,6 +47390,16 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div class="form-row">
       <label for="mi-max-output">最大输出 tokens</label>
       <input id="mi-max-output" type="number" min="1">
+    </div>
+    <div class="form-row">
+      <label for="mi-api-format">协议</label>
+      <select id="mi-api-format">
+        <option value="">跟随连接</option>
+        <option value="openai-chat-completions">openai-chat-completions</option>
+        <option value="openai-responses">openai-responses</option>
+        <option value="anthropic-messages">anthropic-messages</option>
+        <option value="gemini-generate-content">gemini-generate-content</option>
+      </select>
     </div>
     <div class="form-row">
       <label>输入模态</label>
@@ -47078,6 +48882,14 @@ const mcbOutputEl = document.getElementById("mcb-output");
 const mcbToolsEl = document.getElementById("mcb-tools");
 const mcbReasoningEl = document.getElementById("mcb-reasoning");
 const modelCapListEl = document.getElementById("model-cap-list");
+const rawModelsConnectionEl = document.getElementById("raw-models-connection");
+const rawModelsRefreshEl = document.getElementById("raw-models-refresh");
+const rawModelsStatusEl = document.getElementById("raw-models-status");
+const rawModelsMetaEl = document.getElementById("raw-models-meta");
+const rawModelsSummaryEl = document.getElementById("raw-models-summary");
+const rawModelsTableWrapEl = document.getElementById("raw-models-table-wrap");
+const rawModelsTableBodyEl = document.getElementById("raw-models-tbody");
+const rawModelsJsonEl = document.getElementById("raw-models-json");
 const settingsOpenEl = document.getElementById("settings-open");
 const settingsModalEl = document.getElementById("settings-modal");
 const settingsCloseEl = document.getElementById("settings-close");
@@ -47145,6 +48957,7 @@ const miInputImageEl = document.getElementById("mi-input-image");
 const miInputAudioEl = document.getElementById("mi-input-audio");
 const miOutputTextEl = document.getElementById("mi-output-text");
 const miOutputImageEl = document.getElementById("mi-output-image");
+const miApiFormatEl = document.getElementById("mi-api-format");
 const miToolsEl = document.getElementById("mi-tools");
 const miReasoningEl = document.getElementById("mi-reasoning");
 const lightboxEl = document.getElementById("lightbox");
@@ -48913,6 +50726,7 @@ function contextSummaryText(summary) {
   } else if (summary.running) {
     lines.push("state: turn running (context may still change)");
   }
+  if (Array.isArray(summary.tool_quality_lines)) lines.push(...summary.tool_quality_lines);
   lines.push("parts: summary | system | tools | body | raw | all");
   return lines.join("\n");
 }
@@ -51072,6 +52886,7 @@ function renderModelInfo(info, context) {
   } else if (info.supports_reasoning === false) {
     parts.push("不支持思考");
   }
+  if (info.api_format) parts.push("协议 " + info.api_format);
   if (info.source === "fallback") parts.push("fallback info");
   if (context && context.window) {
     parts.push("ctx " + context.percent + "% (" + formatContextSize(context.tokens) + ")");
@@ -51092,6 +52907,7 @@ function openModelInfoModal(info, provider, model, connection) {
   const inputs = new Set(info.input || ["text"]);
   miInputImageEl.checked = inputs.has("image");
   miInputAudioEl.checked = inputs.has("audio");
+  if (miApiFormatEl) miApiFormatEl.value = info.api_format || "";
   const outputs = new Set(info.output || ["text"]);
   miOutputTextEl.checked = outputs.has("text");
   miOutputImageEl.checked = outputs.has("image");
@@ -51160,6 +52976,7 @@ async function saveModelInfo() {
       output: output,
       supports_tools: miToolsEl.value === "" ? null : miToolsEl.value === "true",
       supports_reasoning: miReasoningEl.value === "" ? null : miReasoningEl.value === "true",
+      api_format: miApiFormatEl ? (miApiFormatEl.value || "") : "",
     };
     // 能力要写在哪个 provider 名下，取决于这条模型属于哪个连接。不带上
     // 的话服务端只能猜当前默认连接，给 minimax 配能力会写进 deepseek 那条。
@@ -51205,6 +53022,7 @@ function capDraftFromInfo(info) {
       ? value.supports_tools : true,
     supports_reasoning: typeof value.supports_reasoning === "boolean"
       ? value.supports_reasoning : null,
+    api_format: typeof value.api_format === "string" ? value.api_format : "",
     notes: typeof value.notes === "string" ? value.notes : "",
   };
 }
@@ -51328,6 +53146,7 @@ function capCollectItems() {
         : (row.draft.supports_tools === false ? false : null),
       supports_reasoning: row.draft.supports_reasoning === true ? true
         : (row.draft.supports_reasoning === false ? false : null),
+      api_format: String(row.draft.api_format || ""),
       notes: String(row.draft.notes || ""),
     });
   }
@@ -51433,6 +53252,30 @@ function capModalitiesCell(row, tr, field, options, textLocked) {
   return td;
 }
 
+function capProtocolSelect(row, tr) {
+  const select = document.createElement("select");
+  select.disabled = row.locked;
+  const options = [
+    ["", "跟随连接"],
+    ["openai-chat-completions", "openai-chat-completions"],
+    ["openai-responses", "openai-responses"],
+    ["anthropic-messages", "anthropic-messages"],
+    ["gemini-generate-content", "gemini-generate-content"],
+  ];
+  for (const option of options) {
+    const el = document.createElement("option");
+    el.value = option[0];
+    el.textContent = option[1];
+    select.appendChild(el);
+  }
+  select.value = row.draft.api_format || "";
+  select.onchange = () => {
+    row.draft.api_format = select.value;
+    capSetDirty(row, tr);
+  };
+  return select;
+}
+
 function capBoolSelect(row, tr, field) {
   const select = document.createElement("select");
   select.disabled = row.locked;
@@ -51495,7 +53338,7 @@ function capRenderCapabilityTable(parent, rows, unconfigured) {
   const thead = document.createElement("thead");
   const htr = document.createElement("tr");
   for (const text of [
-    "", "模型 / 连接", "上下文", "最大输出", "输入模态", "输出模态",
+    "", "模型 / 连接", "协议", "上下文", "最大输出", "输入模态", "输出模态",
     "工具", "思考", "操作",
   ]) {
     htr.appendChild(capEl("th", "", text));
@@ -51511,6 +53354,9 @@ function capRenderCapabilityTable(parent, rows, unconfigured) {
     if (rowClasses.length) tr.className = rowClasses.join(" ");
     tr.appendChild(capSelectionCell(row));
     tr.appendChild(capModelCell(row));
+    const protocolTd = capEl("td");
+    protocolTd.appendChild(capProtocolSelect(row, tr));
+    tr.appendChild(protocolTd);
     const contextTd = capEl("td");
     contextTd.appendChild(capNumberInput(row, tr, "context_window"));
     tr.appendChild(contextTd);
@@ -52948,6 +54794,7 @@ function prefsIcons(){
   const paths={
     search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
     model:'M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4',
+    'models-raw':'M4 6h16M4 10h16M4 14h16M4 18h10',
     defaults:'M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10M10 4h4v4h-4zM14 10h4v4h-4zM6 16h4v4H6z',
     compact:'M4 3v5h5M4 8l6-6M20 21v-5h-5m5 0-6 6M3 12h18',
     bots:'M4 7h16v13H4zM12 7V3m-2 0h4M9 12v2m6-2v2',
@@ -53113,6 +54960,7 @@ function switchSettingsTab(name) {
   try{localStorage.setItem('benben-settings-tab',name);}catch(e){}
   if(name==='compact'&&!compactReady&&!compactLoading)openCompactConfigModal();
   if(name==='model'&&!capsReady&&!modelCapBusy)loadModelCapabilities();
+  if(name==='models-raw')loadRawModels();
   if(name==='image-tools')prefsImages();
   if(name==='bots'&&!prefsBase.has('guides'))fillBotEditor(botEditingId);
   prefsRefresh();
@@ -53260,44 +55108,113 @@ async function loadModels(connection) {
   }
 }
 
-// ---- 会话级连接/模型 -------------------------------------------------
+// ---- 会话级模型 ------------------------------------------------------
 // 设置里的连接与模型只决定"新会话用什么"；这里改的是当前这一格会话。
-// 所以两个标签页可以各跑各的模型，互不影响，也不会写回 config.json 的
-// connections.<name>.model。
-const sessionConnectionEl = document.getElementById("session-connection");
+// 单个模型下拉同时带提供者和能力配置状态，切换时把连接和模型一起
+// 提交给 /api/model，不写回 config.json 的 connections.<name>.model。
 const sessionModelEl = document.getElementById("session-model");
 let sessionPickerBusy = false;
-// 连续切连接时，先发出、后返回的模型列表不往新的选择上盖。
 let sessionPickerSeq = 0;
+let sessionModelChoices = [];
+let sessionModelCurrent = { connection: "", model: "" };
 
-function renderSessionConnections(connections, activeName) {
-  if (!sessionConnectionEl) return;
-  sessionConnectionEl.textContent = "";
-  for (const item of connections || []) {
-    const option = document.createElement("option");
-    option.value = item.name;
-    option.textContent = item.name + (item.has_key ? "" : " ⚠");
-    sessionConnectionEl.appendChild(option);
-  }
-  const names = (connections || []).map(item => item.name);
-  sessionConnectionEl.value = names.includes(activeName) ? activeName : (names[0] || "");
+function sessionChoiceKey(connection, model) {
+  return JSON.stringify([String(connection || ""), String(model || "")]);
 }
 
-function renderSessionModels(models, current) {
+function parseSessionChoiceKey(value) {
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed) && parsed.length >= 2) {
+      return {
+        connection: String(parsed[0] || ""),
+        model: String(parsed[1] || ""),
+      };
+    }
+  } catch (_) {}
+  return { connection: "", model: String(value || "") };
+}
+
+function sessionDisplayPrefix(connection, provider) {
+  const conn = String(connection || "").trim();
+  const prov = String(provider || "").trim();
+  if (!prov || prov === "custom") return conn || "custom";
+  if (!conn || conn === prov) return prov;
+  return conn + " · " + prov;
+}
+
+function sessionOptionLabel(item) {
+  const connection = String(item.connection || "");
+  const provider = String(item.provider || connection || "custom");
+  let label = sessionDisplayPrefix(connection, provider) + " / " + String(item.model || "");
+  if (item.missing) label += "（不在当前列表）";
+  label += item.configured ? "  ✓" : "  ○";
+  if (item.has_key === false) label += "  ⚠";
+  return label;
+}
+
+function selectSessionModelChoice(connection, model) {
+  if (!sessionModelEl) return;
+  const key = sessionChoiceKey(connection, model);
+  if (sessionModelChoices.some(item => item.key === key)) {
+    sessionModelEl.value = key;
+  }
+}
+
+function renderSessionModels(models, currentConnection, currentModel) {
   if (!sessionModelEl) return;
   sessionModelEl.textContent = "";
-  const list = models && models.length ? models.slice() : (current ? [current] : []);
-  const missing = current && !list.includes(current);
-  if (missing) list.unshift(current);
-  for (const name of list) {
-    const option = document.createElement("option");
-    option.value = name;
-    // 不在列表里的那个多半是配置残留，直接用它发请求会被网关拒掉。
-    // 标出来，免得看起来像个正常可选项。
-    option.textContent = (name === current && missing) ? name + "（不在当前列表）" : name;
-    sessionModelEl.appendChild(option);
+  sessionModelChoices = [];
+  const connectionNow = String(currentConnection || "");
+  const modelNow = String(currentModel || "");
+  const list = Array.isArray(models) ? models.slice() : [];
+  if (modelNow && !list.some(item =>
+      String(item.connection || "") === connectionNow
+      && String(item.model || "") === modelNow)) {
+    list.unshift({
+      connection: connectionNow,
+      provider: connectionNow || "custom",
+      model: modelNow,
+      configured: false,
+      needs_model_info: true,
+      has_key: true,
+      source: "fallback",
+      missing: true,
+    });
   }
-  if (current) sessionModelEl.value = current;
+  const groups = new Map();
+  for (const item of list) {
+    const connection = String(item.connection || "");
+    if (!groups.has(connection)) {
+      groups.set(connection, {
+        provider: String(item.provider || connection || "custom"),
+        items: [],
+      });
+    }
+    groups.get(connection).items.push(item);
+  }
+  const seen = new Set();
+  for (const [connection, group] of groups) {
+    const optgroup = document.createElement("optgroup");
+    const provider = group.provider || connection || "custom";
+    const groupName = sessionDisplayPrefix(connection, provider);
+    const missingKey = group.items.some(item => item.has_key === false);
+    optgroup.label = groupName + (missingKey ? " ⚠" : "");
+    for (const item of group.items) {
+      const model = String(item.model || "");
+      const key = sessionChoiceKey(connection, model);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const option = document.createElement("option");
+      option.value = key;
+      option.textContent = sessionOptionLabel(item);
+      optgroup.appendChild(option);
+      sessionModelChoices.push({ key, connection, model });
+    }
+    sessionModelEl.appendChild(optgroup);
+  }
+  sessionModelCurrent = { connection: connectionNow, model: modelNow };
+  if (modelNow) selectSessionModelChoice(connectionNow, modelNow);
 }
 
 // 连接配的模型名在它自己的模型列表里不存在时（多半是换了服务商却忘了改
@@ -53318,52 +55235,6 @@ async function pickUsableModel(name, configured, available) {
 
 // 切模型后如果这个模型还没有能力信息（来源是 fallback/remote），
 // 直接把"模型能力"弹窗打开，让用户补上窗口大小等参数。
-async function applySessionModel(connection, model) {
-  if (!model) return;
-  const session = activeSessionId();
-  if (!session) {
-    // 还没开会话：先记住选择，等第一条消息发出去时再落到会话上。
-    pendingModelChoice = { connection: connection || "", model };
-    return;
-  }
-  sessionPickerBusy = true;
-  sessionConnectionEl.disabled = true;
-  sessionModelEl.disabled = true;
-  try {
-    const data = await api("/api/model", {
-      session,
-      model,
-      connection: connection || "",
-    });
-    if (data.needs_model_info) openCurrentModelInfo();
-  } catch (err) {
-    statusEl.textContent = String(err);
-  } finally {
-    sessionPickerBusy = false;
-    sessionConnectionEl.disabled = false;
-    sessionModelEl.disabled = false;
-  }
-}
-
-let pendingModelChoice = null;
-
-async function loadSessionPicker() {
-  if (!sessionConnectionEl || !sessionModelEl) return;
-  try {
-    const [connections, models, runtime] = await Promise.all([
-      api("/api/connections"),
-      api("/api/models" + (activeSessionId() ? "?session=" + encodeURIComponent(activeSessionId()) : "")),
-      api("/api/runtime" + (activeSessionId() ? "?session=" + encodeURIComponent(activeSessionId()) : "")),
-    ]);
-    const activeConnection = runtime.connection || "";
-    renderSessionConnections(connections.connections || [], activeConnection);
-    renderSessionModels(models.models || [], models.current || runtime.model || "");
-    renderSessionBots(runtime.bot || "default");
-  } catch (err) {
-    statusEl.textContent = "会话模型加载失败: " + String(err);
-  }
-}
-
 async function fetchModelsForConnection(name) {
   // 只读：服务端用这个连接已保存的配置去列模型，不改 config.json。
   try {
@@ -53374,82 +55245,72 @@ async function fetchModelsForConnection(name) {
   }
 }
 
-async function switchSessionConnection(name) {
-  if (!name || sessionPickerBusy) return;
-  const item = ((connectionsData && connectionsData.connections) || [])
-    .find(entry => entry.name === name);
-  const targetModel = (item && item.model) || "";
-  if (!targetModel) {
-    statusEl.textContent = "连接 " + name + " 还没有保存模型，请先在设置里补上";
-    await loadSessionPicker();
+async function applySessionModel(connection, model) {
+  if (!model) return;
+  const session = activeSessionId();
+  if (!session) {
+    // 还没开会话：先记住选择，等第一条消息发出去时再落到会话上。
+    pendingModelChoice = { connection: connection || "", model };
+    sessionModelCurrent = { connection: connection || "", model };
     return;
   }
+  ++sessionPickerSeq;
   sessionPickerBusy = true;
-  sessionConnectionEl.disabled = true;
   sessionModelEl.disabled = true;
-  const seq = ++sessionPickerSeq;
   try {
-    // 连接自己的 model 一定属于它自己，先用它把模型下拉切过去。继续沿用
-    // 旧连接的模型名，就会出现“下拉显示 A 的模型、实际走 B 的连接”。
-    renderSessionModels([targetModel], targetModel);
-    const session = activeSessionId();
-    if (!session) {
-      // 还没开会话：先记住这一对，等第一条消息发出去时再落到会话上。
-      pendingModelChoice = { connection: name, model: targetModel };
-    } else {
-      const data = await api("/api/model", {
-        session,
-        model: targetModel,
-        connection: name,
-      });
-      if (data.needs_model_info) openCurrentModelInfo();
-    }
-    const models = await fetchModelsForConnection(name);
-    if (seq !== sessionPickerSeq) return;
-    if (models && models.length) {
-      // 连接配的模型名可能在这个连接的模型列表里根本不存在，这种组合留着
-      // 发消息必然 400。换成列表里真实存在的，并把这个会话也切过去。
-      const usable = await pickUsableModel(name, targetModel, models);
-      if (usable !== targetModel) {
-        const session = activeSessionId();
-        if (session) {
-          await api("/api/model", { session, model: usable, connection: name });
-        } else {
-          pendingModelChoice = { connection: name, model: usable };
-        }
-        statusEl.textContent = "连接 " + name + " 的默认模型 " + targetModel
-          + " 不在该连接的模型列表里，已改为 " + usable;
-      }
-      renderSessionModels(models, usable);
-    } else {
-      renderSessionModels([targetModel], targetModel);
-      statusEl.textContent = "连接已切换到 " + name + "，但没能拉到模型列表，先按保存的模型显示";
-    }
-    sessionConnectionEl.value = name;
+    const data = await api("/api/model", {
+      session,
+      model,
+      connection: connection || "",
+    });
+    const nextConnection = data.connection || connection || "";
+    const nextModel = data.model || model;
+    sessionModelCurrent = { connection: nextConnection, model: nextModel };
+    selectSessionModelChoice(nextConnection, nextModel);
+    if (data.needs_model_info) openCurrentModelInfo();
     await loadRuntimeSettings();
   } catch (err) {
     statusEl.textContent = String(err);
-    await loadSessionPicker();
+    selectSessionModelChoice(
+      sessionModelCurrent.connection,
+      sessionModelCurrent.model
+    );
   } finally {
-    if (seq === sessionPickerSeq) {
-      sessionPickerBusy = false;
-      sessionConnectionEl.disabled = false;
-      sessionModelEl.disabled = false;
-    }
+    sessionPickerBusy = false;
+    sessionModelEl.disabled = false;
+  }
+}
+
+let pendingModelChoice = null;
+
+async function loadSessionPicker() {
+  if (!sessionModelEl) return;
+  const seq = ++sessionPickerSeq;
+  try {
+    const query = activeSessionId()
+      ? "?session=" + encodeURIComponent(activeSessionId())
+      : "";
+    const [models, runtime] = await Promise.all([
+      api("/api/session/models" + query),
+      api("/api/runtime" + query),
+    ]);
+    if (seq !== sessionPickerSeq) return;
+    const current = models.current || {};
+    const connection = current.connection || runtime.connection || "";
+    const model = current.model || runtime.model || "";
+    renderSessionModels(models.models || [], connection, model);
+    renderSessionBots(runtime.bot || "default");
+  } catch (err) {
+    statusEl.textContent = "会话模型加载失败: " + String(err);
   }
 }
 
 function bindSessionPicker() {
-  if (!sessionConnectionEl || !sessionModelEl) return;
-  sessionConnectionEl.onchange = () => {
-    if (sessionPickerBusy) return;
-    // 换连接得连模型一起换：连接自己的 model 才是属于它的，旧的模型名多半
-    // 不属于新连接，两个下拉必须同时切，否则显示和实际用的对不上。
-    switchSessionConnection(sessionConnectionEl.value);
-  };
+  if (!sessionModelEl) return;
   sessionModelEl.onchange = () => {
     if (sessionPickerBusy) return;
-    applySessionModel(sessionConnectionEl.value, sessionModelEl.value);
+    const choice = parseSessionChoiceKey(sessionModelEl.value);
+    applySessionModel(choice.connection, choice.model);
   };
 }
 
@@ -54183,6 +56044,223 @@ function updateSettingsSummary() {
   }
 }
 
+let rawModelsSeq = 0;
+function renderRawModelsConnections() {
+  if (!rawModelsConnectionEl) return;
+  const items = (connectionsData && connectionsData.connections) || [];
+  const previous = rawModelsConnectionEl.value || "";
+  rawModelsConnectionEl.textContent = "";
+  if (!items.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "当前连接";
+    rawModelsConnectionEl.appendChild(option);
+    rawModelsConnectionEl.disabled = true;
+    return;
+  }
+  rawModelsConnectionEl.disabled = false;
+  for (const item of items) {
+    const option = document.createElement("option");
+    option.value = item.name;
+    option.textContent = item.name
+      + (item.runtime ? " (当前)" : (item.active ? " (已保存)" : ""));
+    rawModelsConnectionEl.appendChild(option);
+  }
+  const preferred = items.some(item => item.name === previous)
+    ? previous
+    : (connectionSelectEl && connectionSelectEl.value
+      ? connectionSelectEl.value
+      : (items.find(item => item.runtime) || items.find(item => item.active) || items[0]).name);
+  rawModelsConnectionEl.value = preferred || "";
+}
+
+function rawModelFirst(item, keys) {
+  if (!item || typeof item !== "object") return null;
+  for (const key of keys) {
+    const value = item[key];
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value) && !value.length) continue;
+    return value;
+  }
+  return null;
+}
+
+function rawModelText(value) {
+  if (value === undefined || value === null || value === "") return "none";
+  if (Array.isArray(value)) {
+    if (!value.length) return "none";
+    return value.map(item => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        return String(item.name || item.id || item.type || JSON.stringify(item));
+      }
+      return String(item);
+    }).join(", ");
+  }
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function rawModelTime(value) {
+  if (value === undefined || value === null || value === "") return "none";
+  if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(String(value))) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) {
+      const ms = n > 1e12 ? n : n * 1000;
+      const date = new Date(ms);
+      if (!Number.isNaN(date.getTime())) return date.toISOString().slice(0, 10);
+    }
+  }
+  return rawModelText(value);
+}
+
+function extractRawModelRows(raw) {
+  let items = null;
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (raw && typeof raw === "object") {
+    for (const key of ["data", "models", "model_list", "items"]) {
+      if (Array.isArray(raw[key])) { items = raw[key]; break; }
+    }
+    if (!items && ["id", "name", "model", "model_name"].some(k => raw[k] !== undefined)) {
+      items = [raw];
+    }
+  }
+  return Array.isArray(items) ? items : [];
+}
+
+function rawModelSummaryRow(item) {
+  if (typeof item === "string") item = { id: item };
+  if (!item || typeof item !== "object") item = {};
+  const idValue = rawModelFirst(item, ["id", "name", "model", "model_name"]);
+  let displayValue = rawModelFirst(item, ["display_name", "displayName", "title"]);
+  if (displayValue === null && item.id && item.name && String(item.name) !== String(item.id)) {
+    displayValue = item.name;
+  }
+  let endpoints = rawModelFirst(item, [
+    "supported_endpoint_types", "supportedEndpointTypes", "endpoint_types",
+    "endpointTypes", "endpoints", "supported_endpoints", "supported_endpoint",
+  ]);
+  if (endpoints === null) {
+    endpoints = rawModelFirst(item, [
+      "supportedGenerationMethods", "supported_generation_methods",
+      "supported_methods", "methods",
+    ]);
+  }
+  const inputLimit = rawModelFirst(item, [
+    "inputTokenLimit", "input_token_limit", "context_length", "contextLength",
+    "context_window", "contextWindow", "max_input_tokens", "maxInputTokens",
+  ]);
+  const outputLimit = rawModelFirst(item, [
+    "outputTokenLimit", "output_token_limit", "max_output_tokens", "maxOutputTokens",
+  ]);
+  return {
+    id: rawModelText(idValue),
+    name: rawModelText(displayValue),
+    owner: rawModelText(rawModelFirst(item, [
+      "owned_by", "ownedBy", "provider", "publisher", "owner", "organization",
+    ])),
+    endpoints: rawModelText(endpoints),
+    created: rawModelTime(rawModelFirst(item, [
+      "created", "created_at", "createdAt", "create_time", "createTime", "creation_time",
+    ])),
+    inputLimit: rawModelText(inputLimit),
+    outputLimit: rawModelText(outputLimit),
+  };
+}
+
+function renderRawModelsTable(raw) {
+  const rows = extractRawModelRows(raw).map(rawModelSummaryRow).sort((a, b) => {
+    const left = a.id === "none" ? "\uffff" : a.id.toLowerCase();
+    const right = b.id === "none" ? "\uffff" : b.id.toLowerCase();
+    return left.localeCompare(right, "en", { sensitivity: "base" });
+  });
+  if (!rawModelsTableWrapEl || !rawModelsTableBodyEl) return rows.length;
+  rawModelsTableBodyEl.textContent = "";
+  if (!rows.length) {
+    rawModelsTableWrapEl.hidden = true;
+    if (rawModelsSummaryEl) {
+      rawModelsSummaryEl.hidden = true;
+      rawModelsSummaryEl.textContent = "";
+    }
+    return 0;
+  }
+  const classes = [
+    "raw-model-id", "", "", "", "raw-model-time", "raw-model-limit", "raw-model-limit",
+  ];
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    const values = [
+      row.id, row.name, row.owner, row.endpoints, row.created, row.inputLimit, row.outputLimit,
+    ];
+    values.forEach((value, index) => {
+      const td = document.createElement("td");
+      const cls = [classes[index], value === "none" ? "raw-model-none" : ""]
+        .filter(Boolean).join(" ");
+      if (cls) td.className = cls;
+      td.textContent = value;
+      tr.appendChild(td);
+    });
+    rawModelsTableBodyEl.appendChild(tr);
+  }
+  rawModelsTableWrapEl.hidden = false;
+  if (rawModelsSummaryEl) {
+    rawModelsSummaryEl.hidden = false;
+    rawModelsSummaryEl.textContent = "共 " + rows.length + " 个模型";
+  }
+  return rows.length;
+}
+
+async function loadRawModels() {
+  if (!rawModelsJsonEl) return;
+  const seq = ++rawModelsSeq;
+  if (rawModelsRefreshEl) rawModelsRefreshEl.disabled = true;
+  if (rawModelsStatusEl) {
+    rawModelsStatusEl.dataset.state = "";
+    rawModelsStatusEl.textContent = "正在请求 /models…";
+  }
+  try {
+    if (!connectionsData) {
+      try { connectionsData = await api("/api/connections"); } catch (_) {}
+    }
+    if (seq !== rawModelsSeq) return;
+    renderRawModelsConnections();
+    const name = rawModelsConnectionEl ? rawModelsConnectionEl.value : "";
+    const path = "/api/model/raw" + (name ? "?connection=" + encodeURIComponent(name) : "");
+    const data = await api(path);
+    if (seq !== rawModelsSeq) return;
+    const raw = data && Object.prototype.hasOwnProperty.call(data, "raw")
+      ? data.raw : data;
+    renderRawModelsTable(raw);
+    rawModelsJsonEl.textContent = JSON.stringify(raw, null, 2);
+    if (rawModelsMetaEl) {
+      rawModelsMetaEl.textContent = (data.connection || name || "当前连接")
+        + " · " + (data.endpoint || "/models");
+    }
+    if (rawModelsStatusEl) {
+      rawModelsStatusEl.dataset.state = "ok";
+      rawModelsStatusEl.textContent = "";
+    }
+  } catch (err) {
+    if (seq !== rawModelsSeq) return;
+    rawModelsJsonEl.textContent = "";
+    if (rawModelsTableBodyEl) rawModelsTableBodyEl.textContent = "";
+    if (rawModelsTableWrapEl) rawModelsTableWrapEl.hidden = true;
+    if (rawModelsSummaryEl) {
+      rawModelsSummaryEl.hidden = true;
+      rawModelsSummaryEl.textContent = "";
+    }
+    if (rawModelsStatusEl) {
+      rawModelsStatusEl.dataset.state = "error";
+      rawModelsStatusEl.textContent = "加载失败：" + String(err);
+    }
+  } finally {
+    if (seq === rawModelsSeq && rawModelsRefreshEl) rawModelsRefreshEl.disabled = false;
+  }
+}
+if (rawModelsConnectionEl) rawModelsConnectionEl.onchange = () => loadRawModels();
+if (rawModelsRefreshEl) rawModelsRefreshEl.onclick = () => loadRawModels();
+
 function renderConnectionSelect(data) {
   const items = data.connections || [];
   connectionSelectEl.textContent = "";
@@ -54593,10 +56671,6 @@ async function openSession(uuid) {
     await loadRuntimeSettings();
     if (seq !== openSessionSeq) return;
     // 这一格的模型/连接跟会话走，和别的标签页无关。
-    renderSessionModels([data.model], data.model);
-    if (data.connection && sessionConnectionEl) {
-      sessionConnectionEl.value = data.connection;
-    }
     await loadSessionPicker();
     if (seq !== openSessionSeq) return;
     // 打开会话时把工作区也切过去：这一格的目录是它自己的，
@@ -55040,8 +57114,6 @@ async function newSession(workspace, fromDialog = false, bot) {
     if (currentSession) {
       // 新会话继承全局默认连接/模型。
       try {
-        const runtime = await api("/api/runtime?session=" + encodeURIComponent(currentSession));
-        renderSessionModels([runtime.model], runtime.model);
         await loadSessionPicker();
       } catch (err) {
         statusEl.textContent = String(err);
@@ -58025,7 +60097,7 @@ inputEl.addEventListener("keydown", (event) => {
   // 选择器总是要填：没有会话时填的是全局默认连接/模型，用户可以先挑好再发
   // 第一条消息（选了会存进 pendingModelChoice，等会话建出来再落上去）。
   // 以前这段包在 if (activeSessionId()) 里，新标签页/新端口打开时 localStorage
-  // 是空的、没有会话可恢复，两个下拉就一直是空白。
+  // 是空的、没有会话可恢复，模型下拉就一直是空白。
   try {
     await loadSessionPicker();
   } catch (err) {
@@ -59193,6 +61265,7 @@ class WebSession:
         "_system_builder",
         "_conn_factory",
         "_conn_resolver",
+        "_protocol_resolver",
         "_timeout_applier",
         # 工具列表缓存：签名含 plan_mode（会话级），所以每个会话各存一份。
         "_tools_cache_key",
@@ -59215,6 +61288,7 @@ class WebSession:
         conn_resolver: "Callable[[str], Connection]",
         client_factory: "Callable[[Connection], BaseChatClient]",
         timeout_applier: "Callable[[Any], None]",
+        protocol_resolver: "Callable[[Connection, str], str] | None" = None,
         show_thinking: bool = True,
         stream_enabled: bool = True,
         plan_mode: bool = False,
@@ -59283,6 +61357,7 @@ class WebSession:
         self._goal_result: dict[str, Any] | None = None
         self._conn_resolver = conn_resolver
         self._conn_factory = client_factory
+        self._protocol_resolver = protocol_resolver
         self._timeout_applier = timeout_applier
         self._tools_cache_key: Any = None
         self._tools_cache_value: list[dict[str, Any]] | None = None
@@ -59760,7 +61835,8 @@ class WebSession:
         with self._lock:
             if self._disk_session is not None:
                 self._disk_session.set_model(connection_name, client.model)
-        return probe, client
+            effective = self._client_connection or probe
+        return effective, client
 
     def follows_default(self) -> bool:
         """这个会话是不是在跟着全局默认走（没有自己钉住连接和模型）。"""
@@ -59793,10 +61869,18 @@ class WebSession:
             cached = self._client
             if cached is not None:
                 return cached
-            connection = self._conn_resolver(wanted_conn)
-            if wanted_model:
-                connection = copy.copy(connection)
-                connection.model = wanted_model
+            base_connection = self._conn_resolver(wanted_conn)
+            connection = base_connection
+            if wanted_model or self._protocol_resolver is not None:
+                connection = copy.copy(base_connection)
+                if wanted_model:
+                    connection.model = wanted_model
+                    if wanted_model != base_connection.model:
+                        connection.model_info = {}
+                if self._protocol_resolver is not None:
+                    fmt = self._protocol_resolver(base_connection, connection.model)
+                    if fmt in API_FORMATS:
+                        connection.api_format = fmt
             fresh = self._conn_factory(connection)
             if self._reasoning_override_set:
                 fresh.reasoning = (
@@ -59811,6 +61895,12 @@ class WebSession:
             self._client = fresh
             self._client_connection = connection
             return fresh
+
+    def invalidate_client(self) -> None:
+        """Drop the cached client so the next turn rebuilds from current settings."""
+        with self._lock:
+            self._client = None
+            self._client_connection = None
 
     def model_info(self, registry: "ModelRegistry") -> tuple["ModelInfo", "Connection", "BaseChatClient"]:
         client = self.client()
@@ -60641,6 +62731,10 @@ class WebApp:
                 raise ConfigError(f"unknown connection: {target}")
             return connection_from_profile(target, profile)
 
+        def resolve_model_protocol(connection: Connection, model: str) -> str:
+            _, info = resolve_model_connection(connection, model, model_registry)
+            return effective_api_format(connection, info)
+
         # 每个会话一个 WebSession 实例，互不干扰，内部字段不向处理函数暴露。
         # 以前 messages / session / cancel / 审批槽位全是进程级单例，所以第二个
         # 标签页发消息必然 409，两个页面还会看到同一段对话。
@@ -60651,6 +62745,7 @@ class WebApp:
             conn_resolver=resolve_connection,
             client_factory=client_factory,
             timeout_applier=apply_stream_timeouts,
+            protocol_resolver=resolve_model_protocol,
             show_thinking=bool(defaults["show_thinking"]),
             stream_enabled=bool(defaults["stream_enabled"]),
             plan_mode=bool(workspace._plan_mode_default),
@@ -62732,6 +64827,108 @@ def route_get_api_models(self, request):
     })
     return
 
+def route_get_api_model_raw(self, request):
+    app = self.app
+    config_state = app.config_state
+    defaults = app.defaults
+    model_registry = app.model_registry
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    params = parse_qs(parsed.query)
+    wanted_connection = (params.get("connection") or [""])[0].strip()
+    uuid = (params.get("session") or [""])[0].strip()
+    if wanted_connection:
+        raw_profile = (config_state["config"].get("connections") or {}).get(
+            wanted_connection
+        )
+        if not isinstance(raw_profile, dict):
+            self._error(404, f"unknown connection: {wanted_connection}")
+            return
+        try:
+            active_connection = connection_from_profile(
+                wanted_connection, raw_profile
+            )
+        except ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        active_client = build_client(active_connection)
+    else:
+        probe_state = registry.ensure(uuid)
+        if probe_state is not None:
+            _, active_connection, active_client = probe_state.model_info(
+                model_registry
+            )
+        else:
+            active_connection = defaults["connection"]
+            active_client = defaults["client"]
+    try:
+        models = active_client.list_models()
+    except ChatError as exc:
+        self._error(502, str(exc))
+        return
+    raw = active_client.last_models_payload
+    if raw is None:
+        raw = {"models": models}
+    models_root = getattr(active_client, "_models_root", lambda: active_client.base_url)()
+    self._json(200, {
+        "connection": active_connection.name or "",
+        "endpoint": f"{models_root.rstrip('/')}/models",
+        "raw": raw,
+    })
+    return
+
+def route_get_api_session_models(self, request):
+    app = self.app
+    config_state = app.config_state
+    defaults = app.defaults
+    model_registry = app.model_registry
+    registry = app.registry
+    parsed = request.parsed
+    payload = request.body
+    uuid = (parse_qs(parsed.query).get("session") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is not None:
+        info, active_connection, active_client = session.model_info(model_registry)
+    else:
+        active_connection = defaults["connection"]
+        active_client = defaults["client"]
+        info = model_registry.resolve(
+            active_connection.provider,
+            active_client.model,
+            active_connection.api_format,
+            active_connection.model_info,
+        )
+    data = collect_session_models(
+        config_state["config"],
+        model_registry,
+        extra_connection=active_connection,
+    )
+    current_connection = active_connection.name or ""
+    current_model = active_client.model
+    rows = data["models"]
+    if current_model and not any(
+        row["connection"] == current_connection and row["model"] == current_model
+        for row in rows
+    ):
+        configured = info.source not in ("fallback", "remote")
+        rows.insert(0, {
+            "connection": current_connection,
+            "provider": active_connection.provider or "custom",
+            "model": current_model,
+            "configured": configured,
+            "needs_model_info": not configured,
+            "has_key": bool(active_connection.api_key),
+            "source": info.source,
+            "missing": True,
+        })
+    data["current"] = {
+        "connection": current_connection,
+        "model": current_model,
+    }
+    self._json(200, data)
+    return
+
 def route_get_api_model_info(self, request):
     app = self.app
     client = app.client
@@ -63135,15 +65332,12 @@ def route_get_api_runtime(self, request):
     if session is None:
         # Polled before a session exists (fresh page): answer from
         # the global defaults rather than 404, so the UI can render.
-        current_info = model_registry.resolve(
-            defaults["connection"].provider,
-            defaults["client"].model,
-            defaults["connection"].api_format,
-            defaults["connection"].model_info,
+        runtime_connection, current_info = resolve_model_connection(
+            defaults["connection"], defaults["client"].model, model_registry
         )
         self._json(200, {
             "busy": False,
-            "api_format": defaults["connection"].api_format,
+            "api_format": runtime_connection.api_format,
             "show_thinking": bool(defaults["show_thinking"]),
             "stream": bool(defaults["stream_enabled"]),
             "stream_timeouts": dict(stream_timeouts),
@@ -64677,6 +66871,9 @@ def route_post_api_model_info(self, request):
     connection = app.connection
     defaults = app.defaults
     model_registry = app.model_registry
+    registry = app.registry
+    client_factory = app.client_factory
+    apply_stream_timeouts = app.apply_stream_timeouts
     parsed = request.parsed
     payload = request.body
     model = payload.get("model")
@@ -64728,6 +66925,19 @@ def route_post_api_model_info(self, request):
             self._error(500, f"cannot save model info: {exc}")
             return
         model_registry.set_info(info)
+        for entry in registry.all():
+            entry.invalidate_client()
+        default_model = getattr(defaults["client"], "model", "")
+        if (
+            default_model
+            and defaults["connection"].provider == active_connection.provider
+            and default_model == model.strip()
+        ):
+            effective_default, _ = resolve_model_connection(
+                defaults["connection"], default_model, model_registry
+            )
+            defaults["client"] = client_factory(effective_default)
+            apply_stream_timeouts(defaults["client"])
     self._json(200, {
         "provider": active_connection.provider,
         "model": model.strip(),
@@ -64749,6 +66959,10 @@ def route_post_api_model_capabilities_batch(self, request):
     config_lock = app.config_lock
     config_state = app.config_state
     model_registry = app.model_registry
+    registry = app.registry
+    defaults = app.defaults
+    client_factory = app.client_factory
+    apply_stream_timeouts = app.apply_stream_timeouts
     payload = request.body
     items = payload.get("items")
     if not isinstance(items, list) or not items:
@@ -64841,6 +67055,24 @@ def route_post_api_model_capabilities_batch(self, request):
         model_registry.set_info(info)
     for key in result.get("removed", []):
         model_registry.remove_info(key)
+    affected = {
+        str(item.get("key") or "").lower()
+        for item in result.get("updated", [])
+    } | {str(key).lower() for key in result.get("removed", [])}
+    if affected:
+        for entry in registry.all():
+            entry.invalidate_client()
+        default_model = getattr(defaults["client"], "model", "")
+        if default_model:
+            default_key = (
+                f"{defaults['connection'].provider or 'custom'}/{default_model}"
+            ).lower()
+            if default_key in affected:
+                effective_default, _ = resolve_model_connection(
+                    defaults["connection"], default_model, model_registry
+                )
+                defaults["client"] = client_factory(effective_default)
+                apply_stream_timeouts(defaults["client"])
     self._json(200, result)
     return
 
@@ -65551,17 +67783,15 @@ def route_post_api_connections_save(self, request):
             return
         config_state["config"] = draft
         warning = None
-        saved_info = model_registry.resolve(
-            saved_connection.provider,
-            saved_connection.model,
-            saved_connection.api_format,
-            saved_connection.model_info,
+        saved_base = saved_connection
+        saved_connection, saved_info = resolve_model_connection(
+            saved_base, saved_base.model, model_registry
         )
         if make_active:
             # "Make active" sets the global default only. Sessions
             # that already picked a connection keep it.
             defaults["client"] = client_factory(saved_connection)
-            defaults["connection"] = saved_connection
+            defaults["connection"] = saved_base
             apply_stream_timeouts(defaults["client"])
             # 跟着全局默认走的会话要重新跟着走。默认连接换了，它们
             # 不能还捧着旧连接的 client——不然 /api/state 会报出
@@ -65638,8 +67868,12 @@ def route_post_api_connections_use(self, request):
             self._error(500, str(exc))
             return
         config_state["config"] = draft
+        selected_base = selected
+        selected, selected_info = resolve_model_connection(
+            selected_base, selected_base.model, model_registry
+        )
         defaults["client"] = client_factory(selected)
-        defaults["connection"] = selected
+        defaults["connection"] = selected_base
         apply_stream_timeouts(defaults["client"])
         # 同上：跟着全局默认走的会话重新跟着走。
         for entry in registry.following_default():
@@ -65651,12 +67885,6 @@ def route_post_api_connections_use(self, request):
             workspace.memory.update_context(
                 selected, defaults["client"].model
             )
-        selected_info = model_registry.resolve(
-            selected.provider,
-            selected.model,
-            selected.api_format,
-            selected.model_info,
-        )
         self._json(200, {
             "active": name,
             "model": selected.model,
@@ -65677,6 +67905,7 @@ def route_post_api_connections_update_model(self, request):
     config_state = app.config_state
     connection = app.connection
     defaults = app.defaults
+    model_registry = app.model_registry
     registry = app.registry
     scheduler = app.scheduler
     workspace = app.workspace
@@ -65714,12 +67943,15 @@ def route_post_api_connections_update_model(self, request):
         # If this is the active connection, update the default client
         if cfg.get("active") == name:
             try:
-                selected = connection_from_profile(name, profile)
+                selected_base = connection_from_profile(name, profile)
             except ConfigError as exc:
                 self._error(400, str(exc))
                 return
+            selected, _selected_info = resolve_model_connection(
+                selected_base, selected_base.model, model_registry
+            )
             defaults["client"] = client_factory(selected)
-            defaults["connection"] = selected
+            defaults["connection"] = selected_base
             apply_stream_timeouts(defaults["client"])
             # 默认模型也变了，跟着全局默认走的会话要重新跟一次。
             for entry in registry.following_default():
@@ -68734,12 +70966,13 @@ def run_tui(
                                 target_name, raw,
                                 use_env_fallback=not bool(getattr(args, "no_env", False)),
                             )
-                            new_client = runtime.make_client(new_connection)
+                            target_connection = connection_for_model(
+                                new_connection, target_model or new_connection.model
+                            )
+                            new_client = runtime.make_client(target_connection)
                         except (ConfigError, ChatError) as exc:
                             add("error", str(exc))
                             continue
-                        if target_model:
-                            new_client.model = target_model
                         client = new_client
                         runtime.client = new_client
                         runtime.connection = new_connection
@@ -68750,9 +70983,12 @@ def run_tui(
                                 )
                             except SessionError:
                                 pass
+                        effective_connection, _ = resolve_model_connection(
+                            new_connection, client.model, runtime.model_registry
+                        )
                         add("system", (
                             f"current connection: {new_connection.name or 'custom'} | "
-                            f"model: {client.model} | api: {new_connection.api_format}"
+                            f"model: {client.model} | api: {effective_connection.api_format}"
                         ))
                         continue
                     target = argument
@@ -68768,8 +71004,10 @@ def run_tui(
                             add("error", f"choose 1-{len(models)}; use /model list all")
                             continue
                         target = models[index - 1]
-                    client.model = target
-                    runtime.client.model = target
+                    target_connection = connection_for_model(runtime.connection, target)
+                    new_client = runtime.make_client(target_connection)
+                    client = new_client
+                    runtime.client = new_client
                     if session["value"] is not None:
                         try:
                             session["value"].set_model(
@@ -68777,11 +71015,14 @@ def run_tui(
                             )
                         except SessionError:
                             pass
-                    info = runtime.model_registry.resolve(
-                        runtime.connection.provider, client.model,
-                        runtime.connection.api_format, runtime.connection.model_info,
+                    effective_connection, info = resolve_model_connection(
+                        runtime.connection, client.model, runtime.model_registry
                     )
-                    add("system", f"model switched to: {client.model}\n{model_info_summary(info)}")
+                    add("system", (
+                        f"model switched to: {client.model} | "
+                        f"api: {effective_connection.api_format}\n"
+                        f"{model_info_summary(info)}"
+                    ))
                     continue
                 if line == "/new":
                     save_tui_plan()
@@ -69841,6 +72082,8 @@ def run_web(
     router.add("GET", "/api/trash", route_get_api_trash, auth="header", body=False)
     router.add("GET", "/api/schedules", route_get_api_schedules, auth="header", body=False)
     router.add("GET", "/api/models", route_get_api_models, auth="header", body=False)
+    router.add("GET", "/api/model/raw", route_get_api_model_raw, auth="header", body=False)
+    router.add("GET", "/api/session/models", route_get_api_session_models, auth="header", body=False)
     router.add("GET", "/api/model/info", route_get_api_model_info, auth="header", body=False)
     router.add("GET", "/api/model/capabilities", route_get_api_model_capabilities, auth="header", body=False)
     router.add("GET", "/api/connections", route_get_api_connections, auth="header", body=False)
@@ -70229,7 +72472,9 @@ def main(argv: list[str] | None = None) -> int:
             "wire protocol (default: saved connection, then %s). "
             "openai-chat-completions: POST /chat/completions; "
             "openai-responses: POST /responses; "
-            "anthropic-messages: POST /v1/messages" % DEFAULT_API_FORMAT
+            "anthropic-messages: POST /v1/messages; "
+            "gemini-generate-content: POST /models/{model}:generateContent"
+            % DEFAULT_API_FORMAT
         ),
     )
     parser.add_argument(
@@ -70818,8 +73063,11 @@ def main(argv: list[str] | None = None) -> int:
     stream_runtime = {"current": bool(stream_enabled), "default": bool(stream_enabled)}
 
     def make_client(active_connection: Connection) -> BaseChatClient:
+        effective_connection, _ = resolve_model_connection(
+            active_connection, active_connection.model, model_registry
+        )
         client = build_client(
-            active_connection,
+            effective_connection,
             timeout=args.timeout,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
@@ -71017,13 +73265,13 @@ def main(argv: list[str] | None = None) -> int:
         workspace.prompt_mode = "one_shot"
     else:
         workspace.prompt_mode = "interactive"
-    client: BaseChatClient = make_client(connection)
     model_info = model_registry.resolve(
         connection.provider,
-        client.model,
+        connection.model,
         connection.api_format,
         connection.model_info,
     )
+    client: BaseChatClient = make_client(connection)
     # resolve() repaired any record whose saved format list predated a
     # connection switching format. Write that repair back so the file
     # matches what the agent uses and the next start has nothing to fix.
@@ -71048,13 +73296,14 @@ def main(argv: list[str] | None = None) -> int:
             "the agent may not be able to use tools",
             file=sys.stderr,
         )
+    effective_format = effective_api_format(connection, model_info)
     if (
         model_info.api_formats
-        and connection.api_format not in model_info.api_formats
+        and effective_format not in model_info.api_formats
     ):
         print(
             f"warning: model info lists {', '.join(model_info.api_formats)} but "
-            f"the current connection uses {connection.api_format}",
+            f"the current model uses {effective_format}",
             file=sys.stderr,
         )
     if reasoning is not None and model_info.supports_reasoning is False:
@@ -71708,7 +73957,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     print(
                         f"current connection: {connection.name or 'custom'} | "
-                        f"model: {client.model} | api: {connection.api_format} | "
+                        f"model: {client.model} | api: {effective_connection.api_format} | "
                         f"reasoning: {reasoning_label}"
                     )
                 continue
@@ -72982,24 +75231,22 @@ def main(argv: list[str] | None = None) -> int:
                             profiles[target_name],
                             use_env_fallback=not args.no_env,
                         )
-                        new_client = make_client(new_connection)
+                        target_connection = connection_for_model(
+                            new_connection, target_model or new_connection.model
+                        )
+                        new_client = make_client(target_connection)
                     except (ConfigError, ChatError) as exc:
                         print(f"error: {exc}", file=sys.stderr)
                         continue
-                    if target_model:
-                        new_client.model = target_model
                     client = new_client
                     connection = new_connection
-                    if scheduler is not None:
-                        scheduler.update_context(connection, client.model)
-                    if memory is not None:
-                        memory.update_context(connection, client.model)
-                    model_info = model_registry.resolve(
-                        connection.provider,
-                        client.model,
-                        connection.api_format,
-                        connection.model_info,
+                    effective_connection, model_info = resolve_model_connection(
+                        connection, client.model, model_registry
                     )
+                    if scheduler is not None:
+                        scheduler.update_context(effective_connection, client.model)
+                    if memory is not None:
+                        memory.update_context(effective_connection, client.model)
                     if save_switch:
                         draft = copy.deepcopy(config)
                         draft.setdefault("connections", {})
@@ -73117,17 +75364,19 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         continue
                     argument = models[index - 1]
-                client.model = argument
-                if scheduler is not None:
-                    scheduler.update_context(connection, client.model)
-                if memory is not None:
-                    memory.update_context(connection, client.model)
-                model_info = model_registry.resolve(
-                    connection.provider,
-                    client.model,
-                    connection.api_format,
-                    connection.model_info,
+                target_connection = connection_for_model(connection, argument)
+                try:
+                    client = make_client(target_connection)
+                except (ConfigError, ChatError) as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    continue
+                effective_connection, model_info = resolve_model_connection(
+                    connection, client.model, model_registry
                 )
+                if scheduler is not None:
+                    scheduler.update_context(effective_connection, client.model)
+                if memory is not None:
+                    memory.update_context(effective_connection, client.model)
                 print(f"model switched to: {client.model}")
                 print(model_info_summary(model_info))
                 if (

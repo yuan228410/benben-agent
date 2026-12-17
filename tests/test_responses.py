@@ -166,6 +166,29 @@ check("usage", c.last_usage == {
     "completion_tokens_details": {"reasoning_tokens": 5},
 }, client().last_usage)
 
+print("== reasoning summary and incomplete reasons ==")
+summary_message, summary_finish, summary_usage = agent._responses_response({
+    "output": [
+        {"type": "reasoning", "summary": [
+            {"type": "summary_text", "text": "summary thought"}
+        ]},
+        {"type": "message", "content": [
+            {"type": "output_text", "text": "visible"}
+        ]},
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
+})
+check("responses summary reasoning parsed",
+      summary_message.get("reasoning_content") == "summary thought",
+      summary_message)
+check("responses summary text parsed", summary_message["content"] == "visible", summary_message)
+filter_message, filter_finish, _ = agent._responses_response({
+    "output": [],
+    "incomplete_details": {"reason": "content_filter"},
+    "usage": {},
+})
+check("responses incomplete content_filter", filter_finish == "content_filter", filter_finish)
+
 print("== stop mapping ==")
 Handler.mode = "truncate"
 Handler.calls = 0

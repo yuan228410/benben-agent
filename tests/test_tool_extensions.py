@@ -68,6 +68,123 @@ class Extensions(unittest.TestCase):
         with self.assertRaises(self.a.ToolError):
             self.call('run_command', command='echo hello', timeout_seconds=5, background=True, observe_paths=['sample'])
 
+    def test_equivalent_ranges_and_defaults(self):
+        self.put('sample', 'one\ntwo\nthree\n')
+        self.put('second', 'x')
+        args = dict(path='sample', offset=2, ranges=[[2,3]], char_offset=0, char_limit=0, limit=1)
+        result = self.call('read_file', **args)
+        self.assertIn('two', result)
+        self.assertNotIn('three', result)
+        for conflict in (dict(offset=3), dict(char_offset=1), dict(char_limit=9), dict(offset=True)):
+            with self.assertRaises(self.a.ToolError):
+                self.call('read_file', **dict(args, **conflict))
+        self.assertIn('three', self.call('search', path='sample', pattern='o|e', patterns=['o|e','o|e'], max_results=0))
+        self.assertIn('second', self.call('list_dir', max_entries=0, with_size=False))
+        for tool, kw in [('search', dict(pattern='a', literal='false')), ('list_dir', dict(depth=False)),
+                         ('http_request', dict(follow_redirects='false')), ('run_command', dict(background='false')),
+                         ('write_file', dict(path='sample', file='second', content='bad'))]:
+            with self.assertRaises(self.a.ToolError):
+                self.a._normalize_tool_call(tool, kw)
+        self.assertEqual(self.a._normalize_tool_call('read_command', {'timeout_ms':5000})[1], {'timeout_seconds':5})
+        self.assertEqual(self.a._normalize_tool_call('job_output', {'cursor':0,'wait_seconds':0})[1], {'cursor':0,'wait_seconds':0})
+
+    def test_line_version(self):
+        path = self.root/'sample'
+        raw = '相同\r\n相同\r\n尾部'.encode()
+        path.write_bytes(raw)
+        (self.root/'other').write_bytes(raw)
+        def version():
+            return self.call('read_file',path='sample',with_version=True,ranges=[[2,2]]).splitlines()[0].split(': ')[1]
+        args = dict(path='sample', version=version(), start_line=2, end_line=2, new_string='甲\n乙')
+        for bad in (dict(path='other'),dict(end_line=4),dict(start_line=False),dict(old_string='相同'),dict(replace_all=True)):
+            with self.assertRaises(self.a.ToolError):
+                self.call('edit_file', **dict(args, **bad))
+        self.assertEqual(path.read_bytes(), raw)
+        self.call('edit_file', **args)
+        self.assertEqual(path.read_bytes(), '相同\r\n甲\r\n乙\r\n尾部'.encode())
+        self.assertEqual(self.ws.run_tool('edit_file', args).data['error_kind'], 'stale_file')
+        self.call('edit_file', **dict(args, version=version(), end_line=3, new_string=''))
+        self.assertEqual(path.read_bytes(), '相同\r\n尾部'.encode())
+        self.call('edit_file', **dict(args, version=version(), new_string='末行'))
+        self.assertEqual(path.read_bytes(), '相同\r\n末行'.encode())
+        args['version'] = version()
+        def external(*a, **kw):
+            path.write_bytes(b'external')
+            return True
+        with patch.object(self.ws, '_approve', external), self.assertRaisesRegex(self.a.ToolError, 'conflict'):
+            self.call('edit_file', **args)
+        self.assertEqual(path.read_bytes(), b'external')
+
+    def test_retry_batch(self):
+        self.put('a','start\n    return 1\n')
+        self.put('b','dup\ndup\n')
+        edits = [dict(path='a',old_string='start',new_string='middle'),
+                 dict(path='a',old_string='        return 1',new_string='    return 2'),
+                 dict(path='./a',old_string='middle',new_string='done'),
+                 dict(path='b',old_string='dup',new_string='end')]
+        failed = self.ws.run_tool('multi_edit',dict(edits=edits))
+        self.assertFalse(failed.ok)
+        self.assertEqual(failed.data['failed_indices'], [2,4])
+        self.assertEqual(failed.data['blocked_indices'], [3])
+        self.assertEqual((self.root/'a').read_text(),'start\n    return 1\n')
+        token = failed.data['batch_id']
+        fixes = [dict(index=2,old_string='    return 1'),dict(index=4,old_string='dup\ndup')]
+        edits[0]['new_string'] = 'tampered'
+        for bad in (fixes[:1], fixes*2, [dict(fixes[0],new_string='other')], [dict(index=True,old_string='x')]):
+            with self.assertRaises(self.a.ToolError):
+                self.call('multi_edit', batch_id=token, edits=bad)
+        self.ws.session_uuid = 'another'
+        with self.assertRaisesRegex(self.a.ToolError, 'expired'):
+            self.call('multi_edit',batch_id=token,edits=fixes)
+        self.ws.session_uuid = 'abc12345'
+        with patch.object(self.ws,'_run_hooks') as hooks, patch.object(self.ws,'_approve',return_value=True) as approve:
+            self.call('multi_edit',batch_id=token,edits=fixes)
+            self.assertEqual(approve.call_count,1)
+            self.assertEqual(len(hooks.call_args_list[0].args[1]['arguments']['edits']),4)
+        self.assertEqual((self.root/'a').read_text(),'done\n    return 2\n')
+        self.assertEqual((self.root/'b').read_text(),'end\n')
+        with self.assertRaisesRegex(self.a.ToolError, 'expired'):
+            self.call('multi_edit',batch_id=token,edits=fixes)
+
+    def test_concurrent_batch_claim(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        self.put('a', 'one')
+        initial = dict(path='a', edits=[dict(old_string='wrong', new_string='two')])
+        token = self.ws.run_tool('multi_edit', initial).data['batch_id']
+        gate = threading.Barrier(2)
+        def claim():
+            gate.wait(timeout=5)
+            return self.ws.run_tool('multi_edit', dict(batch_id=token, edits=[dict(index=1, old_string='one')]))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(claim) for _ in range(2)]
+            outcomes = [job.result(timeout=10) for job in jobs]
+        self.assertEqual(sum(o.ok for o in outcomes), 1)
+        self.assertEqual([o.data['error_kind'] for o in outcomes if not o.ok], ['stale_batch'])
+        self.assertEqual((self.root/'a').read_text(), 'two')
+
+    def test_retry_conflicts(self):
+        self.put('a','aaa')
+        self.put('b','old')
+        args = dict(path='a',edits=[dict(old_string='aa',new_string='x'),dict(path='b',old_string='old',new_string='new')])
+        def retry():
+            failed = self.ws.run_tool('multi_edit',args)
+            self.assertEqual(failed.data['error_kind'],'ambiguous_match')
+            return dict(batch_id=failed.data['batch_id'],edits=[dict(index=1,old_string='aaa')])
+        fix = retry()
+        self.put('b','old modified')
+        with self.assertRaisesRegex(self.a.ToolError,'conflict'):
+            self.call('multi_edit',**fix)
+        self.assertEqual((self.root/'a').read_text(),'aaa')
+        fix = retry()
+        with patch.object(self.a.time,'monotonic',return_value=float('inf')), self.assertRaisesRegex(self.a.ToolError,'expired'):
+            self.call('multi_edit',**fix)
+        fix = retry()
+        with patch.object(self.ws,'_approve',return_value=False), self.assertRaisesRegex(self.a.ToolError,'denied'):
+            self.call('multi_edit',**fix)
+        self.assertEqual((self.root/'b').read_text(),'old modified')
+        self.assertEqual((self.root/'a').read_text(),'aaa')
+
     def test_batch_failure_context(self):
         self.put('a', 'start')
         self.put('b', 'def example():\n    return 123\n')

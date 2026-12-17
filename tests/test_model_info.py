@@ -142,6 +142,70 @@ updated = agent.upsert_model_info(
 check("upsert preserves", updated.context_window == 64000, updated)
 check("upsert updated notes", updated.notes == "second", updated)
 
+# ---------- per-model protocol override ----------
+proto = agent.upsert_model_info(
+    "custom",
+    "upsert-model",
+    {"api_format": "openai-responses"},
+    models_path,
+    "openai-chat-completions",
+)
+check("model api_format saved", proto.api_format == "openai-responses", proto)
+check(
+    "model override folded into api_formats",
+    "openai-responses" in proto.api_formats
+    and "openai-chat-completions" not in proto.api_formats,
+    proto.api_formats,
+)
+check(
+    "model api_format reloads",
+    agent.ModelRegistry(models_path).resolve("custom", "upsert-model").api_format
+    == "openai-responses",
+)
+try:
+    agent._parse_model_info_fields({"api_format": "not-a-protocol"})
+    check("invalid model api_format rejected", False)
+except ValueError:
+    check("invalid model api_format rejected", True)
+check(
+    "empty model api_format clears override",
+    agent._parse_model_info_fields({"api_format": ""}) == {"api_format": None},
+)
+base_conn = agent.Connection(
+    "https://example.com/v1", "m", "openai-chat-completions", "k", provider="custom"
+)
+info_with_override = agent.ModelRegistry(models_path).resolve("custom", "upsert-model")
+check(
+    "effective protocol prefers model override",
+    agent.effective_api_format(base_conn, info_with_override)
+    == "openai-responses",
+)
+effective = agent.connection_for_model(base_conn, "upsert-model", info_with_override)
+check(
+    "connection_for_model applies model protocol",
+    effective.model == "upsert-model"
+    and effective.api_format == "openai-responses"
+    and base_conn.api_format == "openai-chat-completions",
+    effective,
+)
+resolved_conn, resolved_info = agent.resolve_model_connection(
+    base_conn, "upsert-model", agent.ModelRegistry(models_path)
+)
+check(
+    "resolve_model_connection applies override",
+    resolved_conn.api_format == "openai-responses"
+    and resolved_info.api_format == "openai-responses",
+    resolved_conn,
+)
+cleared_proto = agent.upsert_model_info(
+    "custom",
+    "upsert-model",
+    {"api_format": None},
+    models_path,
+    "openai-chat-completions",
+)
+check("model api_format cleared", cleared_proto.api_format == "", cleared_proto)
+
 # ---------- batch capability updates, removal and provider grouping ----------
 batch = agent.upsert_model_info_batch([
     {
@@ -280,6 +344,66 @@ check(
     "capabilities saved only entry kept",
     "batch" in groups and any(row["model"] == "m1" for row in groups["batch"]["models"]),
     groups.get("batch"),
+)
+
+agent.fetch_model_ids = fake_fetch
+try:
+    session_models = agent.collect_session_models({
+        "connections": {
+            "d1": {
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "deepseek-chat",
+                "api_key": "k",
+            },
+            "broken": {
+                "provider": "broken",
+                "base_url": "https://example.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "broken-default",
+                "api_key": "k",
+            },
+            "locked": {
+                "provider": "locked",
+                "base_url": "https://example.com/v1",
+                "api_format": "openai-chat-completions",
+                "model": "locked-model",
+                "api_key": "k",
+                "model_info": {"context_window": 1234},
+            },
+        },
+    }, agent.ModelRegistry(models_path))
+finally:
+    agent.fetch_model_ids = orig_fetch
+session_rows = {
+    (row["connection"], row["model"]): row
+    for row in session_models["models"]
+}
+check(
+    "session models stay separate by connection",
+    ("d1", "deepseek-chat") in session_rows
+    and ("d1", "deepseek-new") in session_rows,
+    sorted(session_rows),
+)
+check(
+    "session models mark configured and unconfigured",
+    session_rows[("d1", "deepseek-chat")]["configured"] is True
+    and session_rows[("d1", "deepseek-new")]["configured"] is False
+    and session_rows[("d1", "deepseek-new")]["needs_model_info"] is True,
+    session_rows.get(("d1", "deepseek-new")),
+)
+check(
+    "session models keep saved model after probe failure",
+    session_rows.get(("broken", "broken-default"), {}).get("configured") is False
+    and any(item["connection"] == "broken" for item in session_models["errors"]),
+    session_models,
+)
+check(
+    "session models count connection override as configured",
+    session_rows.get(("locked", "locked-model"), {}).get("configured") is True
+    and session_rows.get(("locked", "locked-model"), {}).get("source") == "connection",
+    session_rows.get(("locked", "locked-model")),
 )
 
 prompt_info = agent._fallback_model_info()._replace(key="custom/prompt-model")

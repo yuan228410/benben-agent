@@ -287,7 +287,7 @@ Windows 乱码处理：
 | `--base-url` | `$OPENAI_BASE_URL` 或 `https://api.deepseek.com/v1` | 接口地址，末尾的 `/v1` 由此参数给出 |
 | `--api-key` | `$OPENAI_API_KEY` | DeepSeek key，也可用环境变量或此参数提供 |
 | `-m, --model` | `$OPENAI_MODEL` 或 `deepseek-flash` | 模型名 |
-| `--api-format` | `openai-chat-completions` | `openai-chat-completions`（`/chat/completions`）、`openai-responses`（`/responses`）、`anthropic-messages`（`/v1/messages`）；默认值可在代码顶部 `DEFAULT_API_FORMAT` 修改 |
+| `--api-format` | `openai-chat-completions` | `openai-chat-completions`（`/chat/completions`）、`openai-responses`（`/responses`）、`anthropic-messages`（`/v1/messages`）、`gemini-generate-content`（Gemini 原生 `generateContent`）；默认值可在代码顶部 `DEFAULT_API_FORMAT` 修改 |
 | `--anthropic-version` | `2023-06-01` | Anthropic API 版本头 |
 | `--anthropic-auth` | `x-api-key` | Anthropic 认证方式：`x-api-key` 或 `bearer` |
 | `--cwd` | 当前目录 | 默认工作目录、相对路径基准和新会话的默认工作空间；文件工具支持绝对路径访问其他目录 |
@@ -350,13 +350,13 @@ Windows 乱码处理：
 | `gui_mask_sensitive` | `true` | 敏感窗口截图是否涂黑 |
 | `gui_ocr_lang` | `eng` | tesseract OCR 语言，如 `chi_sim+eng` |
 | `temperature` | 不发送 | 采样温度；部分推理模型不接受该字段，因此默认省略 |
-| `max_tokens` | 不发送；Anthropic/Responses 默认 8192 | 最大输出 token |
+| `max_tokens` | Chat 默认不发送；Anthropic、Responses 和 Gemini 默认 8192 | 最大输出 token；部分 Chat 推理模型使用 `max_completion_tokens` |
 | `max_steps` | `200` | 每轮最多调用模型多少次 |
 | `timeout` | `120` | HTTP 超时（秒） |
 | `confirm_skip_paths` | 平台临时目录 | 写这些目录下的文件不询问；默认 POSIX 上是 `/tmp`、`/var/tmp`，Windows 上是 `%TEMP%`、`%TMP%`、`%SystemDrive%\Windows\Temp`，并总是包含 `tempfile.gettempdir()`。空列表表示每个写入都询问 |
 | `command_timeout` / `max_command_timeout` | `60` / `600` | 命令默认超时和最大允许超时 |
 | `live_flush_ms` / `live_max_lines` / `live_tick_seconds` | `200` / `10` / `5` | 运行中命令的实时输出节流、保留行数和心跳间隔 |
-| `stream_idle_timeout` | `60` | 流式期间多少秒没有任何事件视为超时 |
+| `stream_idle_timeout` | `60` | 流式连接连续多少秒没有收到数据视为超时 |
 | `stream_connect_timeout` | `30` | 请求发出后多少秒还没收到响应头就放弃 |
 | `stream_flush_ms` | `40` | CLI 流式刷新间隔；`0` 表示每块都刷新 |
 | `mcp_timeout` | `60` | MCP 请求超时（秒） |
@@ -575,6 +575,7 @@ python3 benben-agent.py --memory --thinking
     "supports_parallel_tools": null,
     "supports_reasoning": null,
     "api_formats": [],
+    "api_format": "",
     "notes": "Used when the model is not listed in models.json",
     "updated": "2026-12-07"
   },
@@ -596,13 +597,16 @@ python3 benben-agent.py --memory --thinking
       "supports_tools": true,
       "supports_parallel_tools": true,
       "supports_reasoning": true,
-      "api_formats": ["openai-chat-completions", "openai-responses", "anthropic-messages"]
+      "api_formats": ["openai-chat-completions", "openai-responses", "anthropic-messages"],
+      "api_format": "openai-responses"
     }
   }
 }
 ```
 
 `fallback` 是自动生成的，可以手工改；`models` 里的条目由 `/model config` 或 Web「模型能力」写入。`fallback` 不写 `input`/`output` 时按文本模态处理，图片能力视为未知。
+
+`api_format` 是**模型级协议覆盖**：留空或不写时跟随所属连接的协议（即新建连接时保存的协议）；填 `openai-chat-completions`、`openai-responses`、`anthropic-messages` 或 `gemini-generate-content` 之一时，该模型始终按这个协议发请求。同一连接 / provider 下的不同模型可以各自使用不同协议；`api_formats` 仍保留为模型曾使用过的协议列表。Web「模型能力」表格和单模型弹窗都提供「协议」下拉框，默认显示「跟随连接」。
 
 查找顺序（`ModelRegistry.resolve`）：
 
@@ -653,7 +657,7 @@ python3 benben-agent.py --memory --thinking
 /status                    显示模型能力和上下文
 ```
 
-Web 侧边栏增加连接下拉框和模型下拉框：先选连接，再选该连接的模型；切换后如果模型能力未配置，会自动打开模型能力对话框。
+Web 输入框下方是单一模型下拉框：按连接分组，选项同时显示提供者/模型名和模型能力图标（`✓` 已配置 / `○` 未配置），`custom` 提供者不重复显示；切换时自动带上对应的连接，如果模型能力未配置，会自动打开模型能力对话框。
 
 配置模型时：
 
@@ -670,6 +674,7 @@ Web 端：
 - 切换未配置模型或保存新连接后，仍会自动打开单模型能力对话框
 - 保存写入 `~/.benben-agent/models.json`
 - `GET /api/model/info` 读取单个模型；`POST /api/model/info` 保存单个模型
+- `GET /api/session/models` 获取输入框模型下拉框的全量数据：按连接列出模型、当前模型及 `configured` / `needs_model_info` 状态
 - `GET /api/model/capabilities` 获取按 provider 分组的全量表格；`POST /api/model/capabilities/batch` 批量保存/移除
 
 字段：
@@ -691,7 +696,7 @@ notes
 - 模型信息未知时允许图片，但会显示 fallback 来源
 - 配置项 `max_tokens` 超过模型最大输出时打印警告
 - `supports_reasoning=false` 或 provider 不匹配时打印警告
-- `/api/models` 会尝试从上游 `/models` 响应解析上下文和模态信息；解析结果只在当前进程内使用，不写回 `models.json`。除了 `modalities`，也认 `supported_endpoint_types` 里的 `image-generation` 标记，据此把模型标成「输出含图像」
+- `/api/models` 解析上游 `/models` 的上下文、模态和 `supported_endpoint_types`。识别 `image-generation`、`openai`、`anthropic`、`gemini` 及显式的 Responses 标签。远端信息只在当前进程使用，不会自动改写所选协议。`openai` 不保证支持 `/responses`，也不排除支持，具体以网关配置为准。
 
 ## 图像生成
 
@@ -721,7 +726,7 @@ notes
 
 这样做的理由：一张 PNG 几 MB，写进 `.jsonl` 会让会话文件几轮就涨到几十 MB，而且每次读会话都要把这些字符串搬进内存。改成引用后，一张图在会话文件里只占几十字节。
 
-读回会话时引用会还原成 base64（`_reattach_images`），所以模型仍然看得到用户上传的图，三个协议的转换逻辑不用为此改动。
+读回会话时引用会还原成 base64（`_reattach_images`），所以模型仍然看得到用户上传的图，四个协议均使用还原后的图片。
 
 图片文件跟着会话的生命周期走：
 
@@ -734,19 +739,20 @@ notes
 
 文件被手动删掉后，会话记录仍然在，界面上显示「图片已不存在：<引用>」而不是报错——用户需要知道这里曾经有张图、以及它去哪了。
 
-三个协议各自把图放在不同位置，都识别：
+四个协议各自把图放在不同位置，都识别：
 
 | 协议 | 图出现在 |
 |---|---|
 | Chat Completions | `content[]` 里的 `{"type":"image_url"}` |
 | Responses | `content[]` 里的 `{"type":"output_image"}`，或顶层 `{"type":"image_generation_call","result":...}`（`result` 可以是裸 base64、data URL 或 http 链接） |
+| Gemini | `candidates[].content.parts[]` 里的 `inlineData` 或 `fileData` |
 | Anthropic | `content[]` 里的 `{"type":"image","source":{"type":"base64"...}}` 或 `source.url`；流式下由 `content_block_start` 携带，随 `blocks` 一路走到解析器 |
 
 生成的图**不会**回传给模型。对话每轮都要重发整个历史，一张 base64 PNG 动辄几十万 token，没有任何文本模型用得上它。
 
 两点实现上的取舍：
 
-- 流式下如果拿到的回复是空的（没有文本、没有图、没有工具调用），三个协议都会自动改用非流式重试一次。百炼中转在 `stream=true` 时只回一个空 usage chunk，`choices` 是空数组，图完全不出现；不重试的话 `--stream` 或 Web 默认的流式路径会静默丢图。
+- 对正常结束但没有文本、图、推理或工具调用的空流，四个协议都可改用非流式重试一次；明确拒绝、过滤、达到输出上限或异常中断不走空回复重试。百炼中转在 `stream=true` 时只回一个空 usage chunk，`choices` 是空数组，图完全不出现；不重试的话 `--stream` 或 Web 默认的流式路径会静默丢图。
 - `http_request` 工具读响应有 100000 字符上限，图像响应通常两三 MB，会被截断成半截 JSON。截断时会明确标注「JSON is incomplete」，避免模型把半个 base64 当成完整数据去解析。
 
 ## 任务子代理的预设
@@ -845,7 +851,7 @@ notes
 - 只读模式只给 `describe_image`（看图是只读，画图会落盘）；
 - 定时任务里两个都不给（一次出图十几秒，还可能花配额）。
 
-三种协议的出图响应都认（见上面「图像生成」一节），所以用哪家网关都能拿到图。默认超时按种类分开：视觉 120 秒、出图 300 秒——实测出图模型单次 11-12 秒，还要为重试留余量，用对话模型的默认超时会误杀。需要时可用 `timeout_seconds` 覆盖。
+四种协议的出图响应都认（见上面「图像生成」一节），所以用哪家网关都能拿到图。默认超时按种类分开：视觉 120 秒、出图 300 秒——实测出图模型单次 11-12 秒，还要为重试留余量，用对话模型的默认超时会误杀。需要时可用 `timeout_seconds` 覆盖。
 
 Web 端在「设置 → 图片工具」里可视化配置：勾选启用、选连接、从下拉里选模型，保存后立刻生效，不用重启。
 
@@ -880,10 +886,11 @@ python3 benben-agent.py --api-format anthropic-messages --reasoning medium "..."
 | `openai-chat-completions` | `reasoning_effort` | `off`→`none`，`minimal/low/medium/high` 原样，`max`→`high` |
 | `openai-responses` | `reasoning: {"effort": ...}` | 同上 |
 | `anthropic-messages` | `thinking: {"type":"enabled","budget_tokens":...}` | `minimal`→1024，`low`→2048，`medium`→4096，`high`→6144，`max`→7168；`off`→`{"type":"disabled"}` |
+| `gemini-generate-content` | `generationConfig.thinkingConfig` | Gemini 3 系列优先用 `thinkingLevel`，其他模型使用独立的 `thinkingBudget`；`off` 对不能完全关闭思考的 Pro 型号采用最低档并关闭思考展示 |
 
-- 不设置 `--reasoning` 时不发送任何思考字段，使用模型默认值。
-- 通用等级不依赖 provider 名称；网关或模型不支持时直接返回错误，不再猜测或静默降级。
-- Anthropic 开启 thinking 时会自动省略 `temperature`（避免与扩展思考冲突），`budget_tokens` 会根据 `max_tokens` 限制；输出上限太小会直接报错。
+- 未设置 `--reasoning` 时使用模型默认思考等级。DeepSeek Chat 在同一轮工具调用中回传 `reasoning_content`，不跨用户轮次回传。自定义 Chat 连接可用 `model_info.replay_reasoning_content` 布尔值显式控制。
+- 网关在收到输出前明确拒绝某个可选参数（HTTP 400/422）时，客户端可按字段调整并重试，记住本客户端已拒绝的参数；不会因任意 400 切换协议。调试流日志可查看降级原因。
+- Anthropic 启用思考时省略 `temperature`。固定预算至少 1024 且小于输出上限；识别出的 Claude Opus/Sonnet 4.6 等型号使用自适应思考。
 - `none` 可以作为 `off` 的别名。
 - 交互模式用 `/reasoning low` 设置，`/reasoning clear` 清除，`/reasoning` 查看当前值。
 - 如果网关忽略了 `off`，运行时会打印一次警告。
@@ -923,7 +930,8 @@ python3 benben-agent.py \
 ```
 
 - 系统提示放在顶层 `instructions`；
-- 工具使用 Responses 的扁平 function schema，工具结果用 `function_call_output` 回传；
+- 工具使用 Responses 扁平 function schema，默认 `strict: false`，保留显式开启的严格模式，工具结果用 `function_call_output` 回传；
+- 带工具或配置推理时请求 `reasoning.encrypted_content`。有加密推理项时按原顺序随历史回传，不把普通思考摘要当作加密状态。切换连接、模型或协议时不回传其他来源的专有状态；
 - 不使用 `previous_response_id`，每次发送完整历史，保证 `-c` 恢复一致；
 - `max_output_tokens` 默认 8192，可用配置项 `max_tokens` 调整；
 - 支持 PNG/JPEG/GIF/WEBP 图片，BMP 会报错；
@@ -931,6 +939,16 @@ python3 benben-agent.py \
 - 支持流式输出和 `reasoning.effort` 映射（`--reasoning low/medium/high`）；
 - 不支持内置工具（web_search/file_search/computer_use）；
 - 内网网关也支持 `/v1/responses`，可以直接用 `--api-format openai-responses`。
+
+## Gemini 原生协议
+
+`--api-format gemini-generate-content` 使用 Gemini 原生 `generateContent` / `streamGenerateContent?alt=sse` 接口（`base_url` 需包含版本前缀，例如 `https://generativelanguage.googleapis.com/v1beta`）；不提供内置服务商预设，可在自定义连接里选择该协议，或按模型在 `models.json` 的 `api_format` 中覆盖。
+
+- 认证使用 `x-goog-api-key`（Vertex `aiplatform.googleapis.com` 地址自动改用 Bearer token）；
+- 系统消息映射为 `systemInstruction`，工具映射为 `functionDeclarations`，工具结果以 `functionResponse` 回传；
+- 支持图片 `inlineData`（PNG/JPEG/WEBP/GIF/HEIC/HEIF）、多模态、工具调用、流式文本/思考、`usageMetadata` 和思考签名回传；
+- `maxOutputTokens` 默认 8192，可用 `max_tokens` 调整；
+- 模型列表使用 `GET /models`，自动去掉 `models/` 前缀。
 
 ## SSH / SFTP
 
@@ -1089,7 +1107,7 @@ CLI 命令：
 
 `benben-agent.py` 保持单文件，但内部按层次组织：
 
-- **协议/服务层**：OpenAI Chat、Responses、Anthropic；MCP、SSH、OAuth、ACP、Web。
+- **协议/服务层**：OpenAI Chat、Responses、Anthropic、Gemini；MCP、SSH、OAuth、ACP、Web。
 - **运行核心**：`Workspace`、工具 dispatch、`run_turn`、会话/压缩、权限/沙箱/预算、EventBus。
 - **适配层**：CLI、TUI、Web、ACP 只负责输入输出、审批呈现和事件转换。
 - **持久化**：JSONL 会话、图片、checkpoint、trace、通知、审计和配置。
@@ -2020,19 +2038,21 @@ Goal 和 Plan 一样按会话隔离，保存在 `~/.benben-agent/goals/<session_
 
 CLI 和 Web 使用同一组指令。`/config save` 会把当前值写入 `defaults.stream`。
 
-支持三种协议：
+支持四种协议：
 
 - OpenAI Chat Completions：`stream: true` + `stream_options.include_usage`
 - Anthropic Messages：`content_block_delta`
 - OpenAI Responses：`response.output_text.delta` 和 `response.completed`
+- Gemini 原生：`streamGenerateContent?alt=sse`
 
 兼容处理：
 
 - 网关拒绝 `stream_options` 时自动去掉并重试
 - 网关不支持流式时自动回退非流式
 - 网关忽略 `stream` 直接返回 JSON 时按完整响应处理
-- 首字节前失败可重试；已经输出后中断会报错，不自动续写
-- 流式无事件超过 `stream_idle_timeout` 会断开；响应头迟迟不来超过 `stream_connect_timeout` 会放弃重试
+- 流中断时不自动续写。可恢复的部分正文或图片会标记为不完整；遇到畸形 SSE、未完成的工具流或协议错误时明确提示
+- 工具调用在历史清洗之前整批校验。任一参数残缺、输出被截断或调用状态异常时不执行该批工具；可配对的错误结果会回传给模型，修复后的 JSON 只用于历史
+- 流式连接连续未收到数据超过 `stream_idle_timeout` 会断开；等响应头使用 `stream_connect_timeout`
 - 取消或 Ctrl+C 不会把半截回复写入会话历史
 
 配置：
@@ -2210,7 +2230,8 @@ python3 benben-agent.py --web --no-web-token
 - WebSSH 标签顶部有「SFTP」：右侧打开远端文件面板，可输入路径、进入目录、上传/下载、新建目录和删除；面板宽度可拖动调整。上传按 8MB 分片、下载走二进制流，不设文件大小上限（实际受磁盘和网络限制）；只读主机只能浏览，不能写；
 - 终端不强制 token：`--web-token` 开启时和普通 API 一样校验 `X-Token`，`--no-web-token` 时本机可直接使用。本地终端使用当前会话工作区的目录和 shell，只在 shell 工具开启且工作区非只读时可用；WebSSH 只列出 `sshHosts` 里已配置的主机，`read_only` 主机不能开交互终端。终端直接执行命令，不走模型审批；Linux/macOS 使用 POSIX PTY，Windows 使用系统 ConPTY（Windows 10 1809+），版本过旧时入口会提示不支持；
 - 「设置」弹窗用左侧 Tab 分组：基础（连接与模型、默认设置、上下文与压缩）、能力（机器人、图片工具、子代理、SSH/SFTP）、其他（主题）。设置弹窗铺满整个主界面；模型名也显示在输入框上方的上下文指示器最前面；
-- 「设置 → 连接与模型」的模型能力表格按 provider 分组，区分「已设置」和「未设置」；未设置模型需要点「加入到已配置」才会进入待保存状态，支持多选批量设置和移除，保存时只写入已配置/已修改的模型（`models.json`）；
+- 「设置 → 连接与模型」的模型能力表格按 provider 分组，区分「已设置」和「未设置」；未设置模型需要点「加入到已配置」才会进入待保存状态，支持多选批量设置和移除，保存时只写入已配置/已修改的模型（`models.json`）；每个模型可单独配置请求协议，默认跟随连接协议；
+- 「设置 → 模型列表」可选择连接并查看 `/v1/models` 返回内容：上方汇总表格显示模型 ID、名称、来源、端点/方法、创建时间、输入/输出上限（缺失字段显示 `none`），下方展示格式化后的原始 JSON，支持刷新；接口为 `GET /api/model/raw?connection=...`；
 - 会话列表支持右键置顶、归档、修改名称、导出 Markdown、上下文信息、移到回收站；默认每次加载 50 个，可继续加载；按「置顶 / 今天 / 昨天 / 日期」分组；
 - 归档会话默认隐藏，勾选会话标题旁的「归档」后显示；多个标签页切换会话或工作空间时会提示刷新；
 - 会话区顶部有「回收站」按钮，可查看已删除会话、恢复、永久删除单个会话或清空回收站；
@@ -2326,6 +2347,12 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 - 可运行 `python3 -B tests/test_agent_reliability.py` 检查并发提交、回滚、索引和输出策略；`python3 -B tests/test_job_cursor.py` 验证后台增量读取。
 
 - `search` 传 `patterns: ["class Api", "def run"]` 替代 `pattern`，单次扫描，`group_by` 为 `pattern` 或 `file`，`max_per_pattern` 默认 10。最多 16 个模式，受总匹配和扫描预算约束。
+- `read_file_outline` 可组合 `query`（限定名子串，不区分大小写）、`prefix`（短名前缀）、`kind`（`class/function/method/all`，function 包含方法）、`class_name`（直接方法）、`line`（所属作用域）。Python 按 AST 定位；其他语言仅提供启发式候选。
+- `read_symbol(path="a.py", symbols=["A.run"], calls_only=true)` 列出定义体中的调用点，不解析动态分派，也不遍历内嵌函数体。`with_version=true` 可取得文件版本。`edit_file` 使用 `path + version + symbol + new_string` 替换唯一的 Python 定义，含装饰器和缩进；不混用行范围或原文。仅限 `.py/.pyi`、10 MiB 以内，写入前编译校验，重名或过期版本拒绝。
+- `edit_file` 和 `multi_edit` 的 `output` 为 `auto`（默认，超过 1600 字符缩短）、`summary`（增删行数和变更区间）、`compact`（附首个文件预览）或 `full`（全部差异，仍受会话输出预算限制）。输出模式不改变审批内容。Python 原文多处匹配时提示所属定义；同轮重复的确定性编辑参数错误可在执行前拦截。
+- `job_output` 的 `wait_for=exit` 忽略未读输出，`output` 有未读数据就返回，`either` 无游标时等新输出、有游标时等未读数据。任务退出、取消或等待超时均结束等待。默认 `auto` 无游标等退出、有游标等未读数据。
+- 同一用户回合内重复读取仍执行磁盘读取；仅在本次请求内存在相同参数、相同完整结果（至少 512 字符）时缩短出站副本。会话仍保存原结果，压缩边界后不沿用旧引用。
+- `/context` 和 Web 上下文汇总按模型、协议、工具展示当前上下文最近 1000 条带统计的工具结果。首次成功按工具是否正常返回统计，不代表命令退出码为零或任务完成；重试识别限显式批次重试及同轮近期相同失败参数。结果 Token 是保留文本的估算，不是接口计费。统计不跨已压缩丢弃的历史。
 - `read_symbol`、`read_file_outline` 可指定 `language`。Python 使用 AST；Node.js、JS/TS、C#、Java、Go、C/C++、Rust、Bash、PowerShell、Batch、Lua、Ruby、PHP 等返回词法候选，需核对边界。Node.js 支持 `.js/.mjs/.cjs`、Node Shebang、常见 CommonJS 导出及 ESM 声明。
 - `diagnostics` 的 `checks` 可选 `syntax`、`whitespace`、`embedded_js`、`duplicate_definitions`。Node.js 使用宿主机 `node --check`，`.js` 在工作区内查找最近的 `package.json` 的 `type`。没有对应检查器时提示跳过；结构检查不能替代编译或类型检查。无需安装新依赖。
 - 主回合与子代理的工具文本在启用压缩时共享批次预算，通常为单工具上限的两倍；主回合还参考剩余上下文。过长正文保留摘录与本地文件引用，可用 `read_file` 按范围读回，已截断的上游输出不可复原。
@@ -2346,8 +2373,8 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `search` | 按正则搜索文件内容，支持工作区外路径（`输出=content` 返回 `文件:行号: 内容`；`输出=lines` 只返回 `文件:行号`；`context=N` 附带匹配行前后 N 行，上限 20） | 无 |
 | `glob` | 按通配符查找文件，支持 `**` 递归 | 无 |
 | `write_file` | 创建或覆盖文件 | `--confirm` 时询问 |
-| `edit_file` | 替换文件中的一段文本（类似 patch），成功后返回 unified diff（上下各 3 行、最多 4000 字符） | `--confirm` 时询问 |
-| `multi_edit` | 一次提交多处替换，可跨多个文件：每个编辑可带自己的 `path`，未带则用工具级 `path`。按顺序应用、每个编辑基于上一个的结果；任一文件任一编辑失败则全部不改。成功后每个文件返回一份 unified diff | `--confirm` 时询问 |
+| `edit_file` | 使用唯一 `old_string` 精确替换，或先用 `read_file(with_version=true)` 取得版本，再传 `version`、`start_line`、`end_line` 和 `new_string` 替换整行。行号从 1 开始、包含两端；空串删除整行。版本绑定路径和文件内容，过期必须重读。两种模式不可混用 | `--confirm` 时询问 |
+| `multi_edit` | 按顺序跨文件原子替换。每项使用自己的 `path` 或工具级默认路径。匹配失败时列出各文件首个失败序号和依赖项；若返回 `batch_id`，可用该 ID 和 `edits: [{"index":3,"old_string":"修正后的原文"}]` 一次修正所有失败项，不重发其他编辑。重试重新校验所有文件和审批。批次限当前工作区及会话，内存最多 16 批，10 分钟失效，仅可领取一次；超过 256 项或序列化超过 512 KiB 时不缓存 | `--confirm` 时询问 |
 | `undo` | 把文件恢复到上一次 write_file / edit_file / multi_edit 之前的内容。这三个工具落盘前会存一份快照，所以改错了不必靠 git 回滚。`run_command` 改的文件没有快照，撤不了；快照被撤销消耗，同一个 id 不能要两次 | `--confirm` 时询问 |
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
 | `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询） | 无 |

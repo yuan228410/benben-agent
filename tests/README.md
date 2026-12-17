@@ -9,7 +9,9 @@ python3 tests/run_all.py
 ## 补充回归覆盖
 
 - `test_agent_reliability.py`、`test_execution_state.py`：任务可靠性与执行状态。
-- `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率与扩展能力。
+- `test_tool_modes.py`、`test_tool_workflow.py`：固定字段占位、符号筛选与版本写入、歧义提示、审批与差异输出、后台等待、并行边界、跨请求复用、统计、错误抑制和四协议 Schema。
+- `python3 -B tests/benchmark_agent_tasks.py`：默认离线，使用同一合成文件比较四协议的重复读取出站字节和整文件/按符号读取请求。`--profile` 仅用于另行授权的联网对比，可多次指定；真实连接测试仅比较合成问答，不执行模型生成的工具调用。
+- `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率、参数归一化、版本行编辑、跨文件预检、批次隔离、并发领取及外部修改保护。
 - `test_cache_gateway.py`、`test_prompt_matrix.py`：缓存网关和请求模式组合。
 - `test_job_cursor.py`、`test_session_lifecycle_cache.py`：后台输出游标、会话生命周期与缓存。
 - `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互。
@@ -144,7 +146,7 @@ python3 tests/test_bots.py
 | `test_skills.py` | 技能发现、技能工具、脚本 |
 | `test_skills_manage.py` | 技能创建/更新/删除、默认全局作用域、目录/zip/git 安装、风险扫描、待确认批准、备份、工具暴露、CLI |
 | `test_skills_web.py` | Web 技能列表/搜索/详情/创建/编辑/删除/安装/批准/拒绝、禁用模式 |
-| `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`）；另有几个专项回归：切会话时日志区不消失、侧栏圆点状态、发送按钮收尾、点开会话渲染历史（本地 busy 卡住时也照常渲染）、工作区分组（会话删光后工作区仍在）、新建会话对话框不把事件对象当路径、连接与模型两个下拉框保持同步（切连接后模型列表跟着换、无效模型名自动纠正、改模型写回配置、全局默认显示正确） |
+| `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`）；另有几个专项回归：切会话时日志区不消失、侧栏圆点状态、发送按钮收尾、点开会话渲染历史（本地 busy 卡住时也照常渲染）、工作区分组（会话删光后工作区仍在）、新建会话对话框不把事件对象当路径、设置面板连接与模型保持同步（切连接后模型列表跟着换、无效模型名自动纠正、改模型写回配置、全局默认显示正确），以及输入框单一模型下拉按连接分组、显示提供者和能力配置状态、切换时提交连接和模型 |
 | `test_web_approval.py` | Web 审批：允许/拒绝/停止/超时、计划模式严格只读、非流式 409、前端弹窗 HTML |
 | `test_approval_diff.py` | 审批框里看得到改了什么：`edit_file` 给带上下文行的 unified diff（`---`/`+++`/`@@`/被删行/新增行/相邻未改行）、`multi_edit` 每个文件各一份、`write_file` 覆盖已有文件时给 diff（能看到被覆盖的原文）、新建文件退回内容预览、内容未变时不显示空 diff 头、拒绝审批时 diff 只作展示而文件保持原样 |
 | `test_settings_web.py` | Web 默认设置：读取/保存、立即生效、重启项、校验、密钥隐藏、对话中 409 |
@@ -156,7 +158,9 @@ python3 tests/test_bots.py
 | `test_compact_stats_web.py` | 压缩统计要送到浏览器：`compact_history` 的 stats 字段齐全且方向正确、`WebSession.compact` 返回 `(stats, view)` 而不是只回 view、`/api/compact` 回包里六个统计字段都是数字而非 null（走真实 HTTP 对话 + 本地假模型全链路）、前端格式化在字段缺失/为 null 时不输出 undefined |
 | `test_reasoning.py` | `--reasoning` 映射和请求字段 |
 | `test_anthropic.py` | Anthropic 协议转换、工具循环、Web |
+| `test_protocol_integrity.py` | 四协议异常结束、整批工具执行保护、签名与加密状态回传、Socket 缓冲读取、取消和空闲超时（离线） |
 | `test_responses.py` | Responses 协议转换、工具循环、Web |
+| `test_gemini.py` | Gemini 原生 `generateContent` 协议：请求/响应转换、图片、工具调用与签名回传、流式思考、usage、模型列表、错误处理 |
 | `test_sessions.py` | 会话列表、标题、`/session` CLI、导出、迁移、缓存 |
 | `test_web_images.py` | 图片懒加载、`/api/image`、token 校验 |
 | `test_http_request_cancel.py` | `http_request` 能被停止：连接阶段挂起（本地黑洞 socket，不依赖外网）和读 body 阶段挂起（慢速吐 body）时，停止后 5 秒内退出并说明是用户取消；不取消时正常请求照常返回；无 `cancel_event` 时退回同步路径；连接被拒绝时立刻报错不挂住 |

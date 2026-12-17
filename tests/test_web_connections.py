@@ -247,6 +247,27 @@ try:
     check("web html no model datalist", 'id="conn-model-options"' not in html)
     check("web html connection select", 'id="connection-select"' in html)
     check(
+        "web html unified session model picker",
+        'id="session-model"' in html
+        and 'id="session-connection"' not in html,
+    )
+    check(
+        "web html model protocol controls",
+        'id="mi-api-format"' in html
+        and "capProtocolSelect" in html
+        and "跟随连接" in html,
+    )
+    check(
+        "web html raw models page",
+        'data-tab="models-raw"' in html
+        and 'id="raw-models-json"' in html
+        and 'id="raw-models-connection"' in html
+        and 'id="raw-models-table-wrap"' in html
+        and 'id="raw-models-tbody"' in html
+        and "renderRawModelsTable" in html
+        and "JSON.stringify(raw, null, 2)" in html,
+    )
+    check(
         "web html no help tab",
         'data-panel="help"' not in html
         and 'data-tab="help"' not in html
@@ -278,6 +299,26 @@ try:
     )
     check("no international minimax", "api.minimax.io" not in json.dumps(data))
     check("formats", "anthropic-messages" in data["protocols"])
+
+    initial_models = api_json(
+        "/api/session/models?session=" + _SESSION["id"]
+    )
+    initial_rows = {
+        (item["connection"], item["model"]): item
+        for item in initial_models["models"]
+    }
+    initial_connection = initial_models["current"]["connection"]
+    check(
+        "session models probe CLI connection without saved profiles",
+        (initial_connection, "model-a") in initial_rows
+        and (initial_connection, "model-b") in initial_rows,
+        initial_models,
+    )
+    check(
+        "session models mark current CLI model missing",
+        initial_rows.get((initial_connection, "m1"), {}).get("missing") is True,
+        initial_models.get("current"),
+    )
 
     # Fetch models for a new connection.
     code, text = api("/api/connections/models", {
@@ -343,6 +384,18 @@ try:
     check("state idle compact", state["idle_compact"]["enabled"] is False, state.get("idle_compact"))
     models_payload = api_json("/api/models")
     check("models info", models_payload["info"]["context_window"] == 256000, models_payload.get("info"))
+    raw_models_payload = api_json("/api/model/raw?connection=work")
+    check(
+        "raw models endpoint returns gateway payload unchanged",
+        raw_models_payload["raw"] == {"data": [{"id": "model-a"}, {"id": "model-b"}]},
+        raw_models_payload,
+    )
+    check(
+        "raw models endpoint reports connection and url",
+        raw_models_payload["connection"] == "work"
+        and raw_models_payload["endpoint"].endswith("/v1/models"),
+        raw_models_payload,
+    )
 
     check(
         "web html no background jobs",
@@ -437,14 +490,58 @@ try:
         "output": ["text"],
         "supports_tools": True,
         "supports_reasoning": False,
+        "api_format": "openai-responses",
         "notes": "web test",
     })
     check("model info saved", saved_info["info"]["context_window"] == 128000, saved_info)
     check("model info source", saved_info["info"]["source"] == "models.json", saved_info)
+    check(
+        "model info protocol override saved",
+        saved_info["info"]["api_format"] == "openai-responses",
+        saved_info,
+    )
     check("model info no longer needs fill", saved_info["needs_model_info"] is False, saved_info)
     refreshed_info = api_json("/api/model/info")
     check("model info persisted", refreshed_info["info"]["input"] == ["text", "image"], refreshed_info)
     check("model info image support", "image" in refreshed_info["info"]["input"], refreshed_info)
+    check(
+        "runtime uses model protocol override",
+        api_json("/api/runtime")["api_format"] == "openai-responses",
+        api_json("/api/runtime"),
+    )
+    cleared_protocol = api_json("/api/model/info", {
+        "model": "model-a",
+        "api_format": "",
+    })
+    check(
+        "model protocol override can be cleared",
+        cleared_protocol["info"]["api_format"] == "",
+        cleared_protocol,
+    )
+    check(
+        "runtime falls back to connection protocol",
+        api_json("/api/runtime")["api_format"] == "openai-chat-completions",
+        api_json("/api/runtime"),
+    )
+
+    session_models = api_json(
+        "/api/session/models?session=" + _SESSION["id"]
+    )
+    session_rows = {
+        (item["connection"], item["model"]): item
+        for item in session_models["models"]
+    }
+    check(
+        "session models include configured and unconfigured rows",
+        session_rows.get(("work", "model-a"), {}).get("configured") is True
+        and session_rows.get(("work", "model-b"), {}).get("configured") is False,
+        session_models,
+    )
+    check(
+        "session models report current pair",
+        session_models["current"] == {"connection": "work", "model": "model-a"},
+        session_models.get("current"),
+    )
 
     # Model capability table: loaded saved entries are configured, remote-only
     # entries stay unconfigured, and batch add/remove moves between the two.
@@ -468,10 +565,16 @@ try:
             "output": ["text"],
             "supports_tools": True,
             "supports_reasoning": False,
+            "api_format": "anthropic-messages",
             "notes": "batch added",
         }],
     })
     check("capabilities batch add saved", len(batch_add["updated"]) == 1, batch_add)
+    check(
+        "capabilities batch saves model protocol",
+        batch_add["updated"][0]["api_format"] == "anthropic-messages",
+        batch_add,
+    )
     capabilities = api_json("/api/model/capabilities")
     custom_group = next(
         (item for item in capabilities["providers"] if item["provider"] == "custom"),
@@ -479,6 +582,12 @@ try:
     )
     cap_rows = {item["model"]: item for item in (custom_group or {}).get("models", [])}
     check("capabilities batch add configured", cap_rows.get("model-b", {}).get("configured") is True, cap_rows.get("model-b"))
+    check(
+        "capabilities exposes model protocol",
+        cap_rows.get("model-b", {}).get("info", {}).get("api_format")
+        == "anthropic-messages",
+        cap_rows.get("model-b"),
+    )
     batch_remove = api_json("/api/model/capabilities/batch", {
         "items": [{"provider": "custom", "model": "model-b", "connection": "work", "remove": True}],
     })
