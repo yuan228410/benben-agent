@@ -489,9 +489,12 @@ CHECK = r'''
     const user=parent.querySelector(':scope > .msg.user'), model=parent.querySelector(':scope > .msg.assistant');
     check(getComputedStyle(user).maxWidth===(innerWidth<=760?'98%':'92%') && getComputedStyle(model).maxWidth===(innerWidth<=760?'98%':'95%'),label+' 气泡最大宽度');
     const u=user.getBoundingClientRect(), m=model.getBoundingClientRect(), box=parent.getBoundingClientRect();
+    const composerLeft=inputEl.closest('.composer-box').getBoundingClientRect().left;
+    const track=parent.classList.contains('session-log')?parent:parent.closest('.session-log');
     const right=box.left+parent.clientWidth-parseFloat(getComputedStyle(parent).paddingRight);
     check(Math.abs(u.right-right)<1 && u.left>box.left+5 && u.width<parent.clientWidth/2,label+' 用户气泡未靠右 '+[u.left,u.right,right]);
-    check(Math.abs(m.left-box.left)<1 && m.width<parent.clientWidth/2,label+' 模型气泡未靠左');
+    check(Math.abs(m.left-composerLeft)<1 && m.width<parent.clientWidth/2,label+' 模型气泡左缘未对齐输入框 '+[m.left,composerLeft,box.left,parseFloat(getComputedStyle(track).paddingLeft)]);
+    check(Math.abs(m.left-track.getBoundingClientRect().left-4)<1 && parseFloat(getComputedStyle(track).paddingLeft)===4,label+' 消息区左边距未对齐输入框');
   }
   // 真实观察器触发预加载，响应到达前用户继续上翻。测屏幕位置而非 scrollTop。
   const initialPage = makePage(450);
@@ -626,14 +629,38 @@ CHECK = r'''
   fixture.todo.items.push(...['completed','blocked','pending','cancelled'].map((status,i)=>({id:'t'+(i+2),status,title:'状态示例'})));
   fixture.todo.history=[{id:'t18',batch:2,status:'completed',title:'另一批'},{id:'t9',batch:1,status:'completed',title:'已归档测试',files:[{path:'test.py',status:'syntax_ok'}]}];
   fixture.run.agents.push({id:'a2',batch:'b1',task:'失败样例',status:'failed',end:1,steps:2});
+  fixture.run.agents[0].trace=[
+    {kind:'thinking',step:1,at:1,text:'先确认文件内容'},
+    {kind:'tool',id:'c1',step:1,name:'read_file',args:'{\n  "path": "app.py"\n}',status:'running',start:1},
+  ];
+  fixture.run.agents[1].trace=[
+    {kind:'tool',id:'c2',step:2,name:'run_command',args:'{"command":"false"}',result:'error: exit code: 1',status:'error',duration_ms:120,start:1},
+  ];
   fixture.run.checks=[{name:'run_command',state:'exited',code:1},{name:'run_command',state:'exited',code:0}];
+  fixture.agents_history=[
+    {id:'aold1',run:'r0',batch:'b0',task:'旧批次任务',status:'completed',end:1,steps:1,usage:{total_tokens:5},trace:[{kind:'tool',id:'c0',step:1,name:'read_file',args:'{"path":"old.py"}',result:'旧内容',status:'ok',duration_ms:10,start:1}]},
+    {id:'aold2',run:'r1',batch:'b1',task:'旧批次二',status:'failed',end:1,steps:1,usage:{},trace:[]}
+  ];
   const mutations=[];
   api=async(path,args)=>{
     if(path!=='/api/tasks') throw Error(path);
     if(args.action==='pause'){ mutations.push(args); fixture.run.paused=true; }
-    if(args.action==='todo'){ mutations.push(args);Object.assign(fixture.todo.items[0],args.value[0]);fixture.todo.version++; }
+    if(args.action==='todo'){
+      mutations.push(args);
+      if(args.value?.[0]?.delete_history){const ids=new Set(args.value[0].delete_history);fixture.todo.history=fixture.todo.history.filter(r=>!ids.has(r.id));}
+      else if(!args.value?.[0]?.clear) Object.assign(fixture.todo.items[0],args.value[0]);
+      fixture.todo.version++;
+    }
+    if(args.action==='agents_history'){
+      mutations.push(args);
+      if(args.value?.delete){const ids=new Set(args.value.delete);fixture.agents_history=fixture.agents_history.filter(a=>!ids.has(a.id));}
+      else if(args.value?.clear==='confirm') fixture.agents_history=[];
+    }
     const copy=JSON.parse(JSON.stringify(fixture));
     if(!args.history){copy.todo.archived=copy.todo.history.length;delete copy.todo.history;}
+    copy.run.agents_archived=fixture.agents_history.length;
+    if(args.agents_history || args.action==='agents_history') copy.agents_history=fixture.agents_history;
+    else delete copy.agents_history;
     return copy;
   };
   visit('abcd5678');await tick();
@@ -652,6 +679,19 @@ CHECK = r'''
   }
   check(!tcPanel.hidden && tc('items').textContent.includes('排版')&&!tc('items').querySelector('img'),'任务清单缺失或未转义');
   check(tc('plan').textContent.includes('确认步骤'),'计划未迁移');
+  tcData.run.live=false;
+  tcData.run.budget={elapsed:200,max_seconds:0,tool_calls:3,max_tool_calls:1000,model_calls:2,max_model_calls:0};
+  tcRender();
+  check(tc('live').textContent.startsWith('200s/∞ · 模型调用 '),'预算行应标注模型调用 '+tc('live').textContent);
+  tcData.run.budget={...tcData.run.budget,max_seconds:1000};
+  tcRender();
+  check(tc('live').textContent.startsWith('200s/1000s ·'),'有上限的耗时显示 '+tc('live').textContent);
+  tcHistory(tcData.run,'abcd5678');
+  check(tc('history').textContent.includes('本轮耗时 200s/1000s'),'运行页耗时应带上限 '+tc('history').textContent.slice(0,200));
+  fixture.run.live=true;
+  delete fixture.run.budget;
+  tcRender();
+  tc('tabs').children[0].click();await tick();
   const todoNumber=id=>tc('items').querySelector(`[data-id="${id}"] > summary`).lastChild.textContent.split(' · ')[0];
   check(todoNumber('t28')==='1' && todoNumber('t2')==='2' && todoNumber('t3')==='3','当前批次序号未重置或状态分区重复编号');
   const originalTheme=document.documentElement.dataset.theme;
@@ -686,8 +726,48 @@ CHECK = r'''
   askConfirm=async()=>true;await tcSlash('todo','clear');check(mutations[3].value[0].clear==='confirm','确认清理');
   askConfirm=originalConfirm;
   await tcSlash('todo','archive');check(mutations[4].value[0].archive,'手动归档');
+  {
+    const beforeTodo=tc('items').querySelector('[data-id="history"]');
+    check(!!beforeTodo,'历史任务折叠缺失');
+    beforeTodo.open=true;
+    await new Promise(r=>setTimeout(r,80));
+    const histFold=tc('items').querySelector('[data-id="history"]');
+    const todoPick=()=>[...tc('items').querySelectorAll('[data-id="history"] input[data-batch]')];
+    const todoBtn=(label)=>[...tc('items').querySelectorAll('[data-id="history"] button')].find(b=>b.textContent.includes(label));
+    const picks=todoPick();
+    check(picks.length===2 && picks.every(b=>b.dataset.batch && b.closest('details').dataset.id.startsWith('batch')),'历史任务应按批次提供选择框');
+    check(!tc('items').querySelector('[data-id="history"] [data-id="batch1"] input[data-select]'),'历史任务不应有逐项复选框');
+    const batchFold=()=>todoPick().find(b=>b.dataset.batch==='1').closest('details');
+    check(picks.every(b=>b.getBoundingClientRect().width>0) && !batchFold().open,'历史任务批次复选框应在折叠标题行可见');
+    todoPick().find(b=>b.dataset.batch==='1').click();await tick();
+    check(todoPick().find(b=>b.dataset.batch==='1').checked && !batchFold().open,'历史任务单击批次复选框误展开或未选中');
+    check(todoBtn('删除所选') && !todoBtn('删除所选').disabled && todoBtn('删除所选').textContent.includes('(1 批)'),'历史任务批次选择计数 '+todoBtn('删除所选')?.textContent);
+    todoBtn('全选').click();await tick();
+    check(todoBtn('取消全选') && todoPick().every(b=>b.checked) && todoBtn('删除所选').textContent.includes('(2 批)'),'历史任务按批次全选');
+    todoBtn('取消全选').click();await tick();
+    check(todoPick().every(b=>!b.checked) && todoBtn('全选') && todoBtn('删除所选').disabled,'历史任务取消全选');
+    todoPick().find(b=>b.dataset.batch==='1').click();await tick();
+    askConfirm=async()=>false; todoBtn('删除所选').click(); await tick();
+    check(mutations.filter(m=>m.action==='todo'&&m.value?.[0]?.delete_history).length===0,'取消批量删除历史任务');
+    askConfirm=async()=>true; todoBtn('删除所选').click(); await tick();
+    const delTodo=mutations.find(m=>m.action==='todo'&&m.value?.[0]?.delete_history);
+    check(delTodo && delTodo.value[0].delete_history.length===1 && delTodo.value[0].delete_history[0]==='t9','历史任务按批次删除请求');
+    check(fixture.todo.history.length===1 && fixture.todo.history[0].id==='t18','历史任务只删除所选批次');
+    askConfirm=originalConfirm;
+  }
   tc('tabs').children[1].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
   check(tc('agents').querySelector('[data-id="a2"] .tc-badge').dataset.tone==='fail','失败代理');
+  const traceFolds=()=>[...tc('agents').querySelectorAll('.tc-trace details')];
+  check(traceFolds().length===3 && traceFolds().every(n=>!n.open && !n.closest('[data-id]').open),'子代理工具和思考应全部默认折叠');
+  const toolFold=traceFolds().find(n=>n.dataset.fold.startsWith('u:a1:'));
+  check(toolFold.querySelector('summary').textContent.includes('read_file') && toolFold.querySelector('.tc-trace-args').textContent.includes('app.py') && !toolFold.querySelector('.tc-trace-result'),'运行中工具只显示参数');
+  const failFold=traceFolds().find(n=>n.dataset.fold.startsWith('u:a2:'));
+  check(failFold.dataset.tone==='fail' && failFold.querySelector('.tc-trace-result').textContent.includes('exit code: 1'),'工具失败结果和状态缺失');
+  const thinkFold=traceFolds().find(n=>n.dataset.fold.startsWith('t:a1:'));
+  check(thinkFold.querySelector('summary').textContent.includes('思考') && thinkFold.querySelector('.tc-trace-text').textContent.includes('先确认文件内容'),'思考内容缺失');
+  toolFold.open=thinkFold.open=true;tcRender();
+  const kept=traceFolds();
+  check(kept.find(n=>n.dataset.fold===toolFold.dataset.fold)?.open && kept.find(n=>n.dataset.fold===thinkFold.dataset.fold)?.open,'重绘后丢失已展开状态');
   tc('tabs').children[2].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');
   check([...tc('files').querySelectorAll('.tc-badge')].map(b=>b.dataset.tone).join(',')==='warn,fail,ok','过期、失败、正常退出颜色');
   tc('tabs').children[3].click();await tick();
@@ -695,6 +775,60 @@ CHECK = r'''
   tcEvent('abcd5678',event);tcEvent('abcd5678',event);tcEvent('abcd9999',{...event,seq:6});
   await new Promise(r=>setTimeout(r,125));
   check(tcData.run.timeline.length===1&&tc('history').textContent.includes('首字等待'),'事件去重与会话隔离');
+  const liveTrace={kind:'tool',id:'c9',step:2,name:'search',args:'{"pattern":"needle"}',result:'3 hits',status:'ok',duration_ms:60,start:2};
+  fixture.run.agents[0].trace.push(liveTrace);
+  tcEvent('abcd5678',{turn:'r1',seq:6,start:fixture.run.start,live:true,phase:'tool_result',entry:{kind:'tool_result',at:Date.now()/1000,detail:'[search] 完成',agent:'a1'},agent:{...fixture.run.agents[0]}});
+  await tick();tc('tabs').children[1].click();await tick();
+  const liveFold=traceFolds().find(n=>n.dataset.fold.startsWith('u:a1:c9:'));
+  check(liveFold && !liveFold.open && liveFold.querySelector('.tc-trace-result').textContent==='3 hits' && liveFold.querySelector('.tc-trace-args').textContent.includes('needle'),'实时工具明细未接入或未折叠');
+  tcData.run.timeline.push(
+    {kind:'request',agent:'a1',detail:'等待模型响应'},
+    {kind:'response',agent:'a1',detail:'收到响应'},
+    {kind:'agent_ready',agent:'a1',detail:'代理就绪'},
+    {kind:'warning',agent:'a1',detail:'工具调用被限制'}
+  );
+  tcRender();
+  const agentNotes=[...tc('agents').querySelectorAll('[data-id="a1"] .tc-trace-note')].map(n=>n.textContent);
+  check(!agentNotes.some(t=>t.includes('等待模型响应')||t.includes('收到响应')||t.includes('代理就绪')),'代理详情仍显示例行阶段事件');
+  check(agentNotes.some(t=>t.includes('工具调用被限制')),'代理详情过滤掉有效提示');
+  {
+    const beforeArchive=tc('agents').querySelector('[data-id="agents-history"]');
+    check(!!beforeArchive && beforeArchive.querySelector('summary').textContent.includes('2'),'历史子代理折叠缺失');
+    beforeArchive.open=true;
+    await new Promise(r=>setTimeout(r,80));
+    const archive=tc('agents').querySelector('[data-id="agents-history"]');
+    check(archive.open && archive.textContent.includes('旧批次任务') && archive.textContent.includes('旧批次二'),'历史子代理内容缺失');
+    const oldTrace=archive.querySelector('[data-id="h:aold1"] .tc-trace details[data-fold^="h:u:aold1"]');
+    check(oldTrace && !oldTrace.open && oldTrace.querySelector('.tc-trace-args').textContent.includes('old.py') && oldTrace.querySelector('.tc-trace-result').textContent==='旧内容','历史子代理明细未折叠或丢失');
+    const agentPick=()=>[...tc('agents').querySelectorAll('[data-id="agents-history"] input[data-batch]')];
+    const agentBtn=(label)=>[...tc('agents').querySelectorAll('[data-id="agents-history"] button')].find(b=>b.textContent.includes(label));
+    const picks=agentPick();
+    check(picks.length===2 && picks.every(b=>!b.checked),'历史子代理应按批次提供默认未选的选择框');
+    check(!tc('agents').querySelector('[data-id="agents-history"] input[data-select]'),'历史子代理不应有逐项复选框');
+    const oldBatchFold=()=>agentPick().find(b=>b.dataset.batch==='r0/b0').closest('details');
+    check(picks.every(b=>b.getBoundingClientRect().width>0) && !oldBatchFold().open,'历史子代理批次复选框应在折叠标题行可见');
+    agentPick().find(b=>b.dataset.batch==='r0/b0').click();await tick();
+    check(agentPick().find(b=>b.dataset.batch==='r0/b0').checked && !oldBatchFold().open,'历史子代理单击批次复选框误展开或未选中');
+    check(agentBtn('删除所选') && !agentBtn('删除所选').disabled && agentBtn('删除所选').textContent.includes('(1 批)'),'历史子代理批次选择计数 '+agentBtn('删除所选')?.textContent);
+    agentBtn('全选').click();await tick();
+    check(agentBtn('取消全选') && agentPick().every(b=>b.checked) && agentBtn('删除所选').textContent.includes('(2 批)'),'历史子代理按批次全选');
+    agentBtn('取消全选').click();await tick();
+    check(agentPick().every(b=>!b.checked) && agentBtn('全选') && agentBtn('删除所选').disabled,'历史子代理取消全选');
+    agentPick().find(b=>b.dataset.batch==='r0/b0').click();await tick();
+    askConfirm=async()=>false; agentBtn('删除所选').click(); await tick();
+    check(!mutations.some(m=>m.action==='agents_history'),'取消批量删除历史子代理');
+    askConfirm=async()=>true; agentBtn('删除所选').click(); await tick();
+    const delAgent=mutations.find(m=>m.action==='agents_history');
+    check(delAgent && delAgent.value.delete?.length===1 && delAgent.value.delete[0]==='aold1','历史子代理按批次删除请求');
+    check(fixture.agents_history.length===1 && fixture.agents_history[0].id==='aold2','历史子代理只删除所选批次');
+    const afterArchive=tc('agents').querySelector('[data-id="agents-history"]');
+    check(afterArchive && afterArchive.textContent.includes('旧批次二') && !afterArchive.textContent.includes('旧批次任务'),'历史子代理删除后未刷新');
+    const clearBtn=[...afterArchive.querySelectorAll('button')].find(b=>b.textContent.includes('清空历史子代理'));
+    clearBtn.click(); await tick();
+    check(fixture.agents_history.length===0,'清空历史子代理请求未生效');
+    check(!tc('agents').querySelector('[data-id="agents-history"]'),'清空历史子代理后折叠未刷新');
+    askConfirm=originalConfirm;
+  }
   check(tcPanel.getBoundingClientRect().right<=innerWidth+1&&document.documentElement.scrollWidth<=innerWidth+1,'任务面板溢出');
   tc('hide').click();await tcLoad('abcd5678');check(tcPanel.hidden,'手动收起没有保留');
   const guidedPane=sessionPanes.get('abcd5678');guidedPane.busy=true;syncSessionControls();

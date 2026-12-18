@@ -192,6 +192,105 @@ class Tasks(unittest.TestCase):
         self.assertEqual(run['budget']['model_calls'],4)
         self.assertEqual(run['agents'][0]['usage']['total_tokens'],10)
 
+    def test_agent_trace_tools_thinking(self):
+        a=self.a
+        (self.root/'sample.txt').write_text('hello trace', encoding='utf8')
+        self.ws.config_loader=lambda: dict(active='mock')
+        agent=a.ChatClient('https://mock.invalid/v1','','mock',max_retries=0)
+        def respond(messages,tools,**kwargs):
+            task=messages[1]['content'].split()[0]
+            agent.last_usage=dict(prompt_tokens=3,completion_tokens=2)
+            if messages[-1]['role']=='tool':
+                return dict(role='assistant',content='完成 '+task,reasoning_content='复核 '+task)
+            target='missing.txt' if task=='BAD' else 'sample.txt'
+            return dict(role='assistant',content='',reasoning_content='先查看 '+task,
+                        tool_calls=[dict(id='c-'+task,type='function',function=dict(
+                            name='read_file',arguments=json.dumps(dict(path=target),ensure_ascii=False)))])
+        tasks=[dict(task='A'),dict(task='BAD')]
+        with patch.object(a.TaskSubagentRunner,'_resolve_client',return_value=agent),patch.object(agent,'chat',side_effect=respond):
+            self.assertTrue(self.run_script([call('spawn_tasks',tasks=tasks),dict(role='assistant',content='ok')]))
+        rows={r['task']:r for r in a._last_run(self.ws,self.ws.session_uuid)['agents']}
+        good=rows['A']['trace']
+        bad=rows['BAD']['trace']
+        self.assertEqual([e['kind'] for e in good],['thinking','tool','thinking'])
+        self.assertEqual(good[0]['text'],'先查看 A')
+        self.assertEqual(good[2]['text'],'复核 A')
+        tool=good[1]
+        self.assertEqual(tool['name'],'read_file')
+        self.assertEqual(json.loads(tool['args']),{'path':'sample.txt'})
+        self.assertIn('hello trace',tool['result'])
+        self.assertEqual(tool['status'],'ok')
+        self.assertGreaterEqual(tool['duration_ms'],0)
+        self.assertNotIn('复核 BAD', json.dumps(rows['A'], ensure_ascii=False))
+        self.assertNotIn('先查看 BAD', json.dumps(rows['A'], ensure_ascii=False))
+        bad_tool=bad[1]
+        self.assertEqual(bad_tool['status'],'error')
+        self.assertIn('error', bad_tool['result'])
+        self.assertEqual([e['kind'] for e in bad],['thinking','tool','thinking'])
+        pushed=[]
+        live=a._TaskRun(self.ws,'feed0001','t',a.TurnBudget(),threading.Event(),
+                        lambda kind,text,delta: pushed.append(delta))
+        key,=live.enqueue([dict(task='A')])
+        token=a._CHILD.set(key)
+        try:
+            live.trace_thinking('实时思考',1)
+            live.trace_tool_start('read_file','c1',{'path':'sample.txt'},1)
+            live.trace_tool_end('c1','实时结果','ok')
+        finally:
+            a._CHILD.reset(token)
+        result_push=[d for d in pushed if d['entry']['kind']=='tool_result']
+        self.assertTrue(result_push)
+        self.assertEqual(result_push[0]['agent']['trace'][-1]['result'],'实时结果')
+        self.assertEqual(result_push[0]['agent']['trace'][-1]['status'],'ok')
+        self.assertEqual(next(d for d in pushed if d.get('agent'))['agent']['trace'][0]['text'],'实时思考')
+        live.save(True)
+        saved=a._last_run(self.ws,'feed0001')['agents'][0]['trace']
+        self.assertEqual(saved[-1]['result'],'实时结果')
+        self.assertEqual(saved[0]['text'],'实时思考')
+
+    def test_agent_trace_bounded(self):
+        a=self.a
+        run=a._TaskRun(self.ws,'abc12345','t',a.TurnBudget(),threading.Event(),None)
+        ident,=run.enqueue([dict(task='limits')])
+        token=a._CHILD.set(ident)
+        try:
+            for i in range(40):
+                run.trace_tool_start('read_file',f'c{i}',{'path':'x'*3000},i+1)
+                run.trace_tool_end(f'c{i}','r'*5000)
+            run.trace_thinking('z'*5000,1)
+        finally:
+            a._CHILD.reset(token)
+        row=run.snapshot()['agents'][0]
+        trace=row['trace']
+        self.assertLessEqual(len(trace),a._AGENT_TRACE_ENTRIES)
+        self.assertLessEqual(sum(a._trace_entry_size(e) for e in trace),a._AGENT_TRACE_CHARS)
+        self.assertEqual([e['kind'] for e in trace[:-1]], ['tool']*(len(trace)-1))
+        self.assertEqual(trace[-1]['kind'], 'thinking')
+        self.assertEqual(len(trace[-1]['text']), a._TRACE_THINKING_LIMIT)
+        self.assertTrue(trace[-1]['truncated'])
+        self.assertTrue(all(len(e['args'])<=a._TRACE_ARGS_LIMIT and len(e['result'])<=a._TRACE_RESULT_LIMIT
+                            for e in trace if e['kind']=='tool'))
+        self.assertTrue(trace[-2]['args_truncated'] and trace[-2]['result_truncated'])
+        empty=a._TaskRun(self.ws,'abc12345','t',a.TurnBudget(),threading.Event(),None)
+        other=empty.enqueue([dict(task='A'),dict(task='B')])
+        for i,key in enumerate(other):
+            token=a._CHILD.set(key)
+            try:
+                empty.trace_tool_start('read_file','c1',{'path':str(i)},1)
+            finally:
+                a._CHILD.reset(token)
+        for key in other:
+            token=a._CHILD.set(key)
+            try:
+                empty.trace_tool_end('c1','结果'+key)
+            finally:
+                a._CHILD.reset(token)
+        snap=empty.snapshot()['agents']
+        self.assertEqual(json.loads(snap[0]['trace'][0]['args']),{'path':'0'})
+        self.assertEqual(json.loads(snap[1]['trace'][0]['args']),{'path':'1'})
+        self.assertEqual(snap[0]['trace'][0]['result'],'结果'+other[0])
+        self.assertEqual(snap[1]['trace'][0]['result'],'结果'+other[1])
+
     def test_user_override_and_draft(self):
         a,ws=self.a,self.ws
         ws.session_uuid=''
@@ -212,6 +311,83 @@ class Tasks(unittest.TestCase):
         self.assertTrue(self.run_script(respond))
         self.assertFalse((self.root/'blocked.py').exists())
         self.assertEqual(a._todos(ws)['items'][0]['status'],'cancelled')
+
+    def test_delete_todo_history_batch(self):
+        a,w=self.a,self.ws
+        w.todo([dict(title='one',status='in_progress')],0)
+        a._todos(w,evidence=dict(name='run_command',state='exited',exit_code=0))
+        w.todo([dict(id='t1',status='completed'),dict(title='two')],1)
+        w.todo([dict(id='t2',status='completed'),dict(title='three')],2)
+        hist=json.loads(w.todo(history=True))['history']
+        self.assertEqual({r['id'] for r in hist},{'t1','t2'})
+        version=json.loads(w.todo())['version']
+        with self.assertRaises(a.ToolError):
+            a._todos(w,[dict(delete_history=[])],version,user=True)
+        with self.assertRaises(a.ToolError):
+            a._todos(w,[dict(delete_history=['missing'])],version,user=True)
+        state=a._todos(w,[dict(delete_history=['t1'])],version,user=True)
+        self.assertEqual(state['version'],version+1)
+        self.assertNotIn('t1',w.todo(history=True,proof=True))
+        self.assertEqual({r['id'] for r in json.loads(w.todo())['items']},{'t3'})
+        a._center_command(w,'/todo delete t2')
+        self.assertEqual(json.loads(w.todo(history=True))['history'],[])
+
+    def test_agent_history_archive_and_delete(self):
+        a,ws=self.a,self.ws
+        sid='abc12345'
+        run=a._TaskRun(ws,sid,'turn1',a.TurnBudget(),threading.Event(),None)
+        first,=run.enqueue([dict(task='old')])
+        run.child(first,lambda stop: a.TaskSubagentResult(True,'旧结果',1,{'total_tokens':3}))
+        run.save(True)
+        self.assertEqual(a._read_agent_history(ws,sid)['agents'],[])
+        second,=run.enqueue([dict(task='new')])
+        hist=a._read_agent_history(ws,sid)['agents']
+        self.assertEqual([h['task'] for h in hist],['old'])
+        self.assertEqual(hist[0]['run'],'turn1')
+        self.assertEqual(run.snapshot()['agents'][0]['task'],'new')
+        run.child(second,lambda stop: a.TaskSubagentResult(True,'新结果',1,{}))
+        run.save(True)
+        a._TaskRun(ws,sid,'turn2',a.TurnBudget(),threading.Event(),None)
+        hist=a._read_agent_history(ws,sid)['agents']
+        self.assertEqual([h['task'] for h in hist],['old','new'])
+        self.assertEqual(a._last_run(ws,sid)['agents'],[])
+        a._TaskRun(ws,sid,'turn3',a.TurnBudget(),threading.Event(),None)
+        self.assertEqual([h['task'] for h in a._read_agent_history(ws,sid)['agents']],['old','new'])
+        self.assertEqual(a._delete_agents_history(ws,sid,[hist[0]['id']]),1)
+        self.assertEqual([h['task'] for h in a._read_agent_history(ws,sid)['agents']],['new'])
+        a._change_agents_history(ws,sid,{'clear':'confirm'})
+        self.assertEqual(a._read_agent_history(ws,sid)['agents'],[])
+        with self.assertRaises(a.ToolError):
+            a._change_agents_history(ws,sid,{'delete':['missing']})
+        for i in range(45):
+            a._archive_agents(ws,'feed0002',[dict(id=f'z{i}',batch=f'xb{i}',task=f't{i}',status='completed',end=1,trace=[])],f'r{i}')
+        bounded=a._read_agent_history(ws,'feed0002')['agents']
+        self.assertEqual(len(bounded),a._AGENT_HISTORY_BATCHES_LIMIT)
+        self.assertEqual(bounded[0]['batch'],'xb5')
+
+    def test_agents_history_api(self):
+        a,ws=self.a,self.ws
+        web=a.WebSession(ws.session_uuid,self.history[0],conn_resolver=None,client_factory=None,timeout_applier=None,default_workspace=ws)
+        results=[]
+        request=SimpleNamespace(app=SimpleNamespace(workspace=ws,registry=SimpleNamespace(ensure=lambda _:web)),
+                                _json=lambda status,x:results.append((status,x)),_error=lambda status,x:results.append((status,x)),require_idle=lambda *_:True)
+        def post(**kw):
+            a.route_post_api_tasks(request,SimpleNamespace(body=dict(session=web.uuid,**kw)))
+            return results[-1]
+        a._archive_agents(ws,web.uuid,[dict(id='a1',batch='b1',task='old',status='completed',end=1,trace=[])],'r1')
+        a._archive_agents(ws,web.uuid,[dict(id='a2',batch='b2',task='keep',status='completed',end=1,trace=[])],'r2')
+        status,body=post(action='show')
+        self.assertEqual(status,200)
+        self.assertEqual(body['run']['agents_archived'],2)
+        self.assertNotIn('agents_history',body)
+        status,body=post(action='show',agents_history=True)
+        self.assertEqual([x['id'] for x in body['agents_history']],['a1','a2'])
+        status,body=post(action='agents_history',value={'delete':['a1']})
+        self.assertEqual(status,200)
+        self.assertEqual([x['id'] for x in body['agents_history']],['a2'])
+        status,body=post(action='agents_history',value={'clear':'confirm'})
+        self.assertEqual(body['agents_history'],[])
+        self.assertEqual(post(action='agents_history',value={'delete':['none']})[0],400)
 
     def test_batches_and_guards(self):
         a,w=self.a,self.ws
@@ -242,6 +418,17 @@ class Tasks(unittest.TestCase):
         self.assertIn('t4',a._center_command(w,'/todo add two'))
         w.todo([dict(id='t4',status='in_progress')],8)
 
+    def test_empty_changes_reads(self):
+        a,w=self.a,self.ws
+        w.todo([dict(title='one',status='completed')],0)
+        state=json.loads(w.todo(changes=[],version=999))
+        self.assertEqual(state['version'],1)
+        self.assertEqual([r['title'] for r in state['items']],['one'])
+        w.todo([dict(title='two')],1)
+        state=json.loads(w.todo(changes=[],history=True,version=999))
+        self.assertEqual([r['title'] for r in state['history']],['one'])
+        self.assertEqual([r['title'] for r in state['items']],['two'])
+
     def test_evidence_survives_archive(self):
         a,w=self.a,self.ws
         w.todo([dict(title='verify',status='in_progress')],0)
@@ -254,6 +441,26 @@ class Tasks(unittest.TestCase):
         self.assertNotIn('events',w.todo(history=True))
         a._center_command(w,'/todo restore t1')
         self.assertIn('events',w.todo(proof=True))
+
+    def test_time_reminder_in_next_request(self):
+        a=self.a
+        budget=a.TurnBudget(max_tool_calls=1000)
+        prompts=[]
+        def respond(messages,tools,**kw):
+            prompts.append(messages[1]['content'])
+            if len(prompts)==1:
+                # 第一次模型请求之后模拟已耗时 300s，提醒应随下一次正常请求发送。
+                budget.started -= 300
+                return call('list_dir',path='.')
+            return dict(role='assistant',content='结束')
+        self.assertTrue(self.run_script(respond,budget=budget))
+        self.assertEqual(len(prompts),2)
+        self.assertNotIn('[time]',prompts[0])
+        self.assertIn('[time]',prompts[1])
+        self.assertIn('only a reminder',prompts[1])
+        self.assertEqual(budget.tool_calls,1)
+        run=a._last_run(self.ws,self.ws.session_uuid)
+        self.assertTrue(any(e.get('kind')=='time_reminder' for e in run.get('timeline',[])),run.get('timeline'))
 
     def test_short_turn_no_reminder(self):
         self.ws.todo([dict(title='open',status='in_progress')],0)

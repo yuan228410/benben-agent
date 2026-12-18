@@ -88,6 +88,26 @@ class Extensions(unittest.TestCase):
         self.assertEqual(self.a._normalize_tool_call('read_command', {'timeout_ms':5000})[1], {'timeout_seconds':5})
         self.assertEqual(self.a._normalize_tool_call('job_output', {'cursor':0,'wait_seconds':0})[1], {'cursor':0,'wait_seconds':0})
 
+    def test_schema_clarity_and_empty_todo_changes(self):
+        schemas = {t['function']['name']: t['function'] for t in self.a.tool_schemas(self.ws)}
+        self.assertIn('node_modules', schemas['glob']['description'])
+        self.assertIn('basename', schemas['search']['parameters']['properties']['include']['description'])
+        self.assertIn('0 = 3000', schemas['read_file']['parameters']['properties']['limit']['description'])
+        self.assertIn('[]', schemas['todo']['description'])
+        self.assertIn('Never mix modes', schemas['edit_file']['description'])
+        self.assertIn('never both', schemas['multi_edit']['description'])
+        self.assertIn('old_string', schemas['multi_edit']['parameters']['properties']['edits']['description'])
+        self.assertIn('conflict', schemas['write_file']['description'])
+        self.put('sample', 'one\n')
+        for bad in (dict(offset=-1), dict(limit=-2)):
+            with self.assertRaises(self.a.ToolError):
+                self.call('read_file', path='sample', **bad)
+        self.assertEqual(json.loads(self.call('todo', changes=[], version=0))['version'], 0)
+        self.call('todo', changes=[{'title': 'first'}], version=0)
+        state = json.loads(self.call('todo', changes=[], version=99))
+        self.assertEqual(state['version'], 1)
+        self.assertEqual(state['items'][0]['title'], 'first')
+
     def test_line_version(self):
         path = self.root/'sample'
         raw = '相同\r\n相同\r\n尾部'.encode()

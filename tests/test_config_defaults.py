@@ -27,12 +27,35 @@ root = tempfile.mkdtemp(prefix="config-defaults-")
 
 # ---------- empty config and roundtrip ----------
 config = agent.empty_config()
-check("version 7", config["version"] == 7, config)
+check("version 8", config["version"] == 8, config)
 defaults = config["defaults"]
+check("defaults budget unlimited time", defaults["budget"]["max_seconds"] == 0, defaults["budget"])
+check("defaults budget tool calls 1000", defaults["budget"]["max_tool_calls"] == 1000, defaults["budget"])
 check("defaults cwd", defaults["cwd"] is None, defaults)
 check("defaults shell", defaults["shell"] == "auto", defaults)
 check("defaults memory", defaults["memory"] is False, defaults)
 check("defaults web", defaults["web"]["port"] == agent.WEB_PORT, defaults)
+
+# ---------- v7 budget migration ----------
+legacy_path = os.path.join(root, "legacy-v7.json")
+with open(legacy_path, "w", encoding="utf-8") as handle:
+    json.dump({"version": 7, "defaults": {"budget": {
+        "max_seconds": 900, "max_tool_calls": 500, "max_model_calls": 0,
+    }}}, handle)
+migrated = agent.load_config(legacy_path)
+check("legacy budget migrated", migrated["defaults"]["budget"] == {
+    "max_seconds": 0, "max_tool_calls": 1000, "max_model_calls": 0,
+}, migrated["defaults"]["budget"])
+persisted = json.load(open(legacy_path, encoding="utf-8"))
+check("legacy migration persisted", persisted["version"] == 8 and persisted["defaults"]["budget"]["max_seconds"] == 0, persisted.get("defaults", {}).get("budget"))
+custom_path = os.path.join(root, "legacy-custom.json")
+with open(custom_path, "w", encoding="utf-8") as handle:
+    json.dump({"version": 7, "defaults": {"budget": {
+        "max_seconds": 120, "max_tool_calls": 750,
+    }}}, handle)
+custom = agent.load_config(custom_path)
+check("custom budget kept", custom["defaults"]["budget"]["max_seconds"] == 120 and custom["defaults"]["budget"]["max_tool_calls"] == 750, custom["defaults"]["budget"])
+check("custom config not rewritten", json.load(open(custom_path, encoding="utf-8"))["version"] == 7)
 
 path = os.path.join(root, "roundtrip.json")
 agent.save_config(config, path)
@@ -296,7 +319,7 @@ result = run_agent(home1, workspace1, [], "/status\n/exit\n")
 config_path1 = os.path.join(home1, ".benben-agent", "config.json")
 check("cli default config created", os.path.isfile(config_path1), result.stderr[-500:])
 written = json.load(open(config_path1, encoding="utf-8"))
-check("cli default version", written["version"] == 7, written)
+check("cli default version", written["version"] == 8, written)
 check("cli default max steps", written["defaults"]["max_steps"] == 200, written["defaults"])
 check("cli default memory", written["defaults"]["memory"] is False, written["defaults"])
 check("cli status memory off", "memory: off" in result.stdout, result.stdout[-800:])

@@ -90,6 +90,42 @@ check("second tool fits", budget.check_tools(1) is None)
 budget.consume_tools(1)
 check("third tool blocked", "tool-call" in (budget.check_tools(1) or ""))
 
+# ---------- long-running reminders ----------
+check("budget defaults time unlimited", agent.TURN_BUDGET_DEFAULTS["max_seconds"] == 0, agent.TURN_BUDGET_DEFAULTS)
+check("budget defaults tool calls 1000", agent.TURN_BUDGET_DEFAULTS["max_tool_calls"] == 1000, agent.TURN_BUDGET_DEFAULTS)
+rb = agent.TurnBudget()
+rb.started -= 299.5
+check("no reminder before 300s", rb.take_reminder() == "")
+rb.started -= 0.6
+first = rb.take_reminder()
+check("first reminder at 300s", "reminder 1" in first and "only a reminder" in first, first)
+check("reminder not repeated at same step", rb.take_reminder() == "")
+rb.started -= 449.3
+check("no reminder before 750s", rb.take_reminder() == "")
+rb.started -= 0.7
+second = rb.take_reminder()
+check("second reminder at 750s", "reminder 2" in second and "750s" in second, second)
+rb.started -= 674.3
+check("no reminder before 1425s", rb.take_reminder() == "")
+rb.started -= 0.7
+third = rb.take_reminder()
+check("third reminder at 1425s", "reminder 3" in third and "1425s" in third, third)
+check("unlimited time never expires", rb.expired() is None)
+lb = agent.TurnBudget(max_seconds=100)
+lb.started -= 69.5
+check("no lead reminder yet", lb.take_reminder() == "")
+lb.started -= 0.6
+lead = lb.take_reminder()
+check("lead reminder 30s before limit", "30s remain" in lead and "100s" in lead and "reminder 1" not in lead, lead)
+check("lead reminder sent once", lb.take_reminder() == "")
+check("no expiry before limit", lb.expired() is None)
+lb.started -= 30.1
+check("time limit still expires", "time budget of 100s exceeded" in (lb.expired() or ""), lb.expired())
+cb = agent.TurnBudget(max_seconds=780)
+cb.started -= 750.1
+combined = cb.take_reminder()
+check("coinciding reminder sends one message", combined.count("[time]") == 2 and "30s remain" in combined and "750s" in combined, combined)
+
 
 # ---------- tool outcome ----------
 outcome = agent.ToolOutcome("ok", {"x": 1}, duration_ms=12.5)

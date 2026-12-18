@@ -35,7 +35,8 @@ else:
         "formatLatencyValue", "stopLatencyTimer", "clearLatencyMeter",
         "renderLatencyMeter", "applyLatencyData", "ensureLatencyTimer",
         "updateLatencyFromEvent", "finishLatencyMeter",
-        "updateThinkingSummary", "stopThinkingTimer", "beginStreamThinking",
+        "updateThinkingSummary", "stopThinkingTimer", "ensureThinkingTimer",
+        "beginStreamThinking",
         "appendStreamThinking", "finishStreamThinking", "endStreamThinking",
         "addThinkingBlock",
     ]

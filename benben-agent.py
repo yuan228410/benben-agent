@@ -598,7 +598,7 @@ def _runtime_source():
     return f'{AGENT_VERSION} | startup {_START_HASH[:12]} | disk {disk[:12]} | {state}'
 
 
-CONFIG_VERSION = 7
+CONFIG_VERSION = 8
 TRACE_DIR = os.path.join(SESSION_DIR, "traces")
 AUDIT_DIR = os.path.join(SESSION_DIR, "audit")
 COMMANDS_DIR = os.path.join(SESSION_DIR, "commands")
@@ -610,10 +610,19 @@ SANDBOX_MODES = ("off", "auto", "bwrap", "seatbelt")
 SANDBOX_BACKENDS = ("bwrap", "seatbelt")
 SANDBOX_ON_DENIAL = ("deny", "ask")
 TURN_BUDGET_DEFAULTS = {
-    "max_seconds": 900,
-    "max_tool_calls": 500,
+    "max_seconds": 0,
+    "max_tool_calls": 1000,
     "max_model_calls": 0,
 }
+# v7 默认值：加载旧配置时仅当值仍等于旧默认值才迁移到 v8，改过的不动。
+_LEGACY_BUDGET_DEFAULTS = {
+    "max_seconds": 900,
+    "max_tool_calls": 500,
+}
+# 长时间运行的软提醒（秒）：首次 300s，之后间隔每次 ×1.5（450、675…）。
+BUDGET_REMINDER_FIRST = 300.0
+BUDGET_REMINDER_FACTOR = 1.5
+BUDGET_REMINDER_LEAD = 30.0
 CONFIG_FILENAME = "config.json"
 MODELS_FILE = os.path.join(SESSION_DIR, "models.json")
 # 工作区显示名的覆盖表。工作区的真实路径才是标识，这里只存「路径 -> 想显示成
@@ -7736,6 +7745,29 @@ def _normalize_profile(name: str, raw: Any) -> dict[str, Any]:
     return profile
 
 
+def _migrate_defaults(raw: Any, version: Any) -> Any:
+    """Move untouched v7 budget defaults onto v8 values.
+
+    v8 turns the wall-clock limit off by default (0 = unlimited) and raises the
+    tool-call limit to 1000. Only values still equal to the old built-in
+    defaults are rewritten; anything the user customized stays as it is.
+    """
+    if not isinstance(raw, dict) or not isinstance(version, int) or version >= CONFIG_VERSION:
+        return raw
+    budget = raw.get("budget")
+    if not isinstance(budget, dict):
+        return raw
+    updated = dict(budget)
+    migrated = False
+    for key, old in _LEGACY_BUDGET_DEFAULTS.items():
+        if key in updated and updated[key] == old:
+            updated[key] = TURN_BUDGET_DEFAULTS[key]
+            migrated = True
+    if not migrated:
+        return raw
+    return dict(raw, budget=updated)
+
+
 def load_config(path: str | None = None) -> dict[str, Any]:
     path = path or default_config_path()
     if not os.path.exists(path):
@@ -7774,7 +7806,9 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         if active:
             print(f"warning: {path}: active connection {active!r} not found", file=sys.stderr)
         active = None
-    defaults = _normalize_defaults(payload.get("defaults", {}))
+    raw_defaults = payload.get("defaults", {})
+    migrated_defaults = _migrate_defaults(raw_defaults, version)
+    defaults = _normalize_defaults(migrated_defaults)
     ssh_hosts = _normalize_ssh_hosts(payload.get("sshHosts"))
     ssh_default = payload.get("ssh_default_host")
     if isinstance(ssh_default, str):
@@ -7787,7 +7821,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
             file=sys.stderr,
         )
         ssh_default = None
-    return {
+    config = {
         "version": CONFIG_VERSION,
         "active": active,
         "connections": connections,
@@ -7797,6 +7831,14 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         "image_tools": _normalize_image_tools(payload.get("image_tools")),
         "defaults": defaults,
     }
+    if migrated_defaults is not raw_defaults:
+        # Persist the migration once so an old 900s limit does not come back
+        # on the next load. save_config writes a .bak first.
+        try:
+            save_config(config, path)
+        except ConfigError as exc:
+            print(f"warning: {exc}", file=sys.stderr)
+    return config
 
 
 def save_config(config: dict[str, Any], path: str | None = None) -> str:
@@ -13973,6 +14015,7 @@ def _fork_session(
     _copy_plan_file(source_uuid, session.uuid)
     _copy_goal_file(source_uuid, session.uuid)
     _copy_todos(source_uuid, session.uuid)
+    _copy_agents_history(source_uuid, session.uuid)
     return session
 
 def create_session(
@@ -18431,10 +18474,13 @@ class ToolOutcome:
 
 
 class TurnBudget:
-    """Wall-clock, tool-call and model-call limits for one turn.
+    """Time, tool-call and model-call limits for one turn.
 
-    ``0`` disables a limit. Exceeding a budget is reported to the model/user
-    instead of silently truncating work, so the next turn can resume.
+    ``0`` disables a limit (the default for time). Time is measured with the
+    monotonic clock so wall-clock changes cannot trigger or skip anything.
+    A long turn gets soft reminders at growing intervals (300s, then +450s,
+    +675s, ...); when ``max_seconds`` is set, one more reminder fires 30s
+    before the limit and the turn is stopped at the limit.
     """
 
     def __init__(
@@ -18449,16 +18495,72 @@ class TurnBudget:
         self.tool_calls = 0
         self.model_calls = 0
         self.started = time.monotonic()
+        self._reset_reminders()
+
+    def _reset_reminders(self) -> None:
+        self._remind_interval = BUDGET_REMINDER_FIRST
+        self._remind_at = BUDGET_REMINDER_FIRST
+        self._lead_at = (
+            self.max_seconds - BUDGET_REMINDER_LEAD
+            if self.max_seconds > BUDGET_REMINDER_LEAD else None
+        )
+        self._lead_sent = False
+        self._reminders = 0
 
     def reset(self) -> None:
         self.tool_calls = 0
         self.model_calls = 0
         self.started = time.monotonic()
+        self._reset_reminders()
+
+    def elapsed(self) -> float:
+        return max(0.0, time.monotonic() - self.started)
 
     def expired(self) -> str | None:
-        if self.max_seconds and time.monotonic() - self.started > self.max_seconds:
-            return f"wall-clock budget of {self.max_seconds:g}s exceeded"
+        if self.max_seconds and self.elapsed() > self.max_seconds:
+            return f"time budget of {self.max_seconds:g}s exceeded"
         return None
+
+    def take_reminder(self) -> str:
+        """Soft nudge once a reminder threshold has passed; else ``""``.
+
+        Called only by the main turn right before a model request so the text
+        rides along with that request instead of interrupting tool execution.
+        Subagents share the hard limit but never consume reminders.
+        """
+        now = self.elapsed()
+        proportional = now >= self._remind_at
+        lead = (
+            self._lead_at is not None
+            and not self._lead_sent
+            and now >= self._lead_at
+        )
+        if not proportional and not lead:
+            return ""
+        parts = []
+        if proportional:
+            # A single long tool call can jump past several steps; send one
+            # reminder and move the schedule beyond the current time.
+            while now >= self._remind_at:
+                self._remind_interval *= BUDGET_REMINDER_FACTOR
+                self._remind_at += self._remind_interval
+            self._reminders += 1
+            parts.append(
+                f"[time] This turn has been running for about {int(now)}s "
+                f"(reminder {self._reminders})."
+            )
+        if lead:
+            self._lead_sent = True
+            parts.append(
+                f"[time] About {BUDGET_REMINDER_LEAD:g}s remain before the turn "
+                f"time limit ({self.max_seconds:g}s)."
+            )
+        parts.append(
+            "This is only a reminder: keep going if you are still making real "
+            "progress; if you are repeating calls or stuck in a loop, stop and "
+            "report what is blocking you."
+        )
+        return " ".join(parts)
 
     def check_model(self) -> str | None:
         expired = self.expired()
@@ -18490,7 +18592,7 @@ class TurnBudget:
             "max_model_calls": self.max_model_calls,
             "tool_calls": self.tool_calls,
             "model_calls": self.model_calls,
-            "elapsed": round(time.monotonic() - self.started, 3),
+            "elapsed": round(self.elapsed(), 3),
         }
 
 
@@ -21050,7 +21152,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "glob",
             "description": (
                 "Find files by glob pattern, e.g. '**/*.py'. The pattern and path "
-                "may be absolute, start with `~`, or be relative to the workspace."
+                "may be absolute, start with `~`, or be relative to the workspace. "
+                "Skips .git, node_modules, venv, dist, build and similar ignored "
+                "directories; use run_command (for example find or rg) to look "
+                "inside them."
             ),
             "parameters": {
                 "type": "object",
@@ -21076,7 +21181,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a text file.",
+            "description": "Create or overwrite a text file. Fails with a conflict if the file changed on disk since this session last read or wrote it; read it again before retrying.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -21507,7 +21612,7 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes to read current rows; history/proof opt in to archives/evidence. Atomic patches: omit id to add a title; use returned id to update. Send current version (0 initially). One in_progress. Give reasons for blocked/cancelled. Plan/Goal rows are read-only.',
+        ('todo', 'Session checklist. Omit changes (or send []) to read current rows; history/proof opt in to archives/evidence. Atomic patches: omit id to add a title; use returned id to update. Send current version (0 initially). One in_progress. Give reasons for blocked/cancelled. Plan/Goal rows are read-only; archive/clear/restore/delete are user-only, not model patches.',
          dict(version=integer, history={'type':'boolean'}, proof={'type':'boolean'}, changes=dict(type='array', items=dict(type='object', additionalProperties=False,
               properties=dict(id=string, title=string, status=dict(type='string', enum=list(TODO_STATES)), reason=string)))), []),
         ('read_symbol', 'Read Python definitions by name or Class.method, including decorators.',
@@ -21550,10 +21655,11 @@ def _register_code_tools():
                                              'Line mode replaces whole lines, keeps the final line ending, empty new_string deletes lines. Never mix modes.')
     functions['read_file_outline']['description'] = 'List nested declarations with line numbers. Python AST, heuristics elsewhere. Use read_symbol for Python bodies.'
     functions['multi_edit']['description'] = ('Atomic exact replacements, in order. Use unique text unless replace_all=true. '
+                                              'Each edit uses old_string (exact) OR symbol+version (Python definition); never both. '
                                               'On mismatch use returned batch_id with only corrected edits; files must be unchanged.')
     props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only.')
     batch = props('multi_edit')['edits']
-    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets). Retry: [{index,old_string}].'
+    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets; never mix both in one edit). Retry: [{index,old_string}].'
     batch['items']['properties'].update(index=integer, symbol=string, version=string)
     batch['items']['required'] = []
     batch['items']['properties']['path']['description'] = 'Overrides default path.'
@@ -21577,16 +21683,19 @@ def _register_code_tools():
     props('list_dir')['depth'] = dict(integer, description='Directory levels, 1-8. Default 1.')
     props('list_dir')['max_entries'] = dict(integer, description='Entry cap, default 300.')
     props('run_command')['observe_paths'] = dict(strings, description='Foreground only: compare up to 20 paths. Omit or use [] for background.')
-    props('search').update(literal={'type':'boolean'}, whole_word={'type':'boolean'},
+    props('search').update(literal={'type':'boolean','description':'Treat pattern as literal text, not a regex.'},
+                           whole_word={'type':'boolean','description':'Match whole words only.'},
                            start_line=dict(integer, description='First line, 1-based.'),
                            end_line=dict(integer, description='Last line inclusive; omit for EOF.'), exclude=strings,
-                           mode={'type':'string','enum':['text','definition','reference']})
+                           mode={'type':'string','enum':['text','definition','reference'],
+                                 'description':'text (default) search, or definition/reference for symbol lookups.'})
     props('read_file').update(char_offset=dict(integer, description='Zero-based character offset, not with ranges or line paging.'),
                               char_limit=dict(integer, description='Characters per page, default 16000, max 100000. Requires char_offset.'))
     props('search')['pattern']['description'] = 'Single Python regex. Use either pattern or patterns, not both.'
     functions['search']['parameters']['required'] = []
     props('search').update(patterns=dict(strings, description='Instead of pattern: 1-16 regexes, single scan. [] is omitted.'),
-                           max_per_pattern=integer, group_by={'type':'string','enum':['pattern','file']})
+                           max_per_pattern=dict(integer, description='Per-pattern cap, 1-500; default 10.'),
+                           group_by={'type':'string','enum':['pattern','file'],'description':'pattern (default) or file.'})
     for code_tool in TOOL_SCHEMAS:
         fn = code_tool['function']
         if fn['name'] in ('read_symbol','read_file_outline','diagnostics'):
@@ -21604,9 +21713,11 @@ def _register_code_tools():
         props(tool)['path']['description'] = 'Absolute, ~ or workspace-relative.'
     for tool, descriptions in {
         'list_dir': dict(path='Directory, default .', with_size='Sizes and entry counts (default true).', sort_by='name (default) or size (largest first, dirs last).'),
-        'search': dict(path='File or directory, default .', include='Filename glob, e.g. *.py'),
+        'search': dict(path='File or directory, default .', include='Filename glob (matches basename only, no path separators), e.g. *.py'),
         'glob': dict(path='Directory or single file, default .'),
-        'read_file': dict(numbered='Line numbers (default true).', with_version='Hash file for versioned edits.'),
+        'read_file': dict(numbered='Line numbers (default true).', with_version='Hash file for versioned edits.',
+                          offset='First line to read, 1-based. Omit or 0 = 1.',
+                          limit='Maximum number of lines, 1-3000. Omit or 0 = 3000.'),
         'read_files': dict(paths='Absolute, ~ or workspace-relative paths.'),
         'edit_file': dict(replace_all='All matches (default false).', symbol='Unique Python name or Class.method; read_symbol(with_version=true). Include decorators and indentation.'),
         'run_command': dict(background='Servers/daemons: start and return job id; job_output/job_cancel. Killed after 600s or restart.'),
@@ -28248,6 +28359,8 @@ class FileToolsMixin:
         for field, value in (('offset', offset), ('limit', limit)):
             if value is not None and type(value) is not int:
                 raise ToolError(f'{field} must be an integer, got {type(value).__name__}')
+            if value is not None and value < 0:
+                raise ToolError(f'{field} must be >= 0 (omit or 0 for the default)')
         if ranges is not None and not isinstance(ranges, list):
             raise ToolError('ranges must be a list of [start,end] pairs')
         if char_offset is not None and (type(char_offset) is not int or char_offset < 0):
@@ -30411,6 +30524,10 @@ def remove_session_goal(session_uuid: str | None) -> None:
     if run_path:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(run_path)
+    agents_path = _agents_path(session_uuid)
+    if agents_path:
+        with _AGENT_HISTORY_LOCK, contextlib.suppress(FileNotFoundError):
+            os.unlink(agents_path)
     path = _todo_path(session_uuid)
     if path and os.path.exists(path):
         with _todo_lock(path), contextlib.suppress(FileNotFoundError):
@@ -30519,6 +30636,23 @@ def _patch_todos(state, changes, version, user):
                 guards.add(_digest_text(row['title'].casefold()))
         state['cancelled_keys'] = sorted(guards)
         history.clear()
+        state['version'] += 1
+        return
+    if user and len(changes) == 1 and isinstance(changes[0], dict) and set(changes[0]) == {'delete_history'}:
+        ids = changes[0]['delete_history']
+        if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x for x in ids):
+            raise ToolError('delete_history must be a nonempty list of todo ids')
+        wanted = set(ids)
+        matched = [r for r in history if r['id'] in wanted]
+        if not matched:
+            raise ToolError('archived task not found')
+        guards = set(state.get('cancelled_keys', []))
+        for row in matched:
+            state['proof'].pop(row['id'], None)
+            if row.get('user_cancelled'):
+                guards.add(_digest_text(row['title'].casefold()))
+        state['cancelled_keys'] = sorted(guards)
+        history[:] = [r for r in history if r['id'] not in wanted]
         state['version'] += 1
         return
     touched = set()
@@ -30741,8 +30875,10 @@ def _todo_command(ws, arg):
         state = _todos(ws, [dict(title=arg.split(maxsplit=1)[1])], state['version'], user=True)
     elif parts and parts[0] == 'restore' and len(parts)==2:
         state = _todos(ws, [dict(id=parts[1],restore=True)], state['version'], user=True)
+    elif parts and parts[0] == 'delete' and len(arg.split()) >= 2:
+        state = _todos(ws, [dict(delete_history=arg.split()[1:])], state['version'], user=True)
     elif arg not in ('', 'show','history','all'):
-        raise ToolError('usage: /todo [show|all|history|archive|clear|add 标题|cancel ID [原因]|restore ID]')
+        raise ToolError('usage: /todo [show|all|history|archive|clear|delete ID [ID...]|add 标题|cancel ID [原因]|restore ID]')
     lines = [f"TODO v{state['version']}"]
     batch = None
     number = 0
@@ -30796,6 +30932,168 @@ def _last_run(ws, sid):
         return {}
 
 
+_AGENT_HISTORY_LOCK = threading.RLock()
+_AGENT_HISTORY_VERSION = 1
+_AGENT_HISTORY_AGENTS_LIMIT = 200
+_AGENT_HISTORY_BATCHES_LIMIT = 40
+_AGENT_HISTORY_CHARS_LIMIT = 1048576
+
+
+def _agents_path(sid):
+    return os.path.join(SESSION_DIR, 'runs', sid.lower() + '.agents.json') if _todo_path(sid) else ''
+
+
+def _agent_history_empty():
+    return {'version': _AGENT_HISTORY_VERSION, 'agents': []}
+
+
+def _validate_agent_history(data):
+    if not isinstance(data, dict) or not isinstance(data.get('agents'), list):
+        return _agent_history_empty()
+    rows = [copy.deepcopy(row) for row in data['agents']
+            if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id']]
+    return {'version': _AGENT_HISTORY_VERSION, 'agents': rows}
+
+
+def _read_agent_history(ws, sid):
+    path = _agents_path(sid)
+    if not path:
+        local = getattr(ws, '_local_agent_history', {}) or {}
+        return _validate_agent_history(copy.deepcopy(local.get(sid)))
+    try:
+        with open(path, encoding='utf8') as handle:
+            return _validate_agent_history(json.load(handle))
+    except (ValueError, OSError):
+        return _agent_history_empty()
+
+
+def _write_agent_history(ws, sid, rows):
+    data = {'version': _AGENT_HISTORY_VERSION, 'agents': rows}
+    path = _agents_path(sid)
+    if not path:
+        local = dict(getattr(ws, '_local_agent_history', {}) or {})
+        local[sid] = copy.deepcopy(data)
+        ws._local_agent_history = local
+        return
+    _atomic_write_json(path, data)
+
+
+def _trim_agent_history(rows):
+    del rows[:-_AGENT_HISTORY_AGENTS_LIMIT]
+    order = []
+    for row in rows:
+        key = (row.get('run'), row.get('batch'))
+        if key not in order:
+            order.append(key)
+    while len(order) > _AGENT_HISTORY_BATCHES_LIMIT:
+        old = order.pop(0)
+        rows[:] = [row for row in rows if (row.get('run'), row.get('batch')) != old]
+    sizes = [len(json.dumps(row, ensure_ascii=False)) for row in rows]
+    total = sum(sizes)
+    drop = 0
+    while drop < len(rows) and total > _AGENT_HISTORY_CHARS_LIMIT:
+        total -= sizes[drop]
+        drop += 1
+    if drop:
+        del rows[:drop]
+
+
+def _archive_agents(ws, sid, rows, run=None):
+    if not isinstance(rows, list) or not rows:
+        return
+    with _AGENT_HISTORY_LOCK:
+        data = _read_agent_history(ws, sid)
+        existing = data['agents']
+        seen = {(str(row.get('run') or ''), str(row.get('batch') or ''), str(row.get('id') or ''))
+                for row in existing}
+        changed = False
+        now = time.time()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get('id'), str) or not row['id']:
+                continue
+            item = copy.deepcopy(row)
+            if run is not None:
+                item['run'] = str(run)
+            item.setdefault('archived', now)
+            key = (str(item.get('run') or ''), str(item.get('batch') or ''), item['id'])
+            if key in seen:
+                continue
+            seen.add(key)
+            existing.append(item)
+            changed = True
+        if not changed:
+            return
+        _trim_agent_history(existing)
+        _write_agent_history(ws, sid, existing)
+
+
+def _archive_previous_agents(ws, sid):
+    previous = _last_run(ws, sid)
+    rows = previous.get('agents') if isinstance(previous, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return
+    try:
+        _archive_agents(ws, sid, rows, previous.get('turn'))
+    except (OSError, ValueError, TypeError):
+        return
+    previous['agents'] = []
+    try:
+        path = _center_path(sid)
+        if path:
+            _atomic_write_json(path, previous)
+        else:
+            ws._last_local_run = {sid: previous}
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _delete_agents_history(ws, sid, ids):
+    wanted = {str(item) for item in ids}
+    with _AGENT_HISTORY_LOCK:
+        rows = _read_agent_history(ws, sid)['agents']
+        kept = [row for row in rows if str(row.get('id') or '') not in wanted]
+        removed = len(rows) - len(kept)
+        if removed:
+            _write_agent_history(ws, sid, kept)
+        return removed
+
+
+def _change_agents_history(ws, sid, value):
+    if not isinstance(value, dict) or len(value) != 1:
+        raise ToolError('invalid agent history change')
+    if value.get('clear') == 'confirm':
+        with _AGENT_HISTORY_LOCK:
+            _write_agent_history(ws, sid, [])
+        return
+    if 'delete' in value:
+        ids = value['delete']
+        if not isinstance(ids, list) or not ids or any(not isinstance(x, str) or not x for x in ids):
+            raise ToolError('delete must be a nonempty list of agent ids')
+        if not _delete_agents_history(ws, sid, ids):
+            raise ToolError('agent not found in history')
+        return
+    raise ToolError('invalid agent history change')
+
+
+def _copy_agents_history(source, target, move=False):
+    src, dest = _agents_path(source), _agents_path(target)
+    if not src or not dest or src == dest:
+        return
+    with _AGENT_HISTORY_LOCK:
+        if not os.path.isfile(src):
+            return
+        try:
+            if move:
+                _ensure_private_dir(os.path.dirname(dest))
+                os.replace(src, dest)
+            else:
+                with open(src, encoding='utf8') as handle:
+                    data = json.load(handle)
+                _atomic_write_json(dest, data)
+        except (OSError, ValueError):
+            pass
+
+
 def _center_event(phase, detail='', **fields):
     center = _CENTER.get()
     if center:
@@ -30823,6 +31121,27 @@ class _ChildCancel:
         return True
 
 
+# 子代理面板的展示数据有界：只留最近的思考与工具调用，超出时从最旧项开始丢弃。
+_TRACE_ARGS_LIMIT = 1200
+_TRACE_RESULT_LIMIT = 2400
+_TRACE_THINKING_LIMIT = 2400
+_AGENT_TRACE_ENTRIES = 32
+_AGENT_TRACE_CHARS = 32768
+_RUN_TRACE_CHARS = 196608
+
+
+def _trace_clip(value, limit):
+    text = str(value if value is not None else '')
+    if len(text) <= limit:
+        return text, False
+    marker = f'\n…（已截断，原 {len(text)} 字符）'
+    return text[:max(0, limit - len(marker))].rstrip() + marker, True
+
+
+def _trace_entry_size(entry):
+    return sum(len(str(entry.get(key) or '')) for key in ('args', 'result', 'text'))
+
+
 class _TaskRun:
     def __init__(self, ws, sid, turn, budget, cancel, emit):
         self.ws, self.sid, self.budget = ws, sid, budget
@@ -30841,6 +31160,7 @@ class _TaskRun:
         self.cancelled_notice = set()
         self.last_save = 0
         self.last_seq = 0
+        _archive_previous_agents(ws, sid)
         self.state = dict(turn=turn, seq=0, start=time.time(), live=True, paused=False,
                           agents=[], timeline=[], files=[], checks=[], phase='starting', usage={}, inputs=[])
         self.todos = self.read()
@@ -30908,6 +31228,102 @@ class _TaskRun:
         self.save(phase in ('starting','ended','cancelled','failed','interrupted','paused','instruction','changed','agent_end'))
         if self.emit:
             self.emit('task_event','',delta)
+
+    def _trim_trace(self, row):
+        trace = row.setdefault('trace', [])
+        while len(trace) > _AGENT_TRACE_ENTRIES:
+            trace.pop(0)
+        total = sum(_trace_entry_size(entry) for entry in trace)
+        while len(trace) > 1 and total > _AGENT_TRACE_CHARS:
+            total -= _trace_entry_size(trace.pop(0))
+
+    def _trim_all_traces(self):
+        rows = [row for row in self.state.get('agents', []) if isinstance(row, dict)]
+        total = sum(_trace_entry_size(entry)
+                    for row in rows for entry in (row.get('trace') or [])
+                    if isinstance(entry, dict))
+        for row in rows:
+            trace = row.get('trace')
+            if not isinstance(trace, list):
+                continue
+            while trace and total > _RUN_TRACE_CHARS:
+                idx = next((i for i, entry in enumerate(trace)
+                            if isinstance(entry, dict) and entry.get('status') != 'running'), None)
+                if idx is None:
+                    break
+                total -= _trace_entry_size(trace.pop(idx))
+            if total <= _RUN_TRACE_CHARS:
+                break
+
+    def trace_thinking(self, text, step):
+        ident = _CHILD.get()
+        if not ident or not isinstance(text, str) or not text.strip():
+            return
+        clipped, cut = _trace_clip(text.strip(), _TRACE_THINKING_LIMIT)
+        now = time.time()
+        with self.lock:
+            pair = self.children.get(ident)
+            if not pair:
+                return
+            row = pair[0]
+            row.setdefault('trace', []).append({
+                'kind': 'thinking', 'step': step, 'at': now,
+                'text': clipped, 'truncated': cut,
+            })
+            self._trim_trace(row)
+            self._trim_all_traces()
+        self.event('thinking')
+
+    def trace_tool_start(self, name, call_id, arguments, step, raw=''):
+        ident = _CHILD.get()
+        if not ident:
+            return
+        if isinstance(arguments, dict) and arguments:
+            try:
+                text = json.dumps(arguments, ensure_ascii=False, indent=2)
+            except (TypeError, ValueError):
+                text = str(raw)
+        else:
+            text = str(raw) if raw else '{}'
+        clipped, cut = _trace_clip(text, _TRACE_ARGS_LIMIT)
+        now = time.time()
+        with self.lock:
+            pair = self.children.get(ident)
+            if not pair:
+                return
+            row = pair[0]
+            row.setdefault('trace', []).append({
+                'kind': 'tool', 'id': call_id, 'step': step, 'name': name,
+                'args': clipped, 'args_truncated': cut,
+                'status': 'running', 'start': now,
+            })
+            self._trim_trace(row)
+            self._trim_all_traces()
+        self.event('tool', f'[{name}] {_one_line(text, 120)}')
+
+    def trace_tool_end(self, call_id, result_text, status='ok'):
+        ident = _CHILD.get()
+        if not ident:
+            return
+        clipped, cut = _trace_clip(result_text, _TRACE_RESULT_LIMIT)
+        now = time.time()
+        with self.lock:
+            pair = self.children.get(ident)
+            if not pair:
+                return
+            row = pair[0]
+            trace = row.setdefault('trace', [])
+            entry = next((item for item in reversed(trace)
+                          if isinstance(item, dict) and item.get('kind') == 'tool'
+                          and item.get('id') == call_id and item.get('status') == 'running'), None)
+            if entry is None:
+                return
+            entry.update(result=clipped, result_truncated=cut, status=status, end=now,
+                         duration_ms=max(0, round((now - float(entry.get('start') or now)) * 1000)))
+            self._trim_trace(row)
+            self._trim_all_traces()
+            name = entry.get('name') or 'tool'
+        self.event('tool_result', f'[{name}] ' + ('完成' if status == 'ok' else '失败'))
 
     def boundary(self, cancel, model=False):
         if not self.gate.is_set():
@@ -30995,7 +31411,12 @@ class _TaskRun:
         batch = 'b'+secrets.token_hex(4)
         todo = _active_todo(self.todos['items'])
         ids = []
+        archived = []
         with self.lock:
+            current = self.state['agents']
+            if current and all(isinstance(row, dict) and row.get('end') for row in current):
+                archived = list(current)
+                current.clear()
             for spec in specs:
                 ident = 'a'+secrets.token_hex(4)
                 ids.append(ident)
@@ -31004,6 +31425,15 @@ class _TaskRun:
                 self.children[ident] = (row,_ChildCancel(self.operation))
                 self.state['agents'].append(row)
             del self.state['agents'][:-48]
+            turn = self.state.get('turn')
+        if archived:
+            try:
+                _archive_agents(self.ws, self.sid, archived, turn)
+            except (OSError, ValueError, TypeError):
+                with self.lock:
+                    rows = self.state['agents']
+                    rows[0:0] = archived
+                    del rows[:-48]
         self.event('agents',batch)
         return ids
 
@@ -31016,6 +31446,7 @@ class _TaskRun:
         token = _turn.set(scope)
         status, text = 'failed', '子任务未完成'
         try:
+            mono_started = time.monotonic()
             self.event('agent_start',start=time.time())
             if stop.is_set():
                 result = TaskSubagentResult(False,'cancelled',0,{},True)
@@ -31030,7 +31461,9 @@ class _TaskRun:
             raise
         finally:
             try:
-                self.event('agent_end', status, status=status, end=time.time(), result=_compact_clean(text)[:4096])
+                self.event('agent_end', status, status=status, end=time.time(),
+                           duration=round(time.monotonic() - mono_started, 3),
+                           result=_compact_clean(text)[:4096])
             finally:
                 _turn.reset(token)
                 _CHILD.reset(marker)
@@ -35128,6 +35561,11 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
     def todo(self, changes=None, version=None, history=False, proof=False):
         if self.plan_mode or self.scheduled_run or self.memory_only or session_read_only(self) or _CHILD.get():
             raise ToolError('todo unavailable in this mode')
+        # An empty list means "no changes" the same way omitting it does; models
+        # filling every optional field send `changes: []` and should get the
+        # current rows, not a reminder that the list must be non-empty.
+        if isinstance(changes, list) and not changes:
+            changes = None
         state = _todos(self, changes, version, history=history and not changes, proof=proof and not changes)
         if changes:
             state.pop('rules', None)
@@ -38396,6 +38834,12 @@ def _run_turn_impl(
             if todo_available:
                 note += progress.reminder(center.todos, worked=worked, compacted=compacted)
             worked = False
+        time_reminder = turn_budget.take_reminder()
+        if time_reminder:
+            note += '\n' + time_reminder
+            glimpse = int(turn_budget.elapsed())
+            cap = f'，上限 {turn_budget.max_seconds:g}s' if turn_budget.max_seconds else ''
+            center.event('time_reminder', f'已运行 {glimpse}s{cap}，已提醒模型检查是否卡住')
         center.state['task_tokens'] = _estimate_text_tokens(note) if note else 0
         if note and not workspace.memory_only and not workspace.scheduled_run:
             # Outbound only. Never promote model-authored titles to system policy.
@@ -39694,7 +40138,6 @@ class TaskSubagentRunner:
             error = center.boundary(workspace.cancel_event)
             if error:
                 raise ToolError(error)
-            center.event('tool',name)
             edits, checks = [], {}
             et, ct = _EDIT_CAPTURE.set(edits), _CHECK_CAPTURE.set(checks)
             try:
@@ -39888,8 +40331,11 @@ class TaskSubagentRunner:
                     )
 
                 merge_usage(usage_total, client.last_usage)
+                reasoning = reply.get("reasoning_content") or reply.get("reasoning") or ""
                 if center:
                     center.event('response',usage=dict(usage_total))
+                    if isinstance(reasoning, str) and reasoning.strip():
+                        center.trace_thinking(reasoning, steps)
 
                 # Same cleaning as run_turn: the raw reply carries a
                 # reasoning_content field and no role, and some gateways
@@ -39927,10 +40373,14 @@ class TaskSubagentRunner:
                     call_id = call.get("id") or f"call_{steps}"
                     func = call.get("function") or {}
                     name = str(func.get("name") or "")
-                    if batch_error:
-                        sub_results.append((name, call_id, f'error: {batch_error}; no tools ran. Resend complete calls.', None))
-                        continue
                     raw_args = func.get("arguments") or "{}"
+                    if batch_error:
+                        err_text = f'error: {batch_error}; no tools ran. Resend complete calls.'
+                        if center:
+                            center.trace_tool_start(name, call_id, None, steps, raw=raw_args)
+                            center.trace_tool_end(call_id, err_text, status='error')
+                        sub_results.append((name, call_id, err_text, None))
+                        continue
                     try:
                         arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     except (json.JSONDecodeError, ValueError, TypeError):
@@ -39938,13 +40388,21 @@ class TaskSubagentRunner:
                     if not isinstance(arguments, dict):
                         arguments = {}
                     observed.append((name, call_id, json.dumps(arguments, sort_keys=True, ensure_ascii=False)))
+                    if center:
+                        center.trace_tool_start(name, call_id, arguments, steps, raw=raw_args)
+                    ok = True
                     try:
                         result = dispatch(name, arguments)
                         result_text = str(result) if result is not None else ""
                     except ToolError as exc:
                         result_text = f"error: {exc}"
+                        ok = False
                     except Exception as exc:  # noqa: BLE001
                         result_text = f"error: {exc}"
+                        ok = False
+                    if center:
+                        good = ok and not result_text.lstrip().startswith('error:')
+                        center.trace_tool_end(call_id, result_text, 'ok' if good else 'error')
                     sub_results.append((name,call_id,result_text,None))
                 for tool_name,call_id,result_text,_ in _budget_results(sub_results, self._workspace):
                     messages.append(Message(role='tool', content=result_text, tool_call_id=call_id).to_wire())
@@ -45107,7 +45565,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 0 0; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 0 4px; display: flex; flex-direction: column; }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -47471,6 +47929,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-body { overflow:auto; flex:1; min-height:0; overscroll-behavior:contain }
 #tc-body details,.tc-row { margin:6px 0; padding:8px; border:1px solid var(--border); border-radius:var(--r-sm); white-space:pre-wrap }
 #tc-body summary { cursor:pointer; font-weight:600 }
+#tc-body .tc-pick { margin-left: 6px; font-weight: normal; white-space: nowrap; }
+#tc-body .tc-pick input { margin: 0 3px 0 0; vertical-align: middle; cursor: pointer; }
 #tc-body .tc-warn { color:var(--warn) }
 #task-center [data-tone] { --tone:var(--text-dim) }
 #task-center [data-tone="ok"] { --tone:var(--ok) }
@@ -47490,6 +47950,13 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-body textarea { background:var(--surface-2); color:inherit; min-height:86px }
 #tc-body .plan { max-width:100%; margin:5px 0 }
 #tc-body pre { white-space:pre-wrap; max-height:40vh; overflow:auto }
+#tc-body .tc-trace { margin: 4px 0; }
+#tc-body .tc-trace details { margin: 4px 0; padding: 5px 7px; background: var(--surface-2); }
+#tc-body .tc-trace details > summary { font-weight: 500; font-size: var(--fs-xs); }
+#tc-body .tc-trace-label { margin-top: 5px; color: var(--text-muted); font-size: var(--fs-xs); }
+#tc-body .tc-trace pre { margin: 3px 0 0; padding: 5px 6px; max-height: 30vh; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); font-size: var(--fs-xs); }
+#tc-body .tc-trace-text { white-space: pre-wrap; color: var(--text-muted); }
+#tc-body .tc-trace-empty, #tc-body .tc-trace-note { color: var(--text-dim); font-size: var(--fs-xs); }
 #tc-live { font-size:var(--fs-xs); color:var(--text-dim); white-space:pre-line }
 @media(max-width:1020px){#task-center { position:fixed; inset:0 0 0 auto; width:min(94vw,390px); z-index:55; box-shadow:0 0 25px #0003 } #tc-grip{display:none}}
 </style>
@@ -48479,10 +48946,10 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 
     <details class="settings-section" open>
       <summary>预算、追踪与通知</summary>
-      <div class="settings-hint">0 表示该预算不限制；追踪和通知立即生效。</div>
+      <div class="settings-hint">时间预算 0 = 不限制，只计时；长时间运行会在下一次模型请求时提醒模型检查是否卡住（300s，之后每次间隔 ×1.5），设置上限时到点前 30s 再提醒一次、到点强制结束。其他项 0 表示不限制；追踪和通知立即生效。</div>
       <div class="settings-grid">
         <div class="form-row">
-          <label for="set-budget-seconds">单回合墙钟预算（秒）</label>
+          <label for="set-budget-seconds">单回合最长运行时间（秒）</label>
           <input id="set-budget-seconds" type="number" min="0" max="86400">
         </div>
         <div class="form-row">
@@ -50265,6 +50732,9 @@ let currentGoal = null;
 const tc = id => document.getElementById('tc-'+id);
 const tcPanel = document.getElementById('task-center');
 let tcData = {}, tcTab = 0, tcTicket = 0, tcTimer = null, tcReady = false;
+let tcBudgetStamp = null; // monotonic local base for interpolating elapsed between snapshots
+function tcNowMs(){ return typeof performance!=='undefined' && performance.now ? performance.now() : Date.now(); }
+let tcTodoSelection = new Set(), tcAgentSelection = new Set();
 let tcPlanKey = '', tcWorkKey = '', tcFilter = '', tcPref = '', tcPaint = null;
 const tcLabels = {starting:'准备中',request:'等待模型响应',thinking:'思考中',output:'输出中',tool:'执行工具',
   retry:'网络重试',fallback:'协议降级',compacting:'压缩中',compact:'已压缩',agents:'等待子代理',
@@ -50272,7 +50742,7 @@ const tcLabels = {starting:'准备中',request:'等待模型响应',thinking:'�
   instruction:'引导待发送',interrupt_instruction:'中断后引导',tasks:'更新任务',warning:'提示',error:'异常',changed:'文件修改',checked:'验证记录',
   cancelled:'已取消',ended:'回合结束',stopped:'已停止',interrupted:'中断',running:'运行中',queued:'排队中',
   completed:'已完成',failed:'失败',pending:'待处理',in_progress:'进行中',blocked:'阻塞',limit_reached:'已达上限',
-  waiting_approval:'等待审批',agent_start:'启动代理',agent_end:'代理结束',response:'收到响应',agent_ready:'代理就绪'};
+  waiting_approval:'等待审批',agent_start:'启动代理',agent_end:'代理结束',response:'收到响应',agent_ready:'代理就绪',tool_result:'工具返回',time_reminder:'时间提醒'};
 function tcTone(status) {
   if (['completed','done','syntax_ok','passed'].includes(status)) return 'ok';
   if (['failed','error','issues','denied','rejected'].includes(status)) return 'fail';
@@ -50304,6 +50774,8 @@ function tcFold(parent,title,open=false) {
 function tcSwitch(sid) {
   if (!tcReady) return;
   tcTicket++; tcData={session:sid}; tcPlanKey=tcWorkKey='';
+  tcBudgetStamp=null;
+  tcTodoSelection.clear(); tcAgentSelection.clear();
   for (const id of ['plan','items','agents','files','history','controls']) tc(id).textContent='';
   goalDockEl.hidden=true; currentGoal=null;
   if(tcPref==='open' && innerWidth>1020 && tcPanel.hidden) tcShow(tcTab,false);
@@ -50345,7 +50817,8 @@ async function tcLoad(sid, params={}) {
   const ticket=++tcTicket;
   try {
     const history=tcData.session===sid && !!tc('items').querySelector('[data-id="history"][open]');
-    const data=await api('/api/tasks',{session:sid,history,action:tcTab===2&&!tcPanel.hidden?'files':'show',...params});
+    const agentsHistory=tcData.session===sid && !!tc('agents').querySelector('[data-id="agents-history"][open]');
+    const data=await api('/api/tasks',{session:sid,history,agents_history:agentsHistory,action:tcTab===2&&!tcPanel.hidden?'files':'show',...params});
     if (ticket!==tcTicket || sid!==activeSessionId() || data.session!==sid) {
       if(params.action && sid===activeSessionId() && params.action!=='files') tcLoad(sid);
       return;
@@ -50354,6 +50827,7 @@ async function tcLoad(sid, params={}) {
     if (old?.start>data.run?.start || (old?.live && !data.run?.turn)) return;
     if (old && old.turn===data.run?.turn && old.seq>data.run.seq) data.run=old;
     tcData=data;
+    tcBudgetStamp=tcNowMs();
     if (data.plan!==undefined) tcPlan(data.plan);
     if (data.goal!==undefined && JSON.stringify(sessionGoals.get(sid)||null)!==JSON.stringify(data.goal)) applyGoalState(data.goal,sid);
     else if (data.goal && goalDockEl.hidden) renderGoalDock(data.goal);
@@ -50367,14 +50841,16 @@ async function tcLoad(sid, params={}) {
 }
 function tcEvent(sid,d) {
   if (!tcReady || !d || sid!==activeSessionId()) return;
-  let r=tcData.run;
+  let r=tcData.run, fresh=false;
   if (!r || r.turn!==d.turn) {
     if (r?.start>d.start) return;
-    r=tcData.run={turn:d.turn,seq:0,start:d.start,agents:[],timeline:[]};
+    fresh=true;
+    r=tcData.run={turn:d.turn,seq:0,start:d.start,agents:[],timeline:[],agents_archived:r?.agents_archived||0};
   }
   if (d.seq<=r.seq) return;
   const gap=d.seq!==r.seq+1;
   Object.assign(r,{seq:d.seq,phase:d.phase,budget:d.budget,paused:d.paused,live:d.live,last:d.entry.at});
+  if(d.budget) tcBudgetStamp=tcNowMs();
   for(const k of ['usage','context','parts','compression','unfinished','end']) if(k in d) r[k]=d[k];
   r.timeline.push(d.entry); if (r.timeline.length>120) r.timeline.shift();
   if (d.agent) {
@@ -50382,7 +50858,7 @@ function tcEvent(sid,d) {
     if(index>=0) r.agents[index]=d.agent; else r.agents.push(d.agent);
   }
   if (d.storage_error) statusEl.textContent='任务快照保存失败';
-  if (gap || !r.live || ['tasks','agents','agent_end'].includes(d.entry.kind) ||
+  if (gap || fresh || !r.live || ['tasks','agents','agent_end'].includes(d.entry.kind) ||
       (tcTab===2 && ['changed','checked'].includes(d.entry.kind))) tcLoad(sid);
   if (tcPaint===null) tcPaint=setTimeout(()=>{tcPaint=null;tcRender();},80);
 }
@@ -50396,6 +50872,40 @@ async function tcClearHistory(sid,version) {
   if(await askConfirm({title:'清空历史任务？',body:'仅删除已归档任务及其关联证据，无法恢复。当前任务和计划不受影响。'}))
     return tcAction('todo',[{clear:'confirm'}],sid,null,version);
 }
+async function tcDeleteTodoHistory(sid,version,ids) {
+  if(!ids.length) return;
+  if(await askConfirm({title:`删除所选历史任务（${ids.length} 项）？`,body:'仅删除选中的已归档任务及其关联证据，无法恢复。当前任务和计划不受影响。'})) {
+    tcTodoSelection.clear();
+    return tcAction('todo',[{delete_history:ids}],sid,null,version);
+  }
+}
+async function tcDeleteAgentHistory(sid,ids) {
+  if(!ids.length) return;
+  if(await askConfirm({title:`删除所选历史子代理（${ids.length} 个）？`,body:'仅删除选中的已归档子代理及其工具与思考明细，不影响当前运行和当前回合的子代理。'})) {
+    tcAgentSelection.clear();
+    return tcAction('agents_history',{delete:ids},sid,null,null);
+  }
+}
+async function tcClearAgentHistory(sid) {
+  if(await askConfirm({title:'清空历史子代理？',body:'仅删除所有已归档的子代理记录，不影响当前运行和当前回合的子代理。'})) {
+    tcAgentSelection.clear();
+    return tcAction('agents_history',{clear:'confirm'},sid,null,null);
+  }
+}
+function tcElapsedSeconds(r) {
+  const b=r?.budget;
+  if(b && typeof b.elapsed==='number'){
+    const live=!!r.live && tcBudgetStamp!==null;
+    const drift=live?Math.max(0,(tcNowMs()-tcBudgetStamp)/1000):0;
+    return Math.max(0,b.elapsed+drift);
+  }
+  return r?.start?Math.max(0,(r.end||r.last||r.start)-r.start):0;
+}
+function tcElapsedText(r) {
+  const used=Math.round(tcElapsedSeconds(r));
+  const limit=Number(r?.budget?.max_seconds)||0;
+  return `${used}s/${limit>0?Math.round(limit)+'s':'∞'}`;
+}
 function tcLive() {
   const r=tcData.run||{}, rows=tcProgress((tcData.todo?.items||[]).filter(x=>!x.source));
   const cur=rows.find(x=>x.status==='in_progress');
@@ -50406,9 +50916,9 @@ function tcLive() {
   tc('open').textContent='任务中心'+progress+(issue?' · '+issue:'')+(n?' · 代理 '+n:'')+(cur?' · '+cur.title:r.live?' · '+phase:'');
   if (tcPanel.hidden) return;
   const budget=r.budget||{};
-  const elapsed=r.start?Math.max(0,Math.round((r.end||r.last&&!r.live&&r.last||Date.now()/1000)-r.start)):0;
+  const elapsedText=tcElapsedText(r);
   const latest=r.timeline?.[r.timeline.length-1];
-  tc('live').textContent=r.turn?`${elapsed}s · 请求 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`+
+  tc('live').textContent=r.turn?`${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`+
     (r.live&&latest?`\n${latest.detail||tcLabels[latest.kind]||latest.kind} · ${Math.max(0,Math.round(Date.now()/1000-latest.at))}s 前`:'')+(cur?'\n'+cur.title:''):'尚无执行记录';
   if (r.turn && phase) tcBadge(tc('live'),r.phase,phase);
   if (r.live && !tcTimer) tcTimer=setInterval(tcLive,1000);
@@ -50449,6 +50959,11 @@ function tcWork(t,sid) {
   tcWorkKey=key; box.textContent='';
   if(!t.items) return;
   const rows=t.items.filter(x=>!x.source), history=t.history||[];
+  if (Array.isArray(t.history)) {
+    const validBatches = new Set(history.map(r=>String(r.batch)));
+    for (const key of [...tcTodoSelection]) if (!validBatches.has(key)) tcTodoSelection.delete(key);
+  }
+  let todoBulkSync = null;
   const currentRows=tcProgress(rows), total=currentRows.length;
   const done=rows.filter(x=>x.status==='completed').length;
   const change=patch=>tcAction('todo',[patch],sid,null,t.version);
@@ -50494,15 +51009,46 @@ function tcWork(t,sid) {
   if(history.length) {
     const batches=new Map();
     for(const row of history) {
-      if(!batches.has(row.batch)) batches.set(row.batch,[]);
-      batches.get(row.batch).push(row);
+      const key=String(row.batch);
+      if(!batches.has(key)) batches.set(key,[]);
+      batches.get(key).push(row);
     }
     const archive=tcFold(box,`历史任务 · ${batches.size} 批 · ${history.length} 项`,opened.has('history'));
     archive.dataset.id='history';
     const populate=()=>{
       if(!archive.open||archive.childElementCount>1)return;
-      for(const [id,entries] of [...batches].reverse()) section(archive,'batch'+id,`批次 ${id}`,entries);
+      for(const [key,entries] of [...batches].reverse()) {
+        const fold=tcFold(archive,`批次 ${key} (${entries.length})`,opened.has('batch'+key));
+        fold.dataset.id='batch'+key;
+        const pick=tcNode(fold.firstElementChild,'label','','tc-pick');
+        pick.onclick=event=>event.stopPropagation();
+        const check=tcNode(pick,'input'); check.type='checkbox'; check.dataset.batch=key;
+        check.checked=tcTodoSelection.has(key);
+        check.setAttribute('aria-label','选择历史任务批次 '+key);
+        check.onchange=()=>{ if(check.checked) tcTodoSelection.add(key); else tcTodoSelection.delete(key); todoBulkSync?.(); };
+        tcNode(pick,'span','选择批次');
+        entries.forEach((row,i)=>renderRow(fold,row,-1,row.batch ? i+1 : numbers.get(row.id)));
+      }
+      let deleteBtn=null, allBtn=null;
+      const batchCount=()=>[...batches.keys()].filter(key=>tcTodoSelection.has(key)).length;
+      todoBulkSync=()=>{
+        if(!deleteBtn) return;
+        const n=batchCount();
+        deleteBtn.textContent=`删除所选 (${n} 批)`; deleteBtn.disabled=!n;
+        if(allBtn) allBtn.textContent=n===batches.size?'取消全选':'全选';
+      };
+      deleteBtn=tcButton(archive,'删除所选',()=>{
+        const ids=history.filter(r=>tcTodoSelection.has(String(r.batch))).map(r=>r.id);
+        if(ids.length) tcDeleteTodoHistory(sid,t.version,ids);
+      });
+      allBtn=tcButton(archive,'全选',()=>{
+        const all=[...batches.keys()].every(key=>tcTodoSelection.has(key));
+        for(const key of batches.keys()) { if(all) tcTodoSelection.delete(key); else tcTodoSelection.add(key); }
+        for(const input of archive.querySelectorAll('input[data-batch]')) input.checked=tcTodoSelection.has(input.dataset.batch);
+        todoBulkSync?.();
+      });
       tcButton(archive,'清空历史记录',()=>tcClearHistory(sid,t.version));
+      todoBulkSync();
     };
     archive.ontoggle=populate;populate();
   }
@@ -50523,8 +51069,57 @@ function tcWork(t,sid) {
     tcAction('rules',{notes:notes.value,...Object.fromEntries(Object.entries(switches).map(([k,v])=>[k,v.checked]))},sid,null,t.version);
   });
 }
+function tcAgentTrace(parent, a, prefix='') {
+  const trace = Array.isArray(a.trace) ? a.trace.slice(-32) : [];
+  const box = tcNode(parent, 'div', null, 'tc-trace');
+  for (const item of trace) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'thinking') {
+      const block = tcFold(box, `思考${item.step ? ' · 第 ' + item.step + ' 步' : ''}`, false);
+      block.dataset.fold = prefix + `t:${a.id}:${item.step || ''}:${item.at || ''}`;
+      tcNode(block, 'div', item.text || '', 'tc-trace-text');
+      continue;
+    }
+    if (item.kind !== 'tool') continue;
+    const state = item.status === 'running' ? 'running' : item.status === 'error' ? 'failed' : 'completed';
+    const spent = typeof item.duration_ms === 'number' ? ' · ' + formatLatencyValue(item.duration_ms) : '';
+    const mark = state === 'running' ? '●' : state === 'failed' ? '✕' : '✓';
+    const block = tcFold(box, `${mark} ${item.name || '工具'}${item.step ? ' · 第 ' + item.step + ' 步' : ''}${spent}`, false);
+    block.dataset.fold = prefix + `u:${a.id}:${item.id || ''}:${item.step || ''}:${item.start || ''}`;
+    block.dataset.tone = tcTone(state);
+    tcNode(block, 'div', '参数', 'tc-trace-label');
+    tcNode(block, 'pre', item.args || '{}', 'tc-trace-args');
+    if (item.status !== 'running') {
+      tcNode(block, 'div', '结果', 'tc-trace-label');
+      tcNode(block, 'pre', item.result || '(空)', 'tc-trace-result');
+    }
+  }
+  if (!box.childElementCount) tcNode(parent, 'div', '暂无工具调用或思考记录', 'tc-trace-empty');
+}
+function tcAgentCard(parent, a, sid, r, opts={}) {
+  const open = opts.open || new Set();
+  const archived = !!opts.archived;
+  const key = archived ? 'h:' + a.id : a.id;
+  const d = tcFold(parent, a.task, open.has(key));
+  d.dataset.id = key;
+  d.dataset.tone = tcTone(a.status);
+  tcBadge(d.firstElementChild, a.status);
+  const spent=typeof a.duration==='number'?Math.round(a.duration):(a.start?Math.round((a.end||r.last||a.start)-a.start):0);
+  tcNode(d,'div',`${a.id} · ${a.todo||'独立'} · ${a.profile||'自定义'} · ${a.model||'—'} · ${a.read_only==null?'待定':a.read_only?'只读':'可写（受审批限制）'}\n${a.steps}/${a.limit||'?'} 步 · ${a.usage?.total_tokens??'未知'} tokens · ${spent}s`);
+  if (!archived && r.live && !a.end) tcButton(d,'停止',()=>tcAction('stop_agent',a.id,sid,r.turn));
+  tcAgentTrace(d, a, archived ? 'h:' : '');
+  const routine=['request','response','agent_ready','tool','tool_result','thinking'];
+  const notes=(r.timeline||[]).filter(e=>e.agent===a.id&&!routine.includes(e.kind)).slice(-12);
+  for(const e of notes) tcNode(d,'div',`${tcLabels[e.kind]||e.kind} ${e.detail}`,'tc-trace-note');
+  if(a.result) {
+    tcNode(d,'pre',a.result);
+    tcButton(d,'复制结果',()=>navigator.clipboard.writeText(a.result).catch(()=>statusEl.textContent='复制失败'));
+  }
+}
 function tcAgents(r,sid) {
-  const box=tc('agents');const open=new Set([...box.querySelectorAll('details[open]')].map(x=>x.dataset.id));box.textContent='';
+  const box=tc('agents');
+  const open=new Set([...box.querySelectorAll('details[open][data-id],details[open][data-fold]')].map(d=>d.dataset.id||d.dataset.fold));
+  box.textContent='';
   const groups=new Map();
   for(const a of r.agents||[]) {if(!groups.has(a.batch))groups.set(a.batch,[]);groups.get(a.batch).push(a);}
   if(!groups.size) tcNode(box,'div','本轮没有子代理');
@@ -50532,14 +51127,69 @@ function tcAgents(r,sid) {
   for(const [id,agents] of groups) {
     tcNode(box,'strong',`${id} · ${agents.filter(a=>a.end).length}/${agents.length} 已结束`);
     if (r.live&&agents.length>1&&agents.some(a=>!a.end)) tcButton(box,'停止批次',()=>stop(id));
-    for(const a of agents) {
-      const d=tcFold(box,a.task,open.has(a.id));d.dataset.id=a.id;
-      d.dataset.tone=tcTone(a.status);tcBadge(d.firstElementChild,a.status);
-      tcNode(d,'div',`${a.id} · ${a.todo||'独立'} · ${a.profile||'自定义'} · ${a.model||'—'} · ${a.read_only==null?'待定':a.read_only?'只读':'可写（受审批限制）'}\n${a.steps}/${a.limit||'?'} 步 · ${a.usage?.total_tokens??'未知'} tokens · ${a.start?Math.round((a.end||r.last||a.start)-a.start):0}s`);
-      if(r.live&&!a.end)tcButton(d,'停止',()=>stop(a.id));
-      for(const e of (r.timeline||[]).filter(e=>e.agent===a.id).slice(-12))tcNode(d,'div',`${tcLabels[e.kind]||e.kind} ${e.detail}`);
-      if(a.result) {tcNode(d,'pre',a.result);tcButton(d,'复制结果',()=>navigator.clipboard.writeText(a.result).catch(()=>statusEl.textContent='复制失败'));}
-    }
+    for(const a of agents) tcAgentCard(box, a, sid, r, {open,archived:false});
+  }
+  const hasLoadedHistory = Array.isArray(tcData.agents_history);
+  const history = hasLoadedHistory ? tcData.agents_history : [];
+  const archivedCount = hasLoadedHistory ? history.length : (Number(r.agents_archived) || 0);
+  if (hasLoadedHistory) {
+    const validBatches = new Set(history.map(a=>String(a.run||'')+'/'+String(a.batch||'')));
+    for (const key of [...tcAgentSelection]) if (!validBatches.has(key)) tcAgentSelection.delete(key);
+  }
+  if (archivedCount || history.length) {
+    const batchCount = new Set(history.map(a=>String(a.run||'')+'/'+String(a.batch||''))).size;
+    const label = history.length || batchCount
+      ? `历史子代理 · ${batchCount} 批 · ${history.length} 个`
+      : `历史子代理 · ${archivedCount} 个`;
+    const archive = tcFold(box, label, open.has('agents-history'));
+    archive.dataset.id = 'agents-history';
+    let sync = () => {};
+    const populate = () => {
+      if (!archive.open || archive.childElementCount > 1) return;
+      if (!history.length) return;
+      const batches = new Map();
+      for (const a of history) {
+        const key = String(a.run || '') + '/' + String(a.batch || '');
+        if (!batches.has(key)) batches.set(key, []);
+        batches.get(key).push(a);
+      }
+      for (const [key, entries] of [...batches].reverse()) {
+        const fold = tcFold(archive, `批次 ${entries[0].batch || key} · ${entries.length} 个`, open.has('ab:' + key));
+        fold.dataset.id = 'ab:' + key;
+        const pick = tcNode(fold.firstElementChild, 'label', '', 'tc-pick');
+        pick.onclick = event => event.stopPropagation();
+        const check = tcNode(pick, 'input'); check.type = 'checkbox'; check.dataset.batch = key;
+        check.checked = tcAgentSelection.has(key);
+        check.setAttribute('aria-label', `选择历史子代理批次 ${entries[0].batch || key}`);
+        check.onchange = () => { if (check.checked) tcAgentSelection.add(key); else tcAgentSelection.delete(key); sync(); };
+        tcNode(pick, 'span', '选择批次');
+        for (const a of entries) tcAgentCard(fold, a, sid, r, {open, archived:true});
+      }
+      let deleteBtn = null, allBtn = null;
+      const batchCount = () => [...batches.keys()].filter(key => tcAgentSelection.has(key)).length;
+      sync = () => {
+        const n = batchCount();
+        if (deleteBtn) { deleteBtn.textContent = `删除所选 (${n} 批)`; deleteBtn.disabled = !n; }
+        if (allBtn) allBtn.textContent = n === batches.size ? '取消全选' : '全选';
+      };
+      deleteBtn = tcButton(archive, '删除所选', () => {
+        const ids = history.filter(a => tcAgentSelection.has(String(a.run||'')+'/'+String(a.batch||''))).map(a => a.id);
+        if (ids.length) tcDeleteAgentHistory(sid, ids);
+      });
+      allBtn = tcButton(archive, '全选', () => {
+        const all = [...batches.keys()].every(key => tcAgentSelection.has(key));
+        for (const key of batches.keys()) { if (all) tcAgentSelection.delete(key); else tcAgentSelection.add(key); }
+        for (const input of archive.querySelectorAll('input[data-batch]')) input.checked = tcAgentSelection.has(input.dataset.batch);
+        sync();
+      });
+      tcButton(archive, '清空历史子代理', () => tcClearAgentHistory(sid));
+      sync();
+    };
+    archive.ontoggle = () => { if (archive.open) tcLoad(sid, {agents_history:true}); };
+    populate();
+  }
+  for (const node of box.querySelectorAll('details[data-fold]')) {
+    if (open.has(node.dataset.fold)) node.open = true;
   }
 }
 function tcFiles(r,sid) {
@@ -50584,7 +51234,7 @@ function tcHistory(r,sid) {
   const alerts=(r.timeline||[]).filter(e=>['error','denied','warning','retry','fallback'].includes(e.kind));
   if(alerts.length){const d=tcFold(box,'近期异常及重试 · '+alerts.length);for(const e of alerts.slice(-10))tcNode(d,'div',`${tcLabels[e.kind]} ${e.detail}`);}
   if(r.children_usage)tcNode(box,'div',`子代理合计 ${usage(r.children_usage)}${r.partial_usage?'（部分用量未知）':''}`);
-  if(r.budget?.max_seconds)tcNode(box,'div','时间预算 '+r.budget.max_seconds+'s');
+  if(r.turn)tcNode(box,'div','本轮耗时 '+tcElapsedText(r));
   if(r.inputs?.length)tcNode(box,'div','待处理指令：'+r.inputs.join('\n'),'tc-warn');
   if(!r.live)tcNode(box,'div',`未完成 ${r.unfinished??'—'} · 近期文件 ${r.files?.length||0} · 检查记录 ${r.checks?.length||0}`);
   const filter=tcNode(box,'select');
@@ -54745,7 +55395,8 @@ function clearLatencyMeter() {
   latencyThinkingStartedAt = null;
   latencyThinkingActive = false;
   // 后台渲染由 inStreamPane 保存和恢复计时器，不能清空前台副本。
-  if (logEl !== sessionPanes.get(curPaneKey)?.el) return;
+  const activeEl = sessionPanes.get(curPaneKey)?.el;
+  if (activeEl && logEl !== activeEl) return;
   if (latencyMeterEl) {
     latencyMeterEl.hidden = true;
     latencyMeterEl.textContent = "";
@@ -65947,6 +66598,7 @@ class Handler(BaseHTTPRequestHandler):
             _move_plan_file(old_uuid, turn_session.uuid)
             _move_goal_file(old_uuid, turn_session.uuid)
             _copy_todos(old_uuid, turn_session.uuid, move=True)
+            _copy_agents_history(old_uuid, turn_session.uuid, move=True)
         turn_show_thinking, turn_stream_enabled = session.turn_flags()
         # Nothing below holds the session lock until the final bookkeeping.
         if stream and not self._sse_start():
@@ -69932,6 +70584,8 @@ def route_post_api_tasks(self, request):
                                **{'changes' if action=='todo' else 'rules':body['value']})
                 if run:
                     run.user_change(state)
+            elif action == 'agents_history':
+                _change_agents_history(ws, sid, body.get('value'))
             elif action in ('pause','resume','instruction','interrupt_instruction','stop_agent'):
                 if not run or run.state['turn']!=body.get('turn'):
                     return self._error(409,'turn changed; refresh')
@@ -69979,6 +70633,10 @@ def route_post_api_tasks(self, request):
             elif action not in ('show','files'):
                 raise ToolError('unknown task action')
             result = dict(session=sid,todo=_todos(ws,history=body.get('history') is True),run=_run_snapshot(ws,sid),**session.plan_state())
+            archived_agents = _read_agent_history(ws, sid)['agents']
+            result['run']['agents_archived'] = len(archived_agents)
+            if body.get('agents_history') is True or action == 'agents_history':
+                result['agents_history'] = archived_agents
             messages = session.message_list()
             if len(messages)>1 and messages[1].get('_compression'):
                 result['run']['compression'] = messages[1]['_compression']

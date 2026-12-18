@@ -373,7 +373,7 @@ Windows 乱码处理：
 | `compress` | `{enabled:true, limit:20000}` | 工具输出压缩开关和字符上限 |
 | `permissions` | `{mode:"auto", rules:[]}` | 授权模式与 allow/deny 规则；CLI 有 `--permissions` |
 | `sandbox` | `{mode:"off", network:true, writable_roots:[], allow_unsandboxed:false, on_denial:"ask"}` | OS 沙箱；后端缺失询问是否无沙箱执行，沙箱拦截时按 `on_denial` 处理 |
-| `budget` | `{max_seconds:900, max_tool_calls:500, max_model_calls:0}` | 单回合墙钟、工具调用、模型调用预算；仅配置文件/Web |
+| `budget` | `{max_seconds:0, max_tool_calls:1000, max_model_calls:0}` | 单回合时长与工具/模型调用预算；0 不限制，时间只计时；仅配置文件/Web |
 | `trace` | `{enabled:false}` | 写 JSONL 事件追踪；仅配置文件/Web |
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
@@ -1102,7 +1102,7 @@ CLI 命令：
   - `bypass`：跳过审批（规则里的 `deny` 仍然生效）。
 - `permissions.rules` 支持按 action/路径 glob 的 `allow`/`deny`，拒绝规则优先。CLI 里可用 `/permissions` 查看、切换模式和临时增删规则；决策写入 `~/.benben-agent/audit/decisions.jsonl`。
 - `sandbox.mode`（CLI `--sandbox`）：`off`、`auto`、`bwrap`、`seatbelt`。`auto` 在 Linux 选 bubblewrap、macOS 选 Seatbelt；后端不可用时先询问是否无沙箱执行，没有审批通道则 fail-closed；`sandbox.allow_unsandboxed` 直接退化为无沙箱。`sandbox.network=false` 在沙箱内断网，工作区默认可写，额外可写目录用 `sandbox.writable_roots`。沙箱拦截命令时默认 `sandbox.on_denial=ask`，询问后只做一次显式无沙箱重试并写入审计；设为 `deny` 则直接返回错误。
-- `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。
+- `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。`max_seconds` 默认 0（不限制，只按单调时钟计时），`max_tool_calls` 默认 1000。长时间运行会在下一次正常模型请求时附带软提醒（累计约 300s、750s、1425s…，首次 300s，之后间隔每次 ×1.5），只提醒模型检查是否陷入重复调用或循环思考，不中断工具；设置 `max_seconds` 后，到点前 30s 再提醒一次，到点强制结束。子代理共用时长上限但不接收提醒。v7 配置里仍为旧默认值 900 / 500 的 budget 会在加载时一次性迁移为 0 / 1000 并写回。
 - `trace.enabled` 把每个会话的事件写成 `~/.benben-agent/traces/<session>.jsonl`；密钥、Cookie、Authorization 等字段自动打码。
 - `notifications.enabled`（默认开）把长任务完成记录写入 `~/.benben-agent/notifications.jsonl`；`notifications.desktop` 额外调用系统通知，`notifications.min_seconds` 控制最短时长（默认 30 秒）。
 - 自定义命令放在工作区 `.benben-agent/commands/` 或 `~/.benben-agent/commands/`，每个 Markdown 文件对应一个 `/名字`，支持 `$ARGUMENTS`、`$WORKSPACE`、`$SESSION`。`/commands` 列出。
@@ -1876,7 +1876,7 @@ once 2026-11-12 15:00
 Web 在输入框上方提供「任务中心」入口（Alt+T）。桌面端可拖动右栏边缘调整宽度，窄屏使用抽屉。手动收起后，状态更新不会强行展开。四个标签页：
 
 - **任务**：原有 Goal 操作和 Plan 审批卡、会话待办和约束。批准步骤、目标里程碑只从原控制器读取，不用 TODO 代替审批或验收。普通待办可新增、改名、调整优先级、排序、取消和恢复。
-- **代理**：本轮子任务按批次展示，可查看步数、活动、权限、用量和结果摘录，按实例或整批请求停止。主任务停止也会通知子任务；停止不自动撤销已写入的内容。子代理不能改主任务清单。主、子代理的模型请求和工具调用共用本轮预算，步数不是完成百分比。
+- **代理**：本轮子任务按批次展示，可查看步数、活动、权限、用量和结果摘录，按实例或整批请求停止。子代理每次模型请求的思考内容，以及每次工具调用的参数和结果，都在该代理下以独立折叠块展示（默认全部收起，展开后保留状态）；长内容有界截断并标注原长度。主任务停止也会通知子任务；停止不自动撤销已写入的内容。子代理不能改主任务清单。主、子代理的模型请求和工具调用共用本轮预算，步数不是完成百分比。已结束的批次在开始新批次或新回合时归档到「历史子代理」，可展开查看，在批次标题行勾选整批后删除或清空；历史同样有界保留。
 - **变更**：最近文件及检查证据、当前会话的可用检查点。可复核工作区内不超过 10 MiB 的文件版本。检查后文件有变化时不再把之前的检查当作当前结论。退出码 0 不代表测试覆盖完整。空闲时可预览检查点与磁盘差异并确认撤销；Web 预览限工作区内、每个文件 1 MiB，版本冲突会拒绝。命令造成的任意外部变化不保证有快照。
 - **运行**：按类型筛选时间线，查看本轮预算、用量、最近压缩、异常和重试。模型未报告的用量不当作零。上下文构成使用本地估算，子代理独立上下文不计入主模型窗口。
 
@@ -1891,15 +1891,16 @@ Web 在输入框上方提供「任务中心」入口（Alt+T）。桌面端可�
 /todo history                      按批次查看历史任务与执行证据
 /todo all                          查看当前和历史任务
 /todo clear                        查看清理提示；/todo clear confirm 确认清空历史
+/todo delete t1 t2                 批量删除指定历史任务
 /agents                            查看最近回合的子代理
 /agents stop <实例或批次 ID>       请求停止（执行中可从 Web 或 TUI 操作）
 ```
 
-普通待办全部结束后，下次新增时自动归档上一批；仍有待办、进行中或阻塞项时继续追加。手动归档只移走结束项，不影响 Plan/Goal。历史按批次保留原 ID 和证据，恢复后重新计入进度；取消项不计入进度。Web 任务中心默认折叠结束项，展开历史才加载历史详情，清空历史需要确认，且不会重用 ID。清空会删除已归档待办及其证据，不删除聊天、文件或独立运行记录；用户取消标题的摘要值仍阻止模型重建同名项，用户可以主动重新添加。
+普通待办全部结束后，下次新增时自动归档上一批；仍有待办、进行中或阻塞项时继续追加。手动归档只移走结束项，不影响 Plan/Goal。历史按批次保留原 ID 和证据，恢复后重新计入进度；取消项不计入进度。Web 任务中心默认折叠结束项，展开历史才加载历史详情，可逐条恢复，或在批次标题行勾选整批后批量删除；清空历史需要确认，且不会重用 ID。清空或删除会移除已归档待办及其证据，不删除聊天、文件或独立运行记录；用户取消标题的摘要值仍阻止模型重建同名项，用户可以主动重新添加。
 
 模型收到当前待办摘要和会话约束；执行中用户取消会单独通知一次。多步任务要求边验证边更新。连续 15 轮实际工作未改变待办状态时，随下一次正常请求轻提醒一次；并行调用按一轮计，查询待办和轮询后台任务不计入，不按耗时触发。压缩后的会话仍使用相同门槛，整轮对话最多提醒一次。仍在同一步时无需重复更新。提醒不增加模型请求、不中断工作、不自动修改待办。`todo` 读取可用 `history:true` 包含归档项，`proof:true` 包含执行证据。
 
-模型用 `todo` 无参读取清单，首次创建示例：`{"version":0,"changes":[{"title":"检查实现","status":"in_progress"},{"title":"专项验证"}]}`。按返回的版本和 ID 增量更新，同批原子提交。状态为 `pending`、`in_progress`、`completed`、`blocked`、`cancelled`，普通待办最多一项进行中，阻塞或取消需原因。版本冲突先重新读取。待办不授予工具权限，不会触发持续运行。
+模型用 `todo` 无参（或空数组 `changes: []`）读取清单，首次创建示例：`{"version":0,"changes":[{"title":"检查实现","status":"in_progress"},{"title":"专项验证"}]}`。按返回的版本和 ID 增量更新，同批原子提交。状态为 `pending`、`in_progress`、`completed`、`blocked`、`cancelled`，普通待办最多一项进行中，阻塞或取消需原因。版本冲突先重新读取。待办不授予工具权限，不会触发持续运行。
 
 Web 会话约束由用户手动设置，文字要求随模型请求传递；显式开关在分派层限制子代理、`http_request` 或 `run_command`，不等同于系统级断网或沙箱。历史摘要不会自动变成永久执行策略。
 
