@@ -316,8 +316,8 @@ try:
     finally:
         response.close()
 
-    final=api('/api/tasks',dict(action='files'))['run']
-    check('end snapshot verified after SSE',not final['live'] and final['phase']=='ended' and final['files'][0]['current']=='same',final['phase'])
+    final=api('/api/tasks',dict(action='show'))['run']
+    check('end snapshot verified after SSE',not final['live'] and final['phase']=='ended',final['phase'])
     response = chat_stream("write deny")
     try:
         approval_event, events = read_until(response, "approval")

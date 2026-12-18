@@ -84,11 +84,6 @@ class Tasks(unittest.TestCase):
                 self.assertEqual(state['items'][0]['files'][0]['status'],'syntax_ok')
                 run=self.a._last_run(self.ws,self.ws.session_uuid)
                 self.assertEqual(run['phase'],'ended')
-                self.a._center_files(self.ws,run)
-                self.assertEqual(run['files'][0]['current'],'same')
-                (self.root/f'f{i}.py').write_text('b=0')
-                self.a._center_files(self.ws,run)
-                self.assertEqual(run['files'][0]['current'],'changed')
 
     def test_intervention(self):
         a=self.a
@@ -576,79 +571,6 @@ class Tasks(unittest.TestCase):
         self.assertEqual(live,replay)
         self.assertEqual([x['ok'] for x in live],[True,False,False])
         self.assertEqual([x['state'] for x in live],['returned','issues','failed'])
-
-    def test_check_records_dedupe_per_command(self):
-        """检查记录只留每条命令的最后一次：跑五遍的命令不该留五行。"""
-        a,ws=self.a,self.ws
-        ws.allow_shell=True
-        center=a._TaskRun(ws,ws.session_uuid,'r1',a.TurnBudget(),None,None)
-        for code in (1,0,0):
-            center.evidence(dict(name='run_command',state='exited',exit_code=code,detail='pytest -q'))
-        center.evidence(dict(name='run_command',state='exited',exit_code=2,detail='make lint'))
-        center.evidence(dict(name='run_command',state='exited',exit_code=0,detail='ls')) 
-        rows=center.state['checks']
-        self.assertEqual([(r['detail'],r['code']) for r in rows],
-                         [('pytest -q',0),('make lint',2),('ls',0)])
-        # diagnostics 没有命令，按工具名去重：只留最后一行
-        center.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v','syntax_ok']}))
-        center.evidence(dict(name='diagnostics',state='issues',checks={'b.py':['v','issues']}))
-        rows=center.state['checks']
-        self.assertEqual([r['name'] for r in rows],['run_command','run_command','run_command','diagnostics'])
-        self.assertEqual(rows[-1]['state'],'issues')
-
-    def test_file_owner_attribution(self):
-        """最近文件的属主：写入归最后一次编辑的人，检查只在文件首次出现时归一次。"""
-        a,ws=self.a,self.ws
-        run=a._TaskRun(ws,ws.session_uuid,'t',a.TurnBudget(),None,None)
-        key,=run.enqueue([dict(task='子代理')])
-        token=a._CHILD.set(key)
-        try:
-            run.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v1','syntax_ok']}))
-        finally:
-            a._CHILD.reset(token)
-        row=next(r for r in run.state['files'] if r['path']=='a.py')
-        self.assertEqual(row['agent'],key)
-        # 主任务再检查同一个文件：属主不变，别把子代理的活改口说成主任务的
-        run.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v1','syntax_ok']}))
-        row=next(r for r in run.state['files'] if r['path']=='a.py')
-        self.assertEqual(row['agent'],key)
-        # 主任务自己写这个文件：属主跟最后一次编辑的人走
-        run.evidence(dict(name='edit_file',state='committed',changes={'a.py':'v2'}))
-        row=next(r for r in run.state['files'] if r['path']=='a.py')
-        self.assertEqual(row['agent'],'')
-        self.assertEqual(row['status'],'unchecked')
-
-    def test_checkpoint_api(self):
-        a,ws=self.a,self.ws
-        web=a.WebSession(ws.session_uuid,self.history[0],conn_resolver=None,client_factory=None,timeout_applier=None,default_workspace=ws)
-        results=[]
-        request=SimpleNamespace(app=SimpleNamespace(workspace=ws,registry=SimpleNamespace(ensure=lambda _:web)),
-                                _json=lambda status,x:results.append((status,x)),_error=lambda status,x:results.append((status,x)),require_idle=lambda *_:True)
-        def post(**kw):
-            a.route_post_api_tasks(request,SimpleNamespace(body=dict(session=web.uuid,**kw)))
-            return results[-1]
-        edits=[]
-        for name in ['one.py','two.py']:
-            (self.root/name).write_text('a=0\n')
-            ws.read_file(name)
-            edits.append(dict(path=name,old_string='a=0',new_string='a=1'))
-        ws.multi_edit(edits=edits)
-        checkpoints=post(action='files')[1]['checkpoints']
-        self.assertEqual(len(checkpoints),2)
-        stamp=checkpoints[0]['id']
-        diff=post(action='diff',value=stamp,batch=True)[1]
-        self.assertEqual(set(diff['paths']),{'one.py','two.py'})
-        self.assertIn('+a=1',diff['diff'])
-        self.assertEqual(post(action='undo',value=stamp,batch=True)[0],400)
-        (self.root/'two.py').write_text('a=2\n')
-        self.assertEqual(post(action='undo',value=stamp,batch=True,confirm=True)[0],409)
-        self.assertEqual((self.root/'one.py').read_text(),'a=1\n')
-        (self.root/'two.py').write_text('a=1\n')
-        ws.read_file('two.py')  # 重新读取外部修改后的文件，不能绕过已有的版本保护。
-        result=post(action='undo',value=stamp,batch=True,confirm=True)
-        self.assertEqual(result[0],200,result)
-        self.assertEqual((self.root/'one.py').read_text(),'a=0\n')
-        self.assertFalse(web.active)
 
     def test_compact_restore(self):
         a,ws=self.a,self.ws

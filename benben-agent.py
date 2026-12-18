@@ -31465,7 +31465,7 @@ def _last_run(ws, sid):
         with open(path, encoding='utf8') as handle:
             data = json.load(handle)
         if (not isinstance(data,dict) or not isinstance(data.get('agents'),list)
-                or not all(isinstance(x,dict) for field in ('agents','timeline','files','checks') for x in data.get(field,[]))):
+                or not all(isinstance(x,dict) for field in ('agents','timeline') for x in data.get(field,[]))):
             return {}
         if data.get('live'):
             data.update(live=False, phase='interrupted', paused=False)
@@ -31707,7 +31707,7 @@ class _TaskRun:
         self.last_seq = 0
         _archive_previous_agents(ws, sid)
         self.state = dict(turn=turn, seq=0, start=time.time(), live=True, paused=False,
-                          agents=[], timeline=[], files=[], checks=[], phase='starting', usage={}, inputs=[])
+                          agents=[], timeline=[], phase='starting', usage={}, inputs=[])
         self.todos = self.read()
         self.rules = self.todos.get('rules', {})
         self.finished = False
@@ -32016,32 +32016,6 @@ class _TaskRun:
     def evidence(self, info):
         if not (info.get('changes') or info.get('checks') or info.get('exit_code') is not None):
             return
-        with self.lock:
-            data = self.state
-            prior = dict(role='user',_compact=True,_task_state=dict(files=data['files']))
-            known = {r.get('path') for r in data['files'] if isinstance(r, dict)}
-            result = _task_state([prior,dict(role='tool',_tool_status=info)])
-            data['files'] = result['files']
-            # 谁碰的这个文件就记谁。写入一定改属主（最后一次编辑的人）；检查
-            # 只在这个文件第一次出现时记一次 —— 否则"子代理写的、主任务检查的"
-            # 会被改口说成主任务，而子代理自己检查的文件又会显示成主任务。
-            owner = _CHILD.get()
-            changed = set(info.get('changes') or {})
-            checked = set(info.get('checks') or {})
-            for row in data['files']:
-                if row['path'] in changed or (row['path'] in checked and row['path'] not in known):
-                    row['agent'] = owner
-            if info.get('exit_code') is not None or info.get('checks'):
-                # 同一条命令只看最后一次：跑五遍留五行「退出码 0」只是噪声，
-                # 重试成功后也该只看到成功那一条。detail 就是命令本身，
-                # 没有它就退化成按工具名去重（diagnostics 这类本来也只有一行）。
-                entry = dict(name=info['name'],state=info['state'],code=info.get('exit_code'),
-                             agent=_CHILD.get(),detail=info.get('detail',''))
-                key = (entry['agent'],entry['name'],entry['detail'])
-                data['checks'] = [c for c in data['checks']
-                                  if (c.get('agent'),c.get('name'),c.get('detail','')) != key]
-                data['checks'].append(entry)
-                del data['checks'][:-40]
         if any(r['status']=='in_progress' for r in self.todos['items']):
             try:
                 _todos(self.ws,evidence=info,sid=self.sid)
@@ -49171,11 +49145,11 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div id="tc-grip" title="拖动调整宽度"></div>
     <div class="tc-head"><strong>任务中心</strong><button id="tc-hide" title="收起 (Alt+T)">收起 ×</button></div>
     <div id="tc-live" role="status"></div><div id="tc-summary"></div><div id="tc-controls"></div>
-    <div id="tc-tabs"><button>待办</button><button>计划</button><button>代理</button><button>变更</button></div>
+    <div id="tc-tabs"><button>待办</button><button>计划</button><button>代理</button></div>
     <div id="tc-body">
       <div id="tc-work"><div id="goal-dock" class="goal-dock" hidden></div><div id="tc-items"></div></div>
       <div id="tc-plan-tab" hidden><div id="tc-plan"></div><div id="tc-plan-archive" hidden></div></div>
-      <div id="tc-agents" hidden></div><div id="tc-files" hidden></div>
+      <div id="tc-agents" hidden></div>
     </div>
   </section>
 </div>
@@ -51862,7 +51836,7 @@ function tcSwitch(sid) {
   tcTicket++; tcData={session:sid}; tcPlanKey=tcWorkKey=tcAgentsKey=tcSummaryKey=tcPlanArchiveKey=''; tcPlanSeen=''; tcTodoSeen='';
   tcBudgetStamp=null;
   tcTodoSelection.clear(); tcAgentSelection.clear(); tcPlanSelection.clear();
-  for (const id of ['plan','items','agents','files','summary','controls']) tc(id).textContent='';
+  for (const id of ['plan','items','agents','summary','controls']) tc(id).textContent='';
   goalDockEl.hidden=true; currentGoal=null;
   if(tcPref==='open' && innerWidth>1020 && tcPanel.hidden) tcShow(tcTab,false);
   tcLive(); tcLoad(sid);
@@ -51879,7 +51853,7 @@ function tcShow(tab=tcTab,refresh=true) {
     tcPref='open';
     try{localStorage.setItem('tc-pref','open');}catch(e){}
   }
-  ['work','plan-tab','agents','files'].forEach((id,i)=>{
+  ['work','plan-tab','agents'].forEach((id,i)=>{
     tc(id).hidden=i!==tab; tc('tabs').children[i].setAttribute('aria-pressed',String(i===tab));
   });
   tcRender();
@@ -52052,9 +52026,9 @@ async function tcLoad(sid, params={}) {
   try {
     const history=tcData.session===sid && !!tc('items').querySelector('[data-id="history"][open]');
     const agentsHistory=tcData.session===sid && !!tc('agents').querySelector('[data-id="agents-history"][open]');
-    const data=await api('/api/tasks',{session:sid,history,agents_history:agentsHistory,action:tcTab===3&&!tcPanel.hidden?'files':'show',...params});
+    const data=await api('/api/tasks',{session:sid,history,agents_history:agentsHistory,action:'show',...params});
     if (ticket!==tcTicket || sid!==activeSessionId() || data.session!==sid) {
-      if(params.action && sid===activeSessionId() && params.action!=='files') tcLoad(sid);
+      if(params.action && sid===activeSessionId()) tcLoad(sid);
       return;
     }
     const old=tcData.run;
@@ -52093,8 +52067,7 @@ function tcEvent(sid,d) {
     if(index>=0) r.agents[index]=d.agent; else r.agents.push(d.agent);
   }
   if (d.storage_error) statusEl.textContent='任务快照保存失败';
-  if (gap || fresh || !r.live || ['tasks','agents','agent_end'].includes(d.entry.kind) ||
-      (tcTab===3 && ['changed','checked'].includes(d.entry.kind))) tcLoad(sid);
+  if (gap || fresh || !r.live || ['tasks','agents','agent_end'].includes(d.entry.kind)) tcLoad(sid);
   if (tcPaint===null) tcPaint=setTimeout(()=>{tcPaint=null;tcRender();},80);
 }
 function tcAction(action,value,session=tcData.session,turn=tcData.run?.turn,version=tcData.todo?.version,extra={}) {
@@ -52250,8 +52223,7 @@ function tcRender() {
   }
   if(tcTab===0) tcWork(t,sid);
   else if(tcTab===1) tcPlan(tcData.plan);
-  else if(tcTab===2) tcAgents(r,sid);
-  else tcFiles(r,sid);
+  else tcAgents(r,sid);
 }
 function tcWork(t,sid) {
   const key=sid+JSON.stringify(t); if (tcWorkKey===key) return;
@@ -52588,50 +52560,6 @@ function tcAgents(r,sid) {
   }
   tcApplyFoldState(box);
 }
-function tcFiles(r,sid) {
-  const box=tc('files');box.textContent='';
-  tcButton(box,'查看会话活动',()=>openContextModal(sid,'activity'));
-  tcButton(box,'复核文件版本',()=>tcLoad(sid,{action:'files'}));
-  tcNode(box,'div','最近文件与检查 · 命令退出码不代表测试覆盖');
-  for(const f of r.files||[]) {
-    const row=tcNode(box,'div',`${f.path} · ${f.agent||'主任务'}\n${f.current==='same'?'版本一致':f.current==='changed'?'文件已变更':'当前版本未确认'}`,'tc-row');
-    const state=f.current==='changed'?'stale':f.status;
-    tcBadge(row,state,({stale:'验证已过期',syntax_ok:'语法通过',issues:'发现问题',unchecked:'未检查',changed:'版本不一致',observed:'仅观察',partial:'部分检查'})[state]);
-  }
-  // 退出码 0 只说明"这条命令跑完了、没报错"，逐条铺开纯是噪声，能把一整页
-  // 挤满。失败的和结果未知的直接列出来；成功那批收进一个计数行，要看再点开。
-  const checkRow=(parent,c)=>{
-    const row=tcNode(parent,'div',`${c.agent||''} ${c.name}${c.detail?' · '+c.detail:''} ${c.code==null?'':'退出码 '+c.code}`,'tc-row');
-    const state=c.state==='unknown'?'unknown':c.code!=null?(c.code===0?'passed':'failed'):c.state;
-    tcBadge(row,state,({unknown:'结果未知',passed:'正常退出',checked:'已检查',issues:'发现问题'})[state]);
-  };
-  const checks=r.checks||[], routine=checks.filter(c=>c.code===0);
-  for(const c of checks) if(c.code!==0) checkRow(box,c);
-  if(routine.length) {
-    const ok=tcFold(box,`成功执行 · ${routine.length} 次（退出码 0）`);
-    ok.dataset.id='checks-ok';
-    ok.dataset.tone='ok';
-    for(const c of routine) checkRow(ok,c);
-  }
-  // 运行中不列检查点，但已经渲染出来的折叠块仍要还原用户的开合：这一页没有
-  // 渲染签名，80ms 一次的 tcRender 会重建它，不还原就是"点了马上又被收起"。
-  if(r.live) return tcApplyFoldState(box);
-  for(const f of [...(tcData.checkpoints||[])].reverse()) {
-    const d=tcFold(box,f.path+' · '+f.id);
-    d.dataset.id='ckpt:'+f.id;
-    for(const batch of f.batch?[false,true]:[false]) tcButton(d,batch?'审查整批':'审查差异',async()=>{
-      try {
-        const data=await api('/api/tasks',{session:sid,action:'diff',value:f.id,batch});
-        if(!d.isConnected) return;
-        tcNode(d,'pre',data.diff||'无差异');
-        tcButton(d,batch?'撤销整批':'撤销此项',async()=>{
-          if(await askConfirm({title:batch?'撤销关联的整批修改？':'撤销此项修改？',body:data.paths.join('\n')+'\n版本不匹配时拒绝撤销。'}))tcAction('undo',f.id,sid,null,null,{confirm:true,batch});
-        });
-      }catch(err){statusEl.textContent=String(err);}
-    });
-  }
-  tcApplyFoldState(box);
-}
 // 任务中心的全局摘要：原来是「运行」页顶部那几段，跟看哪个标签页无关，
 // 所以挪到面板头部常驻。默认收起，开合完全由用户决定（只在用户点过之后
 // 保持他的选择）。标题行只放上下文占用和耗时——异常不进标题，否则那行
@@ -52652,7 +52580,7 @@ function tcSummary(r, sid) {
   // 耗时每秒都在变，不能进签名：进了就会每秒重建一次 DOM，用户刚点开的折叠
   // 块被换掉、点击落空。它单独在标题里原地改文字。
   const key = JSON.stringify([ctxText, alerts.length, r.parts, r.compression, r.children_usage,
-                              r.partial_usage, r.inputs, r.unfinished, r.files?.length, r.checks?.length, sid]);
+                              r.partial_usage, r.inputs, r.unfinished, sid]);
   if (key !== tcSummaryKey) {
     tcSummaryKey = key;
     // 默认收起；用户点开过才按他的选择还原（tcFoldState）。
@@ -52679,7 +52607,7 @@ function tcSummaryBody(body, r, sid, usage, alerts) {
   if (c) tcNode(body, 'div', `最近压缩 ${c.at} · ${c.before} → ${c.after} tokens\n空摘要重试 ${c.empty_retries} · 超限重试 ${c.overflow_retries}`, 'tc-row');
   if (r.children_usage) tcNode(body, 'div', `子代理合计 ${usage(r.children_usage)}${r.partial_usage?'（部分用量未知）':''}`);
   if (r.inputs?.length) tcNode(body, 'div', '待处理指令：' + r.inputs.join('\n'), 'tc-warn');
-  if (r.turn && !r.live) tcNode(body, 'div', `未完成 ${r.unfinished??'—'} · 近期文件 ${r.files?.length||0} · 检查记录 ${r.checks?.length||0}`);
+  if (r.turn && !r.live) tcNode(body, 'div', `未完成 ${r.unfinished??'—'}`);
   if (alerts.length) {
     const d = tcFold(body, '近期异常及重试 · ' + alerts.length);
     for (const e of alerts.slice(-10)) tcNode(d, 'div', `${tcLabels[e.kind]} ${e.detail}`);
@@ -52703,7 +52631,7 @@ async function tcSlash(cmd,arg){
   if(cmd==='todo'&&['add','restore','cancel'].includes(op))return tcAction('todo',[op==='add'?{title:arg.slice(4)}:op==='restore'?{id:value,restore:true}:{id:value,status:'cancelled',reason:reason||'用户取消'}]);
   statusEl.textContent='用法：/todo all | history | archive | clear | add 标题 | cancel ID | restore ID，/agents stop ID';
 }
-if (tcPanel && tc('tabs')?.children?.length===4) {
+if (tcPanel && tc('tabs')?.children?.length===3) {
   tcReady=true;
   try { tcPref=localStorage.getItem('tc-pref')||'';tcPanel.style.setProperty('--tc-width',(Number(localStorage.getItem('tc-width'))||350)+'px'); }catch(e){}
   tc('open').onclick=()=>tcPanel.hidden?tcShow():tcHide();
@@ -53267,7 +53195,16 @@ async function api(path, body) {
   }
   const res = await fetch(path, options);
   const text = await res.text();
-  if (!res.ok) throw new Error(text || res.statusText);
+  if (!res.ok) {
+    // 服务端的错误是 {"error": "..."}：只把里面那句话给用户看，别把整段
+    // JSON（带引号大括号）原样丢到状态栏上。
+    let message = text || res.statusText;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.error === "string" && parsed.error) message = parsed.error;
+    } catch (_) {}
+    throw new Error(message);
+  }
   return text ? JSON.parse(text) : {};
 }
 
@@ -72433,22 +72370,6 @@ def route_post_api_plan_rollback(self, request):
     })
     return
 
-def _center_files(ws, run):
-    # Only recheck files under this workspace. A persisted path is not authorization.
-    root = os.path.realpath(ws.root)
-    for row in run.get('files',[]):
-        try:
-            path = ws._resolve(row['path'])
-            if (os.path.commonpath([root,path]) != root or not os.path.isfile(path) or
-                    os.path.getsize(path)>10*1024*1024):
-                row['current']='unknown'
-                continue
-            digest = _disk_digest(path)
-            row['current'] = 'same' if digest and _edit_version(path,digest)==row['version'] else 'changed'
-        except (ValueError,OSError,ToolError):
-            row['current']='unknown'
-
-
 def route_post_api_tasks(self, request):
     body, ws = request.body, self.app.workspace
     sid = body.get('session')
@@ -72476,47 +72397,7 @@ def route_post_api_tasks(self, request):
                 if not run or run.state['turn']!=body.get('turn'):
                     return self._error(409,'turn changed; refresh')
                 run.control(action,body.get('value'))
-            elif action in ('diff','undo'):
-                if not self.require_idle(session,'review checkpoints'):
-                    return
-                stamp = body.get('value')
-                items = ws.checkpoint_store.list(ws._checkpoint_namespace())
-                item = next((i for i in items if i['stamp']==stamp),None)
-                if item is None:
-                    raise ToolError('checkpoint not found')
-                batch = body.get('batch',False)
-                if type(batch) is not bool:
-                    raise ToolError('batch must be boolean')
-                members = [i for i in items if i['group']==item['group']] if batch else [item]
-                if batch and (not item['group'] or len(members)!=item['count']):
-                    raise ToolError('batch unavailable or incomplete')
-                previews = []
-                root = os.path.realpath(ws.root)
-                for member in members:
-                    path = ws._resolve(member['path'])
-                    if path!=member['path'] or os.path.commonpath([path,root])!=root or not os.path.isfile(path):
-                        raise ToolError('checkpoint outside workspace or unavailable')
-                    if member['bytes']>1048576 or os.path.getsize(path)>1048576:
-                        raise ToolError('preview too large')
-                    if action=='diff':
-                        old = ws.checkpoint_store.preview(ws._checkpoint_namespace(),member['stamp'],member['bytes']+1)
-                        if member['bytes'] and not old:
-                            raise ToolError('checkpoint not readable')
-                        with open(path,encoding='utf8',newline='') as f:
-                            new = f.read()
-                        label = ws._display(path)
-                        patch = ''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),fromfile='checkpoint/'+label,tofile='disk/'+label))
-                        previews.append(_compact_clean(patch)[:60000])
-                if action=='diff':
-                    return self._json(200,dict(diff='\n'.join(previews),paths=[ws._display(i['path']) for i in members]))
-                if body.get('confirm') is not True or not session.begin_turn():
-                    raise ToolError('explicit confirmation and idle session required')
-                try:
-                    _turn_context().approval = lambda name, detail: name=='undo'
-                    ws.dispatch('undo',dict(stamp=stamp,batch=body.get('batch',False)))
-                finally:
-                    session.end_turn(session.cancel)
-            elif action not in ('show','files'):
+            elif action != 'show':
                 raise ToolError('unknown task action')
             result = dict(session=sid,todo=_todos(ws,history=body.get('history') is True),run=_run_snapshot(ws,sid),**session.plan_state())
             archived_agents = _read_agent_history(ws, sid)['agents']
@@ -72531,10 +72412,6 @@ def route_post_api_tasks(self, request):
             messages = session.message_list()
             if len(messages)>1 and messages[1].get('_compression'):
                 result['run']['compression'] = messages[1]['_compression']
-            if action in ('files','undo'):
-                _center_files(ws,result['run'])
-                result['checkpoints'] = [dict(id=i['stamp'],path=ws._display(i['path']),batch=bool(i['group'] and i['count']>1))
-                                         for i in ws.checkpoint_store.list(ws._checkpoint_namespace())[-30:]]
             self._json(200,result)
     except (ToolError,CheckpointError,ValueError,OSError) as exc:
         self._error(409 if 'conflict' in str(exc) else 400,str(exc))

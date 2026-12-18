@@ -681,7 +681,7 @@ CHECK = r'''
   check(document.documentElement.scrollWidth<=innerWidth+1 && sendEl.getBoundingClientRect().right<=innerWidth+1,'窄屏溢出');
   const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t28',status:'in_progress',title:'<img src=x>排版',
       details:'第一步的细节\n第二行',evidence:'pytest 3 passed'}],summary:'本批全部跑完，覆盖通过'},
-    run:{turn:'r1',seq:4,live:true,start:Date.now()/1000,last:Date.now()/1000,agents:[{id:'a1',batch:'b1',task:'检查',status:'running',steps:3}],timeline:[],files:[{path:'app.py',current:'changed'}]},
+    run:{turn:'r1',seq:4,live:true,start:Date.now()/1000,last:Date.now()/1000,agents:[{id:'a1',batch:'b1',task:'检查',status:'running',steps:3}],timeline:[]},
     plan:{id:'p',status:'submitted',steps:[{id:'s',title:'确认步骤'}]},goal:null};
   fixture.todo.items.push(...['completed','blocked','pending','cancelled'].map((status,i)=>({id:'t'+(i+2),status,title:'状态示例'})));
   fixture.todo.history=[{id:'t18',batch:2,status:'completed',title:'另一批'},{id:'t9',batch:1,status:'completed',title:'已归档测试',files:[{path:'test.py',status:'syntax_ok'}]}];
@@ -694,7 +694,6 @@ CHECK = r'''
   fixture.run.agents[1].trace=[
     {kind:'tool',id:'c2',step:2,name:'run_command',args:'{"command":"false"}',result:'error: exit code: 1',status:'error',duration_ms:120,start:1},
   ];
-  fixture.run.checks=[{name:'run_command',state:'exited',code:1},{name:'run_command',state:'exited',code:0}];
   fixture.agents_history=[
     {id:'aold1',run:'r0',batch:'b0',task:'旧批次任务',status:'completed',end:1,steps:1,usage:{total_tokens:5},trace:[{kind:'tool',id:'c0',step:1,name:'read_file',args:'{"path":"old.py"}',result:'旧内容',status:'ok',duration_ms:10,start:1}]},
     {id:'aold2',run:'r1',batch:'b1',task:'旧批次二',status:'failed',end:1,steps:1,usage:{},trace:[]}
@@ -735,9 +734,13 @@ CHECK = r'''
   toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
   toggle.click();await tick();
   }
-  // 任务中心有四个标签页（待办/计划/代理/变更），待批准的计划会把面板自动
+  // 任务中心有三个标签页（待办/计划/代理），待批准的计划会把面板自动
   // 切到「计划」（索引 1），所以这里先回「待办」（索引 0）再校对清单。
   tc('tabs').children[0].click();await tick();
+  // 「变更」页签已整页移除：只剩三个页签，面板里也不再渲染那一块。
+  check(tc('tabs').children.length===3 && [...tc('tabs').children].every(b=>b.textContent!=='变更'),
+    '任务中心页签数不对：'+[...tc('tabs').children].map(b=>b.textContent).join(','));
+  check(!tc('files') && !document.getElementById('tc-files'),'变更面板还在');
   check(!tcPanel.hidden && tc('items').textContent.includes('排版')&&!tc('items').querySelector('img'),'任务清单缺失或未转义');
   check(tc('plan').textContent.includes('确认步骤'),'计划未迁移');
   {
@@ -1387,29 +1390,19 @@ CHECK = r'''
       '耗时未原地刷新 '+before+' -> '+(after&&after.textContent));
     a1.start=savedStart; tcData.run.last=savedLast; tcRender();
   }
-  tc('tabs').children[3].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');
-  check([...tc('files').querySelectorAll('.tc-badge')].map(b=>b.dataset.tone).join(',')==='warn,fail,ok','过期、失败、正常退出颜色');
-  // 退出码 0 的命令太多，收进一个折叠计数行：失败的直接列出来，成功的默认收起
+  // api() 把服务端的 {"error": "..."} 拆成一句人话，别把整段 JSON 丢给用户
   {
-    const okFold=tc('files').querySelector('details[data-id="checks-ok"]');
-    check(!!okFold && !okFold.open && okFold.dataset.tone==='ok',
-      '成功执行未折叠或颜色不对 '+(okFold&&okFold.outerHTML.slice(0,120)));
-    check(okFold.querySelector('summary').textContent.includes('成功执行 · 1 次'),
-      '成功计数不对 '+okFold.querySelector('summary').textContent);
-    const failed=[...tc('files').querySelectorAll(':scope > div.tc-row')]
-      .filter(r=>r.textContent.includes('退出码 1'));
-    check(failed.length===1 && !failed[0].closest('details'),
-      '失败的命令应直接列在折叠块外');
-    check(okFold.querySelectorAll('.tc-row').length===1,'成功明细没进折叠块');
-    // 命令本身要显示出来：只看「run_command 退出码 0」看不出跑了什么
-    okFold.open=true; okFold.dispatchEvent(new Event('toggle'));
-    tcData.run.checks[1].detail='pytest -q';
-    tcRender();
-    const reopened=tc('files').querySelector('details[data-id="checks-ok"]');
-    check(reopened.open && reopened.textContent.includes('pytest -q'),
-      '命令未显示或用户展开状态丢失 '+reopened.textContent.slice(0,80));
-    delete tcData.run.checks[1].detail;
-    tcRender();
+    const savedApi=api, savedFetch=window.fetch;
+    api=initialApi;
+    window.fetch=async()=>new Response(JSON.stringify({error:'preview too large'}),{status:400});
+    let shown='';
+    try { await api('/api/tasks',{action:'diff'}); } catch (err) { shown=(err&&err.message)||String(err); }
+    check(shown==='preview too large','api 错误信息没有拆开：'+JSON.stringify(shown));
+    window.fetch=async()=>new Response('plain failure',{status:500});
+    let shown2='';
+    try { await api('/api/tasks',{}); } catch (err) { shown2=(err&&err.message)||String(err); }
+    check(shown2==='plain failure','非 JSON 错误信息不该被吞：'+JSON.stringify(shown2));
+    window.fetch=savedFetch;api=savedApi;
   }
   const event={turn:'r1',seq:5,start:fixture.run.start,live:true,phase:'request',entry:{kind:'request',at:Date.now()/1000,detail:'首字等待'}};
   tcEvent('abcd5678',event);tcEvent('abcd5678',event);tcEvent('abcd9999',{...event,seq:6});
