@@ -75,7 +75,7 @@ with open(config_path, "w", encoding="utf-8") as handle:
             },
         },
         "defaults": {
-            "max_steps": 20,
+            "budget": {"max_model_calls": 20},
             "stream": True,
             "confirm": False,
         },
@@ -161,7 +161,7 @@ try:
     for element_id in (
         "set-permissions-mode", "set-permission-rules",
         "set-sandbox-mode", "set-sandbox-network",
-        "set-sandbox-on-denial", "set-budget-seconds",
+        "set-sandbox-on-denial", "set-budget-seconds", "set-todo-strict",
         "set-trace-enabled", "set-notifications-enabled",
         "set-trace-days", "set-checkpoint-days",
         "set-notification-days", "set-audit-days",
@@ -169,8 +169,12 @@ try:
         check("settings html has " + element_id, f'id="{element_id}"' in html)
 
     data = api("/api/settings")
-    check("settings max steps", data["defaults"]["max_steps"] == 20, data)
-    check("settings builtin", data["builtin"]["max_steps"] == 200, data["builtin"])
+    check("settings max model calls", data["defaults"]["budget"]["max_model_calls"] == 20, data)
+    check("settings todo strict default off",
+          data["defaults"]["todo"]["strict"] is False, data["defaults"].get("todo"))
+    check("settings builtin todo strict off",
+          data["builtin"]["todo"]["strict"] is False, data["builtin"].get("todo"))
+    check("settings builtin budget", data["builtin"]["budget"]["max_model_calls"] == 0, data["builtin"])
     check("settings live keys", "confirm" in data["live_keys"], data["live_keys"])
     check("settings restart keys", "skills" in data["restart_keys"], data["restart_keys"])
     check("settings runtime confirm", data["runtime"]["confirm"] is False, data["runtime"])
@@ -185,16 +189,20 @@ try:
             "stream": False,
             "plan_mode": False,
             "skills": True,
-            "max_steps": 50,
+            "budget": {"max_model_calls": 50},
+            "todo": {"strict": True},
             "web": {"host": "127.0.0.1", "port": 9999},
         },
     })
     check("settings saved confirm", saved["defaults"]["confirm"] is True, saved)
-    check("settings saved steps", saved["defaults"]["max_steps"] == 50, saved)
+    check("settings saved model calls", saved["defaults"]["budget"]["max_model_calls"] == 50, saved)
     check("settings applied confirm", "confirm" in saved["applied"], saved)
     check("settings applied stream", "stream" in saved["applied"], saved)
     check("settings restart skills", "skills" in saved["restart_required"], saved)
-    check("settings restart steps", "max_steps" in saved["restart_required"], saved)
+    check("settings budget is live", "budget" in saved["applied"], saved)
+    check("settings todo strict saved",
+          saved["defaults"]["todo"]["strict"] is True, saved["defaults"].get("todo"))
+    check("settings todo is live", "todo" in saved["applied"], saved)
     check("settings runtime confirm true", saved["runtime"]["confirm"] is True, saved["runtime"])
     check("settings runtime stream false", saved["runtime"]["stream"] is False, saved["runtime"])
     check("settings runtime thinking true", saved["runtime"]["show_thinking"] is True, saved["runtime"])
@@ -257,7 +265,8 @@ try:
     defaults = saved_config["defaults"]
     check("config saved confirm", defaults["confirm"] is True, defaults)
     check("config saved skills", defaults["skills"] is True, defaults)
-    check("config saved steps", defaults["max_steps"] == 50, defaults)
+    check("config saved model calls", defaults["budget"]["max_model_calls"] == 10, defaults)
+    check("config saved todo strict", defaults["todo"]["strict"] is True, defaults.get("todo"))
     check("config saved web port", defaults["web"]["port"] == 9999, defaults)
     check("config keeps connection", "test" in saved_config["connections"], saved_config)
     check(
@@ -281,10 +290,10 @@ try:
     check("settings invalid sandbox mode", code == 400, code)
     code, _text = request(
         "/api/settings",
-        {"defaults": {"max_steps": 0}},
+        {"defaults": {"budget": {"max_model_calls": 999999}}},
         expect_error=True,
     )
-    check("settings invalid steps", code == 400, code)
+    check("settings invalid model calls", code == 400, code)
     code, _text = request(
         "/api/settings",
         {"defaults": {"cwd": "/definitely/not/a/real/dir"}},
@@ -308,7 +317,7 @@ try:
         unchanged = json.load(handle)
     check(
         "invalid save leaves config",
-        unchanged["defaults"]["max_steps"] == 50,
+        unchanged["defaults"]["budget"]["max_model_calls"] == 10,
         unchanged["defaults"],
     )
 

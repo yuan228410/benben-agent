@@ -4,6 +4,7 @@
 Run: python3 tests/test_message_model.py
 """
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -73,6 +74,46 @@ cleaned = agent.clean_assistant_message({
 check("cleaned tool call", cleaned["tool_calls"][0]["function"]["name"] == "read_file", cleaned)
 check("cleaned action kept", cleaned.get("_generated_images") == [{"ref": "r1"}], list(cleaned))
 check("cleaned output is a dict", isinstance(cleaned, dict), type(cleaned))
+
+print("\n== 4. markdown display flag on user messages ==")
+# 批准后的计划走用户消息路径（模型必须真的收到它），但要按 markdown 显示。
+marked = agent.build_user_message("## 目标\n- 步骤", None, None, None, markdown=True)
+check("markdown flag set", marked.get("_markdown") is True, marked)
+check("markdown flag default off", "_markdown" not in agent.build_user_message("普通"), )
+marked_img = agent.build_user_message(
+    "## 目标", [("data:image/png;base64,AAA", "a.png")], None, None, markdown=True)
+check("markdown flag survives the image path", marked_img.get("_markdown") is True, marked_img)
+view = agent.history_view([{"role": "system", "content": "s"}, marked], include_tools=True)
+item = next(x for x in view if x["role"] == "user")
+check("history_view exposes markdown flag", item.get("markdown") is True, item)
+plain_view = agent.history_view([{"role": "system", "content": "s"}, agent.build_user_message("普通")])
+check("history_view omits it for plain messages",
+      "markdown" not in plain_view[-1], plain_view[-1])
+# 下划线字段是本地的：发出去的请求里不能出现。
+payload = agent.ChatClient("https://example.invalid/v1", "", "m")._build_payload(
+    [{"role": "system", "content": "s"}, marked], [])
+sent = payload["messages"][-1]
+check("openai payload drops the local flag",
+      sent == {"role": "user", "content": "## 目标\n- 步骤"}, sent)
+_, converted = agent._to_anthropic_messages([{"role": "system", "content": "s"}, marked])
+check("anthropic payload has no local flag", "_markdown" not in json.dumps(converted), converted)
+
+# 老会话里没有 _markdown 字段（那时还没有这个标记），按执行消息的固定开头认。
+legacy = ("计划 plan-12345678（修订 2）已批准，请严格按下面的计划执行。全部步骤。\n\n"
+          "## 目标\n- 步骤")
+legacy_view = agent.history_view([
+    {"role": "system", "content": "s"},
+    {"role": "user", "content": legacy},
+    {"role": "user", "content": "计划 xxx 已批准"},
+    {"role": "user", "content": "普通问题"},
+])
+check("legacy plan hand-off is rendered as markdown",
+      legacy_view[0].get("markdown") is True, legacy_view[0])
+check("near-miss text stays plain",
+      not legacy_view[1].get("markdown") and not legacy_view[2].get("markdown"),
+      [legacy_view[1].get("markdown"), legacy_view[2].get("markdown")])
+check("no _markdown field is invented on disk",
+      "_markdown" not in json.dumps(legacy_view, ensure_ascii=False))
 
 print()
 if failures:

@@ -332,6 +332,56 @@ class Tasks(unittest.TestCase):
         a._center_command(w,'/todo delete t2')
         self.assertEqual(json.loads(w.todo(history=True))['history'],[])
 
+    def test_batch_cancel_todo_by_user(self):
+        """面板上的「取消未完成」：一批 patch 一次提交，只填一次原因。"""
+        a,w=self.a,self.ws
+        w.todo([dict(title='一',status='in_progress'),dict(title='二'),
+                dict(title='三',status='blocked',reason='等接口')],0)
+        state=json.loads(w.todo())
+        version=state['version']
+        patches=[dict(id=r['id'],status='cancelled',reason='批量不需要了') for r in state['items']]
+        after=a._todos(w,patches,version,user=True)
+        self.assertEqual(after['version'],version+1)          # 一次提交只涨一个版本
+        self.assertTrue(all(r['status']=='cancelled' for r in after['items']))
+        self.assertTrue(all(r.get('user_cancelled') for r in after['items']))
+        # 取消后模型不能接着做，也不能重建同名项
+        with self.assertRaises(a.ToolError):
+            w.todo([dict(id=state['items'][0]['id'],status='in_progress')],after['version'])
+        with self.assertRaises(a.ToolError):
+            w.todo([dict(title='二')],after['version'])
+        # 用户可逐条恢复成待办
+        restored=a._todos(w,[dict(id=state['items'][0]['id'],restore=True)],after['version'],user=True)
+        row=next(r for r in restored['items'] if r['id']==state['items'][0]['id'])
+        self.assertEqual(row['status'],'pending')
+        self.assertFalse(row.get('user_cancelled'))
+
+    def test_todo_details_evidence_summary(self):
+        a,w=self.a,self.ws
+        # 强制模式默认关闭；这段测的就是打开后的规则。
+        w.todo_strict=True
+        state=json.loads(w.todo([dict(title='改配置',details='只改 rules 段\n保留其余',status='in_progress')],0))
+        row=state['items'][0]
+        self.assertEqual(row['details'],'只改 rules 段\n保留其余')
+        version=state['version']
+        # 完成必须带证据
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id=row['id'],status='completed')],version)
+        self.assertIn('completed requires evidence',str(ctx.exception))
+        # 没有总结时不允许把清单全部结束
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id=row['id'],status='completed',evidence='pytest 12 passed')],version)
+        self.assertIn('checklist finished',str(ctx.exception))
+        state=json.loads(w.todo([dict(id=row['id'],status='completed',evidence='pytest 12 passed')],version,
+                                summary='配置改完，测试通过'))
+        self.assertEqual(state['summary'],'配置改完，测试通过')
+        self.assertEqual(state['items'][0]['evidence'],'pytest 12 passed')
+        # 总结跟着批次归档，当前清单清空
+        state=json.loads(w.todo([dict(title='下一批')],state['version']))
+        self.assertNotIn('summary',state)
+        hist=json.loads(w.todo(history=True))
+        self.assertEqual(hist['batch_summaries'][str(hist['history'][0]['batch'])],'配置改完，测试通过')
+        self.assertEqual([r['title'] for r in hist['history']],['改配置'])
+
     def test_agent_history_archive_and_delete(self):
         a,ws=self.a,self.ws
         sid='abc12345'
@@ -526,6 +576,47 @@ class Tasks(unittest.TestCase):
         self.assertEqual(live,replay)
         self.assertEqual([x['ok'] for x in live],[True,False,False])
         self.assertEqual([x['state'] for x in live],['returned','issues','failed'])
+
+    def test_check_records_dedupe_per_command(self):
+        """检查记录只留每条命令的最后一次：跑五遍的命令不该留五行。"""
+        a,ws=self.a,self.ws
+        ws.allow_shell=True
+        center=a._TaskRun(ws,ws.session_uuid,'r1',a.TurnBudget(),None,None)
+        for code in (1,0,0):
+            center.evidence(dict(name='run_command',state='exited',exit_code=code,detail='pytest -q'))
+        center.evidence(dict(name='run_command',state='exited',exit_code=2,detail='make lint'))
+        center.evidence(dict(name='run_command',state='exited',exit_code=0,detail='ls')) 
+        rows=center.state['checks']
+        self.assertEqual([(r['detail'],r['code']) for r in rows],
+                         [('pytest -q',0),('make lint',2),('ls',0)])
+        # diagnostics 没有命令，按工具名去重：只留最后一行
+        center.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v','syntax_ok']}))
+        center.evidence(dict(name='diagnostics',state='issues',checks={'b.py':['v','issues']}))
+        rows=center.state['checks']
+        self.assertEqual([r['name'] for r in rows],['run_command','run_command','run_command','diagnostics'])
+        self.assertEqual(rows[-1]['state'],'issues')
+
+    def test_file_owner_attribution(self):
+        """最近文件的属主：写入归最后一次编辑的人，检查只在文件首次出现时归一次。"""
+        a,ws=self.a,self.ws
+        run=a._TaskRun(ws,ws.session_uuid,'t',a.TurnBudget(),None,None)
+        key,=run.enqueue([dict(task='子代理')])
+        token=a._CHILD.set(key)
+        try:
+            run.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v1','syntax_ok']}))
+        finally:
+            a._CHILD.reset(token)
+        row=next(r for r in run.state['files'] if r['path']=='a.py')
+        self.assertEqual(row['agent'],key)
+        # 主任务再检查同一个文件：属主不变，别把子代理的活改口说成主任务的
+        run.evidence(dict(name='diagnostics',state='checked',checks={'a.py':['v1','syntax_ok']}))
+        row=next(r for r in run.state['files'] if r['path']=='a.py')
+        self.assertEqual(row['agent'],key)
+        # 主任务自己写这个文件：属主跟最后一次编辑的人走
+        run.evidence(dict(name='edit_file',state='committed',changes={'a.py':'v2'}))
+        row=next(r for r in run.state['files'] if r['path']=='a.py')
+        self.assertEqual(row['agent'],'')
+        self.assertEqual(row['status'],'unchecked')
 
     def test_checkpoint_api(self):
         a,ws=self.a,self.ws

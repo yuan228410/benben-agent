@@ -35,6 +35,7 @@ else:
         "formatLatencyValue", "stopLatencyTimer", "clearLatencyMeter",
         "renderLatencyMeter", "applyLatencyData", "ensureLatencyTimer",
         "updateLatencyFromEvent", "finishLatencyMeter",
+        "thinkingChars",
         "updateThinkingSummary", "stopThinkingTimer", "ensureThinkingTimer",
         "beginStreamThinking",
         "appendStreamThinking", "finishStreamThinking", "endStreamThinking",
@@ -169,14 +170,14 @@ console.log(JSON.stringify(out));
         check("latency timer cleared", out["timerCleared"] is True, out)
         check("thinking starts active", out["thinkingStart"].startswith("thinking…"), out)
         check("thinking live duration updates", "thinking… 500ms" in out["thinkingLive"], out)
-        check("thinking finish shows duration", out["thinkingDone"] == "thinking done · 1.2s", out)
+        check("thinking finish shows duration and chars", out["thinkingDone"] == "thinking done · 1.2s · 1 chars", out)
         check("thinking timer cleared", out["thinkingTimerCleared"] is True, out)
-        check("finished duration is not recomputed", out["thinkingDoneStable"] == "thinking done · 1.2s", out)
+        check("finished duration is not recomputed", out["thinkingDoneStable"] == "thinking done · 1.2s · 1 chars", out)
         check("thinking can resume", out["thinkingResumed"].startswith("thinking…"), out)
         check("resume reuses the same block", out["thinkingSameBlock"] is True, out)
-        check("resumed thinking completes", out["thinkingResumeDone"] == "thinking done · 1.8s", out)
+        check("resumed thinking completes", out["thinkingResumeDone"] == "thinking done · 1.8s · 3 chars", out)
         check("thinking block cleared", out["thinkingCleared"] is True, out)
-        check("history thinking summary", out["historySummary"] == "thinking done · 1.5s", out)
+        check("history thinking summary", out["historySummary"] == "thinking done · 1.5s · 3 chars", out)
         check("history thinking ttft title", out["historyTitle"] == "thinking first 250ms", out)
         check("history thinking body", out["historyBody"] == "旧思考", out)
 

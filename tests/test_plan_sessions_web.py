@@ -37,6 +37,71 @@ class ModelHandler(BaseHTTPRequestHandler):
                 for part in text
                 if isinstance(part, dict)
             )
+        if "fail step" in text:
+            # 两步：先把 s1 置 running，再失败 —— 计划随之进入 failed。
+            message = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_run",
+                        "type": "function",
+                        "function": {
+                            "name": "update_plan_step",
+                            "arguments": json.dumps({"step_id": "s1", "status": "running"}),
+                        },
+                    },
+                    {
+                        "id": "call_fail",
+                        "type": "function",
+                        "function": {
+                            "name": "update_plan_step",
+                            "arguments": json.dumps({"step_id": "s1", "status": "failed",
+                                                     "note": "boom"}),
+                        },
+                    },
+                ],
+            }
+            finish = "tool_calls"
+            body = json.dumps({
+                "choices": [{"message": message, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if "replan now" in text:
+            message = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_replan",
+                    "type": "function",
+                    "function": {
+                        "name": "replan_plan",
+                        "arguments": json.dumps({
+                            "plan": "Session A plan v2",
+                            "objective": "Session A objective v2",
+                            "steps": [{"id": "s1", "title": "One again"}],
+                            "reason": "retry",
+                        }),
+                    },
+                }],
+            }
+            finish = "tool_calls"
+            body = json.dumps({
+                "choices": [{"message": message, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if "make plan" in text:
             message = {
                 "role": "assistant",
@@ -352,7 +417,46 @@ try:
         response.close()
     runtime = api_json("/api/runtime")
     plan = runtime.get("plan") or {}
-    check("replan has history", bool(plan.get("history")), plan)
+    check("rejected drafts stay out of revision history",
+          plan.get("history") == [], plan.get("history"))
+    # 走一遍真实的"批准 → 失败 → replan"，历史修订里才会有可回滚的版本。
+    code, text = api("/api/plan/approve", {
+        "plan_id": plan.get("id"),
+        "revision": plan.get("revision"),
+        "mode": "all",
+    })
+    check("approve the reworked plan", code == 200, text)
+    response = chat_stream("fail step")
+    try:
+        done, events = read_until_done(response)
+        check("failed step turn done", done is not None, events[-5:])
+    finally:
+        response.close()
+    runtime = api_json("/api/runtime")
+    failed_plan = runtime.get("plan") or {}
+    check("step failure marks the plan failed",
+          failed_plan.get("status") == "failed", failed_plan.get("status"))
+    response = chat_stream("replan now")
+    try:
+        done, events = read_until_done(response)
+        check("replan turn done", done is not None, events[-5:])
+    finally:
+        response.close()
+    runtime = api_json("/api/runtime")
+    plan = runtime.get("plan") or {}
+    check("replan keeps the failed version in history", bool(plan.get("history")), plan)
+    # replan 之后不再回到"待批准"：批准范围沿用，重新进入执行。
+    # 这里脚本化的模型不再更新步骤，于是随后按"停摆"规则又变成 failed，
+    # 所以只看有没有重新走批准这一步。
+    check("replan resumes without asking for approval",
+          runtime.get("plan_pending") is False
+          and bool((plan.get("approval") or {}).get("reapproved_at"))
+          and plan.get("revision") == 3,
+          (plan.get("status"), runtime.get("plan_pending"), plan.get("revision"),
+           plan.get("approval")))
+    kept = {step["id"]: step["status"] for step in plan.get("steps") or []}
+    check("replan keeps finished work and the missed step",
+          kept.get("s1") == "failed" and kept.get("s2") == "pending", kept)
     code, text = api("/api/plan/rollback", {
         "plan_id": plan.get("id"),
         "revision": plan["history"][0]["revision"],

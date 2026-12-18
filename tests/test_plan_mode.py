@@ -93,7 +93,7 @@ check(
 # ---------- submit_plan ----------
 blocked_ws = new_workspace()
 try:
-    blocked_ws.dispatch("submit_plan", {"plan": "x"})
+    blocked_ws.dispatch("submit_plan", {"plan": "x", "objective": "目标"})
     check("submit_plan blocked outside plan mode", False, "no error raised")
 except agent.ToolError as exc:
     check(
@@ -121,7 +121,7 @@ check("submit_plan not approved yet", ws.plan_result["approved"] is False, ws.pl
 
 ws.plan_result = None
 try:
-    ws.dispatch("submit_plan", {"plan": "   "})
+    ws.dispatch("submit_plan", {"plan": "   ", "objective": "空计划"})
     check("submit_plan rejects empty plan", False, "no error raised")
 except agent.ToolError as exc:
     check("submit_plan rejects empty plan", "must not be empty" in str(exc), str(exc))
@@ -185,7 +185,7 @@ class PlanClient:
         self.last_finish_reason = "stop"
         self.calls = 0
         self.tool_name = tool_name
-        self.arguments = arguments if arguments is not None else {"plan": "## 目标\n做事"}
+        self.arguments = arguments if arguments is not None else {"plan": "## 目标\n做事", "objective": "做事"}
 
     def chat(self, messages, tools, on_delta=None, cancel_event=None):
         self.calls += 1

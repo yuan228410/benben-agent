@@ -962,10 +962,40 @@ try:
     check("web trash size", trash_payload["total_size"] > 0, trash_payload)
     restored_payload = api_json("/api/session/restore", {"session": trash_uuid})
     check("web restore", restored_payload["restored"] == trash_uuid, restored_payload)
+    check("web restore workspace present",
+          restored_payload["workspace"] == os.path.realpath(original_workspace), restored_payload)
+    check("existing workspace is not reported missing",
+          restored_payload["workspace_missing"] is False, restored_payload)
     check(
         "web restore list",
         any(row["uuid"] == trash_uuid for row in api_json("/api/sessions")["sessions"]),
     )
+    # 会话记录里的工作区已经没了（比如 worktree 被移除）：恢复照常成功，
+    # 但要把 workspace_missing 报出来让界面提示。
+    gone_uuid = "ffee0011"
+    gone_dir = os.path.join(tempfile.gettempdir(), "benben-gone-worktree-xyz")
+    never_existed = gone_dir not in (None, "") and not os.path.isdir(gone_dir)
+    with open(
+        os.path.join(sessions_dir, "trash", f"997-20261123-{gone_uuid}.jsonl"),
+        "w",
+        encoding="utf-8",
+    ) as handle:
+        handle.write(json.dumps({
+            "_type": "meta",
+            "version": 1,
+            "uuid": gone_uuid,
+            "sequence": 997,
+            "created": "2026-11-23T10:00:00",
+            "model": "m",
+            "workspace": gone_dir,
+        }) + "\n")
+        handle.write(json.dumps({"role": "user", "content": "gone workspace"}) + "\n")
+    gone_payload = api_json("/api/session/restore", {"session": gone_uuid})
+    check("restore still succeeds for a missing workspace",
+          gone_payload["restored"] == gone_uuid, gone_payload)
+    check("restore reports the missing workspace",
+          never_existed and gone_payload["workspace_missing"] is True
+          and gone_payload["workspace"] == gone_dir, gone_payload)
     permanent_uuid = "dd44ee55"
     with open(
         os.path.join(ws_dir, f"996-20261123-{permanent_uuid}.jsonl"),

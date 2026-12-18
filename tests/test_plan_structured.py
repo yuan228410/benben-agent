@@ -55,13 +55,31 @@ try:
     check("questions normalized", len(record["questions"]) == 2, record["questions"])
     check("record is submitted", record["status"] == "submitted", record)
 
-    legacy = agent.normalize_plan_submission("只有一段 Markdown 计划")
-    check("legacy plan gets one step", len(legacy["steps"]) == 1, legacy["steps"])
+    # objective 是必填：以前缺了会拿 plan 正文第一行顶上，正文以 `## 目标`
+    # 开头时就得到「目标」这个词，等于没有目标。
     try:
-        agent.normalize_plan_submission("")
+        agent.normalize_plan_submission("只有一段 Markdown 计划", "")
+        check("missing objective rejected", False, "no error")
+    except agent.ToolError as exc:
+        check("missing objective rejected", "objective is required" in str(exc), str(exc))
+    legacy = agent.normalize_plan_submission("只有一段 Markdown 计划", "把登录修好")
+    check("legacy plan gets one step", len(legacy["steps"]) == 1, legacy["steps"])
+    check("objective kept for a body-only plan", legacy["objective"] == "把登录修好", legacy)
+    derived = agent.normalize_plan_submission(
+        "", "导出报表", [{"title": "加导出按钮"}],
+    )
+    check("plan body derived from objective and steps",
+          "导出报表" in derived["plan"] and "加导出按钮" in derived["plan"], derived["plan"])
+    try:
+        agent.normalize_plan_submission("", "只有目标没有步骤和正文")
         check("empty plan rejected", False, "no error")
-    except agent.ToolError:
-        check("empty plan rejected", True)
+    except agent.ToolError as exc:
+        check("empty plan rejected", "plan must not be empty" in str(exc), str(exc))
+    try:
+        agent.normalize_plan_submission("## 目标\n- 步骤", "")
+        check("blank objective rejected", False, "no error")
+    except agent.ToolError as exc:
+        check("blank objective rejected", "objective is required" in str(exc), str(exc))
 
     # ---------- strict read-only tool list ----------
     ws = new_workspace()
@@ -140,6 +158,7 @@ try:
     ws.plan_guard = "deny"
     ws.dispatch("submit_plan", {
         "plan": "第二版",
+        "objective": "第二版目标",
         "steps": [{"id": "s1", "title": "做"}],
     })
     second = ws.plan_result
@@ -177,7 +196,7 @@ try:
 
     # ---------- approval validation ----------
     ws.plan_mode = True
-    ws.dispatch("submit_plan", {"plan": "x", "steps": [{"id": "s1", "title": "x"}]})
+    ws.dispatch("submit_plan", {"plan": "x", "objective": "x 的目标", "steps": [{"id": "s1", "title": "x"}]})
     try:
         ws.approve_plan(plan_id="plan-nope", revision=1)
         check("wrong plan id rejected", False, "no error")
@@ -195,6 +214,7 @@ try:
     exec_ws.plan_guard = "deny"
     exec_ws.dispatch("submit_plan", {
         "plan": "执行两步",
+        "objective": "执行两步的目标",
         "steps": [
             {"id": "s1", "title": "第一步"},
             {"id": "s2", "title": "第二步"},
@@ -226,7 +246,7 @@ try:
         check("done requires evidence", True)
     exec_ws.update_plan_step("s1", "done", evidence="tests pass")
     exec_ws.update_plan_step("s2", "running")
-    exec_ws.update_plan_step("s2", "done", evidence="tests pass")
+    exec_ws.update_plan_step("s2", "done", evidence="tests pass", summary="两步都跑完了")
     check("all steps complete plan",
           exec_ws.plan_result["status"] == "completed", exec_ws.plan_result)
     check("execution complete",
@@ -242,6 +262,7 @@ try:
     partial_ws.plan_guard = "deny"
     partial_ws.dispatch("submit_plan", {
         "plan": "只做部分",
+        "objective": "只做部分的目标",
         "steps": [
             {"id": "s1", "title": "做一"},
             {"id": "s2", "title": "不做"},
@@ -264,7 +285,7 @@ try:
     partial_ws.update_plan_step("s1", "running")
     partial_ws.update_plan_step("s1", "done", evidence="ok")
     partial_ws.update_plan_step("s3", "running")
-    partial_ws.update_plan_step("s3", "done", evidence="ok")
+    partial_ws.update_plan_step("s3", "done", evidence="ok", summary="选中的两步做完了")
     check("partial plan completes",
           partial_ws.plan_result["status"] == "completed", partial_ws.plan_result)
 
@@ -275,6 +296,7 @@ try:
         check_exec.plan_guard = "deny"
         check_exec.dispatch("submit_plan", {
             "plan": "带验收命令",
+            "objective": "带验收命令的目标",
             "steps": [
                 {"id": "s1", "title": "做", "verification_commands": ["echo ok"]},
             ],
@@ -286,7 +308,7 @@ try:
             mode="all",
         )
         check_exec.update_plan_step("s1", "running")
-        check_exec.update_plan_step("s1", "done", evidence="ok")
+        check_exec.update_plan_step("s1", "done", evidence="ok", summary="验收命令通过")
         step_checks = check_exec.plan_result["steps"][0].get("check_results")
         check("step verification command ran", bool(step_checks), check_exec.plan_result)
         checks = check_exec.plan_result["execution"]["checks"]
@@ -303,6 +325,7 @@ try:
     fail_ws.plan_guard = "deny"
     fail_ws.dispatch("submit_plan", {
         "plan": "会失败的计划",
+        "objective": "会失败的计划的目标",
         "steps": [{"id": "s1", "title": "做"}],
     })
     fail_ws.approve_plan(
@@ -319,33 +342,56 @@ try:
     old_revision = fail_ws.plan_result["revision"]
     fail_ws.replan_plan(
         plan="修订后的计划",
+        objective="修订后的目标",
         steps=[{"id": "s1", "title": "重新做"}],
         reason="修复失败",
     )
     check("replan increments revision",
           fail_ws.plan_result["revision"] == old_revision + 1, fail_ws.plan_result)
-    check("replan re-enters plan mode", fail_ws.plan_mode is True, fail_ws.plan_mode)
-    check("replan is pending", agent.plan_is_pending(fail_ws.plan_result), fail_ws.plan_result)
+    # replan 不再要求重新批准：沿用原批准范围并继续执行。
+    check("replan keeps executing instead of asking again",
+          fail_ws.plan_result["status"] == "approved" and fail_ws.plan_mode is False,
+          (fail_ws.plan_result["status"], fail_ws.plan_mode))
+    check("replan keeps the approval scope",
+          "s1" in fail_ws.plan_result["approval"]["step_ids"], fail_ws.plan_result["approval"])
+    check("replan resumes execution",
+          fail_ws.plan_result["execution"]["status"] == "running",
+          fail_ws.plan_result.get("execution"))
     check("replan keeps history",
           any(item.get("revision") == old_revision for item in fail_ws.plan_result["history"]),
           fail_ws.plan_result.get("history"))
+    # 退回重写的草稿不进历史修订：用户只该看到最终方案那一版。
+    draft_hist_ws = new_workspace()
+    draft_hist_ws.plan_mode = True
+    draft_hist_ws.dispatch("submit_plan", {
+        "plan": "草稿一", "objective": "草稿目标", "steps": [{"id": "s1", "title": "做"}],
+    })
+    draft_hist_ws.reject_plan(feedback="再想想")
+    draft_hist_ws.dispatch("submit_plan", {
+        "plan": "草稿二", "objective": "草稿目标", "steps": [{"id": "s1", "title": "做"}],
+    })
+    check("rejected drafts stay out of revision history",
+          draft_hist_ws.plan_result["history"] == [],
+          draft_hist_ws.plan_result.get("history"))
+    check("revision number still advances after a rejected draft",
+          draft_hist_ws.plan_result["revision"] == 2, draft_hist_ws.plan_result["revision"])
+
+    # 回滚只对"真的执行过"的版本有意义：先批准、执行失败，再 replan 出新版。
     rollback_ws = new_workspace()
     rollback_ws.plan_mode = True
     rollback_ws.plan_guard = "deny"
     rollback_ws.dispatch("submit_plan", {
         "plan": "第一版",
+        "objective": "第一版目标",
         "steps": [{"id": "s1", "title": "一"}],
     })
-    rollback_ws.reject_plan(
-        plan_id=rollback_ws.plan_result["id"],
-        revision=rollback_ws.plan_result["revision"],
-        feedback="改",
+    rollback_ws.approve_plan(mode="all")
+    rollback_ws.update_plan_step("s1", "running")
+    rollback_ws.update_plan_step("s1", "failed", note="x")
+    rollback_ws.replan_plan(
+        plan="第二版", objective="第二版目标",
+        steps=[{"id": "s1", "title": "二"}], reason="重来",
     )
-    rollback_ws.plan_mode = True
-    rollback_ws.dispatch("submit_plan", {
-        "plan": "第二版",
-        "steps": [{"id": "s1", "title": "二"}],
-    })
     old_rev = rollback_ws.plan_result["revision"]
     rolled = rollback_ws.rollback_plan(1)
     check("rollback creates new revision",
@@ -353,32 +399,298 @@ try:
     check("rollback is pending", agent.plan_is_pending(rolled), rolled)
     check("rollback re-enters plan mode", rollback_ws.plan_mode is True, rollback_ws.plan_mode)
 
+    # ---------- replan merges into the running steps ----------
+    merge_ws = new_workspace()
+    merge_ws.plan_mode = True
+    merge_ws.plan_guard = "deny"
+    merge_ws.dispatch("submit_plan", {
+        "plan": "多步",
+        "objective": "多步目标",
+        "steps": [{"id": f"s{i}", "title": f"第{i}步"} for i in range(1, 4)],
+    })
+    merge_ws.approve_plan(mode="all")
+    merge_ws.update_plan_step("s1", "running")
+    merge_ws.update_plan_step("s1", "done", note="已完成一", evidence="pytest ok")
+    merge_ws.update_plan_step("s2", "running")
+    merge_ws.update_plan_step("s2", "failed", note="炸了")
+    # 模型把新步骤插在第 3 步之前，并把已完成的 s1 原样列上
+    merge_ws.replan_plan(
+        plan="补两步",
+        objective="多步目标（修订）",
+        steps=[
+            {"id": "s1", "title": "第1步"},
+            {"id": "s2", "title": "第2步"},
+            {"title": "新加的 2.5"},
+            {"title": "新加的 2.6"},
+            {"id": "s3", "title": "第3步"},
+        ],
+        reason="第二步失败，拆细一点",
+    )
+    merged = merge_ws.plan_result["steps"]
+    titles = [step["title"] for step in merged]
+    check("replan keeps done status",
+          merged[0]["status"] == "done" and merged[0]["note"] == "已完成一"
+          and merged[0]["evidence"] == "pytest ok", merged[0])
+    check("replan keeps failed status",
+          merged[1]["status"] == "failed" and merged[1]["note"] == "炸了", merged[1])
+    check("new steps land before the step they precede",
+          titles == ["第1步", "第2步", "新加的 2.5", "新加的 2.6", "第3步"], titles)
+    check("new steps start pending",
+          all(step["status"] == "pending" for step in merged[2:4]), merged[2:4])
+    check("new steps are included in the approval scope",
+          all(step["id"] in merge_ws.plan_result["approval"]["step_ids"] for step in merged),
+          merge_ws.plan_result["approval"])
+    # 运行中的步骤在 replan 后回到 pending：老的那次执行已经不在了。
+    running_ws = new_workspace()
+    running_ws.plan_mode = True
+    running_ws.plan_guard = "deny"
+    running_ws.dispatch("submit_plan", {
+        "plan": "两步", "objective": "两步目标",
+        "steps": [{"id": "a", "title": "甲"}, {"id": "b", "title": "乙"}],
+    })
+    running_ws.approve_plan(mode="all")
+    running_ws.update_plan_step("a", "running")
+    running_ws.update_plan_step("a", "failed", note="错")
+    running_ws.update_plan_step("b", "running")
+    running_ws.replan_plan(
+        plan="改", objective="两步目标改",
+        steps=[{"id": "a", "title": "甲"}, {"id": "b", "title": "乙"}],
+        reason="重来",
+    )
+    statuses = {step["id"]: step["status"] for step in running_ws.plan_result["steps"]}
+    check("running step drops back to pending after replan",
+          statuses.get("b") == "pending" and statuses.get("a") == "failed", statuses)
+    # 模型漏写的旧步骤保留，不会被重排悄悄丢掉
+    running_ws2 = new_workspace()
+    running_ws2.plan_mode = True
+    running_ws2.plan_guard = "deny"
+    running_ws2.dispatch("submit_plan", {
+        "plan": "三步", "objective": "三步目标",
+        "steps": [{"id": "a", "title": "甲"}, {"id": "b", "title": "乙"}, {"id": "c", "title": "丙"}],
+    })
+    running_ws2.approve_plan(mode="all")
+    running_ws2.update_plan_step("a", "running")
+    running_ws2.update_plan_step("a", "failed", note="错")
+    running_ws2.replan_plan(plan="只写两步", objective="三步目标改",
+                            steps=[{"id": "a", "title": "甲"}, {"id": "b", "title": "乙"}],
+                            reason="漏了丙")
+    kept = [step["id"] for step in running_ws2.plan_result["steps"]]
+    check("omitted steps are kept, not dropped", kept == ["a", "b", "c"], kept)
+
+    # ---------- 用户给执行中的计划补说明、约束、加/删步骤 ----------
+    edit_ws = new_workspace()
+    edit_ws.plan_mode = True
+    edit_ws.plan_guard = "deny"
+    edit_ws.dispatch("submit_plan", {
+        "plan": "编辑用", "objective": "编辑用目标",
+        "steps": [{"id": "s1", "title": "一"}, {"id": "s2", "title": "二"}],
+    })
+    edit_ws.approve_plan(mode="all")
+    edit_ws.update_plan_step("s1", "running")
+    edited = edit_ws.edit_plan(add_constraint="不要改 config.json")
+    check("constraint added", edited.get("constraints") == ["不要改 config.json"], edited.get("constraints"))
+    check("constraint shows up in the model-facing plan text",
+          "不要改 config.json" in agent.format_plan_record(edited),
+          agent.format_plan_record(edited)[-200:])
+    try:
+        edit_ws.edit_plan(step_id="s1", step_note="正在跑，改不了")
+        check("running step cannot be edited", False, "no error")
+    except agent.ToolError as exc:
+        check("running step cannot be edited", "is running" in str(exc), str(exc))
+    edit_ws.update_plan_step("s1", "done", note="ok")
+    edited = edit_ws.edit_plan(step_id="s2", step_note="注意顺序")
+    step2 = next(step for step in edited["steps"] if step["id"] == "s2")
+    check("step user note stored", step2.get("user_note") == "注意顺序", step2)
+    check("step note shows up in the plan text",
+          "用户说明: 注意顺序" in agent.format_plan_record(edited),
+          agent.format_plan_record(edited)[-200:])
+    check("editing does not touch step status",
+          step2["status"] == "pending", step2["status"])
+    added = edit_ws.edit_plan(add_step={"title": "临时加的一步"})
+    new_step = added["steps"][-1]
+    check("user can add a step", new_step["title"] == "临时加的一步"
+          and new_step.get("added_by_user") is True, new_step)
+    check("added step joins the approval scope",
+          new_step["id"] in added["approval"]["step_ids"], added["approval"])
+    try:
+        edit_ws.edit_plan(remove_step="s1")
+        check("finished step cannot be removed", False, "no error")
+    except agent.ToolError as exc:
+        check("finished step cannot be removed", "cannot be removed" in str(exc), str(exc))
+    removed = edit_ws.edit_plan(remove_step=new_step["id"])
+    check("pending step can be removed",
+          [step["id"] for step in removed["steps"]] == ["s1", "s2"],
+          [step["id"] for step in removed["steps"]])
+    check("removed step leaves the approval scope",
+          new_step["id"] not in removed["approval"]["step_ids"], removed["approval"])
+    try:
+        edit_ws.edit_plan()
+        check("empty edit rejected", False, "no error")
+    except agent.ToolError as exc:
+        check("empty edit rejected", "nothing to update" in str(exc), str(exc))
+
     # ---------- questions ----------
     q_ws = new_workspace()
     q_ws.plan_mode = True
     q_ws.plan_guard = "deny"
     q_ws.dispatch("submit_plan", {
         "plan": "有问题",
+        "objective": "有问题的目标",
         "steps": [{"id": "s1", "title": "做"}],
-        "questions": [{"id": "q1", "text": "用哪个库?"}],
+        "questions": [{"id": "q1", "text": "用哪个库?",
+                       "recommended": "用标准库"}],
     })
-    try:
-        q_ws.approve_plan(
-            plan_id=q_ws.plan_result["id"],
-            revision=q_ws.plan_result["revision"],
-            mode="all",
-        )
-        check("unanswered question blocks approval", False, "no error")
-    except agent.ToolError as exc:
-        check("unanswered question blocks approval", "answer all plan questions" in str(exc), str(exc))
+    # 未回答不再拦批准：有推荐答案就按推荐走
+    approved_ws = q_ws.approve_plan(
+        plan_id=q_ws.plan_result["id"],
+        revision=q_ws.plan_result["revision"],
+        mode="all",
+    )
+    check("approve fills the recommended answer",
+          approved_ws["questions"][0]["answer"] == "用标准库"
+          and approved_ws["questions"][0]["answered_by"] == "recommended",
+          approved_ws["questions"][0])
+    check("approve is allowed with an unanswered question",
+          approved_ws["status"] == "approved", approved_ws["status"])
+    # 连推荐答案都没有时也放行，answer 保持为空
+    q2_ws = new_workspace()
+    q2_ws.plan_mode = True
+    q2_ws.plan_guard = "deny"
+    q2_ws.dispatch("submit_plan", {
+        "plan": "没推荐",
+        "objective": "没推荐的目标",
+        "steps": [{"id": "s1", "title": "做"}],
+        "questions": [{"id": "q1", "text": "随便?"}],
+    })
+    plain_ok = q2_ws.approve_plan(mode="all")
+    check("approve without any answer or recommendation still works",
+          plain_ok["status"] == "approved" and plain_ok["questions"][0]["answer"] == "",
+          plain_ok["questions"][0])
+    q_ws.plan_mode = True
+    q_ws.plan_guard = "deny"
     q_record = q_ws.answer_plan_question("q1", "用标准库")
     check("question answer stored",
-          q_record["questions"][0]["answer"] == "用标准库", q_record)
+          q_record["questions"][0]["answer"] == "用标准库"
+          and q_record["questions"][0]["answered_by"] == "user", q_record)
     try:
         q_ws.answer_plan_question("missing", "x")
         check("unknown question rejected", False, "no error")
     except agent.ToolError:
         check("unknown question rejected", True)
+
+    # ---------- 最后一步必须给总结 ----------
+    sum_ws = new_workspace()
+    sum_ws.plan_mode = True
+    sum_ws.plan_guard = "deny"
+    sum_ws.dispatch("submit_plan", {
+        "plan": "要总结", "objective": "要总结的计划",
+        "steps": [{"id": "s1", "title": "唯一一步"}],
+    })
+    sum_ws.approve_plan(mode="all")
+    sum_ws.update_plan_step("s1", "running")
+    try:
+        sum_ws.update_plan_step("s1", "done", evidence="pytest ok")
+        check("last step requires summary", False, "no error")
+    except agent.ToolError as exc:
+        check("last step requires summary", "pass summary" in str(exc), str(exc))
+    check("failed summary still leaves the step running",
+          sum_ws.plan_result["steps"][0]["status"] == "running",
+          sum_ws.plan_result["steps"][0]["status"])
+    done_ws_result = sum_ws.update_plan_step("s1", "done", evidence="pytest ok",
+                                             summary="改完并验证过了")
+    check("summary accepted and the plan completes",
+          sum_ws.plan_result["status"] == "completed"
+          and sum_ws.plan_result["summary"] == "改完并验证过了",
+          sum_ws.plan_result.get("summary"))
+    check("summary shows up in the plan text",
+          "总结：改完并验证过了" in agent.format_plan_record(sum_ws.plan_result),
+          agent.format_plan_record(sum_ws.plan_result)[-200:])
+
+    # ---------- 归档与跨轮次历史 ----------
+    arc_ws = new_workspace()
+    arc_ws.session_uuid = "abc00001"
+    arc_ws.plan_mode = True
+    arc_ws.plan_guard = "deny"
+    arc_ws.dispatch("submit_plan", {
+        "plan": "归档一", "objective": "归档目标一",
+        "steps": [{"id": "s1", "title": "做"}],
+    })
+    arc_ws.approve_plan(mode="all")
+    arc_ws.update_plan_step("s1", "running")
+    arc_ws.update_plan_step("s1", "done", note="做完了", evidence="pytest ok", summary="一步完成")
+    check("plan completed before archiving",
+          arc_ws.plan_result["status"] == "completed", arc_ws.plan_result["status"])
+    archived = arc_ws.archive_plan()
+    check("archive clears the current plan", arc_ws.plan_result is None, arc_ws.plan_result)
+    check("archive stores one entry", archived["archived"] == 1, archived)
+    stored = agent._load_plan_archive("abc00001")["entries"]
+    check("archived plan keeps its objective and steps",
+          stored and stored[0]["objective"] == "归档目标一" and len(stored[0]["steps"]) == 1, stored)
+    # 已结束的计划在下一轮 submit_plan 时自动归档，并作为全新一版开始
+    arc2 = new_workspace()
+    arc2.session_uuid = "abc00002"
+    arc2.plan_mode = True
+    arc2.plan_guard = "deny"
+    arc2.dispatch("submit_plan", {
+        "plan": "跑完的一版", "objective": "跑完目标",
+        "steps": [{"id": "s1", "title": "做"}],
+    })
+    arc2.approve_plan(mode="all")
+    arc2.update_plan_step("s1", "running")
+    arc2.update_plan_step("s1", "done", note="完成", evidence="ok", summary="完成")
+    check("plan is completed", arc2.plan_result["status"] == "completed",
+          arc2.plan_result["status"])
+    arc2.plan_mode = True
+    arc2.plan_guard = "deny"
+    arc2.dispatch("submit_plan", {
+        "plan": "第二轮", "objective": "第二轮目标",
+        "steps": [{"id": "x1", "title": "第二轮做"}],
+    })
+    auto_entries = agent._load_plan_archive("abc00002")["entries"]
+    check("finished plan is auto-archived by the next submit",
+          len(auto_entries) == 1 and auto_entries[0]["objective"] == "跑完目标"
+          and auto_entries[0]["archived_reason"] == "superseded",
+          [e.get("objective") for e in auto_entries])
+    check("a fresh plan starts at revision 1",
+          arc2.plan_result["revision"] == 1, arc2.plan_result["revision"])
+    check("the new plan is not itself archived yet",
+          all(e.get("objective") != "第二轮目标" for e in auto_entries),
+          [e.get("objective") for e in auto_entries])
+    # 删除按批次
+    batches = sorted({str(e.get("archive_batch")) for e in agent._load_plan_archive("abc00001")["entries"]})
+    removed = agent.delete_plan_archive("abc00001", batches=batches[:1])
+    left = agent._load_plan_archive("abc00001")["entries"]
+    check("deleting a batch removes it",
+          removed["removed"] >= 1
+          and all(str(e.get("archive_batch")) != batches[0] for e in left)
+          and removed["remaining"] == len(left),
+          (removed, [e.get("archive_batch") for e in left]))
+    removed_all = agent.delete_plan_archive("abc00001", clear=True)
+    check("clear empties the archive",
+          removed_all["remaining"] == 0 and agent._load_plan_archive("abc00001")["entries"] == [],
+          removed_all)
+    # 未结束的计划不能归档（待批准 / 正在执行都不行）
+    arc3 = new_workspace()
+    arc3.session_uuid = "abc00003"
+    arc3.plan_mode = True
+    arc3.plan_guard = "deny"
+    arc3.dispatch("submit_plan", {
+        "plan": "待批准", "objective": "还没跑完",
+        "steps": [{"id": "s1", "title": "做"}],
+    })
+    try:
+        arc3.archive_plan()
+        check("pending plan cannot be archived", False, "no error")
+    except agent.ToolError as exc:
+        check("pending plan cannot be archived",
+              "archive is only for finished plans" in str(exc), str(exc))
+    arc3.approve_plan(mode="all")
+    try:
+        arc3.archive_plan()
+        check("running plan cannot be archived", False, "no error")
+    except agent.ToolError as exc:
+        check("running plan cannot be archived",
+              "archive is only for finished plans" in str(exc), str(exc))
 
     # ---------- get_plan / update_plan_draft / request_side_effect ----------
     draft_ws = new_workspace()
@@ -431,6 +743,7 @@ try:
     run_ws.plan_guard = "deny"
     run_ws.dispatch("submit_plan", {
         "plan": "run turn",
+        "objective": "run turn 目标",
         "steps": [{"id": "s1", "title": "step one"}],
     })
     run_ws.approve_plan(
@@ -472,6 +785,7 @@ try:
                                 "arguments": json.dumps({
                                     "step_id": "s1", "status": "done",
                                     "evidence": "unit test",
+                                    "summary": "单步计划跑完",
                                 }),
                             },
                         },
@@ -497,6 +811,7 @@ try:
     stall_ws.plan_guard = "deny"
     stall_ws.dispatch("submit_plan", {
         "plan": "stall",
+        "objective": "stall 目标",
         "steps": [{"id": "s1", "title": "never updated"}],
     })
     stall_ws.approve_plan(

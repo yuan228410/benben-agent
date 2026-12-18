@@ -1,5 +1,6 @@
 """离线 Chrome 验证内嵌 Web UI；使用临时用户目录和合成消息。"""
 import os
+import re
 from pathlib import Path
 import threading
 import shutil
@@ -107,8 +108,8 @@ CHECK = r'''
   const savedApi = api;
   let permission = true;
   let rejectSave = false;
-  const submitted=[], builtin={max_steps:50,ssh_timeout:60,stream:true,budget:{max_seconds:0},command_timeout:60,max_command_timeout:600};
-  const saved={...builtin,max_steps:80,budget:{max_seconds:10}};
+  const submitted=[], builtin={ssh_timeout:60,stream:true,budget:{max_seconds:0,max_model_calls:0},command_timeout:60,max_command_timeout:600};
+  const saved={...builtin,command_timeout:80,budget:{max_seconds:10,max_model_calls:0}};
   let failPage=false,compactLoads=0;
   api = async (url, body) => {
     if(url==='/api/compact/config'){compactLoads++;return {presets:{normal:{}},compact_raw:{}};}
@@ -145,13 +146,23 @@ CHECK = r'''
   for(const page of prefsPages)for(const field of prefsFields(page)){
     let obj=collectSettings(); for(const key of prefsKey(field.id.slice(4)).split('.')){check(Object.hasOwn(obj,key),'配置映射 '+field.id);obj=obj[key];}
   }
-  change('set-max-steps','85'); switchSettingsTab('ssh');change('set-ssh-timeout','90');
+  // 待办强制开关在设置页可配：默认关，勾上后随保存提交
+  {
+    const strict=el('set-todo-strict');
+    check(!!strict && strict.type==='checkbox' && strict.checked===false,'待办强制开关缺失或默认不是关');
+    strict.checked=true; strict.dispatchEvent(new Event('change',{bubbles:true}));
+    check(prefsDirty(strict) && prefsCount('defaults')===1,'勾选未算作待修改');
+    await prefsSavePage();
+    check(JSON.stringify(submitted.pop())==='{"todo":{"strict":true}}','待办强制开关未随保存提交');
+    strict.checked=false; strict.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  change('set-command-timeout','85'); switchSettingsTab('ssh');change('set-ssh-timeout','90');
   await prefsSavePage();
-  check(JSON.stringify(submitted.pop())==='{"ssh_timeout":90}' && el('set-max-steps').value==='85','SSH 不提交其他页面且保留草稿');
-  switchSettingsTab('defaults');change('set-max-steps',''); await prefsSavePage();
-  check(!submitted.length && el('set-max-steps').getAttribute('aria-invalid')==='true','空值阻止提交');
-  change('set-max-steps','95');failPage=true;await prefsSavePage();
-  check(prefsCount('defaults')===1 && el('set-max-steps').value==='95','失败保留草稿');
+  check(JSON.stringify(submitted.pop())==='{"ssh_timeout":90}' && el('set-command-timeout').value==='85','SSH 不提交其他页面且保留草稿');
+  switchSettingsTab('defaults');change('set-command-timeout',''); await prefsSavePage();
+  check(!submitted.length && el('set-command-timeout').getAttribute('aria-invalid')==='true','空值阻止提交');
+  change('set-command-timeout','95');failPage=true;await prefsSavePage();
+  check(prefsCount('defaults')===1 && el('set-command-timeout').value==='95','失败保留草稿');
   failPage=false;prefsById('prefs-cancel').click();change('set-budget-seconds','20');
   await prefsSavePage();check(JSON.stringify(submitted.pop())==='{"budget":{"max_seconds":20}}','只提交变化的嵌套字段');
   prefsLaunch.click();
@@ -177,12 +188,12 @@ CHECK = r'''
   check(!picked && !settingsModalEl.hidden,'取消开聊保留修改');
   chatWithBot();settingsModalEl.querySelectorAll('dialog[open] button')[1].click();
   check(settingsModalEl.hidden && picked==='test','放弃修改后开聊');openNewSessionDialog=realDialog;
-  await openSettingsModal('defaults');change('set-max-steps','123');
-  el('set-max-steps').dispatchEvent(new KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true}));await tick();
-  check(submitted.pop().max_steps===123 && !prefsCount('defaults'),'键盘保存');
-  change('set-max-steps','124');switchSettingsTab('ssh');change('set-ssh-timeout','125');
+  await openSettingsModal('defaults');change('set-command-timeout','123');
+  el('set-command-timeout').dispatchEvent(new KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true}));await tick();
+  check(submitted.pop().command_timeout===123 && !prefsCount('defaults'),'键盘保存');
+  change('set-command-timeout','124');switchSettingsTab('ssh');change('set-ssh-timeout','125');
   closeSettingsModal();settingsModalEl.querySelectorAll('dialog[open] button')[2].click();await tick();
-  check(settingsModalEl.hidden && saved.max_steps===124 && saved.ssh_timeout===125,'多页保存关闭');
+  check(settingsModalEl.hidden && saved.command_timeout===124 && saved.ssh_timeout===125,'多页保存关闭');
   const mockSettings=api;
   let releaseOld;
   api=()=>new Promise(resolve=>{releaseOld=resolve;});
@@ -190,8 +201,8 @@ CHECK = r'''
   api=async()=>{throw Error('读取失败');};await openSettingsModal('defaults');
   check(!prefsReady && settingsSaveEl.disabled && !prefsAlert.hidden,'读取失败禁止提交');
   api=mockSettings;prefsAlert.querySelector('button').click();await tick();
-  change('set-max-steps','133');releaseOld({defaults:{max_steps:11}});await oldOpen;
-  check(prefsReady && el('set-max-steps').value==='133','旧响应不能覆盖重试后的草稿');
+  change('set-command-timeout','133');releaseOld({defaults:{command_timeout:11}});await oldOpen;
+  check(prefsReady && el('set-command-timeout').value==='133','旧响应不能覆盖重试后的草稿');
   prefsById('prefs-cancel').click();prefsFilter.value='custom';prefsFind();
   check(prefsResults.querySelector('button') && !prefsResults.hidden,'非默认值筛选');prefsResults.hidden=true;
   let modelCalls=0,releaseModels;
@@ -257,26 +268,37 @@ CHECK = r'''
   const example=(name,args,id,display={ok:true})=>{
     addToolDetail('参数',id,name,args);addToolResult('error: 文件原文',id,10,null,null,display);
   };
+  // 连续的不同类型工具也并成一组（不再要求同类型），标题按类型计数
   example('todo',{changes:[{},{}]},'todo1');
   example('spawn_task',{profile:'review'},'agent1');
   example('http_request',{},'net1');
-  check(!logEl.lastElementChild.classList.contains('tool-group'),'跨语义误合并');
+  {
+    const mixed=logEl.lastElementChild;
+    check(mixed.classList.contains('tool-group') && mixed.dataset.category==='mixed'
+      && mixed.querySelectorAll('.tool-detail').length===3,'连续的不同类型工具未合并');
+    const title=mixed.firstElementChild.textContent;
+    check(title.includes('待办 1') && title.includes('子代理 1') && title.includes('网络请求 1'),
+      '混合组标题缺类型计数 '+title);
+  }
   example('read_files',{paths:['a','b']},'query1');
   example('search',{},'query0');
+  // 中间夹着思考：两侧各自成组，思考本身不被并入
   appendStreamThinking('中间思考');finishStreamThinking(5);endStreamThinking();
   const thought=logEl.lastElementChild, beforeThought=thought.previousElementSibling;
   example('search',{},'query2');example('get_changes',{},'query3');
   const q=logEl.lastElementChild;
   check(thought.parentNode===logEl && thought.previousElementSibling===beforeThought && thought.nextElementSibling===q,'折叠的思考被工具组吞入');
-  check(beforeThought.firstElementChild.textContent.includes('读取 2 个文件 · 搜索 1 次') && q.querySelectorAll('.tool-detail').length===2,'思考两侧分别统计');
+  check(beforeThought.querySelectorAll('.tool-detail').length===5 && q.querySelectorAll('.tool-detail').length===2,'思考两侧分别成组');
   thought.firstElementChild.click();
   check(thought.open && !beforeThought.open && !q.open && thought.lastElementChild.getBoundingClientRect().height>0,'思考不能独立展开');
   q.firstElementChild.click();thought.firstElementChild.click();
   check(!thought.open && q.open && !beforeThought.open,'折叠思考影响工具组');
   q.firstElementChild.click();
+  appendStreamThinking('分段');finishStreamThinking(5);endStreamThinking();
   example('edit_file',{},'edit1',{ok:true,stats:[['a.py',2,1]]});
   example('multi_edit',{},'edit2',{ok:true,stats:[['a.py',1,1],['b.py',5,0]]});
   check(logEl.lastElementChild.firstElementChild.textContent.includes('2 个文件 · +8 -2 · a.py、b.py'),'编辑去重与行数');
+  appendStreamThinking('分段2');finishStreamThinking(5);endStreamThinking();
   for(let i=0;i<5;i++)addToolDetail('参数','unordered'+i,'diagnostics',{});
   for(const i of [0,1,3,4,2])addToolResult('OK','unordered'+i,1,null,null,{ok:true,state:'checked'});
   check(logEl.lastElementChild.querySelectorAll('.tool-detail').length===5,'乱序合并');
@@ -334,6 +356,40 @@ CHECK = r'''
   checkInlineTime(logEl.lastElementChild,'流式回复');
   addMarkdown('- 第一项\n- 第二项');checkInlineTime(logEl.lastElementChild,'列表');
   addUserMessage('问题\n第二行',[]);checkInlineTime(logEl.lastElementChild,'用户多行');
+  {
+    // 历史里的计划消息（重开/刷新）也要按 markdown 渲染
+    renderHistory([
+      {role:'user', text:'## 历史目标\n\n- 历史步骤', markdown:true},
+      {role:'assistant', text:'收到'},
+    ]);
+    const histPlan=logEl.querySelector('.msg.user.markdown');
+    check(!!histPlan && !!histPlan.querySelector('h2') && histPlan.querySelectorAll('li').length===1,
+      '历史计划消息未渲染 markdown：'+(histPlan?histPlan.outerHTML.slice(0,120):'missing'));
+    check(!logEl.textContent.includes('## 历史目标'),'历史计划消息仍显示原文');
+    // 普通历史用户消息保持纯文本
+    renderHistory([{role:'user', text:'## 普通历史问题'}]);
+    const plainHist=logEl.querySelector('.msg.user');
+    check(!!plainHist && !plainHist.classList.contains('markdown') && plainHist.textContent.includes('## 普通历史问题'),
+      '历史普通用户消息被误渲染');
+    renderHistory([]);
+  }
+  {
+    // 批准后的计划按用户消息发出，但要按 markdown 显示（普通用户消息仍是纯文本）
+    const planText='## 目标\n\n| 键 | 值 |\n| --- | --- |\n| a | 1 |\n\n- 步骤一\n- 步骤二';
+    addUserMessage(planText, [], undefined, undefined, true);
+    const bubble=logEl.lastElementChild;
+    check(bubble.classList.contains('user') && bubble.classList.contains('markdown'),'计划消息缺少 markdown 标记');
+    check(!!bubble.querySelector('h2') && bubble.querySelectorAll('li').length===2,'计划标题/列表未渲染成 markdown');
+    check(!!bubble.querySelector('table th'),'计划表格未渲染');
+    check(!bubble.textContent.includes('## 目标'),'计划仍显示 markdown 原文');
+    checkInlineTime(bubble,'计划消息');
+    const plain=document.createElement('div');
+    addUserMessage('## 不是 markdown', []);
+    const plainBubble=logEl.lastElementChild;
+    check(!plainBubble.classList.contains('markdown') && !plainBubble.querySelector('h2')
+      && plainBubble.textContent.includes('## 不是 markdown'),'普通用户消息被当成 markdown 渲染');
+    plain.remove();
+  }
   addMarkdown('```js\nx++\n```');
   check(logEl.lastElementChild.querySelector('code').textContent==='x++' && logEl.lastElementChild.querySelector(':scope > time'),'时间混入代码');
   setSessionStatus('后台状态','b');
@@ -623,11 +679,13 @@ CHECK = r'''
   setSidebarCollapsed(true,false);
   await new Promise(resolve => setTimeout(resolve, 250));
   check(document.documentElement.scrollWidth<=innerWidth+1 && sendEl.getBoundingClientRect().right<=innerWidth+1,'窄屏溢出');
-  const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t28',status:'in_progress',title:'<img src=x>排版'}]},
+  const fixture={session:'abcd5678',todo:{version:3,items:[{id:'t28',status:'in_progress',title:'<img src=x>排版',
+      details:'第一步的细节\n第二行',evidence:'pytest 3 passed'}],summary:'本批全部跑完，覆盖通过'},
     run:{turn:'r1',seq:4,live:true,start:Date.now()/1000,last:Date.now()/1000,agents:[{id:'a1',batch:'b1',task:'检查',status:'running',steps:3}],timeline:[],files:[{path:'app.py',current:'changed'}]},
     plan:{id:'p',status:'submitted',steps:[{id:'s',title:'确认步骤'}]},goal:null};
   fixture.todo.items.push(...['completed','blocked','pending','cancelled'].map((status,i)=>({id:'t'+(i+2),status,title:'状态示例'})));
   fixture.todo.history=[{id:'t18',batch:2,status:'completed',title:'另一批'},{id:'t9',batch:1,status:'completed',title:'已归档测试',files:[{path:'test.py',status:'syntax_ok'}]}];
+  fixture.todo.batch_summaries={'1':'第一批总结：替换完成','2':'第二批总结'};
   fixture.run.agents.push({id:'a2',batch:'b1',task:'失败样例',status:'failed',end:1,steps:2});
   fixture.run.agents[0].trace=[
     {kind:'thinking',step:1,at:1,text:'先确认文件内容'},
@@ -677,23 +735,488 @@ CHECK = r'''
   toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
   toggle.click();await tick();
   }
+  // 任务中心有四个标签页（待办/计划/代理/变更），待批准的计划会把面板自动
+  // 切到「计划」（索引 1），所以这里先回「待办」（索引 0）再校对清单。
+  tc('tabs').children[0].click();await tick();
   check(!tcPanel.hidden && tc('items').textContent.includes('排版')&&!tc('items').querySelector('img'),'任务清单缺失或未转义');
   check(tc('plan').textContent.includes('确认步骤'),'计划未迁移');
+  {
+    // 计划区段折叠：确认前全部展开，确认后默认收起，标题带进度。
+    const planRecord = {
+      id:'p1', revision:1, status:'approved', objective:'把计划折叠起来',
+      plan:'## 正文\n- 细节', approval:{mode:'all', step_ids:['s1','s2','s3']},
+      steps:[{id:'s1', title:'第一步', status:'done'},
+             {id:'s2', title:'第二步', status:'running'},
+             {id:'s3', title:'第三步', status:'pending', details:'这一条说明很长'}],
+      acceptance_commands:['pytest -q'],
+      execution:{status:'running', checks:[{command:'pytest -q', ok:true, returncode:0}]},
+      questions:[{id:'q1', text:'用哪个库?', answer:''}],
+    };
+    tcPlan(planRecord);
+    const planBox = tc('plan');
+    check(planBox.textContent.includes('1/3') && planBox.textContent.includes('进行中 2. 第二步'),
+      '标题没显示进度与当前步骤：' + planBox.querySelector('summary').textContent);
+    const secs = [...planBox.querySelectorAll('details.plan-sec')];
+    check(secs.length >= 4 && secs.every(s => !s.open), '确认后区段应默认收起');
+    check(secs.some(s => s.dataset.id === 'steps' && s.querySelector('summary').textContent.includes('步骤 · 1/3')),
+      '步骤区段摘要缺进度：' + secs.map(s => s.querySelector('summary').textContent).join(' | '));
+    check(secs.some(s => s.dataset.id === 'commands' && s.querySelector('summary').textContent.includes('1 条')), '验收命令摘要缺计数');
+    check(secs.some(s => s.dataset.id === 'checks' && s.querySelector('summary').textContent.includes('1✓ 0✗')), '验收结果摘要缺计数');
+    check(secs.some(s => s.dataset.id === 'questions' && s.querySelector('summary').textContent.includes('1 未答')), '待确认摘要缺计数');
+    // 计划完成后的总结区段
+    tcPlan({...planRecord, status:'completed', summary:'两步都验证过了，测试 12 项通过',
+            execution:{status:'completed', checks:[]}});
+    const sumSec = tc('plan').querySelector('details.plan-sec[data-id="summary"]');
+    check(!!sumSec && sumSec.querySelector('summary').textContent.includes('总结')
+      && sumSec.textContent.includes('测试 12 项通过'), '计划总结区段未显示 '+(sumSec&&sumSec.textContent));
+    check(sumSec.textContent.includes('测试 12 项通过'), '计划总结区段未显示 '+(sumSec&&sumSec.textContent));
+    check(!sumSec.open, '总结区段也应默认收起');
+    tcPlan(planRecord);
+    const stepFolds = [...planBox.querySelectorAll('details.plan-step-body')];
+    check(stepFolds.length === 3 && stepFolds.every(d => !d.open), '确认后步骤应折叠成标题行');
+    check(stepFolds[1].querySelector('summary').textContent.includes('2. 第二步'), '步骤标题缺失');
+    // 待批准：整份摊开 —— 折叠着看不到步骤，也点不到批准按钮
+    const pendingRecord = {...planRecord, status:'submitted', approval:null, execution:null};
+    tcPlan(pendingRecord);
+    const pendSecs = [...tc('plan').querySelectorAll('details.plan-sec')];
+    check(pendSecs.length >= 4 && pendSecs.every(s => s.open), '待批准计划应整份展开');
+    const pendSteps = [...tc('plan').querySelectorAll('details.plan-step-body')];
+    check(pendSteps.every(d => d.open), '待批准计划的步骤也应展开');
+    check(tc('plan').querySelectorAll('input[data-step-id]').length === 3, '确认前应有步骤勾选框');
+    check(!tc('plan').querySelector('summary').textContent.includes('2/3'),
+      '未批准不该显示完成进度：' + tc('plan').querySelector('summary').textContent);
+    // 用户收起两段：同一份计划重渲染（例如答了一个问题）要保留用户的选择，
+    // 只有"换了一份待批准的计划"才会再摊开。
+    const secById = id => tc('plan').querySelector('details.plan-sec[data-id="'+id+'"]');
+    const userToggle = (el, open) => { el.open = open; el.dispatchEvent(new Event('toggle')); };
+    userToggle(secById('overview'), false);
+    userToggle(secById('questions'), false);
+    check([...tc('plan').querySelectorAll('details.plan-sec')]
+          .filter(s => (s.dataset.id==='overview'||s.dataset.id==='questions') ? s.open : !s.open).length === 0,
+      '测试前置状态不对：'+[...tc('plan').querySelectorAll('details.plan-sec[open]')].map(d=>d.dataset.id).join(','));
+    tcPlan({...pendingRecord, objective:'第二轮'});
+    const again = [...tc('plan').querySelectorAll('details.plan-sec')];
+    const state = Object.fromEntries(again.map(s => [s.dataset.id, s.open]));
+    check(state.overview === false && state.questions === false && state.steps === true,
+      '同一份待批准计划重渲染后丢了用户的选择 ' + JSON.stringify(state));
+    // 换成一份新的待批准计划（修订号变了）：重新摊开
+    tcPlan({...pendingRecord, revision:2});
+    check([...tc('plan').querySelectorAll('details.plan-sec')].every(s => s.open),
+      '新的待批准计划没有重新摊开');
+    // 面板折叠着时，新的待批准计划要把面板打开并跳到「计划」页
+    // （窄屏抽屉不自动弹，沿用原有的桌面端限定）
+    if (innerWidth > 1020) {
+      const savedTab = tcTab;
+      tcPanel.hidden = true; tcPref = 'open';
+      tcPlan({...pendingRecord, revision:5});
+      check(!tcPanel.hidden && tcTab === 1,
+        '待批准计划未展开面板或未跳到计划页 tab=' + tcTab + ' hidden=' + tcPanel.hidden);
+      tcPanel.hidden = false; tcTab = savedTab;
+    }
+    tcPlan(pendingRecord);
+    // 批准之后收回摘要行：不再需要逐段看
+    tcPlan(planRecord);
+    const afterApprove = Object.fromEntries([...tc('plan').querySelectorAll('details.plan-sec')]
+      .map(s => [s.dataset.id, s.open]));
+    check(Object.values(afterApprove).every(v => v === false),
+      '批准后应收回摘要行 ' + JSON.stringify(afterApprove));
+    // 收尾：恢复成用户收起的状态，不影响后续断言
+    tcPlan(pendingRecord);
+    userToggle(secById('overview'), false);
+    userToggle(secById('questions'), false);
+    tcPlan(planRecord);
+    // 推荐答案：显示 + 预填输入框，未答时批准按钮也不禁用
+    const recRecord = {...pendingRecord,
+      questions:[{id:'q1', text:'用哪个库?', answer:'', recommended:'用标准库'},
+                 {id:'q2', text:'要测试吗?', answer:''}]};
+    tcPlan(recRecord);
+    const qBox = tc('plan').querySelector('[data-id="questions"]');
+    check(!!qBox && qBox.textContent.includes('推荐：用标准库'), '未显示推荐答案 '+ (qBox&&qBox.textContent.slice(0,120)));
+    const inputs = [...qBox.querySelectorAll('.plan-answer-row input')];
+    check(inputs.length === 2 && inputs[0].value === '用标准库' && inputs[1].value === '',
+      '推荐答案未预填 '+inputs.map(i=>i.value).join('|'));
+    check(inputs[1].placeholder.includes('回答这个问题'), '无推荐的输入框提示不对：'+inputs[1].placeholder);
+    // 留空按推荐：placeholder 是这么写的，保存时就得提交推荐值，而不是报「先填写回答」。
+    {
+      const priorApi = api, answers = [];
+      api = async (url, body) => { answers.push([url, body]); return {plan: {...recRecord,
+        questions: recRecord.questions.map(q => q.id === 'q1' ? {...q, answer: '用标准库'} : q)}}; };
+      inputs[0].value = '';
+      const saveBtn = [...inputs[0].closest('.plan-answer-row').querySelectorAll('button')]
+        .find(b => b.textContent === '保存回答');
+      saveBtn.click();
+      await tick();
+      const posted = answers.find(([url]) => url === '/api/plan/answer');
+      check(posted && posted[1].answer === '用标准库',
+        '留空未按推荐提交：' + JSON.stringify(answers));
+      api = priorApi;
+      tcPlan(recRecord);
+    }
+    const approveBtn = [...tc('plan').querySelectorAll('.plan-actions button')].find(b=>b.textContent==='批准全部');
+    const approveSel = [...tc('plan').querySelectorAll('.plan-actions button')].find(b=>b.textContent==='批准选中');
+    check(approveBtn && !approveBtn.disabled && approveSel && !approveSel.disabled, '未答问题不该禁用批准按钮');
+    check(tc('plan').textContent.includes('还有 2 个问题没回答'), '缺少未答提示');
+    check(tc('plan').textContent.includes('其中 1 个有推荐答案'), '未答提示未区分推荐答案数量');
+    // 其他要求：留空不提交；有内容则先退回再让模型复核出最终方案
+    {
+      const extraBox = tc('plan').querySelector('.plan-extra textarea')?.closest('.plan-extra');
+      check(!!extraBox, '确认面板缺少其他要求输入框');
+      const extraBtn = [...extraBox.querySelectorAll('button')].find(b=>b.textContent.includes('按此要求复核'));
+      check(!!extraBtn, '确认面板缺少按其他要求复核按钮');
+      const sentBack = [];
+      const originalSend = send;
+      const priorApi = api;
+      send = async (text) => { sentBack.push(text); return null; };
+      const calls = [];
+      api = async (path, body) => {
+        calls.push([path, body]);
+        if (path === '/api/plan/reject') return {plan:{...recRecord, status:'rejected'}};
+        throw Error(path);
+      };
+      extraBtn.click(); await tick();
+      check(sentBack.length === 0 && calls.length === 0, '空的其他要求不该提交');
+      extraBox.querySelector('textarea').value = '不要动 app.py';
+      extraBtn.click(); await tick();
+      const rejectCall = calls.find(c=>c[0]==='/api/plan/reject');
+      check(!!rejectCall && rejectCall[1].feedback === '不要动 app.py', '其他要求未随退回一起发送 '+JSON.stringify(rejectCall));
+      check(sentBack.length === 1 && sentBack[0].includes('不要动 app.py')
+        && sentBack[0].includes('最终方案'), '复核请求未带上其他要求 '+JSON.stringify(sentBack));
+      send = originalSend;
+      api = priorApi;
+    }
+    // 执行中给计划补说明、约束，加/删步骤
+    {
+      const editCalls = [];
+      const priorApi2 = api;
+      api = async (path, body) => {
+        editCalls.push([path, body]);
+        if (path === '/api/plan/edit') return {plan: {...planRecord, constraints:['不要改 app.py']}};
+        throw Error(path);
+      };
+      tcPlan({...planRecord,
+        constraints:['不要改 app.py'],
+        steps:[{id:'s1', title:'第一步', status:'done', user_note:'注意别动 app.py'},
+               {id:'s2', title:'第二步', status:'running'},
+               {id:'s3', title:'第三步', status:'pending'}]});
+      const box = tc('plan');
+      const cons = box.querySelector('[data-id="constraints"]');
+      check(!!cons && cons.textContent.includes('不要改 app.py'), '约束区段未显示');
+      check(!!cons.querySelector('input') && !!cons.querySelector('button'), '约束区段缺少追加输入');
+      const stepEditRows = box.querySelectorAll('.plan-step-edit');
+      check(stepEditRows.length === 2, '只有非 running 步骤该给编辑行 '+stepEditRows.length);
+      check(box.querySelector('.plan-step-usernote')?.textContent.includes('注意别动 app.py'), '用户说明未显示');
+      const addInputs = [...box.querySelectorAll('.plan-extra input')].map(i=>i.placeholder);
+      check(addInputs.some(p=>p.includes('追加一条约束')) && addInputs.some(p=>p.includes('加一步待办')),
+        '缺少加约束/加步骤输入：'+addInputs.join('|'));
+      const noteRow = stepEditRows[0];
+      noteRow.querySelector('input').value = '写细一点';
+      [...noteRow.querySelectorAll('button')].find(b=>b.textContent.includes('保存说明')).click();
+      await tick();
+      const noteCall = editCalls.find(c=>c[0]==='/api/plan/edit' && c[1].step_note === '写细一点');
+      check(!!noteCall && noteCall[1].step_id === 's1', '保存说明未调用 /api/plan/edit '+JSON.stringify(editCalls));
+      const consRow = cons.querySelector('.plan-extra');
+      consRow.querySelector('input').value = '只改前端';
+      [...consRow.querySelectorAll('button')].find(b=>b.textContent.includes('添加约束')).click();
+      await tick();
+      check(editCalls.some(c=>c[0]==='/api/plan/edit' && c[1].add_constraint === '只改前端'), '追加约束未发送');
+      const stepAddRow = [...box.querySelectorAll('.plan-extra')].find(r=>r.querySelector('input')?.placeholder.includes('加一步待办'));
+      stepAddRow.querySelector('input').value = '新的待办';
+      [...stepAddRow.querySelectorAll('button')].find(b=>b.textContent.includes('添加步骤')).click();
+      await tick();
+      check(editCalls.some(c=>c[0]==='/api/plan/edit' && c[1].add_step?.title === '新的待办'), '添加步骤未发送');
+      api = priorApi2;
+    }
+    // 归档按钮 + 历史计划区（默认折叠，展开才拉详情，按批次删）
+    {
+      const arcCalls = [];
+      const priorApi3 = api;
+      const completedRecord = {...planRecord, status:'completed',
+        execution:{status:'completed', checks:[]}};
+      api = async (path, body) => {
+        arcCalls.push([path, body]);
+        if (path === '/api/plan/archive') return {ok:true, archived:2};
+        throw Error(path);
+      };
+      tcPlan(completedRecord);
+      const arcBtn = [...tc('plan').querySelectorAll('.plan-actions button')].find(b=>b.textContent==='归档计划');
+      check(!!arcBtn, '完成的计划缺少归档按钮');
+      arcBtn.click(); await tick();
+      check(arcCalls.some(c=>c[0]==='/api/plan/archive' && c[1].archive === true), '归档未调用接口');
+      // 历史计划区：默认折叠，标题带条数
+      tcPlanArchive(2, null);
+      const arcBox = tc('plan-archive');
+      check(!arcBox.hidden && arcBox.querySelector('summary').textContent.includes('历史计划 · 2 份'),
+        '历史计划区标题不对 '+arcBox.textContent.slice(0,60));
+      check(arcBox.querySelector('details')?.open === false, '历史计划区应默认折叠');
+      // 展开才有详情：带批次的条目能按批次删
+      tcPlanArchive(2, [
+        {id:'p1', revision:1, objective:'旧计划一', archive_batch:1, archived_reason:'superseded',
+         plan:'## 正文\n- 细节要点', summary:'这一步都做完了，测试通过',
+         acceptance_commands:['pytest -q'],
+         steps:[{id:'s1', title:'做', status:'done', note:'跑过了', evidence:'12 passed'}]},
+        {id:'p2', revision:2, objective:'旧计划二', archive_batch:2, archived_reason:'user', steps:[]},
+      ]);
+      const arcFold = tc('plan-archive').querySelector('details');
+      check(arcFold.textContent.includes('旧计划一') && arcFold.textContent.includes('批次 1'),
+        '历史计划详情缺失 '+arcFold.textContent.slice(0,120));
+      check(arcFold.textContent.includes('被新计划替代') && arcFold.textContent.includes('手动归档'),
+        '归档原因未区分');
+      // 归档条目自己就是可展开的详情块（以前只有一行概述，展开看不到内容）
+      const entryFold = [...arcFold.querySelectorAll('details')]
+        .find(d => (d.dataset.id || '').startsWith('plan-entry-p1'));
+      check(!!entryFold,
+        '归档条目不是可展开块：' + [...arcFold.querySelectorAll('details')].map(d=>d.dataset.id).join(','));
+      check(!entryFold.open, '归档条目应默认收起');
+      check(entryFold.textContent.includes('细节要点') && entryFold.textContent.includes('测试通过')
+        && entryFold.textContent.includes('12 passed') && entryFold.textContent.includes('pytest -q'),
+        '归档条目的详情不全：' + entryFold.textContent.slice(0, 200));
+      const pick = arcFold.querySelector('input[data-batch="2"]');
+      check(!!pick, '缺少批次勾选框');
+      pick.checked = true; pick.onchange();
+      const originalConfirm2 = askConfirm;
+      askConfirm = async () => true;
+      [...arcFold.querySelectorAll('button')].find(b=>b.textContent.includes('删除所选')).click();
+      await tick();
+      const delCall = arcCalls.find(c=>c[0]==='/api/plan/archive' && c[1].delete);
+      check(!!delCall && delCall[1].delete.batches?.[0] === '2', '按批次删除未发送 '+JSON.stringify(arcCalls));
+      askConfirm = originalConfirm2;
+      tcPlanArchive(0, null);
+      check(tc('plan-archive').hidden, '没有归档时历史区应隐藏');
+      api = priorApi3;
+    }
+    // 展开历史计划后，后续刷新不能把详情冲掉（tcLoad 要一直带 plan_archive）
+    {
+      const priorApi4 = api;
+      const archiveEntries = [{id:'p1', revision:1, objective:'旧计划一', archive_batch:1,
+        archived_reason:'superseded', steps:[{id:'s1', title:'做', status:'done'}]}];
+      const taskBodies = [];
+      api = async (path, body) => {
+        if (path !== '/api/tasks') throw Error(path);
+        taskBodies.push(body);
+        const data = {session:'abcd5678', todo:fixture.todo, run:{...fixture.run}, plan:null,
+          plan_archived:1, plan_pending:false, plan_mode:false, goal:null};
+        if (body.plan_archive === true) data.plan_archive = archiveEntries;
+        return data;
+      };
+      tcPlanArchive(1, null);
+      const arcFold1 = tc('plan-archive').querySelector('details');
+      check(arcFold1 && !arcFold1.open, '历史计划默认应收起');
+      arcFold1.open = true; arcFold1.dispatchEvent(new Event('toggle'));
+      await tick();
+      check(tc('plan-archive').textContent.includes('旧计划一'), '展开后应加载归档详情');
+      await tcLoad('abcd5678'); await tick();
+      check(tc('plan-archive').textContent.includes('旧计划一'),
+        '刷新后历史计划详情丢失：'+tc('plan-archive').textContent.slice(0,160));
+      check(taskBodies.some(b=>b.plan_archive===true), 'tcLoad 未继续请求 plan_archive '+JSON.stringify(taskBodies));
+      api = priorApi4;
+      tcPlanArchive(0, null);
+    }
+    tcPlan(planRecord);
+  }
   tcData.run.live=false;
   tcData.run.budget={elapsed:200,max_seconds:0,tool_calls:3,max_tool_calls:1000,model_calls:2,max_model_calls:0};
   tcRender();
-  check(tc('live').textContent.startsWith('200s/∞ · 模型调用 '),'预算行应标注模型调用 '+tc('live').textContent);
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('200s/∞ · 模型调用 '),
+    '预算行应标注模型调用 '+tc('live').textContent);
+  // 第一行自带小徽标（耗时/预算）+ 上下文占用（原来只在折叠摘要里）
+  {
+    const savedCtx = tcData.run.context;
+    tcData.run.context = {tokens: 4200, window: 8192, estimated: false};
+    tcLive();
+    const row = tc('live').children[0].textContent;
+    check(row.includes('◆') && row.includes('上下文 4.2k/8.2k'), '预算行缺徽标或上下文占用：'+row);
+    tcData.run.context = {tokens: 1000, window: 128000, estimated: true};
+    tcLive();
+    check(tc('live').children[0].textContent.includes('上下文 约1k/128k'),
+      '上下文缩写/估算标记不对：'+tc('live').children[0].textContent);
+    tcData.run.context = savedCtx;
+    tcLive();
+  }
+  // 最新活动那一行：彩色阶段徽章 + 详情 + Ns（只写秒数，不带「前」字）
+  {
+    const savedTimeline = tcData.run.timeline, savedLive = tcData.run.live, savedPhase = tcData.run.phase;
+    tcData.run.live = true;
+    tcData.run.phase = 'tool';
+    tcData.run.timeline = [{kind:'tool', detail:'运行命令', at: Date.now()/1000 - 5}];
+    tcLive();
+    const live = tc('live').textContent;
+    check(!live.includes('s 前') && /执行工具 · 运行命令 · \d+s\b/.test(live), '活动行时间戳格式不对：'+live);
+    // 第一行的小徽标 + 第二行的阶段徽章都是常驻子节点：连刷两次不能丢，行数不变
+    const budgetRow = () => tc('live').children[0];
+    const actRow = () => tc('live').children[1];
+    const icon = () => budgetRow().querySelector('.tc-live-icon');
+    const badge = () => actRow().querySelector('.tc-badge');
+    check(icon() && budgetRow().firstElementChild === icon() && icon().title === '本轮耗时与预算',
+      '第一行最前面缺少徽标 '+(icon()&&icon().outerHTML));
+    check(badge() && !badge().hidden && badge().dataset.tone === 'active'
+      && badge().textContent.includes('执行工具'),
+      '第二行缺少阶段徽章或颜色不对 '+(badge()&&badge().outerHTML));
+    check(actRow().firstElementChild === badge(), '阶段徽章不在第二行最前面');
+    check(budgetRow().scrollWidth <= budgetRow().clientWidth + 1,
+      '第一行被截断了：'+budgetRow().textContent);
+    const firstBudget = budgetRow().textContent, firstAct = actRow().textContent;
+    tcLive(); tcLive();
+    check(budgetRow().textContent === firstBudget && actRow().textContent === firstAct
+      && tc('live').children.length === 3,
+      '刷新后徽标/徽章丢失或行数变了 '+firstBudget+' -> '+budgetRow().textContent);
+    // 子代理的事件混在同一条时间线里：活动行只认主任务的，否则它会在
+    // 「等待模型响应」和子代理的「执行工具」之间来回跳。
+    tcData.run.timeline = [{kind:'request', detail:'', at: Date.now()/1000},
+                           {kind:'tool', detail:'search', at: Date.now()/1000, agent:'b1'}];
+    tcData.run.phase = 'request';
+    tcLive();
+    check(tc('live').textContent.includes('等待模型响应') && !tc('live').textContent.includes('search'),
+      '子代理事件污染了主任务活动行：'+tc('live').textContent);
+    // 第一行文字不来回变：连继刷新两次完全一致（徽章被冲掉就是之前那个"一闪一闪"）
+    tcData.run.timeline = [{kind:'request', detail:'', at: Date.now()/1000}];
+    tcData.run.phase = 'request';
+    tcLive();
+    const first = budgetRow().textContent;
+    tcLive();
+    check(budgetRow().textContent === first, '预算行文字来回变：'+first+' -> '+budgetRow().textContent);
+    tcData.run.timeline = savedTimeline;
+    tcData.run.live = savedLive;
+    tcData.run.phase = savedPhase;
+    tcLive();
+  }
+  // 阶段每变一次（思考中/执行工具）都不许改入口按钮文字，也不许改变活动行的
+  // 数量：按钮一改宽度，旁边用量条就被挤得重新折行，底栏跟着上下跳。
+  {
+    const savedPhase = tcData.run.phase, savedLive = tcData.run.live, savedTimeline = tcData.run.timeline;
+    const savedTodo = tcData.todo;
+    // 没有进行中的待办时才会走到阶段名那一条（有 cur 时按钮显示的是待办标题）。
+    tcData.todo = {...savedTodo, items: []};
+    tcData.run.live = true;
+    tcData.run.phase = 'thinking';
+    tcData.run.timeline = [{kind:'thinking', detail:'', at: Date.now()/1000}];
+    tcLive();
+    const openBefore = tc('open').textContent, rowsBefore = tc('live').children.length;
+    tcData.run.phase = 'tool';
+    tcData.run.timeline = [{kind:'tool', detail:'search', at: Date.now()/1000}];
+    tcLive();
+    check(tc('open').textContent === openBefore,
+      '阶段变化改动了入口按钮文字：' + openBefore + ' -> ' + tc('open').textContent);
+    check(tc('live').children.length === rowsBefore && rowsBefore === 3,
+      '活动区行数不固定：' + rowsBefore + ' -> ' + tc('live').children.length);
+    check(tc('live').textContent.includes('执行工具 · search'),
+      '工具名未带阶段名：' + tc('live').textContent);
+    // 三行的分工是固定的：预算 / 最新活动 / 其他临时信息
+    const rows3 = () => [...tc('live').children].map(n => n.textContent);
+    check(rows3()[0].includes('模型调用') && rows3()[1].includes('执行工具 · search'),
+      '前两行不是预算与最新活动：' + JSON.stringify(rows3()));
+    // 第三行放待批准、阻塞、在跑的子代理这类临时信息，前面带它自己的菱形徽标
+    const infoRow = () => tc('live').children[2];
+    tcData.plan = {...(tcData.plan || {id:'p', status:'submitted'})};
+    tcData.run.agents = [{id:'a1', status:'running'}];
+    tcLive();
+    check(rows3()[2].includes('待批准') && rows3()[2].includes('代理 1'),
+      '第三行没显示临时信息：' + rows3()[2]);
+    check(infoRow().querySelector('.tc-live-icon')?.textContent === '◆'
+      && !infoRow().querySelector('.tc-live-icon').hidden
+      && infoRow().firstElementChild.classList.contains('tc-live-icon'),
+      '第三行缺少徽标或徽标不在最前面 ' + infoRow().innerHTML.slice(0, 120));
+    tcData.plan = {...tcData.plan, status:'approved'};
+    tcData.run.agents = [];
+    tcLive();
+    check(infoRow().querySelector('.tc-live-text').textContent === '',
+      '第三行没有临时信息时应为空：' + JSON.stringify(rows3()[2]));
+    check(infoRow().querySelector('.tc-live-icon').hidden,
+      '第三行没有内容时不该摆一个孤零零的徽标');
+    check(tc('live').children.length === 3, '徽标隐藏后行数仍应是 3（不能塌行）');
+    tcRender();
+    tcData.run.phase = savedPhase; tcData.run.live = savedLive; tcData.run.timeline = savedTimeline;
+    tcData.todo = savedTodo;
+    tcLive();
+  }
   tcData.run.budget={...tcData.run.budget,max_seconds:1000};
   tcRender();
-  check(tc('live').textContent.startsWith('200s/1000s ·'),'有上限的耗时显示 '+tc('live').textContent);
-  tcHistory(tcData.run,'abcd5678');
-  check(tc('history').textContent.includes('本轮耗时 200s/1000s'),'运行页耗时应带上限 '+tc('history').textContent.slice(0,200));
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('200s/1000s ·'),
+    '有上限的耗时显示 '+tc('live').textContent);
+  tcSummary(tcData.run,'abcd5678');
+  check(tc('summary').textContent.includes('耗时 200s/1000s'),'全局摘要耗时应带上限 '+tc('summary').textContent.slice(0,200));
+  check(tc('summary').querySelector('details')?.open===false,'全局摘要默认收起');
+  // 标题行不标异常：那行一秒一变红，异常只在下面的「近期异常及重试」里列。
+  {
+    const saved = tcData.run.timeline;
+    const sumFold = () => tc('summary').querySelector('details');
+    tcData.run.timeline = [{kind:'error', detail:'工具调用失败', at: Date.now()/1000}];
+    tcSummary(tcData.run,'abcd5678');
+    const headText = sumFold().firstElementChild.textContent;
+    check(!/异常|失败/.test(headText), '摘要标题行不该出现异常字样：'+headText);
+    check(!!sumFold().querySelector('.tc-badge')===false, '摘要标题行仍有徽章');
+    check(sumFold().textContent.includes('近期异常及重试 · 1'),
+      '异常未列进明细：'+sumFold().textContent.slice(0,200));
+    // 用户点开后，耗时每秒刷新不得把折叠块重建/收回
+    sumFold().open = true;
+    const nodeBefore = sumFold();
+    const headBefore = nodeBefore.firstElementChild.textContent;
+    tcData.run.budget = {...tcData.run.budget, elapsed: 300};
+    tcSummary(tcData.run,'abcd5678');
+    const nodeAfter = sumFold();
+    check(nodeAfter === nodeBefore && nodeAfter.open,
+      '耗时刷新重建或收起了用户展开的摘要');
+    check(nodeAfter.firstElementChild.textContent !== headBefore,
+      '耗时未原地刷新：'+headBefore+' -> '+nodeAfter.firstElementChild.textContent);
+    nodeAfter.open = false;
+    tcData.run.timeline = saved;
+    tcSummary(tcData.run,'abcd5678');
+  }
   fixture.run.live=true;
   delete fixture.run.budget;
   tcRender();
   tc('tabs').children[0].click();await tick();
-  const todoNumber=id=>tc('items').querySelector(`[data-id="${id}"] > summary`).lastChild.textContent.split(' · ')[0];
-  check(todoNumber('t28')==='1' && todoNumber('t2')==='2' && todoNumber('t3')==='3','当前批次序号未重置或状态分区重复编号');
+  // summary 里最后一个子节点现在是内部 ID 的小字，序号要从它前面那段取。
+  const todoNumber=id=>{
+    const sum=tc('items').querySelector(`[data-id="${id}"] > summary`);
+    const text=[...sum.childNodes]
+      .filter(n=>!(n.classList&&(n.classList.contains('todo-id')||n.classList.contains('tc-badge'))))
+      .map(n=>n.textContent).join('');
+    return text.split(' · ')[0];
+  };
+  check(todoNumber('t28')==='1' && todoNumber('t2')==='2' && todoNumber('t3')==='3',
+    '当前批次序号未重置或状态分区重复编号 '+[todoNumber('t28'),todoNumber('t2'),todoNumber('t3')].join('|'));
+  // 待办的 details / 证据 / 总结都在折叠块里；清单本身有力变化时摊开，
+  // 逐条待办、总结、历史、约束这些仍按用户的选择（默认收起）。
+  {
+    const listFold=tc('items').querySelector('[data-id="todo-list"]');
+    check(!!listFold && listFold.open, '待办有变化时列表应摊开');
+    const openedElse=[...tc('items').querySelectorAll('details[open]')].filter(d=>d.dataset.id!=='todo-list');
+    check(openedElse.length===0,
+      '除待办列表外不该有别的展开块：' + openedElse.map(d=>d.dataset.id||d.dataset.fold).join(','));
+    // 用户收起之后：同一版本重渲染不得再摊开；版本号变了才再摊开
+    {
+      listFold.open = false; listFold.dispatchEvent(new Event('toggle'));
+      check(!listFold.open, '模拟用户收起失败');
+      tcRender();
+      check(!tc('items').querySelector('[data-id="todo-list"]').open,
+        '同版本重渲染把用户收起的待办列表又摊开了');
+      const savedVersion = fixture.todo.version;
+      fixture.todo.version = savedVersion + 1;
+      tcWork({...fixture.todo}, 'abcd5678');
+      check(tc('items').querySelector('[data-id="todo-list"]').open,
+        '待办版本变化后列表未摊开');
+      fixture.todo.version = savedVersion;
+      tcWork(fixture.todo, 'abcd5678');
+    }
+    const row=tc('items').querySelector('[data-id="t28"]');
+    check(!row.open, '待办行应默认折叠');
+    const details=row.querySelector('.todo-details');
+    check(!!details && details.textContent.includes('第一步的细节') && details.textContent.includes('第二行'),
+      '待办具体内容未进折叠区 '+(details&&details.textContent));
+    const evidence=row.querySelector('.todo-evidence');
+    check(!!evidence && evidence.textContent.startsWith('证据：') && evidence.textContent.includes('pytest 3 passed'),
+      '待办证据未显示 '+(evidence&&evidence.textContent));
+    const summaryBox=tc('items').querySelector('[data-id="todo-summary"]');
+    check(!!summaryBox && !summaryBox.open && summaryBox.textContent.includes('本批全部跑完'),
+      '待办总结未显示 '+(summaryBox&&summaryBox.textContent));
+  }
+  // 序号为主、内部 ID 以小字跟在后面（两者都可见，便于对照）
+  {
+    const sum=tc('items').querySelector('[data-id="t28"] > summary');
+    const idTag=sum.querySelector('.todo-id');
+    check(!!idTag && idTag.textContent.trim()==='[t28]', '待办行缺少内部 ID 小字 '+(idTag&&idTag.textContent));
+    check(sum.textContent.includes('1 · ') && sum.textContent.includes('t28'), '序号与 ID 未同时显示：'+sum.textContent);
+  }
   const originalTheme=document.documentElement.dataset.theme;
   for(const theme of ['light','dark']) {
     document.documentElement.dataset.theme=theme;
@@ -701,9 +1224,11 @@ CHECK = r'''
     const badges=[...tc('items').querySelectorAll('.tc-badge')];
     check(badges.map(b=>b.dataset.tone).join(',')==='active,ok,warn,neutral,off','待办原序及状态映射');
     const list=tc('items').querySelector('progress').parentElement;
-    check([...list.querySelectorAll(':scope > details[data-id]')].map(d=>d.dataset.id).join(',')==='t28,t2,t3,t4,cancelled' && list.querySelector('[data-id="t2"] > summary').getClientRects().length,'已完成项未在原位显示');
+    check([...list.querySelectorAll(':scope > details[data-id]')].map(d=>d.dataset.id).join(',')==='t28,t2,t3,t4,cancelled,todo-summary' && list.querySelector('[data-id="t2"] > summary').getClientRects().length,'已完成项未在原位显示');
     check(list.querySelector('progress').max===4 && list.querySelector('progress').value===1 && !list.querySelector('[data-id="cancelled"]').open,'取消项折叠并排除在进度外');
-    check(new Set(badges.slice(0,4).map(b=>getComputedStyle(b).color)).size===4,'主题状态色未区分 '+theme);
+    check(new Set(badges.slice(0,5).map(b=>getComputedStyle(b).color)).size===5,
+      '主题状态色未区分（已取消也要有自己的颜色）'+theme+' '
+      +badges.slice(0,5).map(b=>b.dataset.tone+':'+getComputedStyle(b).color).join(' | '));
     check(tc('plan').querySelector('.plan-status').dataset.tone==='warn','待批准提示色');
   }
   if(originalTheme) document.documentElement.dataset.theme=originalTheme;else delete document.documentElement.dataset.theme;
@@ -718,6 +1243,15 @@ CHECK = r'''
   await tcSlash('todo','history');await tick();
   const hist=tc('items').querySelector('[data-id="history"]');
   check(hist.open&&hist.textContent.includes('test.py'),'历史证据');
+  {
+    // 历史批次里的条目也带内部 ID 小字
+    const histId=tc('items').querySelector('[data-id="t9"] > summary .todo-id');
+    check(!!histId && histId.textContent.trim()==='[t9]', '历史待办缺少 ID 小字 '+(histId&&histId.textContent));
+    // 每个批次的总结也跟着归档显示
+    const batchSummary=tc('items').querySelector('[data-id="batch-summary1"]');
+    check(!!batchSummary && batchSummary.textContent.includes('第一批总结'),
+      '历史批次缺少总结 '+(batchSummary&&batchSummary.textContent));
+  }
   check(todoNumber('t9')==='1' && todoNumber('t18')==='1' && mutations[1].value[0].id==='t28','各历史批次独立编号及当前操作定位');
   hist.querySelector('[data-id="t9"] button').click();await tick();
   check(mutations[2].value[0].restore&&mutations[2].value[0].id==='t9','恢复历史任务');
@@ -729,7 +1263,8 @@ CHECK = r'''
   {
     const beforeTodo=tc('items').querySelector('[data-id="history"]');
     check(!!beforeTodo,'历史任务折叠缺失');
-    beforeTodo.open=true;
+    // 用户点开历史（toggle 事件），展开状态要记住并继续加载内容
+    beforeTodo.open=true; beforeTodo.dispatchEvent(new Event('toggle'));
     await new Promise(r=>setTimeout(r,80));
     const histFold=tc('items').querySelector('[data-id="history"]');
     const todoPick=()=>[...tc('items').querySelectorAll('[data-id="history"] input[data-batch]')];
@@ -755,7 +1290,62 @@ CHECK = r'''
     check(fixture.todo.history.length===1 && fixture.todo.history[0].id==='t18','历史任务只删除所选批次');
     askConfirm=originalConfirm;
   }
-  tc('tabs').children[1].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
+  // 继续未完成：确认后发一句让模型接着做；计划待批准或本轮仍在跑时不发
+  {
+    const contBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('继续未完成'));
+    check(!!contBtn() && contBtn().textContent.includes('(3)'),
+      '缺少继续按钮或计数不对：'+(contBtn()&&contBtn().textContent));
+    const savedConfirm=askConfirm, savedCount=sent.length;
+    const savedPlan=tcData.plan, savedRun=tcData.run;
+    const savedFetch=window.fetch;
+    // 这一轮要真的走一次 send()：让 mock 回同一个会话，别把 currentSession 换掉。
+    window.fetch=async (path,opts)=>{
+      sent.push(JSON.parse(opts.body));
+      return new Response('data: '+JSON.stringify({type:'done',ok:true,session:'abcd5678'})+'\n\n');
+    };
+    askConfirm=async()=>true;
+    tcData.plan={...(tcData.plan||{}),status:'submitted'};
+    contBtn().click(); await tick();
+    check(sent.length===savedCount,'计划待批准时不该发继续消息');
+    tcData.plan={...(tcData.plan||{}),status:'approved'};
+    tcData.run={...(tcData.run||{}),live:true};
+    contBtn().click(); await tick();
+    check(sent.length===savedCount && el('status').textContent.includes('本轮还在运行'),
+      '本轮运行中不该发继续消息：'+el('status').textContent);
+    tcData.run={...(tcData.run||{}),live:false};
+    askConfirm=async()=>false;
+    contBtn().click(); await tick();
+    check(sent.length===savedCount,'未确认时不该发继续消息');
+    askConfirm=async()=>true;
+    contBtn().click(); await tick(); await tick();
+    const contMsg=sent[sent.length-1]?.message||'';
+    check(sent.length===savedCount+1 && contMsg.includes('继续完成未完成的待办'),
+      '继续消息未发出：'+contMsg+' / '+sent.length);
+    askConfirm=savedConfirm; tcData.plan=savedPlan; tcData.run=savedRun;
+    window.fetch=savedFetch;
+  }
+  // 整批取消：一键把未结束的几项标成已取消（同一批提交，只填一次原因）
+  {
+    const bulkBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('取消未完成'));
+    check(!!bulkBtn() && bulkBtn().textContent.includes('(3)'),
+      '缺少批量取消按钮或计数不对：'+(bulkBtn()&&bulkBtn().textContent));
+    const originalInput=askInput;
+    const before=mutations.length;
+    askInput=async()=>'';                       // 空原因 = 放弃
+    bulkBtn().click(); await tick();
+    check(mutations.length===before,'放弃输入时不该提交批量取消');
+    askInput=async()=>'批量不需要了';
+    bulkBtn().click(); await tick();
+    const bulk=mutations[mutations.length-1];
+    check(bulk.action==='todo' && Array.isArray(bulk.value) && bulk.value.length===3
+      && new Set(bulk.value.map(p=>p.id)).size===3
+      && bulk.value.every(p=>p.status==='cancelled' && p.reason==='批量不需要了')
+      && !bulk.value.some(p=>['t2','t5'].includes(p.id)),
+      '批量取消请求不对 '+JSON.stringify(bulk.value));
+    check(bulk.version===fixture.todo.version-1,'批量取消没带当前版本号 '+bulk.version);
+    askInput=originalInput;
+  }
+  tc('tabs').children[2].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
   check(tc('agents').querySelector('[data-id="a2"] .tc-badge').dataset.tone==='fail','失败代理');
   const traceFolds=()=>[...tc('agents').querySelectorAll('.tc-trace details')];
   check(traceFolds().length===3 && traceFolds().every(n=>!n.open && !n.closest('[data-id]').open),'子代理工具和思考应全部默认折叠');
@@ -768,17 +1358,69 @@ CHECK = r'''
   toolFold.open=thinkFold.open=true;tcRender();
   const kept=traceFolds();
   check(kept.find(n=>n.dataset.fold===toolFold.dataset.fold)?.open && kept.find(n=>n.dataset.fold===thinkFold.dataset.fold)?.open,'重绘后丢失已展开状态');
-  tc('tabs').children[2].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');
+  // 数据没变时重复渲染不得重建代理面板：tcRender 每 80ms 就来一次，节点一换，
+  // 按下鼠标到松开之间的 click 就落空，展开/收起看起来就是点了没反应。
+  {
+    const cardNode=tc('agents').querySelector('[data-id="a1"]');
+    const traceNode=tc('agents').querySelector('.tc-trace details');
+    cardNode.open=true;   // 展开状态本身也必须在重复渲染后留住
+    tcRender();tcLive();tcRender();
+    check(tc('agents').querySelector('[data-id="a1"]')===cardNode && cardNode.open,
+      '无变化时重复渲染重建了代理卡片');
+    check(tc('agents').querySelector('.tc-trace details')===traceNode,
+      '无变化时重复渲染重建了工具明细');
+    cardNode.open=false;
+  }
+  // 耗时的秒数只改文字，不重建节点
+  {
+    const a1=tcData.run.agents[0];
+    const savedStart=a1.start, savedLast=tcData.run.last;
+    a1.start=Date.now()/1000-30; tcData.run.last=Date.now()/1000;
+    tcRender();
+    const clock=tc('agents').querySelector('span[data-clock="a1"]');
+    check(clock && /^\d+s$/.test(clock.textContent),'代理耗时显示缺失 '+(clock&&clock.textContent));
+    const before=clock.textContent;
+    tcData.run.last+=5;
+    tcRender();
+    const after=tc('agents').querySelector('span[data-clock="a1"]');
+    check(after===clock && after.textContent!==before,
+      '耗时未原地刷新 '+before+' -> '+(after&&after.textContent));
+    a1.start=savedStart; tcData.run.last=savedLast; tcRender();
+  }
+  tc('tabs').children[3].click();await tick();check(tc('files').textContent.includes('验证已过期'),'验证状态');
   check([...tc('files').querySelectorAll('.tc-badge')].map(b=>b.dataset.tone).join(',')==='warn,fail,ok','过期、失败、正常退出颜色');
-  tc('tabs').children[3].click();await tick();
+  // 退出码 0 的命令太多，收进一个折叠计数行：失败的直接列出来，成功的默认收起
+  {
+    const okFold=tc('files').querySelector('details[data-id="checks-ok"]');
+    check(!!okFold && !okFold.open && okFold.dataset.tone==='ok',
+      '成功执行未折叠或颜色不对 '+(okFold&&okFold.outerHTML.slice(0,120)));
+    check(okFold.querySelector('summary').textContent.includes('成功执行 · 1 次'),
+      '成功计数不对 '+okFold.querySelector('summary').textContent);
+    const failed=[...tc('files').querySelectorAll(':scope > div.tc-row')]
+      .filter(r=>r.textContent.includes('退出码 1'));
+    check(failed.length===1 && !failed[0].closest('details'),
+      '失败的命令应直接列在折叠块外');
+    check(okFold.querySelectorAll('.tc-row').length===1,'成功明细没进折叠块');
+    // 命令本身要显示出来：只看「run_command 退出码 0」看不出跑了什么
+    okFold.open=true; okFold.dispatchEvent(new Event('toggle'));
+    tcData.run.checks[1].detail='pytest -q';
+    tcRender();
+    const reopened=tc('files').querySelector('details[data-id="checks-ok"]');
+    check(reopened.open && reopened.textContent.includes('pytest -q'),
+      '命令未显示或用户展开状态丢失 '+reopened.textContent.slice(0,80));
+    delete tcData.run.checks[1].detail;
+    tcRender();
+  }
   const event={turn:'r1',seq:5,start:fixture.run.start,live:true,phase:'request',entry:{kind:'request',at:Date.now()/1000,detail:'首字等待'}};
   tcEvent('abcd5678',event);tcEvent('abcd5678',event);tcEvent('abcd9999',{...event,seq:6});
   await new Promise(r=>setTimeout(r,125));
-  check(tcData.run.timeline.length===1&&tc('history').textContent.includes('首字等待'),'事件去重与会话隔离');
+  // 时间线列表已删（内容全是 request/response 空行），只保留去重逻辑与会话隔离。
+  check(tcData.run.timeline.length===1,'事件去重与会话隔离');
+  check(tc('live').textContent.includes('首字等待'),'最新活动未同步 '+tc('live').textContent.slice(0,200));
   const liveTrace={kind:'tool',id:'c9',step:2,name:'search',args:'{"pattern":"needle"}',result:'3 hits',status:'ok',duration_ms:60,start:2};
   fixture.run.agents[0].trace.push(liveTrace);
   tcEvent('abcd5678',{turn:'r1',seq:6,start:fixture.run.start,live:true,phase:'tool_result',entry:{kind:'tool_result',at:Date.now()/1000,detail:'[search] 完成',agent:'a1'},agent:{...fixture.run.agents[0]}});
-  await tick();tc('tabs').children[1].click();await tick();
+  await tick();tc('tabs').children[2].click();await tick();
   const liveFold=traceFolds().find(n=>n.dataset.fold.startsWith('u:a1:c9:'));
   check(liveFold && !liveFold.open && liveFold.querySelector('.tc-trace-result').textContent==='3 hits' && liveFold.querySelector('.tc-trace-args').textContent.includes('needle'),'实时工具明细未接入或未折叠');
   tcData.run.timeline.push(
@@ -841,6 +1483,41 @@ CHECK = r'''
   }
   inputEl.value='拒绝';el('guide-send').click();await tick();check(inputEl.value==='拒绝','失败保留草稿');
   guidedPane.busy=false;syncSessionControls();check(el('guide-send').hidden&&el('guide-interrupt').hidden,'空闲隐藏引导');
+  {
+    // 恢复回收站里某个"原工作区已经不在了"的会话：要给出提示，不能只说已恢复。
+    const priorApi=api, priorLoad=loadSessions;
+    loadSessions=async()=>{};
+    api=async(path)=>{
+      if(path==='/api/session/restore')return {ok:true,restored:'aaaa0001',session:'001-20261219-aaaa0001.jsonl',
+        workspace:'/home/u/.benben-agent/worktrees/repo-abc123/feat-x1',workspace_missing:true};
+      if(path==='/api/trash')return {sessions:[],total_size:0};
+      throw Error(path);
+    };
+    await restoreTrashSession('aaaa0001');
+    const note=el('trash-status').textContent;
+    check(note.includes('原工作区已不存在') && note.includes('worktrees/repo-abc123/feat-x1'),
+      '恢复后缺少原工作区不存在的提示：'+note);
+    // 工作区还在时只报已恢复
+    api=async(path)=>{
+      if(path==='/api/session/restore')return {ok:true,restored:'aaaa0002',workspace:'/tmp/repo',workspace_missing:false};
+      if(path==='/api/trash')return {sessions:[],total_size:0};
+      throw Error(path);
+    };
+    await restoreTrashSession('aaaa0002');
+    const ok2=el('trash-status').textContent;
+    check(ok2.includes('已恢复会话 aaaa0002') && !ok2.includes('不存在'),'工作区正常时不该提示不存在：'+ok2);
+    // /session restore 命令同样要提醒
+    const linesBefore=logEl.children.length;
+    api=async(path)=>{
+      if(path==='/api/session/restore')return {ok:true,restored:'aaaa0003',workspace:'/tmp/gone',workspace_missing:true};
+      throw Error(path);
+    };
+    await handleSessionCommand('restore aaaa0003');
+    const added=[...logEl.children].slice(linesBefore).map(n=>n.textContent).join('\n');
+    check(added.includes('已恢复会话 aaaa0003') && added.includes('原工作区已不存在'),
+      '/session restore 缺少缺失工作区提示：'+added.slice(0,200));
+    api=priorApi;loadSessions=priorLoad;
+  }
   console.log('BENBEN_UI_OK');
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
 '''
@@ -854,7 +1531,11 @@ def main():
     src = (ROOT/'benben-agent.py').read_text()
     html = src.split('WEB_HTML = r"""', 1)[1].split('"""', 1)[0]
     html = html.replace('<head>', '<head><script>window.fetch=async()=>{throw Error("离线")};window.onerror=m=>document.title="UI_FAIL "+m;</script>', 1)
-    start = html.index('\n(async () => {\n', html.index('async function send(explicitText)'))
+    # 按整行定义找 send，而不是子串：`async function send(` 放宽到子串后会
+    # 命中注释或被注释掉的旧定义，切片起点跟着错位，报错还很难看懂。
+    send_def = re.search(r'^async function send\([^)]*\)\s*\{', html, re.M)
+    assert send_def, 'async function send() not found'
+    start = html.index('\n(async () => {\n', send_def.start())
     end = html.index('\n})();', start)
     # 保留真实启动逻辑，只隔离模型显示以外的网络和轮询。
     startup = html[start+len('\n(async () => {'):end]

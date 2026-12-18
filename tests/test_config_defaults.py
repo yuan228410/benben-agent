@@ -27,7 +27,7 @@ root = tempfile.mkdtemp(prefix="config-defaults-")
 
 # ---------- empty config and roundtrip ----------
 config = agent.empty_config()
-check("version 8", config["version"] == 8, config)
+check("version 9", config["version"] == 9, config)
 defaults = config["defaults"]
 check("defaults budget unlimited time", defaults["budget"]["max_seconds"] == 0, defaults["budget"])
 check("defaults budget tool calls 1000", defaults["budget"]["max_tool_calls"] == 1000, defaults["budget"])
@@ -47,7 +47,7 @@ check("legacy budget migrated", migrated["defaults"]["budget"] == {
     "max_seconds": 0, "max_tool_calls": 1000, "max_model_calls": 0,
 }, migrated["defaults"]["budget"])
 persisted = json.load(open(legacy_path, encoding="utf-8"))
-check("legacy migration persisted", persisted["version"] == 8 and persisted["defaults"]["budget"]["max_seconds"] == 0, persisted.get("defaults", {}).get("budget"))
+check("legacy migration persisted", persisted["version"] == 9 and persisted["defaults"]["budget"]["max_seconds"] == 0, persisted.get("defaults", {}).get("budget"))
 custom_path = os.path.join(root, "legacy-custom.json")
 with open(custom_path, "w", encoding="utf-8") as handle:
     json.dump({"version": 7, "defaults": {"budget": {
@@ -60,7 +60,7 @@ check("custom config not rewritten", json.load(open(custom_path, encoding="utf-8
 path = os.path.join(root, "roundtrip.json")
 agent.save_config(config, path)
 loaded = agent.load_config(path)
-check("defaults roundtrip", loaded["defaults"]["max_steps"] == 200, loaded["defaults"])
+check("defaults roundtrip", loaded["defaults"]["budget"]["max_model_calls"] == 0 and "max_steps" not in loaded["defaults"], loaded["defaults"])
 check("defaults web roundtrip", loaded["defaults"]["web"]["host"] == "127.0.0.1")
 check("defaults saved", "defaults" in json.load(open(path, encoding="utf-8")))
 
@@ -69,6 +69,38 @@ check("ensure creates", agent.ensure_config_file(agent.empty_config(), missing_p
 check("ensure file exists", os.path.exists(missing_path))
 check("ensure does not rewrite", agent.ensure_config_file(agent.empty_config(), missing_path) is False)
 
+# ---------- v8 max_steps 折进 budget.max_model_calls ----------
+mig_legacy = os.path.join(root, "legacy-v8-steps.json")
+with open(mig_legacy, "w", encoding="utf-8") as handle:
+    json.dump({"version": 8, "defaults": {
+        "max_steps": 100,
+        "budget": {"max_seconds": 0, "max_tool_calls": 1000, "max_model_calls": 0},
+    }}, handle)
+migrated_steps = agent.load_config(mig_legacy)
+check("legacy max_steps default folds to unlimited",
+      migrated_steps["defaults"]["budget"]["max_model_calls"] == 0
+      and "max_steps" not in migrated_steps["defaults"], migrated_steps["defaults"])
+check("model-call budget is the only call limit key",
+      "max_steps" not in migrated_steps["defaults"]
+      and sorted(migrated_steps["defaults"]["budget"])
+      == ["max_model_calls", "max_seconds", "max_tool_calls"],
+      (sorted(migrated_steps["defaults"]),
+       sorted(migrated_steps["defaults"].get("budget") or {})))
+
+mig_custom = os.path.join(root, "legacy-v8-custom-steps.json")
+with open(mig_custom, "w", encoding="utf-8") as handle:
+    json.dump({"version": 8, "defaults": {"max_steps": 37}}, handle)
+custom_steps = agent.load_config(mig_custom)
+check("customized max_steps value is kept",
+      custom_steps["defaults"]["budget"]["max_model_calls"] == 37,
+      custom_steps["defaults"]["budget"])
+check("migration is written back once",
+      json.load(open(mig_custom, encoding="utf-8"))["defaults"]["budget"]["max_model_calls"] == 37
+      and "max_steps" not in json.load(open(mig_custom, encoding="utf-8"))["defaults"])
+fresh = agent.load_config(mig_custom)
+check("reloading a migrated config is stable",
+      fresh["defaults"]["budget"]["max_model_calls"] == 37, fresh["defaults"]["budget"])
+
 # ---------- invalid defaults fallback ----------
 invalid_path = os.path.join(root, "invalid.json")
 with open(invalid_path, "w", encoding="utf-8") as handle:
@@ -76,7 +108,6 @@ with open(invalid_path, "w", encoding="utf-8") as handle:
         "version": 2,
         "connections": {},
         "defaults": {
-            "max_steps": 0,
             "timeout": -1,
             "shell": "",
             "reasoning": "not-a-reasoning",
@@ -89,7 +120,6 @@ with open(os.devnull, "w") as devnull:
     import contextlib
     with contextlib.redirect_stderr(devnull):
         invalid = agent.load_config(invalid_path)
-check("invalid max_steps fallback", invalid["defaults"]["max_steps"] == 200, invalid["defaults"])
 check("invalid timeout fallback", invalid["defaults"]["timeout"] == 120.0, invalid["defaults"])
 check("invalid shell fallback", invalid["defaults"]["shell"] == "auto", invalid["defaults"])
 check("invalid reasoning fallback", invalid["defaults"]["reasoning"] is None, invalid["defaults"])
@@ -108,7 +138,6 @@ class Args:
     confirm = None
     thinking = None
     reasoning = None
-    max_steps = None
     timeout = None
     temperature = None
     max_tokens = None
@@ -131,7 +160,6 @@ resolved_config["defaults"].update({
     "shell": "bash",
     "confirm": True,
     "thinking": True,
-    "max_steps": 7,
     "timeout": 5.5,
     "skills": True,
     "skill_scripts": False,
@@ -145,7 +173,6 @@ agent.resolve_settings(resolved, resolved_config)
 check("resolve cwd", resolved.cwd == "/tmp/config-cwd", resolved.cwd)
 check("resolve shell", resolved.shell == "bash", resolved.shell)
 check("resolve confirm", resolved.confirm is True)
-check("resolve max steps", resolved.max_steps == 7)
 check("resolve timeout", resolved.timeout == 5.5)
 check("resolve skills", resolved.skills is True)
 check("resolve scripts", resolved.skill_scripts is False)
@@ -156,11 +183,9 @@ check("resolve web", resolved.host == "0.0.0.0" and resolved.port == 9999)
 override = Args()
 override.cwd = "/cli-cwd"
 override.memory = False
-override.max_steps = 3
 agent.resolve_settings(override, resolved_config)
 check("cli cwd wins", override.cwd == "/cli-cwd")
 check("cli memory wins", override.memory is False)
-check("cli max steps wins", override.max_steps == 3)
 
 # ---------- every default is picked when no CLI flag is given ----------
 full_config = agent.empty_config()
@@ -173,7 +198,6 @@ full_config["defaults"].update({
     "thinking": True,
     "reasoning": "low",
     "plan_mode": True,
-    "max_steps": 42,
     "timeout": 33.0,
     "temperature": 0.2,
     "max_tokens": 1234,
@@ -220,7 +244,6 @@ check("all confirm", full.confirm is True, full.confirm)
 check("all thinking", full.thinking is True, full.thinking)
 check("all reasoning", full.reasoning == "low", full.reasoning)
 check("all plan", full.plan_mode is True, full.plan_mode)
-check("all steps", full.max_steps == 42, full.max_steps)
 check("all timeout", full.timeout == 33.0, full.timeout)
 check("all temperature", full.temperature == 0.2, full.temperature)
 check("all tokens", full.max_tokens == 1234, full.max_tokens)
@@ -257,25 +280,22 @@ check("all port", full.port == 9999, full.port)
 full_override = Args()
 full_override.confirm = False
 full_override.skills = False
-full_override.max_steps = 2
 full_override.stream = True
 agent.resolve_settings(full_override, full_config)
 check("all cli confirm", full_override.confirm is False, full_override.confirm)
 check("all cli skills", full_override.skills is False, full_override.skills)
-check("all cli steps", full_override.max_steps == 2, full_override.max_steps)
 check("all cli stream", full_override.stream is True, full_override.stream)
 
 strict_errors = []
 agent._normalize_defaults(
     {
-        "max_steps": 0,
         "timeout": -1,
         "shell": "",
         "reasoning": "bad",
     },
     strict_errors,
 )
-check("strict defaults collect errors", len(strict_errors) >= 4, strict_errors)
+check("strict defaults collect errors", len(strict_errors) >= 3, strict_errors)
 
 # ---------- CLI creates defaults ----------
 agent_path = str(Path(__file__).resolve().parents[1] / "benben-agent.py")
@@ -319,8 +339,8 @@ result = run_agent(home1, workspace1, [], "/status\n/exit\n")
 config_path1 = os.path.join(home1, ".benben-agent", "config.json")
 check("cli default config created", os.path.isfile(config_path1), result.stderr[-500:])
 written = json.load(open(config_path1, encoding="utf-8"))
-check("cli default version", written["version"] == 8, written)
-check("cli default max steps", written["defaults"]["max_steps"] == 200, written["defaults"])
+check("cli default version", written["version"] == 9, written)
+check("cli default budget model calls", written["defaults"]["budget"]["max_model_calls"] == 0, written["defaults"])
 check("cli default memory", written["defaults"]["memory"] is False, written["defaults"])
 check("cli status memory off", "memory: off" in result.stdout, result.stdout[-800:])
 
@@ -334,7 +354,6 @@ base["defaults"].update({
     "cwd": workspace2,
     "memory": True,
     "thinking": True,
-    "max_steps": 7,
 })
 with open(config_path2, "w", encoding="utf-8") as handle:
     json.dump(base, handle, ensure_ascii=False)
@@ -351,9 +370,10 @@ check("cli thinking override", "thinking: off" in result.stdout, result.stdout[-
 home3 = tempfile.mkdtemp(prefix="config-save-")
 workspace3 = tempfile.mkdtemp(prefix="config-save-ws-")
 config_path3 = os.path.join(home3, ".benben-agent", "config.json")
-# max_steps is a config-only value now, so seed it rather than passing a flag.
+# model-call budget is a config-only value; seed it instead of a flag.
 os.makedirs(os.path.dirname(config_path3), exist_ok=True)
-json.dump({"version": 3, "defaults": {"max_steps": 7}}, open(config_path3, "w", encoding="utf-8"))
+json.dump({"version": 8, "defaults": {"budget": {"max_model_calls": 7}}},
+          open(config_path3, "w", encoding="utf-8"))
 result = run_agent(
     home3,
     workspace3,
@@ -364,7 +384,7 @@ check("config save exit", result.returncode == 0, result.stderr[-500:])
 saved = json.load(open(config_path3, encoding="utf-8"))["defaults"]
 check("config save memory", saved["memory"] is True, saved)
 check("config save thinking", saved["thinking"] is True, saved)
-check("config save max steps", saved["max_steps"] == 7, saved)
+check("config save model calls", saved["budget"]["max_model_calls"] == 7, saved["budget"])
 check("config save cwd", saved["cwd"] == os.path.realpath(workspace3), saved)
 check("config save skill scripts", saved["skill_scripts"] is True, saved)
 
@@ -406,7 +426,7 @@ check("negative memory no enabled line", "[memory] enabled" not in result.stderr
 # ---------- /config show ----------
 result = run_agent(home1, workspace1, [], "/config\n/exit\n")
 check("config show path", config_path1 in result.stdout, result.stdout[-800:])
-check("config show defaults", '"max_steps": 200' in result.stdout, result.stdout[-800:])
+check("config show defaults", '"max_model_calls": 0' in result.stdout, result.stdout[-800:])
 
 if failures:
     print("\nFAILURES:", ", ".join(failures))

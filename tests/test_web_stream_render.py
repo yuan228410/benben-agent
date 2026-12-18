@@ -118,7 +118,14 @@ function makeBubble(tag) {
     get innerHTML() { return this._html; },
     set textContent(v) { this._html = "TEXT:" + v; },
     get textContent() { return this._html; },
-    appendChild(c) { this.children.push(c); return c; } };
+    appendChild(c) { this.children.push(c); return c; },
+    get lastElementChild() { return this.children.length ? this.children[this.children.length - 1] : null; },
+    querySelector(selector) {
+      // appendMessageTime 只在真实 DOM 里找末段（比较 class/属性）；
+      // 这个假 bubble 没有结构化子节点，找不到就当没有。
+      return null;
+    },
+    matches() { return false; } };
   if (tag !== "time") bubbles.push(b);
   return b;
 }

@@ -231,7 +231,7 @@ try:
         handle.write("A\n")
     client6 = ScriptedClient([
         {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "p0", "type": "function", "function": {"name": "submit_plan", "arguments": json.dumps({"plan": "do X"})}},
+            {"id": "p0", "type": "function", "function": {"name": "submit_plan", "arguments": json.dumps({"plan": "do X", "objective": "do X"})}},
             {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})}},
             {"id": "r2", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})}},
         ]},
@@ -263,7 +263,7 @@ try:
         handle.write("A\n")
     client6c = ScriptedClient([
         {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "p", "type": "function", "function": {"name": "submit_plan", "arguments": json.dumps({"plan": "X"})}},
+            {"id": "p", "type": "function", "function": {"name": "submit_plan", "arguments": json.dumps({"plan": "X", "objective": "X"})}},
             {"id": "r", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})}},
         ]},
         {"role": "assistant", "content": "done"},

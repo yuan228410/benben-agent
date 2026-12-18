@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -175,7 +176,121 @@ try:
           schema["function"]["description"])
 
     # ------------------------------------------------------------------
-    # 3. job_output(wait_seconds)
+    # 3. 参数名报错要能自纠：TypeError 版的
+    #    "run_command() got an unexpected keyword argument 'full'" 只说错在哪。
+    #    历史：把它写成 full 而不是 output='full' 连错了 4 次。
+    # ------------------------------------------------------------------
+    print("\n== argument errors name the accepted arguments ==")
+    out = ws.run_tool("run_command", {"command": "echo hi", "full": "1"})
+    check("unknown argument is classified as invalid_arguments",
+          out.data.get("error_kind") == "invalid_arguments", out.data.get("error_kind"))
+    check("unknown argument lists the accepted names",
+          "does not accept 'full'" in out.text and "output" in out.text
+          and "timeout_seconds" in out.text, out.text)
+    check("enum value used as an argument name is explained",
+          "output='full'" in out.text, out.text)
+    check("no python TypeError wording leaks", "unexpected keyword argument" not in out.text, out.text)
+    check("accepted list hides internal params", "preapproved" not in out.text, out.text)
+
+    out = ws.run_tool("read_file", {"path": "a.txt", "limt": 10})
+    check("close misspelling suggests the real name",
+          "did you mean 'limit'" in out.text, out.text)
+    out = ws.run_tool("run_command", {})
+    check("missing required argument names it and lists the rest",
+          "expected 'command'" in out.text and "accepted:" in out.text, out.text)
+    check("missing argument is invalid_arguments",
+          out.data.get("error_kind") == "invalid_arguments", out.data.get("error_kind"))
+    out = ws.run_tool("read_fil", {"path": "."})
+    check("unknown tool keeps its wording and suggests a close name",
+          "unknown tool: read_fil" in out.text and "read_file" in out.text, out.text)
+    check("unknown tool is invalid_arguments, not an execution failure",
+          out.data.get("error_kind") == "invalid_arguments", out.data.get("error_kind"))
+    out = ws.run_tool("glob", {"pattern": "*", "sort": "size"})
+    check("unknown argument on a small tool lists only its own params",
+          "glob does not accept 'sort'" in out.text and "pattern" in out.text, out.text)
+
+    # 标量容错：数字/布尔字符串按 schema 换算，换算不了的要说清是哪个字段。
+    out = ws.run_tool("list_dir", {"path": ".", "depth": "deep"})
+    check("non-numeric integer field names the field",
+          "depth must be an integer" in out.text, out.text)
+    out = ws.run_tool("search", {"pattern": "hello", "max_results": "many"})
+    check("search rejects a bad integer by name",
+          "max_results must be an integer" in out.text, out.text)
+    out = ws.run_tool("search", {"pattern": "hello", "max_results": "5"})
+    check("numeric string for an integer field is accepted", "a.txt" in out.text, out.text[:120])
+    out = ws.run_tool("list_dir", {"path": ".", "with_size": "true"})
+    check("boolean field still refuses a string, and says what to send",
+          "must be a boolean (true or false, not a string)" in out.text, out.text[:120])
+    out = ws.run_tool("run_command", {"command": "echo enum-case", "output": "FULL"})
+    check("wrong-case enum member is snapped to the declared spelling",
+          "enum-case" in out.text and "exit code: 0" in out.text, out.text[:120])
+    out = ws.run_tool("get_changes", {"output": "verbose"})
+    check("get_changes names the offending field",
+          "output must be summary or diff" in out.text and "verbose" in out.text, out.text)
+
+    # ------------------------------------------------------------------
+    # 3a. todo 行带序号（面板同一套），提示词让模型报序号不报 id
+    # ------------------------------------------------------------------
+    print("\n== todo rows carry the panel number ==")
+    num_out = ws.dispatch("todo", {"version": 0, "changes": [{"title": "甲"}, {"title": "乙"}]})
+    num_state = json.loads(num_out)
+    check("todo rows carry number",
+          [row.get("number") for row in num_state["items"]] == [1, 2],
+          [(row.get("id"), row.get("number")) for row in num_state["items"]])
+    check("number is separate from id",
+          num_state["items"][0]["id"] == "t1" and num_state["items"][1]["id"] == "t2",
+          [row["id"] for row in num_state["items"]])
+    patched = json.loads(ws.dispatch("todo", {"version": num_state["version"],
+                         "changes": [{"id": "t1", "status": "completed", "evidence": "跑过了"}]}))
+    after = json.loads(ws.dispatch("todo", {"version": patched["version"],
+                                            "changes": [{"id": "t2", "title": "乙2"}]}))
+    # patch 之后只返回被改的那一行，但它仍带着面板上的序号（2），不是从 1 重数。
+    check("patched row keeps its panel number",
+          [(row.get("id"), row.get("number")) for row in after["items"]] == [("t2", 2)],
+          [(row.get("id"), row.get("number"), row.get("status")) for row in after["items"]])
+    note = mod._todo_note(mod._todos(ws))
+    check("note brief leads with the number",
+          '[2, "pending"' in note or '[2, "in_progress"' in note, note[:400])
+    check("note does not start rows with the internal id",
+          '["t2"' not in note, note[:400])
+    # 提示词里没有为"报序号"额外加句子：序号与 id 都接受，靠返回的数据说话。
+    check("no extra prompt text was added for numbering",
+          not any("序号" in item for item in mod.DEFAULT_BOT_GUIDELINES),
+          mod.DEFAULT_BOT_GUIDELINES)
+
+    # ------------------------------------------------------------------
+    # 3b. todo 的补丁报错要点名字段（"invalid todo patch" 不知道错在哪里）
+    # ------------------------------------------------------------------
+    print("\n== todo patch errors name the field ==")
+    current_version = json.loads(ws.dispatch("todo", {}))["version"]
+    created = ws.dispatch("todo", {"version": current_version,
+                                   "changes": [{"title": "a"}, {"title": "b"}]})
+    todo_version = json.loads(created)["version"]
+    out = ws.run_tool("todo", {"version": todo_version,
+                               "changes": [{"id": "t1", "status": "completed", "note": "x",
+                                            "evidence": "e"}]})
+    check("note is accepted as an alias of reason",
+          out.ok and "reason" in out.text, out.text[:160])
+    todo_version = json.loads(out.text)["version"]
+    out = ws.run_tool("todo", {"version": todo_version,
+                               "changes": [{"id": "t1", "priority": "high"}]})
+    check("user-only field says it is user-only",
+          not out.ok and "priority can only be set by the user" in out.text, out.text[:200])
+    check("user-only field also lists the accepted fields",
+          "accepted fields: details, evidence, id, reason, status, title" in out.text, out.text[:200])
+    check("todo patch error is classified as invalid_arguments",
+          out.data.get("error_kind") == "invalid_arguments", out.data.get("error_kind"))
+    out = ws.run_tool("todo", {"version": todo_version,
+                               "changes": [{"id": "t1", "titel": "typo"}]})
+    check("typo gets a spelling hint", "did you mean" in out.text and "'title'" in out.text, out.text[:200])
+    out = ws.run_tool("todo", {"version": todo_version, "changes": ["not-an-object"]})
+    check("non-object patch says so", not out.ok and "must be an object" in out.text, out.text[:160])
+    out = ws.run_tool("todo", {"version": todo_version,
+                               "changes": [{"id": 5, "status": "completed"}]})
+    check("bad id names the value", not out.ok and "must be a string" in out.text, out.text[:160])
+
+    # ------------------------------------------------------------------
+    # 4. job_output(wait_seconds)
     #    历史：24 次 job_output 里 14 次拿到 running，每次都是一轮模型调用。
     # ------------------------------------------------------------------
     print("\n== job_output wait_seconds ==")
