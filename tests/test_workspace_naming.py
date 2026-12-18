@@ -24,6 +24,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+import ntpath
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,6 +51,23 @@ def check(name, cond, detail=""):
 
 def table():
     return agent._load_workspaces()
+
+
+# 不依赖宿主系统或真实磁盘，覆盖新旧两种 Windows 盘符接口和父路径。
+drives = ['C:\\', 'D:\\', 'Z:\\']
+win = SimpleNamespace(name='nt', path=ntpath, listdrives=lambda: drives)
+with patch.object(agent, 'os', win):
+    check('Windows 盘符列表', [d['path'] for d in agent._workspace_drives()['dirs']] == drives)
+    del win.listdrives
+    kernel = SimpleNamespace(GetLogicalDrives=lambda: (1<<2) | (1<<3) | (1<<25))
+    with patch.dict(sys.modules, ctypes=SimpleNamespace(windll=SimpleNamespace(kernel32=kernel))):
+        check('旧版 Python 盘符位图', [d['path'] for d in agent._workspace_drives()['dirs']] == drives)
+    with patch.object(ntpath, 'isdir', return_value=True), patch.object(win, 'scandir', create=True) as scan:
+        scan.return_value.__enter__.return_value = []
+        disk = agent._browse_directories('D:')
+        child_dir = agent._browse_directories('D:\\项目')
+        check('盘根返回此电脑', disk['path']==drives[1] and disk['parent_drives'])
+        check('子目录返回盘根', child_dir['parent']==drives[1] and not child_dir['parent_drives'])
 
 
 def make_dir(name):
@@ -238,6 +258,23 @@ try:
                 return exc.code, json.loads(exc.read().decode() or "{}")
 
         web_a = make_dir("web-a")
+        child = os.path.join(web_a, '中文 子目录')
+        mkdir = '/api/workspace/mkdir'
+        browse = '/api/workspace/browse'
+        for invalid in ('', '.', '..', '../escape', 'a/b', 'a\\b', '\0', None):
+            status, body = call('POST', mkdir, dict(path=web_a, name=invalid))
+            check('拒绝非法目录名 ' + repr(invalid), status == 400, body)
+        status, body = call('POST', mkdir, dict(path=web_a, name='中文 子目录'))
+        check('创建子目录', status == 200 and body.get('path') == child and os.path.isdir(child), body)
+        status, body = call('POST', mkdir, dict(path=web_a, name='中文 子目录'))
+        check('防止重名', status == 409, body)
+        status, body = call('POST', browse, dict(path=web_a))
+        check('列出新建文件夹', status == 200 and any(d['path']==child for d in body['dirs']), body)
+        status, body = call('POST', browse, dict(path=child))
+        check('进入子目录及返回上级', status == 200 and body['parent']==web_a and body['path']==child, body)
+        status, body = call('POST', browse, dict(path='.'))
+        check('相对路径转绝对路径', status == 200 and os.path.isabs(body['path']), body)
+        check('不会自动登记', agent._workspace_key(child) not in table())
         status, body = call(
             "POST", "/api/workspace/register", {"workspace": web_a, "name": "网页加的"}
         )

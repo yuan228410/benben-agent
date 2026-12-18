@@ -176,7 +176,7 @@ class SessionLifecycle(unittest.TestCase):
             client_factory=lambda _: None, timeout_applier=lambda _: None))
         session = registry.create('00000001')
         events, viewers = [], []
-        pending = SimpleNamespace(event=threading.Event(), responded=False)
+        pending = a._Approval('read_file', '等待中的请求')
 
         def inner(payload, stream, current):
             old = current.cancel
@@ -202,6 +202,8 @@ class SessionLifecycle(unittest.TestCase):
         viewer.thread.join(2)
         self.assertFalse(viewer.thread.is_alive())
         self.assertTrue(pending.event.is_set())
+        self.assertEqual(events[1]['type'], 'approval')
+        self.assertEqual(json.loads(events[1]['text'])['id'], pending.id)
         self.assertEqual(events[-1]['type'], 'done')
         self.assertFalse(events[-1]['ok'])
 

@@ -19,6 +19,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import threading
 import time
 
@@ -92,6 +93,51 @@ patch = ba._read_edit_diff(Disk, ident)
 assert '-old\n+new' in patch and '尾部' in patch and '+++ b/b' in patch
 assert ba.remove_session_checkpoints(Disk.uuid) == 1
 print('分页全量拼接、过期游标、完整多文件补丁和清理通过')
+
+# 刷新页面取得已有输出后，只有订阅前又发生变化才重发快照。
+opened = ba.WebSession('test', {'role':'system','content':'sys'}, conn_resolver=None, client_factory=None, timeout_applier=None)
+opened._messages.append({'role':'user','content':'用户提问'})
+assert opened.begin_turn()
+opened.publish({'type':'content_delta', 'text':'已输出'})
+assert 'turn_snapshot' not in opened.snapshot()
+responses = []
+app = SimpleNamespace(client=None, connection=None, workspace=None,
+                      registry=SimpleNamespace(open=lambda key:opened),
+                      defaults={'client':SimpleNamespace(model='offline'), 'connection':SimpleNamespace(name='test')})
+handler = SimpleNamespace(app=app, _json=lambda status,data:responses.append((status,data)))
+for mode in (False, True):
+    req = SimpleNamespace(parsed=None, body={'session':'test','paged':True,'include_turn':mode})
+    ba.route_post_api_open(handler, req)
+    status, data = responses[-1]
+    assert status==200 and data['running']=='running' and data['messages'][-1]['text']=='用户提问'
+    assert ('turn_snapshot' in data) == mode
+initial = data['turn_snapshot']
+assert initial['events'][0]['text']=='已输出'
+arrived = threading.Event()
+items = []
+def record(item):
+    items.append(item)
+    arrived.set()
+sub = opened.subscribe(record, cursor=initial['cursor'])
+opened.publish({'type':'content_delta','text':'新增'})
+assert arrived.wait(2) and items[0]['type']=='content_delta'
+opened.unsubscribe(sub)
+items.clear()
+arrived.clear()
+sub = opened.subscribe(record, cursor=initial['cursor'])
+assert arrived.wait(2) and items[0]['events'][0]['text']=='已输出新增'
+assert initial['events'][0]['text']=='已输出'
+opened.unsubscribe(sub)
+opened.publish({'type':'content','text':'生成结果','data':{'images':[{'id':'2:0','name':'图','data_url':'omit'}]}})
+opened.publish({'type':'thinking_delta','text':'一','data':{'thinking_active':True,'thinking_duration_ms':1}})
+prior = opened.snapshot(include_turn=True)['turn_snapshot']
+opened.publish({'type':'thinking_delta','text':'二','data':{'thinking_duration_ms':25}})
+latest = opened.snapshot(include_turn=True)['turn_snapshot']
+assert prior['events'][-2]['data']['images']==[{'id':'2:0','name':'图'}]
+assert prior['events'][-1]['data']['thinking_duration_ms']==1
+assert latest['events'][-1]['data']=={'thinking_active':True,'thinking_duration_ms':25}
+opened.end_turn(opened.cancel)
+assert 'turn_snapshot' not in opened.snapshot(include_turn=True)
 
 # 刷新后，快照必须先于增量抵达，且不受后续同类事件合并影响。
 s = make_session(active=False)

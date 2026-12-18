@@ -255,7 +255,7 @@ class Tasks(unittest.TestCase):
         a._center_command(w,'/todo restore t1')
         self.assertIn('events',w.todo(proof=True))
 
-    def test_reminder_is_outbound_once(self):
+    def test_short_turn_no_reminder(self):
         self.ws.todo([dict(title='open',status='in_progress')],0)
         sent=[]
         def respond(messages,tools,**kw):
@@ -264,9 +264,48 @@ class Tasks(unittest.TestCase):
             return dict(role='assistant',content='ok')
         self.assertTrue(self.run_script(respond))
         self.assertEqual(len(sent),2)
-        self.assertEqual(sum('Before finishing' in s for s in sent),1)
-        self.assertNotIn('Before finishing',str(self.history))
+        self.assertNotIn('Before finishing',str(sent))
         self.assertIn('in_progress',self.ws.todo())
+
+    def test_reminders_never_intervene(self):
+        sent=[]
+        def respond(messages,tools,**kw):
+            sent.append(messages[1]['content'])
+            n=len(sent)
+            if n==1: return call('todo',version=0,changes=[dict(title='检查',status='in_progress')])
+            if n==5: return call('job_list')
+            if n==6: return call('todo')
+            if n>=20: return dict(role='assistant',content='本阶段结束')
+            (self.root/f'{n}.txt').write_text(f'file {n}')
+            msg=call('read_file',path=f'{n}.txt')
+            msg['tool_calls'].extend(call('list_dir',path='.',max_entries=n)['tool_calls'])
+            return msg
+        budget=self.a.TurnBudget(max_model_calls=30)
+        with patch.object(self.client,'chat',side_effect=respond):
+            self.assertTrue(self.a.run_turn(self.client,self.ws,self.history,30,budget=budget,stream=True))
+        self.assertEqual([i for i,n in enumerate(sent,1) if 'After 15 tool rounds' in n],[19])
+        self.assertEqual((len(sent),budget.model_calls,budget.tool_calls),(20,20,35))
+        state=self.a._todos(self.ws)
+        self.assertEqual((state['version'],state['items'][0]['status']),(1,'in_progress'))
+        self.assertEqual(self.history[-1]['content'],'本阶段结束')
+        self.assertNotIn('After 15 tool rounds',str(self.history))
+
+    def test_long_step_does_not_nag(self):
+        state=dict(items=[dict(id='t1',status='pending')])
+        progress=self.a._TodoProgress()
+        self.assertFalse(progress.reminder(state))
+        for _ in range(14): self.assertFalse(progress.reminder(state,worked=True))
+        state['items'][0]['status']='in_progress'
+        self.assertFalse(progress.reminder(state))
+        self.assertEqual([i for i in range(1,101) if progress.reminder(state,worked=True)],[15])
+        progress=self.a._TodoProgress()
+        self.assertFalse(progress.reminder(state,compacted=True))
+        hints=[progress.reminder(state,worked=True,compacted=True) for _ in range(100)]
+        self.assertEqual(sum(bool(h) for h in hints),1)
+        self.assertIn('compacted summary',hints[14])
+        for status in ('completed','blocked','cancelled'):
+            state['items'][0]['status']=status
+            self.assertFalse(self.a._TodoProgress().reminder(state,compacted=True))
 
     def test_display_live_and_replay(self):
         (self.root/'sample.py').write_text('error: literal\n')

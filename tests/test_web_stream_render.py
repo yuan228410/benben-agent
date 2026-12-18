@@ -113,6 +113,7 @@ function requestAnimationFrame(callback) { return setImmediate(callback); }
 const bubbles = [];
 function makeBubble(tag) {
   const b = { className: "", _html: "", children: [], dataset: {},
+    classList: { contains: name => b.className.split(/\s+/).includes(name) },
     set innerHTML(v) { this._html = v; },
     get innerHTML() { return this._html; },
     set textContent(v) { this._html = "TEXT:" + v; },

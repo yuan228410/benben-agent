@@ -12768,6 +12768,23 @@ def _workspace_key(workspace: str) -> str:
 WORKSPACE_BROWSE_LIMIT = 500
 
 
+def _workspace_drives():
+    # Python 3.8–3.11 没有 os.listdrives；不逐盘探测，避免等待离线盘。
+    try:
+        if hasattr(os, 'listdrives'):
+            drives = os.listdrives()
+        else:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            if not mask:
+                raise ctypes.WinError()
+            drives = [chr(65+i) + ':\\' for i in range(26) if mask & (1 << i)]
+    except OSError as exc:
+        raise SessionError(f'读取盘符失败: {exc}') from exc
+    return {'path':'', 'parent':'', 'drives':True,
+            'dirs':[{'name':drive, 'path':drive} for drive in drives]}
+
+
 def _browse_directories(raw_path: str, show_hidden: bool = False) -> dict[str, Any]:
     """List the subdirectories of *raw_path* for the workspace picker.
 
@@ -12782,7 +12799,9 @@ def _browse_directories(raw_path: str, show_hidden: bool = False) -> dict[str, A
     root = _workspace_key(raw_path) or _expand_user("~")
     # _expand_user("~") 走 os.path.join(home, "")，POSIX 上会留下尾部斜杠，
     # normpath 掉，否则选择器里显示成 /home/user/ 且父目录计算也跟着歪。
-    root = os.path.normpath(root)
+    if os.name == 'nt' and re.fullmatch(r'[A-Za-z]:', root):
+        root += '\\'
+    root = os.path.abspath(root)
     if not os.path.isdir(root):
         raise SessionError(f"不是一个目录: {root}")
 
@@ -12815,6 +12834,7 @@ def _browse_directories(raw_path: str, show_hidden: bool = False) -> dict[str, A
     return {
         "path": root,
         "parent": parent if parent and parent != root else "",
+        "parent_drives": os.name == 'nt' and parent == root,
         "dirs": entries,
         "truncated": truncated,
         "shown_hidden": bool(show_hidden),
@@ -19280,7 +19300,7 @@ def build_system_prompt(
         if offered('create_schedule', scheduler_enabled):
             sections.append('Use create_schedule only for requested schedules. Confirm task and timing. Runs are unattended, full access by default. Report id, next run and permissions; no external notification implied.')
         if editable and offered('todo', False):
-            sections.append('For multi-step work use todo proactively; skip simple tasks. Track one current item, update at milestones, verify before completion. Before finishing reconcile unfinished work or explain blockers. Respect user cancellations. Never duplicate Plan/Goal rows; update via their own tools. A checklist grants no authority or automatic continuation.')
+            sections.append('For multi-step work create or reuse a relevant todo checklist before starting; skip simple tasks. Set one item in_progress. At each milestone verify the result, then mark it completed with evidence and start the next item in the same patch. Do not defer updates until the end. Mark blockers blocked with a reason. Before finishing reconcile relevant items; leave unverified work open. Respect user cancellations. Never duplicate Plan/Goal rows; update via their own tools. A checklist grants no authority or automatic continuation.')
         if editable and offered('create_bot', False):
             sections.append('Only save bots on request; saving never switches chats.')
         if editable and not goal_blocking_plan(goal) and offered('create_goal'):
@@ -30680,6 +30700,32 @@ def _todo_note(state):
             f"version={state['version']}, open/blocked={len(active)}: " + json.dumps(brief, ensure_ascii=False))
 
 
+class _TodoProgress:
+    """每回合最多一次轻提醒，不计时、不干预执行。"""
+    def __init__(self):
+        self.status = {}
+        self.rounds = 0
+        self.sent = False
+
+    def reminder(self, state, *, worked=False, compacted=False):
+        if self.sent:
+            return ''
+        current = {r['id']:r['status'] for r in state['items'] if not r.get('source')}
+        if current != self.status:
+            self.status = current
+            self.rounds = 0
+        elif worked:
+            self.rounds += 1
+        if not any(s in ('pending','in_progress') for s in current.values()):
+            return ''
+        if self.rounds < 15:
+            return ''
+        self.sent = True
+        context = 'After 15 tool rounds, refer to the compacted summary and' if compacted else 'After 15 tool rounds,'
+        return (f'\n{context} check relevant todos at the next natural milestone. '
+                'If still on the same step, continue without updating. '
+                'Before finishing, record only verified results or actual blockers.')
+
 def _todo_command(ws, arg):
     state = _todos(ws, history=arg in ('history','all'))
     parts = arg.split(maxsplit=2)
@@ -38335,19 +38381,21 @@ def _run_turn_impl(
     with _CENTER_LOCK:
         _RUNNING[run_key] = center
 
-    reminded = set()
+    progress = _TodoProgress()
+    worked = False
+    compacted = len(conversation)>1 and bool(conversation[1].extra.get('_compact') or conversation[1].extra.get('_compression'))
 
     def outbound():
+        nonlocal worked
         wire = _reuse_visible_reads(wire_messages())
         with center.lock:
             note = _todo_note(center.todos)
             if center.cancelled_notice:
                 note += '\n用户取消：' + ', '.join(sorted(center.cancelled_notice)) + '。不要继续或重新创建。'
                 center.cancelled_notice.clear()
-        running = next((r['id'] for r in center.todos['items'] if not r.get('source') and r['status']=='in_progress'), None)
-        if running and running not in reminded:
-            reminded.add(running)
-            note += '\nBefore finishing, reconcile the running todo. Mark completed only if verified; report blockers honestly.'
+            if todo_available:
+                note += progress.reminder(center.todos, worked=worked, compacted=compacted)
+            worked = False
         center.state['task_tokens'] = _estimate_text_tokens(note) if note else 0
         if note and not workspace.memory_only and not workspace.scheduled_run:
             # Outbound only. Never promote model-authored titles to system policy.
@@ -38491,25 +38539,24 @@ def _run_turn_impl(
 
             # 无取消信号的非 Web 调用沿用同步传输，不额外创建连接线程。
             request_cancel = operation if cancel_event is not None or ctx.session is not None else None
+            request_tools = tools if tools is not None else tool_schemas(workspace)
+            todo_available = 'todo' in _context_tool_names(request_tools)
             try:
                 if stream:
                     reply = client.chat(
-                        outbound(),
-                        tools if tools is not None else tool_schemas(workspace),
+                        outbound(), request_tools,
                         on_delta=on_delta,
                         cancel_event=request_cancel,
                     )
                 else:
                     if getattr(client, "supports_cancel", False):
                         reply = client.chat(
-                            outbound(),
-                            tools if tools is not None else tool_schemas(workspace),
+                            outbound(), request_tools,
                             cancel_event=request_cancel,
                         )
                     else:
                         reply = client.chat(
-                            outbound(),
-                            tools if tools is not None else tool_schemas(workspace),
+                            outbound(), request_tools,
                         )
             except (ChatCancelled, ChatError) as exc:
                 if isinstance(exc, ChatError) and not operation.local.is_set():
@@ -39151,6 +39198,9 @@ def _run_turn_impl(
                             },
                         )
 
+            # 只按实际工作批次计数，待办读写、后台轮询和等待不催进度。
+            worked = any(name not in ('todo','job_list','job_output') and ident in tool_meta
+                         for name,ident,_ in calls)
             order = {ident:i for i, (_,ident,_) in enumerate(calls)}
             results.sort(key=lambda result:order[result[1]])
             remaining_chars = None
@@ -44807,7 +44857,11 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .ws-dir:hover { background: var(--hover); color: var(--text-strong); }
 .ws-empty { padding: 10px var(--sp-2); color: var(--text-dim); font-size: var(--fs-sm); }
 .ws-browser-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: 6px var(--sp-2); border-top: 1px solid var(--border); background: var(--surface-2); }
-.ws-browser-actions .modal-note { margin: 0; }
+.ws-browser-actions { flex-wrap: wrap; }
+.ws-browser-actions .modal-note { margin: 0; overflow-wrap: anywhere; }
+.ws-browser-actions .modal-note:not(:empty) { flex-basis: 100%; }
+.ws-browser-actions[hidden] { display: none; }
+#workspace-folder-name { flex: 1; width: 0; min-width: 80px; padding: 5px; background: var(--surface); color: var(--text-body); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
 .ws-browser-actions button { flex: none; padding: 4px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; }
 .ws-browser-actions button:hover { background: var(--accent-bg-2); }
 /* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
@@ -47821,12 +47875,18 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         </label>
       </div>
       <div id="workspace-browser-list" class="ws-browser-list"></div>
+      <form id="workspace-folder-form" class="ws-browser-actions" hidden>
+        <input id="workspace-folder-name" placeholder="新文件夹名称" aria-label="新文件夹名称" autocomplete="off" required>
+        <button type="submit">创建并进入</button>
+        <button type="button" id="workspace-folder-cancel">取消</button>
+      </form>
       <div class="ws-browser-actions">
-        <span id="workspace-browser-note" class="modal-note"></span>
+        <span id="workspace-browser-note" class="modal-note" role="status"></span>
+        <button id="workspace-folder-new" type="button">新建文件夹</button>
         <button id="workspace-browser-pick" class="primary" type="button">选这个目录</button>
       </div>
     </div>
-    <div class="modal-note">只登记工作区，不会创建目录，也不会新建会话。</div>
+    <div class="modal-note">添加只登记工作区，不新建会话。新建文件夹会立即写入磁盘。</div>
     <div class="form-row">
       <label for="workspace-add-name">名称</label>
       <input id="workspace-add-name" autocomplete="off"
@@ -49045,7 +49105,6 @@ let settingsModelsSeq = 0;
 let currentReasoning = "";
 let uploads = [];
 let reading = 0;
-let chatController = null;
 let lastToolDetail = null;
 // 正在运行的命令的实时输出窗口：最多 liveMaxLines 行，新的挤掉旧的。
 // 默认 10，启动时由 /api/runtime 覆盖。
@@ -49122,6 +49181,10 @@ function newPane(el, key) {
     // 否则 A 在跑命令时切到 B，B 的输出会写进 A 的 <pre> 里。
     liveOut: { lines: [], pre: null, detail: null, summary: null, base: "" },
     autoScroll: true,
+    turnVersion: 0,
+    stateRequest: null,
+    preparing: false,
+    stopping: false,
     controller: null,
     busy: false,
     waiting: false,
@@ -49175,7 +49238,6 @@ function collectGlobals(pane) {
   pane.lastToolDetail = lastToolDetail;
   pane.liveOut = liveOut;
   pane.autoScroll = autoScroll;
-  pane.controller = chatController;
 }
 
 function applyGlobals(pane) {
@@ -49199,7 +49261,6 @@ function applyGlobals(pane) {
   lastToolDetail = pane.lastToolDetail;
   liveOut = pane.liveOut;
   autoScroll = pane.autoScroll;
-  chatController = pane.controller;
 }
 
 function paneFor(key) {
@@ -49241,7 +49302,14 @@ function disposeSessionPane(key) {
   if (pane.streamRenderTimer !== null) clearTimeout(pane.streamRenderTimer);
   if (pane.streamThinkingTimer !== null) clearInterval(pane.streamThinkingTimer);
   if (pane.latencyTimer !== null) clearInterval(pane.latencyTimer);
+  if (pane === sessionPanes.get(curPaneKey)) {
+    cancelStreamRender();
+    stopThinkingTimer();
+    stopLatencyTimer();
+    closeApprovalModal(key);
+  }
   pane.retry?.clear();
+  pane.controller?.abort();
   pane.attachOwner?.abort();
   if (typeof pane.el._pages?.disconnect === 'function') pane.el._pages.disconnect();
   pane.el.remove();
@@ -49253,7 +49321,7 @@ function trimHistoryPanes() {
   const idle = [];
   for (const [key, pane] of sessionPanes) {
     if (key === curPaneKey || key === "__pending__" || !(pane.renderedCount > 0)) continue;
-    if (pane.queued || pane.compacting || pane.reading || pane.uploads?.length || pane.unread) continue;
+    if (pane.preparing || pane.queued || pane.compacting || pane.reading || pane.uploads?.length || pane.unread) continue;
     if (pane.busy || pane.controller || pane.attached || pane.waiting || pane.approval ||
         pane.streamBubble || pane.streamThinkingActive || pane.latencyThinkingActive) continue;
     idle.push(key);
@@ -49267,7 +49335,10 @@ function switchToPane(key, options) {
   if (curPaneKey && curPaneKey !== key) {
     saveComposer(curPaneKey);
     const old = sessionPanes.get(curPaneKey);
-    if (old) collectGlobals(old);
+    if (old) {
+      stopThinkingTimer();
+      collectGlobals(old);
+    }
     // 上面刚把这一格的状态存回 pane，这里再收掉它挂着的节流帧。
     // 顺序很重要：反过来先改全局再去 collectGlobals，会把被改空的全局值
     // 又写回 pane，这一格攒着的文本就丢了。
@@ -49284,6 +49355,7 @@ function switchToPane(key, options) {
   if (settings.reset) {
     // 这一格挂着的节流帧要一起收：定时器回调读全局 streamBubble，
     // 留着它会在 reset 之后往新的空容器上画一帧旧内容。
+    if (logEl === pane.el) stopThinkingTimer();
     if (pane.streamRenderTimer !== null) {
       clearTimeout(pane.streamRenderTimer);
       pane.streamRenderTimer = null;
@@ -49333,8 +49405,13 @@ function switchToPane(key, options) {
   for (const [id, item] of sessionPanes) {
     item.el.hidden = id !== key;
   }
+  // 当前格的实时状态只在离开时存回 pane；同格重入不能用旧副本覆盖它。
+  if (changedPane || settings.reset || logEl !== pane.el) applyGlobals(pane);
   logEl = pane.el;
-  applyGlobals(pane);
+  if (streamThinkingActive) {
+    updateThinkingSummary();
+    ensureThinkingTimer();
+  }
   if (streamBubble && streamText !== streamRenderedText) flushStreamRender();
   ensureLatencyTimer();
   renderLatencyMeter();
@@ -49392,44 +49469,27 @@ function syncSessionControls() {
   const running = !!(pane && pane.busy);
   if (stopEl) {
     stopEl.hidden = !running;
-    stopEl.disabled = !running;
+    stopEl.disabled = !running || !!pane?.stopping;
   }
-  if (sendEl) sendEl.disabled = running || !!pane?.compacting;
-  if (compactEl) compactEl.disabled = running || !!pane?.compacting;
+  const locked = running || !!pane?.compacting || !!pane?.preparing;
+  if (sendEl) sendEl.disabled = locked;
+  if (compactEl) compactEl.disabled = locked;
   syncComposerActions(pane);
   syncSessionDots();
-}
-
-// 服务端确认这一轮已经停了，把本地那一格标回空闲。
-// 刷新/重启拿到的 pane 可能挂在 currentSession 上，而不是 paneKey()——
-// 两处都试，否则停止后圆点会一直转。
-function resetPaneBusy() {
-  const keys = new Set([currentSession, curPaneKey, paneKey()]);
-  for (const key of keys) {
-    if (!key) continue;
-    const pane = sessionPanes.get(key);
-    if (!pane) continue;
-    if (chatController && pane.controller === chatController) {
-      pane.controller = null;
-    }
-    pane.busy = false;
-    pane.waiting = false;
-  }
-  syncSessionControls();
 }
 
 // 向服务端问一次这一格会话到底还在不在跑，然后更新 busy/按钮/圆点。
 // 本地维护只在"这一轮由本页发起且正常结束"时可信；网络中断、关标签页、
 // 刷新之后，服务端可能还在跑，前端不能凭本地状态就说它停了。
 async function reconcileBusy(sessionId) {
-  if (!sessionId) return false;
+  const pane = sessionPanes.get(sessionId);
+  if (!pane || pane.controller || pane.attached || pane.retry || pane.compacting) return null;
+  const request = pane.stateRequest = {};
   try {
-    const data = await api("/api/runtime?session=" + encodeURIComponent(sessionId));
-    const pane = sessionPanes.get(sessionId);
-    if (pane) {
-      pane.busy = !!data.busy;
-      pane.waiting = !!data.waiting;
-    }
+    const data = await api('/api/runtime?session=' + encodeURIComponent(sessionId));
+    if (sessionPanes.get(sessionId) !== pane || pane.stateRequest !== request || pane.preparing) return null;
+    pane.busy = !!data.busy;
+    pane.waiting = !!data.waiting;
     if (sessionId === curPaneKey) syncSessionControls();
     else syncSessionDots();
     return !!data.busy;
@@ -50975,10 +51035,12 @@ function closeLightbox() {
   }
 }
 
-async function loadStoredImage(id, name) {
-  statusEl.textContent = "加载图片…";
+let imageRequest = 0;
+async function loadStoredImage(id, name, key) {
+  const ticket = ++imageRequest;
+  const current = () => ticket === imageRequest && key === curPaneKey;
   try {
-    const response = await fetch("/api/image?id=" + encodeURIComponent(id), {
+    const response = await fetch('/api/image?id=' + encodeURIComponent(id) + '&session=' + encodeURIComponent(key), {
       headers: { "X-Token": token }
     });
     if (!response.ok) {
@@ -50986,12 +51048,12 @@ async function loadStoredImage(id, name) {
       throw new Error(detail || response.statusText);
     }
     const blob = await response.blob();
+    if (!current()) return;
     const objectUrl = URL.createObjectURL(blob);
     openLightbox(objectUrl, objectUrl);
-    lightboxImg.alt = name || "图片";
-    clearSessionStatus();
+    lightboxImg.alt = name || '图片';
   } catch (err) {
-    setSessionStatus("图片加载失败: " + String(err));
+    if (current()) setSessionStatus('图片加载失败: ' + String(err), key);
   }
 }
 
@@ -50999,6 +51061,7 @@ async function loadStoredImage(id, name) {
 // 期待马上看到，多一次点击就是没画。图片走 /api/image，一次性 blob URL
 // 由浏览器缓存，双击可以看大图。
 function addAssistantImages(images, parent) {
+  const root = logEl, key = root.dataset.session;
   if (!images || !images.length) return;
   const wrap = document.createElement("div");
   wrap.className = "msg-images";
@@ -51024,34 +51087,25 @@ function addAssistantImages(images, parent) {
     skeleton.textContent = "🖼 正在加载图片…";
     wrap.appendChild(skeleton);
     fetch("/api/image?id=" + encodeURIComponent(image.id)
-          + "&session=" + encodeURIComponent(currentSession || ""), {
+          + "&session=" + encodeURIComponent(key), {
       headers: { "X-Token": token }
     }).then(async (response) => {
       if (!response.ok) throw new Error(await response.text() || response.statusText);
       const blob = await response.blob();
+      if (!skeleton.isConnected) return;
       const objectUrl = URL.createObjectURL(blob);
+      img.onload = img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        if (root === logEl && img.isConnected) scrollLog();
+      };
       img.src = objectUrl;
-      img.dataset.ready = "1";
+      img.dataset.ready = '1';
       skeleton.replaceWith(img);
-      scrollLog();
     }).catch((err) => {
       skeleton.textContent = "🖼 图片加载失败：" + String(err);
     });
     // 双击看大图：重新取一次 blob，避免和缩略图共用 URL 被 revoke。
-    img.ondblclick = async () => {
-      try {
-        const response = await fetch(
-          "/api/image?id=" + encodeURIComponent(image.id)
-          + "&session=" + encodeURIComponent(currentSession || ""),
-          { headers: { "X-Token": token } });
-        if (!response.ok) throw new Error(response.statusText);
-        const url = URL.createObjectURL(await response.blob());
-        openLightbox(url, url);
-        lightboxImg.alt = image.name || "生成的图片";
-      } catch (err) {
-        setSessionStatus("图片加载失败: " + String(err));
-      }
-    };
+    img.ondblclick = () => loadStoredImage(image.id, image.name, key);
   }
   (parent || historyFragment || logEl).appendChild(wrap);
   // 重建历史时所有节点先挂到 historyFragment 上再一次性置换，
@@ -51202,14 +51256,9 @@ function renderLiveOutput(text) {
     liveOut.detail.appendChild(pre);
     liveOut.pre = pre;
   }
-  const incoming = String(text || "").split("\n");
-  for (const line of incoming) {
-    if (line === "" && !liveOut.lines.length) continue;
-    liveOut.lines.push(line);
-  }
-  if (liveOut.lines.length > liveMaxLines) {
-    liveOut.lines = liveOut.lines.slice(-liveMaxLines);
-  }
+  // stdout/stderr 按任意字节块抵达，不是每个分片都从新行开始。
+  const combined = liveOut.lines.join('\n') + String(text || '');
+  liveOut.lines = combined.replace(/\r\n/g, '\n').split('\n').slice(-liveMaxLines);
   liveOut.pre.textContent = liveOut.lines.join("\n");
   liveOut.pre.scrollTop = liveOut.pre.scrollHeight;
   updateLiveSummary();
@@ -51876,6 +51925,13 @@ function stopThinkingTimer() {
   }
 }
 
+function ensureThinkingTimer() {
+  if (!streamThinkingActive || streamThinkingTimer !== null || logEl.hidden) return;
+  streamThinkingTimer = setInterval(() => {
+    if (streamThinkingActive) updateThinkingSummary();
+  }, 200);
+}
+
 function beginStreamThinking() {
   if (streamThinkingEl) {
     const wasActive = streamThinkingActive;
@@ -51895,11 +51951,7 @@ function beginStreamThinking() {
       streamThinkingStartedAt = Date.now();
     }
     updateThinkingSummary();
-    if (streamThinkingTimer === null) {
-      streamThinkingTimer = setInterval(() => {
-        if (streamThinkingActive) updateThinkingSummary();
-      }, 200);
-    }
+    ensureThinkingTimer();
     return;
   }
   // 同理：开始思考时不收尾正文气泡。交错流下反复收尾会把同一段正文
@@ -51924,11 +51976,7 @@ function beginStreamThinking() {
   );
   streamThinkingActive = true;
   updateThinkingSummary();
-  if (streamThinkingTimer === null) {
-    streamThinkingTimer = setInterval(() => {
-      if (streamThinkingActive) updateThinkingSummary();
-    }, 200);
-  }
+  ensureThinkingTimer();
   scrollLog();
 }
 
@@ -51936,7 +51984,9 @@ function appendStreamThinking(text) {
   beginStreamThinking();
   if (streamThinkingBody) {
     // 思考是逐段追加的纯文本，不做 Markdown 渲染（它本身也不是回答）。
-    streamThinkingBody.textContent += text;
+    const node = streamThinkingBody.lastChild;
+    if (node?.nodeType === 3) node.appendData(text);
+    else streamThinkingBody.textContent = (streamThinkingBody.textContent || '') + text;
   }
   updateThinkingSummary();
   scrollLog();
@@ -52456,7 +52506,8 @@ function addUserMessage(text, images, lazy, ts) {
       button.type = "button";
       button.className = "lazy-image";
       button.textContent = "🖼 " + (image.name || "图片") + " · 点击加载";
-      button.onclick = () => loadStoredImage(image.id, image.name);
+      const key = logEl.dataset.session;
+      button.onclick = () => loadStoredImage(image.id, image.name, key);
       div.appendChild(button);
       continue;
     }
@@ -52610,9 +52661,10 @@ function mountHistoryPages(root, latest, tail = null) {
     const pane = sessionPanes.get(key);
     const controller = pane?.controller;
     const live = !!controller && root._turnStart?.parentNode === root;
+    const versionAtRequest = pane.turnVersion;
     const data = await api('/api/open', {session:key, before:end, version, live_tail:live});
     if (!current() || !data.page.reset) return data;
-    if (controller !== pane.controller || pane.attached) {
+    if (versionAtRequest !== pane.turnVersion || controller !== pane.controller || pane.attached) {
       // 请求期间已进入另一轮，不能用旧响应覆盖它的内容。挂接流结束时会重载历史。
       if (pane.attached) return null;
       return request(end);
@@ -52666,6 +52718,7 @@ function mountHistoryPages(root, latest, tail = null) {
         keepPosition(next, () => fill(slot, data));
       } else fill(slot, data);
     } catch (err) {
+      if (!current()) return;
       slot.textContent = '历史读取失败，点击重试：' + err;
       slot.onclick = () => { slot.onclick = null; restore(slot); };
     } finally { slot._busy = false; }
@@ -54581,10 +54634,7 @@ async function refreshRunningSessions() {
     (row) => row.running === "running" || row.running === "waiting"
   );
   // 本页正持有 SSE 的会话不用问：它自己的 pane 就是最新事实。
-  const targets = suspect.filter((row) => {
-    const pane = sessionPanes.get(row.uuid);
-    return !(pane && pane.busy);
-  });
+  const targets = suspect.filter(row => !sessionPanes.has(row.uuid));
   if (!targets.length) return;
   let changed = false;
   for (const row of targets) {
@@ -54593,6 +54643,7 @@ async function refreshRunningSessions() {
       const data = await api(
         "/api/runtime?session=" + encodeURIComponent(row.uuid)
       );
+      if (sessionPanes.has(row.uuid) || !sessionRows.includes(row)) continue;
       const next = data.busy ? (data.waiting ? "waiting" : "running") : "idle";
       if (row.running !== next) {
         row.running = next;
@@ -54614,7 +54665,11 @@ document.addEventListener("visibilitychange", () => {
   const key = paneKey();
   const pane = sessionPanes.get(key);
   // 本页还持着流就没什么要对的；没持着才去问服务端这一轮还在不在。
-  if (!(pane && pane.controller)) reconcileBusy(key);
+  if (pane && !pane.controller && !pane.attached && !pane.retry && key !== '__pending__') {
+    reconcileBusy(key).then(busy => {
+      if (busy && sessionPanes.get(key) === pane && pane.busy) attachToTurn(key, null, true);
+    });
+  }
 });
 
 function formatContextSize(value) {
@@ -54689,13 +54744,8 @@ function clearLatencyMeter() {
   latencyState = {};
   latencyThinkingStartedAt = null;
   latencyThinkingActive = false;
-  const pane = curPaneKey ? sessionPanes.get(curPaneKey) : null;
-  if (pane) {
-    pane.latencyState = {};
-    pane.latencyThinkingStartedAt = null;
-    pane.latencyThinkingActive = false;
-    pane.latencyTimer = null;
-  }
+  // 后台渲染由 inStreamPane 保存和恢复计时器，不能清空前台副本。
+  if (logEl !== sessionPanes.get(curPaneKey)?.el) return;
   if (latencyMeterEl) {
     latencyMeterEl.hidden = true;
     latencyMeterEl.textContent = "";
@@ -54780,7 +54830,7 @@ function finishLatencyMeter() {
   }
   latencyThinkingActive = false;
   stopLatencyTimer();
-  renderLatencyMeter();
+  if (logEl === sessionPanes.get(curPaneKey)?.el) renderLatencyMeter();
 }
 
 // 实时用量/上下文指示器。数据来源有两个：
@@ -58844,8 +58894,11 @@ async function openSession(uuid) {
   const seq = ++openSessionSeq;
   try {
     // 打开是懒加载：服务端只在第一次访问时读盘，没点开过的会话不占内存。
-    const data = await api("/api/open", { session: uuid });
+    const target = sessionPanes.get(uuid);
+    const observedTurn = target?.turnVersion || 0;
+    const data = await api('/api/open', {session:uuid, include_turn:!(target?.controller || target?.attached)});
     // 期间用户又点了别的会话：这次响应已经过期，整段丢弃。
+    if (target !== undefined && target !== sessionPanes.get(uuid)) return;
     if (seq !== openSessionSeq) return;
     currentSession = data.session || uuid;
     pendingModelChoice = null;
@@ -58861,59 +58914,33 @@ async function openSession(uuid) {
         || (data.plan.execution && data.plan.execution.status === "running")
       ))
     ));
-    // 会话的目录不在了：说清楚是哪一条，别让用户以为消息丢了。
-    if (data.workspace_missing) {
-      statusEl.textContent = "⚠ 工作区已不存在：" + currentWorkspace;
-    }
+    // 切换后只更新本会话的提示，不能覆盖仍在进行的任务状态。
     // 切到这一格会话的 DOM：别的会话即使还在跑，输出也不会串到这里。
     const existing = sessionPanes.get(currentSession);
     if (!existing || existing.el !== logEl || currentSession !== curPaneKey || !(existing.attached || existing.controller)) {
       switchToPane(currentSession);
     }
-    // 以服务端说的为准，别信本地那个 busy 标志。本地标志只在本页发起的
-    // 那一轮里可靠：审批超时后服务端早就收工了，本地的 busy 却还卡在 true，
-    // 于是这里跳过 renderHistory，消息区就一直空着——来回切也没用，
-    // 刷新一下（pane 全清）才恢复。
-    const serverRunning = data.running === "running" || data.running === "waiting";
+    // 活动流比发起 /open 时的快照更新；只有 busy 标记而没有流时仍须重建历史。
     const pane = sessionPanes.get(currentSession);
-    if (pane) {
-      pane.busy = serverRunning;
-      pane.waiting = data.running === "waiting";
-    }
-    // 正在跑的会话不清空——它还在往这一格里写，清掉就丢了。
-    // 但跳过渲染的条件必须严格：只有"这一格确实装着这个会话、条数没变、
-    // 而且 DOM 里真的有东西"三条同时成立，才敢保留现状。
-    //
-    // 三条缺一不可，因为 history_view 会丢掉空消息：消息条数不等于渲染出的
-    // 节点数。只用条数判断，就可能把 renderedCount 记成一个"已渲染"的值，
-    // 而 DOM 其实是空的——之后每次切回来都跳过渲染，永久空白，只有 F5
-    // （重建所有 pane）才恢复。这正是用户遇到的现象。
-    //
-    // pane.key 用来认出"这一格装的是别人的内容"：删掉别的会话时它的 pane
-    // 曾经不会被清，切过来时容易拿到一个对不上号的 pane。
-    const messageCount = (data.messages || []).length;
-    const following = pane && (pane.controller || pane.attached);
-    const sameSession = !!pane && pane.key === currentSession;
-    if (!serverRunning || !sameSession || !following) {
-      // 打开历史会话：压缩块回到它真实发生的位置。
+    if (!pane.controller && !pane.attached && !pane.compacting && (pane.turnVersion || 0) === observedTurn) {
+      pane.stateRequest = null;
+      pane.retry?.clear();
+      pane.busy = data.running === 'running' || data.running === 'waiting';
+      pane.waiting = data.running === 'waiting';
+      if (!pane.waiting) closeApprovalModal(currentSession);
       renderHistory(data.messages, true, data.plan, data.page);
-      if (pane) {
-        pane.renderedCount = messageCount;
-      }
+      pane.renderedCount = (data.messages || []).length;
+      if (pane.busy) attachToTurn(currentSession, data);
     }
-    if (serverRunning && !following) attachToTurn(currentSession);
+    if (data.workspace_missing) setSessionStatus('⚠ 工作区已不存在：' + currentWorkspace, currentSession);
     syncSessionControls();
     loadSessions();
     await loadRuntimeSettings();
     if (seq !== openSessionSeq) return;
     // 这一格的模型/连接跟会话走，和别的标签页无关。
     await loadSessionPicker();
-    if (seq !== openSessionSeq) return;
-    // 打开会话时把工作区也切过去：这一格的目录是它自己的，
-    // 不是服务端启动时那个。
-    if (data.workspace) {
-      currentWorkspace = data.workspace;
-      statusEl.textContent = "workspace: " + currentWorkspace;
+    if (seq === openSessionSeq && currentSession === uuid && data.workspace && !pane.busy && !pane.statusNote) {
+      setSessionStatus('workspace: ' + currentWorkspace, uuid);
     }
   } catch (err) {
     if (seq === openSessionSeq) statusEl.textContent = String(err);
@@ -59065,16 +59092,21 @@ async function respondApproval(allow) {
     closeApprovalModal();
     return;
   }
+  const key = activeSessionId();
+  const pane = sessionPanes.get(key);
+  const owns = () => sessionPanes.get(key) === pane && pane?.approval?.id === id;
+  if (!owns()) return;
   approvalAllowEl.disabled = true;
   approvalDenyEl.disabled = true;
   approvalStatusEl.textContent = allow ? "正在允许…" : "正在拒绝…";
   try {
-    await api("/api/approvals/respond", { id: id, allow: allow, session: activeSessionId() });
-    // 确认过了，这一格不再等用户；它继续跑（或者因为被拒而继续走流程）。
-    markPaneWaiting(false, activeSessionId());
-    closeApprovalModal();
-    setSessionStatus(allow ? "已允许，继续执行…" : "已拒绝");
+    await api('/api/approvals/respond', {id, allow, session:key});
+    if (!owns()) return;
+    markPaneWaiting(false, key);
+    closeApprovalModal(key);
+    setSessionStatus(allow ? '已允许，继续执行…' : '已拒绝', key);
   } catch (err) {
+    if (!owns() || key !== curPaneKey) return;
     approvalStatusEl.textContent = String(err);
     approvalAllowEl.disabled = false;
     approvalDenyEl.disabled = false;
@@ -59084,30 +59116,20 @@ async function respondApproval(allow) {
 // purge=true 直接从磁盘删掉，不进回收站（右键"删除会话"）。
 async function removeSession(uuid, title, purge) {
   try {
-    const wasCurrent = currentSession === uuid;
     const deleted = await api("/api/delete", { session: uuid, purge: !!purge });
     // 删掉的会话不管是不是当前这一格，它的 DOM 和状态都不该留着：
     // 留在 sessionPanes 里就成了孤儿，切到别的会话时可能拿到一个
     // 对不上号的 pane，进而跳过历史渲染。
     disposeSessionPane(uuid);
-    if (wasCurrent) {
+    if (currentSession === uuid) {
       currentSession = null;
       rememberSession(null);
       curPaneKey = null;
       resetModelView();
       loadSessionPicker();
-      // logEl 指回根容器是初始状态，安全：renderHistory 只在目标是某一格时
-      // 才清（见它自己的那道判断），不会连带清掉别的会话格子。
-      // 删掉当前会话后本来也没有"当前格"可言，不需要额外的落点。
-      logEl = logRootEl;
-      // 删掉当前会话后不自动新建：会话只在用户点"新建"时产生。工作区里还有
-      // 别的会话时不能落回空状态，否则整块日志区被藏掉，切回去也是一片空白。
-      syncSessionControls();
-      syncEmptyState();
+      switchToPane('__pending__');
+      setSessionStatus(purge ? '会话已删除: ' + uuid : (deleted.unsaved ? '空会话已删除: ' : '会话已移到回收站: ') + uuid);
     }
-    statusEl.textContent = purge
-      ? "会话已删除: " + uuid
-      : (deleted.unsaved ? "空会话已删除: " : "会话已移到回收站: ") + uuid;
     loadSessions();
   } catch (err) {
     statusEl.textContent = String(err);
@@ -59115,8 +59137,19 @@ async function removeSession(uuid, title, purge) {
 }
 
 // ---------- 添加工作区 ----------
-// 只登记工作区，不建会话、不建目录。目录选择器走 /api/workspace/browse。
-let browsePath = "";
+const wsFolderNew = document.getElementById('workspace-folder-new');
+const wsFolderForm = document.getElementById('workspace-folder-form');
+const wsFolderName = document.getElementById('workspace-folder-name');
+let browsePath = '', browseParent = '', browseSerial = 0;
+let browseDrives = false, browseParentDrives = false;
+
+function hideWorkspaceBrowser() {
+  ++browseSerial;
+  wsBrowserEl.hidden = true;
+  wsFolderForm.hidden = true;
+  wsAddOkEl.disabled = false;
+  wsBrowserEl.inert = false;
+}
 // 名称是否被用户手动改过。默认名跟着路径走，但一旦用户自己填了，
 // 再改路径就不该把他写的名字冲掉。
 let wsNameEdited = false;
@@ -59161,7 +59194,7 @@ function openWorkspaceAddDialog() {
   wsAddNameEl.value = "";
   wsNameEdited = false;
   wsAddStatusEl.textContent = "";
-  wsBrowserEl.hidden = true;
+  hideWorkspaceBrowser();
   browsePath = "";
   wsAddModalEl.hidden = false;
   wsAddPathEl.focus();
@@ -59169,20 +59202,26 @@ function openWorkspaceAddDialog() {
 
 function closeWorkspaceAddDialog() {
   wsAddModalEl.hidden = true;
-  wsBrowserEl.hidden = true;
+  hideWorkspaceBrowser();
 }
 
 function renderBrowseRows(data) {
   browsePath = data.path || "";
-  wsBrowserPathEl.textContent = browsePath || "（用户目录）";
+  browseParent = data.parent || '';
+  browseDrives = !!data.drives;
+  browseParentDrives = !!data.parent_drives;
+  wsBrowserPathEl.textContent = browseDrives ? '此电脑' : browsePath;
   wsBrowserPathEl.title = browsePath;
-  wsBrowserUpEl.disabled = !data.parent;
+  wsBrowserUpEl.disabled = !browseParent && !browseParentDrives;
+  wsBrowserHiddenEl.disabled = browseDrives;
+  wsBrowserPickEl.disabled = wsFolderNew.disabled = !browsePath;
+  wsBrowserListEl.scrollTop = 0;
   wsBrowserListEl.textContent = "";
   const dirs = data.dirs || [];
   if (!dirs.length) {
     const empty = document.createElement("div");
     empty.className = "ws-empty";
-    empty.textContent = "这个目录下没有子目录"
+    empty.textContent = browseDrives ? '未找到可用盘符' : '这个目录下没有子目录'
       + (data.shown_hidden ? "" : "（隐藏目录未显示）");
     wsBrowserListEl.appendChild(empty);
   } else {
@@ -59190,7 +59229,7 @@ function renderBrowseRows(data) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "ws-dir";
-      button.textContent = "📁 " + item.name;
+      button.textContent = (browseDrives ? '💽 ' : '📁 ') + item.name + '  ›';
       button.title = item.path;
       // 点目录是"进去看看"，不是直接选中；选中靠下面那个按钮。
       button.onclick = () => loadBrowse(item.path);
@@ -59202,32 +59241,51 @@ function renderBrowseRows(data) {
     : "";
 }
 
-async function loadBrowse(path) {
-  wsBrowserNoteEl.textContent = "读取中…";
+async function loadBrowse(path, drives = false, folder = '') {
+  const serial = ++browseSerial;
+  wsBrowserEl.inert = wsAddOkEl.disabled = true;
+  wsBrowserNoteEl.textContent = folder ? '创建中…' : '读取中…';
+  if (!folder) wsFolderForm.hidden = true;
+  let created = '';
   try {
-    const data = await api("/api/workspace/browse", {
-      path: path || "",
-      show_hidden: wsBrowserHiddenEl.checked,
-    });
+    if (folder) {
+      const result = await api('/api/workspace/mkdir', {path, name:folder});
+      if (serial !== browseSerial) return;
+      created = path = result.path;
+      wsFolderForm.hidden = true;
+    }
+    const data = await api('/api/workspace/browse', {path, drives, show_hidden:wsBrowserHiddenEl.checked});
+    if (serial !== browseSerial) return;
     renderBrowseRows(data);
-    wsAddPathEl.value = data.path || "";
+    wsAddPathEl.value = browsePath;
     syncWorkspaceDefaultName();
   } catch (err) {
-    wsBrowserNoteEl.textContent = String(err);
+    if (serial !== browseSerial) return;
+    let message = err.message || String(err);
+    try { message = JSON.parse(message).error || message; } catch (_) {}
+    wsBrowserNoteEl.textContent = (created ? '已创建 ' + created + '，但无法进入：' : '') + message;
+  } finally {
+    if (serial === browseSerial) {
+      wsBrowserEl.inert = false;
+      wsAddOkEl.disabled = browseDrives;
+      if (!wsFolderForm.hidden) wsFolderName.focus();
+    }
   }
 }
 
 async function toggleWorkspaceBrowser() {
   if (!wsBrowserEl.hidden) {
-    wsBrowserEl.hidden = true;
+    hideWorkspaceBrowser();
     return;
   }
+  renderBrowseRows({});
   wsBrowserEl.hidden = false;
   // 优先从输入框里已有的路径开始浏览，否则从用户目录开始。
   await loadBrowse(wsAddPathEl.value.trim());
 }
 
 async function submitWorkspaceAdd() {
+  if (wsAddOkEl.disabled) return;
   const value = wsAddPathEl.value.trim();
   // 名称可空：留空就让服务端用目录名。
   const name = wsAddNameEl.value.trim();
@@ -59314,6 +59372,7 @@ function closeNewSessionDialog() {
 }
 
 async function newSession(workspace, fromDialog = false, bot) {
+  const seq = ++openSessionSeq;
   // workspace 可能是 undefined、null 或事件对象，都按空路径处理。
   const value = typeof workspace === "string" ? workspace.trim() : "";
   const body = value ? { workspace: value } : {};
@@ -59331,7 +59390,9 @@ async function newSession(workspace, fromDialog = false, bot) {
         // 登记失败不挡住建会话：会话本身才是主要目的。
       }
     }
-    const data = await api("/api/new", body);
+    if (seq !== openSessionSeq) return null;
+    const data = await api('/api/new', body);
+    if (seq !== openSessionSeq) return null;
     // 新会话只是会话表里新的一格，其它会话照常在跑。
     currentSession = data.session || null;
     rememberSession(null);
@@ -59355,9 +59416,10 @@ async function newSession(workspace, fromDialog = false, bot) {
         statusEl.textContent = String(err);
       }
     }
-    statusEl.textContent = "新会话 · " + currentWorkspace;
+    if (seq === openSessionSeq) setSessionStatus('新会话 · ' + currentWorkspace);
     return data;
   } catch (err) {
+    if (seq !== openSessionSeq) return null;
     if (fromDialog) {
       newSessionStatusEl.textContent = String(err);
     } else {
@@ -59575,6 +59637,8 @@ async function compactContext(keep) {
   const pane = sessionPanes.get(key);
   if (!pane || pane.compacting) return;
   pane.compacting = true;
+  pane.turnVersion = (pane.turnVersion || 0) + 1;
+  pane.stateRequest = null;
   syncSessionControls();
   const note = text => {
     pane.statusNote = text;
@@ -59618,6 +59682,7 @@ async function compactContext(keep) {
     note(String(err));
   } finally {
     pane.compacting = false;
+    pane.turnVersion++;
     if (key === curPaneKey) syncSessionControls();
     else { pane.unread = true; renderSessionRows(); }
   }
@@ -61388,10 +61453,10 @@ function dispatchStreamEvent(event, sessionId) {
   ) {
     const goalRecord = event.data && event.data.goal ? event.data.goal : null;
     applyGoalState(goalRecord, sessionId);
-    if (event.type === "goal_completed") statusEl.textContent = "Goal 已完成";
-    else if (event.type === "goal_blocked") statusEl.textContent = "Goal 受阻，等待用户";
-    else if (event.type === "goal_review") statusEl.textContent = "Goal 等待确认完成";
-    else if (event.type === "goal_progress") statusEl.textContent = "Goal 进度已更新";
+    if (event.type === 'goal_completed') setSessionStatus('Goal 已完成', sessionId);
+    else if (event.type === 'goal_blocked') setSessionStatus('Goal 受阻，等待用户', sessionId);
+    else if (event.type === 'goal_review') setSessionStatus('Goal 等待确认完成', sessionId);
+    else if (event.type === 'goal_progress') setSessionStatus('Goal 进度已更新', sessionId);
   }
   else if (
     event.type === "plan_approved" ||
@@ -61406,10 +61471,10 @@ function dispatchStreamEvent(event, sessionId) {
       const sid = sessionId || activeSessionId();
       if (sid) sessionPlans.set(sid, planRecord);
       addPlanBlock("", planRecord);
-      if (event.type === "plan_approved") statusEl.textContent = "计划已批准";
-      else if (event.type === "plan_rejected") statusEl.textContent = "计划已退回修改";
-      else if (event.type === "plan_answer") statusEl.textContent = "计划问题已回答";
-      else statusEl.textContent = "计划步骤: " + (event.text || "");
+      if (event.type === 'plan_approved') setSessionStatus('计划已批准', sid);
+      else if (event.type === 'plan_answer') setSessionStatus('计划问题已回答', sid);
+      else if (event.type === 'plan_rejected') setSessionStatus('计划已退回修改', sid);
+      else setSessionStatus('计划步骤: ' + (event.text || ''), sid);
     }
   }
   else if (event.type === "thinking") {
@@ -61462,16 +61527,25 @@ function dispatchStreamEvent(event, sessionId) {
     endStreamThinking();
     markPaneWaiting(true, sessionId);
     try {
-      showApproval(JSON.parse(event.text), sessionId);
+      const approval = JSON.parse(event.text);
+      if (sessionPanes.get(sessionId)?.approval?.id !== approval.id) showApproval(approval, sessionId);
     } catch (err) {
       addLine("warning", "⚠ approval event parse failed: " + String(err));
+    }
+  }
+  else if (event.type === 'approval_closed') {
+    const pane = sessionPanes.get(sessionId);
+    if (!pane?.approval || pane.approval.id === event.text) {
+      markPaneWaiting(false, sessionId);
+      closeApprovalModal(sessionId);
+      if (pane?.statusNote === '等待确认…') setSessionStatus('处理中…', sessionId);
     }
   }
   else if (event.type === "warning") {
     finishStreamBubble();
     endStreamThinking();
     addLine("warning", "⚠ " + event.text);
-    if (event.text && event.text.indexOf("审批") >= 0) {
+    if (/审批(?:超时|已取消)/.test(event.text || '')) {
       // 审批超时或被取消：服务端不再等用户了，这一格也不再"跑着"。
       // 不清掉 busy 的话，这一格会永远显示成运行中，连带点开时跳过历史渲染，
       // 消息区一片空白，刷新才恢复。
@@ -61499,10 +61573,11 @@ function dispatchStreamEvent(event, sessionId) {
 //
 function inStreamPane(pane, fn) {
   // 当前格子的实时状态在全局变量中，只有离开时才存回 pane。
+  if (!pane || sessionPanes.get(pane.key) !== pane) return;
   if (pane.key === curPaneKey) return fn();
-  const previous = sessionPanes.get(curPaneKey);
+  const previous = sessionPanes.get(curPaneKey) || {};
   const priorLog = logEl;
-  if (previous) collectGlobals(previous);
+  collectGlobals(previous);
   applyGlobals(pane);
   logEl = pane.el;
   try {
@@ -61512,14 +61587,14 @@ function inStreamPane(pane, fn) {
     if (streamRenderTimer !== null) clearTimeout(streamRenderTimer);
     streamRenderTimer = null;
     collectGlobals(pane);
-    if (previous) applyGlobals(previous);
+    applyGlobals(previous);
     logEl = priorLog;
     ensureLatencyTimer();
     renderLatencyMeter();
   }
 }
 
-async function attachToTurn(sessionId) {
+async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
   if (!sessionId) return;
   const pane = sessionPanes.get(sessionId);
   if (!pane) return;
@@ -61529,12 +61604,41 @@ async function attachToTurn(sessionId) {
   pane.attached = true;
   const controller = new AbortController();
   const owns = () => sessionPanes.get(sessionId) === pane && !pane.controller && pane.attachOwner === controller;
+  pane.stateRequest = null;
+  pane.turnVersion = (pane.turnVersion || 0) + 1;
   pane.attachOwner = controller;
   const withPane = fn => owns() && inStreamPane(pane, fn);
+  const replay = snapshot => {
+    tcLoad(sessionId);
+    withPane(() => {
+      for (const item of snapshot.events) dispatchStreamEvent(item, sessionId);
+      if (streamBubble) flushStreamRender();
+    });
+  };
   let retry = false;
   try {
+    if (refreshBaseline) {
+      // 主流或订阅断开都只重读历史，绝不重复提交用户消息。
+      opened = await api('/api/open', {session:sessionId, include_turn:true});
+      if (!owns()) return;
+      pane.waiting = opened.running === 'waiting';
+      pane.busy = opened.running === 'running' || pane.waiting;
+      if (!pane.waiting) closeApprovalModal(sessionId);
+      withPane(() => renderHistory(opened.messages, true, opened.plan, opened.page));
+      if (opened.goal !== undefined) applyGoalState(opened.goal, sessionId);
+      syncSessionControls();
+      if (!pane.busy) {
+        clearSessionStatus(sessionId);
+        finishQueuedTurn(pane, false);
+        return;
+      }
+      setSessionStatus('处理中…', sessionId);
+    }
+    // F5 时先画 /open 带回的快照，无须等待订阅连接或下一个 token。
+    const cursor = opened?.turn_snapshot?.cursor;
+    if (cursor) replay(opened.turn_snapshot);
     const response = await fetch(
-      "/api/chat/attach?session=" + encodeURIComponent(sessionId),
+      "/api/chat/attach?session=" + encodeURIComponent(sessionId) + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),
       { headers: { "X-Token": token }, signal: controller.signal }
     );
     // 已经跑完了：服务端回的是普通 JSON，没有流可挂。
@@ -61549,6 +61653,7 @@ async function attachToTurn(sessionId) {
       // 拉一次最新历史，把跑完的内容补上来。
       try {
         const data = await api("/api/open", { session: sessionId });
+        if (!owns()) return;
         if (data.goal !== undefined) applyGoalState(data.goal, sessionId);
         withPane(() => renderHistory(data.messages, true, data.plan, data.page));
       } catch (err) { /* 打不开就维持现状 */ }
@@ -61576,11 +61681,10 @@ async function attachToTurn(sessionId) {
         }
         if (!owns()) return;
         if (event.type === 'turn_snapshot') {
-          tcLoad(sessionId);
-          withPane(() => {
-            for (const item of event.events) dispatchStreamEvent(item, sessionId);
-            if (streamBubble) flushStreamRender();
-          });
+          // 订阅前若又有输出，服务端会发整份新快照（相邻增量可能已经合并）。
+          if (cursor && event.cursor === cursor) continue;
+          if (cursor) withPane(() => renderHistory(opened.messages, true, opened.plan, opened.page));
+          replay(event);
           continue;
         }
         if (event.type === "done") {
@@ -61589,17 +61693,21 @@ async function attachToTurn(sessionId) {
           withPane(() => {
             finishStreamBubble();
             endStreamThinking();
-            if (!sessionId || sessionId === curPaneKey) finishLatencyMeter();
+            finishLatencyMeter();
             closeApprovalModal(sessionId);
           });
           pane.busy = false;
           pane.waiting = false;
+          if (event.stopped) setSessionStatus('已停止', sessionId);
+          else if (event.ok) clearSessionStatus(sessionId);
+          else if (event.ok === false) setSessionStatus('请求失败', sessionId);
           syncSessionControls();
           // done 不会再带完整历史：重新拉一次，确保与服务端一致。
           // 也适用于服务端在 subscribe 时发现回合已经结束的情况
           // （attached: false），那种也是拉历史就对了。
           try {
             const data = await api("/api/open", { session: sessionId });
+            if (!owns()) return;
             if (data.goal !== undefined) applyGoalState(data.goal, sessionId);
             withPane(() => renderHistory(data.messages, true, data.plan, data.page));
           } catch (err) { /* 忽略 */ }
@@ -61616,6 +61724,7 @@ async function attachToTurn(sessionId) {
     controller.abort();
     if (pane.attachOwner === controller) {
       pane.attached = false;
+      pane.turnVersion++;
       if (retry && owns() && pane.busy) {
         pane.retryDelay = Math.min(8000, (pane.retryDelay || 250) * 2);
         const schedule = () => {
@@ -61632,29 +61741,12 @@ async function attachToTurn(sessionId) {
             clearTimeout(timer);
             pane.retry.pending = true;
             show();
-            reconnect().finally(clear);
+            if (owns() && !pane.attached && pane.busy) attachToTurn(sessionId, null, true);
+            else clear();
           };
           const timer = setTimeout(run, pane.retryDelay);
           pane.retry = {run, clear, at:Date.now() + pane.retryDelay};
           show();
-        };
-        const reconnect = async () => {
-          if (!owns() || pane.attached || !pane.busy) return;
-          try {
-            const data = await api('/api/open', {session:sessionId});
-            if (!owns() || pane.attached) return;
-            withPane(() => renderHistory(data.messages, true, data.plan, data.page));
-            pane.waiting = data.running === 'waiting';
-            pane.busy = data.running === 'running' || pane.waiting;
-            if (curPaneKey === sessionId) syncSessionControls();
-          } catch (_) {
-            // 没有新的历史基线就不能直接叠加快照。
-            pane.retryDelay = Math.min(8000, pane.retryDelay * 2);
-            if (owns() && pane.busy) schedule();
-            return;
-          }
-          if (owns() && pane.busy) attachToTurn(sessionId);
-          else if (owns()) finishQueuedTurn(pane, false);
         };
         schedule();
       } else pane.retryDelay = 0;
@@ -61903,46 +61995,45 @@ async function send(explicitText) {
   }
   const images = auto ? [] : uploads.slice();
   const previousSession = currentSession;
-  // 这一轮归属哪个会话：有就沿用；页面停在空状态（没有会话）时，现在才建
-  // ——会话只在用户真的发出消息时产生，不在页面加载时产生。
+  const draftAtSend = inputEl.value;
+  // 首发要先创建会话/应用预选模型。等待期间禁止双发，不抢回用户已切走的页面。
   let sendSession = activeSessionId();
-  if (!sendSession) {
+  if (!sendSession || pendingModelChoice) {
+    const origin = paneFor(paneKey());
+    if (origin.preparing) return;
+    const choice = pendingModelChoice;
+    const seq = ++openSessionSeq;
+    const valid = () => seq === openSessionSeq && currentSession === previousSession;
+    origin.preparing = true;
+    syncSessionControls();
     try {
-      const fresh = await api("/api/new", {});
-      currentSession = fresh.session || null;
-      sendSession = currentSession;
-      // 立刻记住这个会话：下面可能是一个跑了很久的回合，用户在这期间刷新
-      // 或重开浏览器，就必须能回到这一格看它的进度和结果。以前只在收到
-      // done 事件时才记，于是“发出去之后还没来得及看一眼就刷新”会直接
-      // 丢掉这个会话，刷新后既看不到它在跑，也没法停。
-      if (currentSession) rememberSession(currentSession);
-      // 这里以前还有一句 renderHistory([], false)，用来清掉占位内容。它是个
-      // bug：页面停在空状态时 logEl 指着根容器 #log，那一句会把同工作区其它
-      // 会话的格子一起清空。现在不需要它——下面 runKey 就是这个会话 id，
-      // paneFor(runKey) 会给它建一个新格子，switchToPane(runKey) 切过去，
-      // 新格子本来就是空的。
+      if (!sendSession) {
+        const fresh = await api('/api/new', {});
+        if (!valid()) return;
+        sendSession = fresh.session;
+        if (!sendSession) throw Error('新会话缺少标识');
+      }
+      if (choice) {
+        const data = await api('/api/model', {session:sendSession, model:choice.model, connection:choice.connection || ''});
+        if (!valid() || pendingModelChoice !== choice) return;
+        pendingModelChoice = null;
+        if (data.needs_model_info) openCurrentModelInfo();
+      }
+      if (!valid() || origin.busy || origin.compacting || origin.reading) return;
+      if (!auto && (inputEl.value !== draftAtSend || images.length !== uploads.length || images.some((image,i) => image !== uploads[i]))) {
+        setSessionStatus('输入已变化，请确认后重新发送', origin.key);
+        return;
+      }
+      currentSession = sendSession;
     } catch (err) {
-      statusEl.textContent = String(err);
+      if (valid()) setSessionStatus('发送准备失败：' + err, origin.key);
       return;
+    } finally {
+      origin.preparing = false;
+      syncSessionControls();
     }
   }
-  // 不管会话是新开的还是沿用的，都在发消息这一刻记下来：下面这一轮可能
-  // 跑很久，用户刷新或重开浏览器要能回到同一格看进度、也才能停它。
-  if (sendSession) rememberSession(sendSession);
-  // 会话还没落地模型选择时，先把用户选的那一份应用到这一格会话上。
-  if (pendingModelChoice) {
-    try {
-      const data = await api("/api/model", {
-        session: sendSession,
-        model: pendingModelChoice.model,
-        connection: pendingModelChoice.connection || "",
-      });
-      pendingModelChoice = null;
-      if (data.needs_model_info) openCurrentModelInfo();
-    } catch (err) {
-      statusEl.textContent = String(err);
-    }
-  }
+  rememberSession(sendSession);
   // 这一轮绑定到发送它的那一格会话：A 在跑的时候切到 B，A 的输出仍然
   // 写进 A 的容器，停止按钮也只管当前显示的这一格。
   // 第一轮结束后这一格会改用真实会话 id，所以这里要用 let。
@@ -61970,6 +62061,8 @@ async function send(explicitText) {
   runPane.attachOwner?.abort();
   runPane.attachOwner = null;
   runPane.attached = false;
+  runPane.stateRequest = null;
+  runPane.turnVersion = (runPane.turnVersion || 0) + 1;
   runPane.controller = controller;
   runPane.busy = true;
   // 后台会话开跑也要让侧栏知道，不只是当前显示的这一格。
@@ -61990,7 +62083,6 @@ async function send(explicitText) {
       streamThinkingTimer = null;
     }
     autoScroll = true;
-    chatController = controller;
     scrollLog(true);
     syncSessionControls();
     setSessionStatus("处理中…");
@@ -61999,6 +62091,11 @@ async function send(explicitText) {
   addUserMessage(text, images);
   logEl._turnStart = beforeUser ? beforeUser.nextElementSibling : logEl.firstElementChild;
   if (!auto) {
+    if (!previousSession) {
+      const pending = sessionPanes.get('__pending__');
+      if (pending) { pending.draft = ''; pending.uploads = []; }
+      try { sessionStorage.removeItem('bb.draft.__pending__'); } catch (_) {}
+    }
     clearInput();
     uploads = [];
     saveComposer(runKey);
@@ -62013,6 +62110,7 @@ async function send(explicitText) {
   // 这两个要放在 try 外面：finally 里要读它们判断这一轮是否正常收尾。
   clearLatencyMeter();
   let doneEvent = null;
+  let recoverStream = true; // 响应头前断网也可能已经在服务端开跑。
   let failed = false;
   try {
     const response = await fetch("/api/chat/stream", {
@@ -62021,6 +62119,7 @@ async function send(explicitText) {
       body: JSON.stringify({ message: text, images: images, session: sendSession }),
       signal: controller.signal,
     });
+    recoverStream = response.ok || response.status === 409;
     if (!response.ok) {
       const detail = await response.text();
       throw new Error(detail || response.statusText);
@@ -62031,6 +62130,7 @@ async function send(explicitText) {
     let buffer = "";
     streamLoop: while (true) {
       const chunk = await reader.read();
+      if (runPane.controller !== controller || sessionPanes.get(runKey) !== runPane) return;
       if (chunk.done) break;
       buffer += decoder.decode(chunk.value, { stream: true });
       let boundary;
@@ -62047,7 +62147,7 @@ async function send(explicitText) {
           withPane(() => {
             finishStreamBubble();
             endStreamThinking();
-            if (runKey === curPaneKey) finishLatencyMeter();
+            finishLatencyMeter();
             closeApprovalModal(runKey);
           });
           // done 是终止事件，不等待代理或浏览器关闭连接。
@@ -62089,8 +62189,10 @@ async function send(explicitText) {
         }
       }
       if (doneEvent.session !== previousSession) loadSessions();
-      loadRuntimeSettings();
-      loadSessionPicker();
+      if (runKey === curPaneKey) {
+        loadRuntimeSettings();
+        loadSessionPicker();
+      }
     } else if (!failed) {
       // 后台会话断了不能把“连接中断”写到用户正在看的那一格上。
       if (runKey === curPaneKey) setSessionStatus("连接中断，未收到完成事件");
@@ -62101,40 +62203,23 @@ async function send(explicitText) {
       setSessionStatus(err && err.name === "AbortError" ? "已停止" : String(err));
     }
   } finally {
+    if (runPane.controller !== controller || sessionPanes.get(runKey) !== runPane) return;
     withPane(() => {
       finishStreamBubble();
       endStreamThinking();
-      if (runKey === curPaneKey) finishLatencyMeter();
+      finishLatencyMeter();
     });
     const aborted = controller.signal.aborted;
-    if (runPane.controller === controller) runPane.controller = null;
-
-    // 这一轮是不是真的结束了。三种情况可以确定：
-    //   - 收到 done：服务端已经收尾；
-    //   - 用户点了停止：等服务端把 active 清掉；
-    //   - 请求根本没能建立（例如 409/400），服务端从来没开始过。
-    // 其余情况（连接中途断掉、浏览器关掉再回来）服务端可能仍在跑，
-    // 本地不能自作主张说它停了——那样按钮会显示"发送"，点下去 409。
-    const settled = !!doneEvent || aborted;
-    if (settled) {
-      // 停止时服务端要一点时间收尾，轮询到它清掉为止。
-      if (aborted) {
-        const deadline = Date.now() + 15000;
-        while (Date.now() < deadline) {
-          const busy = await reconcileBusy(runKey);
-          if (busy === false || busy === null) break;
-          await new Promise(resolve => setTimeout(resolve, 300));
-        }
-      } else {
-        runPane.busy = false;
-        runPane.waiting = false;
-      }
-    } else {
-      // 没收到 done 就断了：以服务端为准。
-      await reconcileBusy(runKey);
+    runPane.controller = null;
+    runPane.turnVersion++;
+    runPane.waiting = false;
+    closeApprovalModal(runKey);
+    if (!doneEvent && (recoverStream || aborted)) {
+      attachToTurn(runKey, null, true);
+      return;
     }
+    runPane.busy = false;
     if (runKey === curPaneKey) {
-      chatController = null;
       syncSessionControls();
       if (aborted) setSessionStatus("已停止");
       inputEl.focus();
@@ -62152,20 +62237,32 @@ wsAddCloseEl.onclick = closeWorkspaceAddDialog;
 wsAddCancelEl.onclick = closeWorkspaceAddDialog;
 wsAddOkEl.onclick = submitWorkspaceAdd;
 wsAddBrowseEl.onclick = toggleWorkspaceBrowser;
-wsBrowserHiddenEl.onchange = () => loadBrowse(browsePath);
-wsBrowserUpEl.onclick = () => {
-  if (!browsePath) return;
-  const parent = browsePath.replace(/[/\\]+$/, "").replace(/[/\\][^/\\]*$/, "");
-  loadBrowse(parent || "/");
+wsBrowserHiddenEl.onchange = () => loadBrowse(browsePath, browseDrives);
+wsBrowserUpEl.onclick = () => loadBrowse(browseParent, browseParentDrives);
+wsFolderNew.onclick = () => {
+  wsFolderForm.hidden = false;
+  wsFolderName.value = '';
+  wsFolderName.focus();
+};
+document.getElementById('workspace-folder-cancel').onclick = () => {
+  wsFolderForm.hidden = true;
+  wsBrowserNoteEl.textContent = '';
+};
+wsFolderForm.onsubmit = event => {
+  event.preventDefault();
+  if (!wsBrowserEl.inert && browsePath && wsFolderName.value) loadBrowse(browsePath, false, wsFolderName.value);
 };
 wsBrowserPickEl.onclick = () => {
   // 选中当前浏览到的目录，收起选择器，回到主弹窗。
   wsAddPathEl.value = browsePath;
   syncWorkspaceDefaultName();
-  wsBrowserEl.hidden = true;
+  hideWorkspaceBrowser();
   wsAddStatusEl.textContent = "";
 };
-wsAddPathEl.addEventListener("input", syncWorkspaceDefaultName);
+wsAddPathEl.addEventListener('input', () => {
+  if (!wsBrowserEl.hidden) hideWorkspaceBrowser();
+  syncWorkspaceDefaultName();
+});
 // 用户自己改过名字（且改成非空）就标记下来，之后改路径不再覆盖。
 wsAddNameEl.addEventListener("input", () => {
   wsNameEdited = wsAddNameEl.value.trim() !== "";
@@ -62213,38 +62310,33 @@ newSessionWorkspaceEl.addEventListener("input", () => {
 compactEl.onclick = () => openCompactModal();
 sendEl.onclick = send;
 stopEl.onclick = async () => {
-  // 不能因为 chatController 为空就返回：刷新页面或重启浏览器之后，那个
-  // 回合不是本页发起的，本地根本没有 controller，但后端确实还在跑——
-  // 停止按钮就是此时唯一能终止它的入口。以前这里直接 return，于是
-  // “重启浏览器 → 会话在跑 → 点停止没任何反应”。
-  if (currentApprovalId) {
-    await respondApproval(false);
-    closeApprovalModal();
-  }
-  stopEl.disabled = true;
-  statusEl.textContent = "正在停止…";
+  const key = activeSessionId();
+  const pane = sessionPanes.get(key);
+  if (!pane?.busy || pane.stopping) return;
+  const controller = pane.controller, owner = pane.attachOwner;
+  const owns = () => sessionPanes.get(key) === pane && pane.busy &&
+    pane.controller === controller && pane.attachOwner === owner;
+  pane.stopping = true;
+  syncSessionControls();
+  setSessionStatus('正在停止…', key);
   try {
-    const result = await api("/api/chat/stop", { session: activeSessionId() });
-    if (result.stopping) {
-      if (chatController) chatController.abort();
-      // 本页没有流就得自己收尾：没有 SSE 会送来那条 done，pane 会一直
-      // 挂在 busy 上，圆点转不停。
-      if (!chatController) {
-        statusEl.textContent = "已停止";
-        resetPaneBusy();
-      }
-    } else {
-      // 服务端说这一轮已经不在跑了。但本页可能还挂着那条 SSE：连接没断，
-      // send() 的 finally 就不会执行，runPane.busy 一直是 true——圆点不灭、
-      // 发送按钮灰着，点什么都没反应，只能刷新页面。所以这里以服务端为准
-      // 强制复位：断开本地流，再把这一格标回空闲。
-      statusEl.textContent = "当前请求已结束";
-      if (chatController) chatController.abort();
-      resetPaneBusy();
-    }
+    // 服务端取消标记也会唤醒审批等待；不要先提交一次拒绝再停止另一轮。
+    const result = await api('/api/chat/stop', {session:key});
+    if (!owns()) return;
+    if (controller) controller.abort();
+    else if (!result.stopping) {
+      pane.retry?.clear();
+      owner?.abort();
+      pane.attachOwner = null;
+      pane.attached = pane.busy = pane.waiting = false;
+      closeApprovalModal(key);
+      setSessionStatus('当前请求已结束', key);
+    } else if (!pane.attached) attachToTurn(key, null, true);
   } catch (err) {
-    // Still stop the browser-side wait if the stop request itself failed.
-    if (chatController) chatController.abort();
+    if (owns()) setSessionStatus('停止失败：' + err, key);
+  } finally {
+    pane.stopping = false;
+    syncSessionControls();
   }
 };
 inputEl.addEventListener("keydown", (event) => {
@@ -62337,7 +62429,7 @@ inputEl.addEventListener("keydown", (event) => {
   const initialOpen = openSessionSeq;
   if (remembered) {
     try {
-      const opened = await api("/api/open", { session: remembered });
+      const opened = await api("/api/open", { session: remembered, include_turn:true });
       if (initialOpen !== openSessionSeq || currentSession) return;
       currentSession = opened.session || remembered;
       currentWorkspace = opened.workspace || currentWorkspace;
@@ -62354,7 +62446,7 @@ inputEl.addEventListener("keydown", (event) => {
         syncSessionControls();
         // 它还在跑：挂到那个回合上，后面的输出才流得进来。
         // 不挂的话历史就冻在刷新那一刻，得再刷一次才看得到结果。
-        if (pane.busy) attachToTurn(currentSession);
+        if (pane.busy) attachToTurn(currentSession, opened);
       }
     } catch (err) {
       if (initialOpen !== openSessionSeq || (currentSession && currentSession !== remembered)) return;
@@ -63375,21 +63467,34 @@ class _TurnReplay:
     def __init__(self):
         self.events = deque()
         self.size = 0
+        self.turn_id = secrets.token_hex(12)
+        self.revision = 0
+
+    @property
+    def cursor(self):
+        return f'{self.turn_id}:{self.revision}'
 
     def append(self, payload):
         kind = payload.get('type')
         if kind not in ('content_start','content_delta','content','thinking_delta','thinking',
                         'thinking_end','tool','tool_result','command_output','command_tick','guidance'):
             return
+        self.revision += 1
         text = str(payload.get('text') or '')[-262144:]
         data = payload.get('data') or {}
-        info = {k:data[k] for k in ('call_id','name','ts','duration_ms','diff_id','display') if k in data}
+        info = {k:data[k] for k in ('call_id','name','ts','duration_ms','diff_id','display',
+                                    'thinking_active','thinking_complete','thinking_ttft_ms',
+                                    'thinking_duration_ms','content_ttft_ms','request_ms') if k in data}
+        if kind == 'content' and isinstance(data.get('images'), list):
+            info['images'] = [{k:image[k] for k in ('id','name','missing','ref') if k in image}
+                              for image in data['images'] if isinstance(image, dict) and image.get('id')]
         if kind == 'tool' and isinstance(data.get('arguments'), str):
             info['arguments'] = data['arguments'][:2048]
         if self.events and self.events[-1]['type'] == kind:
             prev = self.events[-1]
             if kind in ('content_delta','thinking_delta','command_output') and len(prev['text'])+len(text) <= 4096:
                 prev['text'] += text
+                prev['data'] = {**prev['data'], **info}
                 self.size += len(text)
                 self.trim()
                 return
@@ -63404,7 +63509,7 @@ class _TurnReplay:
             self.size -= len(self.events.popleft()['text'])
 
     def snapshot(self):
-        return {'type':'turn_snapshot', 'events':[dict(item) for item in self.events]}
+        return {'type':'turn_snapshot', 'cursor':self.cursor, 'events':[dict(item) for item in self.events]}
 
 
 class _Subscriber:
@@ -63817,11 +63922,13 @@ class WebSession:
             )
             return self._model, self._connection_name, self.bot_id, status
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, include_turn=False) -> dict[str, Any]:
         """Plain values the UI needs, taken under the lock."""
         with self._lock:
             disk = self._disk_session
+            replay = self._turn_replay if include_turn and self._active else None
             return {
+                **({'turn_snapshot': replay.snapshot()} if replay and replay.events else {}),
                 "session": disk.uuid if disk is not None else None,
                 "model": self._model,
                 "connection": self._connection_name,
@@ -64382,6 +64489,7 @@ class WebSession:
             with self._lock:
                 if self._approval is pending:
                     self._approval = None
+            emit('approval_closed', pending.id)
         return allowed
 
     def resolve_approval(self, approval_id: str, allow: bool) -> bool:
@@ -64448,7 +64556,7 @@ class WebSession:
 
     # ---- event fan-out ---------------------------------------------------
 
-    def subscribe(self, sink: "Callable[[dict[str, Any]], None]", *, turn=None) -> "_Subscriber | None":
+    def subscribe(self, sink: "Callable[[dict[str, Any]], None]", *, turn=None, cursor=None) -> "_Subscriber | None":
         """Attach a viewer for this session's turn events.
 
         The request that started a turn writes to its own SSE stream. When the
@@ -64469,8 +64577,12 @@ class WebSession:
                 return None
             subscriber = _Subscriber(sink, self._drop_subscriber)
             replay = getattr(self, '_turn_replay', None)
-            if replay and replay.events:
+            if replay and replay.events and replay.cursor != cursor:
                 subscriber.queue.put_nowait(replay.snapshot())
+            # 审批不是历史事件：只补发当前仍在等待的那一项。
+            pending = getattr(self, '_approval', None)
+            if pending and not pending.responded:
+                subscriber.queue.put_nowait({'type':'approval', 'text':pending.payload()})
             self._subscribers.append(subscriber)
             return subscriber
 
@@ -67600,7 +67712,8 @@ def route_get_api_chat_attach(self, request):
 
     # 订阅和 active 检查在同一个锁里做：回合可能刚好在这中间跑完，
     # 那样 done 已经发过了，再等就永远等不到。
-    subscriber = session.subscribe(sink, turn=observed_turn)
+    cursor = (parse_qs(parsed.query).get('cursor') or [''])[0]
+    subscriber = session.subscribe(sink, turn=observed_turn, cursor=cursor)
     if subscriber is None:
         self._sse({"type": "done", "attached": False})
         return
@@ -68746,14 +68859,34 @@ def route_post_api_workspace_browse(self, request):
         return
     show_hidden = payload.get("show_hidden")
     try:
-        result = _browse_directories(
-            raw_path.strip(), bool(show_hidden)
-        )
+        if os.name == 'nt' and payload.get('drives') is True:
+            result = _workspace_drives()
+        else:
+            result = _browse_directories(raw_path.strip(), bool(show_hidden))
     except SessionError as exc:
         self._error(400, str(exc))
         return
     self._json(200, {"ok": True, **result})
     return
+
+def route_post_api_workspace_mkdir(self, request):
+    parent = request.body.get('path')
+    name = request.body.get('name')
+    if not isinstance(parent, str) or not os.path.isabs(parent) or '\0' in parent:
+        return self._error(400, '请先选择父目录')
+    if (not isinstance(name, str) or not name or name != name.strip() or name in ('.','..')
+            or any(c in name for c in ('/', '\\', '\0'))
+            or (os.name == 'nt' and (':' in name or name.endswith('.')))):
+        return self._error(400, '请输入单个有效的文件夹名称')
+    path = os.path.join(parent, name)
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        return self._error(409, '同名文件或文件夹已存在')
+    except OSError as exc:
+        return self._error(400, f'创建文件夹失败: {exc}')
+    self._json(200, {'ok':True, 'path':path})
+
 
 def route_post_api_workspace_register(self, request):
     app = self.app
@@ -69141,12 +69274,13 @@ def route_post_api_open(self, request):
     except ValueError as exc:
         self._error(409, str(exc))
         return
-    snapshot = session.snapshot()
+    snapshot = session.snapshot(include_turn=payload.get('include_turn') is True)
     # 返回请求里的 id，而不是磁盘上的 uuid：新建但还没发过消息的
     # 会话没有磁盘 uuid，前端只有一个占位 id，必须能对得上。
     self._json(200, {
         "session": snapshot["session"] or uuid,
         "uuid": uuid,
+        **({'turn_snapshot': snapshot['turn_snapshot']} if 'turn_snapshot' in snapshot else {}),
         **(page if page is not None else {'messages': session.history()}),
         "workspace": session.workspace_root(),
         # 目录被移走/删掉时，工具会全部失败。把这件事告诉前端，
@@ -74545,6 +74679,7 @@ def run_web(
     router.add("POST", "/api/workspace/rename", route_post_api_workspace_rename, auth="header", body=True)
     router.add("POST", "/api/workspace/bulk", route_post_api_workspace_bulk, auth="header", body=True)
     router.add("POST", "/api/workspace/browse", route_post_api_workspace_browse, auth="header", body=True)
+    router.add("POST", "/api/workspace/mkdir", route_post_api_workspace_mkdir, auth="header", body=True)
     router.add("POST", "/api/workspace/register", route_post_api_workspace_register, auth="header", body=True)
     router.add("POST", "/api/workspace/delete", route_post_api_workspace_delete, auth="header", body=True)
     router.add("POST", "/api/workspace/pin", route_post_api_workspace_pin, auth="header", body=True)

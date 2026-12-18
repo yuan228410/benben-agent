@@ -190,6 +190,14 @@ def make_api(url):
         )
         return urllib.request.urlopen(req, timeout=180)
 
+    def attach():
+        opened = json_api('/api/open', {'paged': True, 'include_turn': True})
+        cursor = opened.get('turn_snapshot', {}).get('cursor', '')
+        req = urllib.request.Request(base + '/api/chat/attach?session=' + session_id + '&cursor=' + cursor,
+                                     headers={'X-Token': token})
+        return urllib.request.urlopen(req, timeout=8)
+
+    chat_stream.attach = attach
     return request, json_api, html, chat_stream
 
 
@@ -270,6 +278,9 @@ try:
         current = api('/api/tasks', {})['run']
         check('approval reflected in running snapshot', current['live'] and current['phase']=='approval', current['phase'])
         check('task SSE before approval', any(e.get('type')=='task_event' for e in events))
+        viewer = chat_stream.attach()
+        replay, _ = read_until(viewer, 'approval')
+        check('刷新后收到当前未决审批', replay and json.loads(replay['text'])['id']==approval['id'])
         paused=api('/api/tasks',dict(action='pause',turn=current['turn']))
         check('task pause accepted',paused['run']['paused'])
         code, _text = request(
@@ -277,6 +288,9 @@ try:
             {"id": approval["id"], "allow": True},
         )
         check("approval allow response", code == 200, code)
+        closed, _ = read_until(viewer, 'approval_closed')
+        check('另一页面处理后同步关闭审批', closed and closed['text']==approval['id'])
+        viewer.close()
         event, extra=read_until(response,'tool_result')
         events.extend(extra)
         check('current tool completed before pause',event is not None)
