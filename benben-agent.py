@@ -473,6 +473,12 @@ MAX_GLOB_SECONDS = 10.0
 SESSION_DIR = _expand_user("~/.benben-agent")
 SESSIONS_DIR = os.path.join(SESSION_DIR, "sessions")
 TRASH_DIR = os.path.join(SESSIONS_DIR, "trash")
+# 新建的 git worktree 放在这里：`worktrees/<仓库名-hash6>/<分支名>`。
+# 放在配置目录而不是仓库旁边，是因为仓库所在盘可能是共享盘/只读挂载，
+# 而配置目录一定是当前用户可写的。
+WORKTREES_DIR = os.path.join(SESSION_DIR, "worktrees")
+# 仓库槽名里附带的路径哈希长度：同名仓库（~/a/app 和 ~/b/app）靠它区分。
+WORKTREE_SCOPE_HASH = 6
 # 图片本体存在这里，会话文件只留引用（见 image_ref_for / image_path_for）。
 # 以前 base64 直接写进 .jsonl，一张 PNG 几 MB，会话文件几轮就涨到几十 MB，
 # 而且每次读会话都要把这些字符串搬进内存。
@@ -12743,7 +12749,39 @@ def _register_workspace(workspace: str, name: str | None = None) -> dict[str, An
     return result
 
 
-def _delete_workspace(workspace: str) -> dict[str, Any]:
+def _purge_workspace_transcripts(key: str) -> tuple[int, int, list[str]]:
+    """删掉一个目录名下登记的全部会话转录及其派生产物。
+
+    返回 (删除的会话数, 清理失败的残留数, 会话 uuid 列表)。会话按工作区分
+    目录存放（见 _session_workspace_dir），所以这里只会动这一个目录。
+    """
+    directory = _session_workspace_dir(key)
+    files = glob_mod.glob(os.path.join(directory, "*.jsonl"))
+    removed = len(files)
+    # 图片等按会话 uuid 存，不按工作区分目录，所以要照着这个工作区里的
+    # 会话逐个清。必须在删目录之前收集名单：目录一没就查不到了。
+    doomed_uuids = [
+        match.group(3)
+        for match in (_SESSION_FILE_RE.search(os.path.basename(path)) for path in files)
+        if match
+    ]
+    leftover = 0
+    try:
+        if os.path.isdir(directory):
+            shutil.rmtree(directory)
+    except OSError:
+        leftover = removed
+    for uuid in doomed_uuids:
+        remove_session_images(uuid)
+        remove_session_offloads(uuid)
+        remove_session_checkpoints(uuid)
+        remove_session_traces(uuid)
+        remove_session_plan(uuid)
+        remove_session_goal(uuid)
+    return removed, leftover, doomed_uuids
+
+
+def _delete_workspace(workspace: str, worktrees: Any = None) -> dict[str, Any]:
     """Remove a workspace from the table, and its transcripts with it.
 
     Deleting a workspace is an explicit act, so it happens here and nowhere
@@ -12757,6 +12795,12 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
     or clean up from the UI. The caller shows a confirmation naming the count
     first, so nothing here is silent.
 
+    ``worktrees`` 是这个仓库的 worktree 路径列表，决定哪些一起删：
+    省略（None）= 全部一起删（弹窗里默认全勾），传 [] = 都留着。
+    留下的 worktree 会重新登记成自己的工作区——它的会话还在，侧栏得有个
+    组放它们。勾了但却删不掉的（有未提交改动，git 自己拒绝）同样留着，
+    回包里说明原因，绝不强行 --force 把用户的代码一起删掉。
+
     A directory that is empty (every session already deleted) is removed too:
     that is the "empty workspace leaves a folder behind" case.
     """
@@ -12764,50 +12808,68 @@ def _delete_workspace(workspace: str) -> dict[str, Any]:
     if not key:
         raise SessionError("workspace must not be empty")
 
-    # Count first, so the reply can say how many transcripts were destroyed.
-    directory = _session_workspace_dir(key)
-    removed = 0
     try:
-        removed = len(glob_mod.glob(os.path.join(directory, "*.jsonl")))
-    except OSError:
-        removed = 0
+        trees = [t for t in _git_worktree_list(key)["worktrees"] if not t.get("main")]
+    except GitError:
+        trees = []
+    if worktrees is None:
+        chosen = [_workspace_key(t["path"]) for t in trees]
+    else:
+        if not isinstance(worktrees, list) or any(not isinstance(x, str) for x in worktrees):
+            raise SessionError("worktrees must be a list of paths")
+        known = {_workspace_key(t["path"]) for t in trees}
+        wanted = {_workspace_key(x) for x in worktrees}
+        if wanted - known:
+            raise SessionError("unknown worktree: " + ", ".join(sorted(wanted - known)))
+        chosen = sorted(wanted)
 
-    # 图片按会话 uuid 存，不按工作区分目录，所以要照着这个工作区里的会话
-    # 逐个清。必须在删目录之前收集名单：目录一没就查不到了。
-    doomed_uuids = [
-        match.group(3)
-        for match in (
-            _SESSION_FILE_RE.search(os.path.basename(path))
-            for path in glob_mod.glob(os.path.join(directory, "*.jsonl"))
-        )
-        if match
-    ]
+    removed_sessions = 0
+    leftover = 0
+    removed_trees: list[str] = []
+    kept_trees: list[dict[str, str]] = []
+    dropped: list[str] = [key]
+    for tree in trees:
+        path = tree["path"]
+        tree_key = _workspace_key(path)
+        if tree_key in chosen:
+            # 先摘 worktree 目录再加清理：有未提交改动时 git 会拒绝，那就整个
+            # 留下（会话也不删），别把用户没提交的代码连着会话一起弄没。
+            try:
+                _git_worktree_remove(key, path, force=False, confirm=False)
+            except GitError as exc:
+                kept_trees.append({"path": path, "reason": _git_clip(str(exc))})
+                try:
+                    _register_workspace(path)
+                except SessionError:
+                    pass
+                continue
+            count, left, _ = _purge_workspace_transcripts(tree_key)
+            removed_sessions += count
+            leftover += left
+            dropped.append(tree_key)
+            removed_trees.append(path)
+        else:
+            kept_trees.append({"path": path, "reason": "已选择保留"})
+            try:
+                _register_workspace(path)
+            except SessionError:
+                pass
+    count, left, _ = _purge_workspace_transcripts(key)
+    removed_sessions += count
+    leftover += left
 
     def mutate(rows: dict[str, Any]) -> dict[str, Any]:
-        rows.pop(key, None)
-        return {"workspace": key, "removed_sessions": removed}
+        for name in set(dropped):
+            rows.pop(name, None)
+        return {"workspace": key}
 
     result = _update_workspaces(mutate)
-    # 表已经更新；目录清理失败不该让整个删除算失败——工作区已经没了，
-    # 报错只会让用户以为没删掉，再点一次又找不到它。
-    leftover = 0
-    try:
-        if os.path.isdir(directory):
-            # 只删这个工作区自己的目录：会话按工作区分目录存放（见
-            # _session_workspace_dir），不会碰到别人的转录。
-            shutil.rmtree(directory)
-    except OSError:
-        leftover = removed
-    for uuid in doomed_uuids:
-        remove_session_images(uuid)
-        remove_session_offloads(uuid)
-        remove_session_checkpoints(uuid)
-        remove_session_traces(uuid)
-        remove_session_plan(uuid)
-        remove_session_goal(uuid)
     with _SESSION_SUMMARY_LOCK:
         _SESSION_SUMMARY_CACHE.clear()
+    result["removed_sessions"] = removed_sessions
     result["leftover_sessions"] = leftover
+    result["worktrees_removed"] = removed_trees
+    result["worktrees_kept"] = kept_trees
     return result
 
 
@@ -12828,11 +12890,23 @@ def workspace_listings(snapshot=None) -> list[dict[str, Any]]:
         path = _workspace_key(key)
         if not path:
             continue
+        git = _git_repo_info(path)
+        if (git.get("is_git") and git.get("worktree")) or _git_is_inside(path, WORKTREES_DIR):
+            # worktree 不单独成组：里面的会话归它所在仓库那一组
+            # （见 _annotate_workspace_group）。旧版本把它们自动登记过，表里
+            # 残留的条目在这里跳过，侧栏就不再出现重复的组。目录已经没了的
+            # 也走这条路：_git_repo_info 对不存在的目录认不出是 worktree，
+            # 单靠上面那个判断会让失效的 worktree 冒出一个空组。
+            continue
         listings.append({
             "workspace": path,
             "name": str(entry.get("name") or "") or _workspace_display_default(path),
             "dir": str(entry.get("dir") or ""),
             "pinned": bool(entry.get("pinned")),
+            # 侧栏右键菜单靠它决定显示哪几个 git 项，组头也靠它显示分支名。
+            # 读的是缓存（见 _git_repo_info），所以每次刷新列表不会每 3 秒
+            # 每个工作区起一个 git 进程。
+            "git": git,
         })
     listings.sort(key=lambda item: (0 if item["pinned"] else 1, item["name"].lower()))
     return listings
@@ -14674,6 +14748,40 @@ def _scan_session_summary(path: str, key: tuple[int, ...]) -> dict[str, Any]:
     return row
 
 
+def _annotate_workspace_group(
+    row: dict[str, Any], ws_snapshot: dict[str, Any], cache: dict[str, Any] | None = None
+) -> None:
+    """侧栏归组用的键：worktree 里的会话算它所在仓库的主工作区那一组。
+
+    一个仓库只有一个组（工作区 = 用户指的那个目录），"这条会话是在哪个
+    分支的 worktree 里跑的"另用 worktree_branch 标在会话行上。以前每个
+    worktree 都登记成独立工作区，侧栏会冒出好几个同名的组。
+    """
+    root = str(row.get("workspace") or "")
+    row["workspace_group"] = root
+    row["workspace_group_name"] = ""
+    row["worktree_branch"] = ""
+    if not root:
+        return
+    if cache is not None and root in cache:
+        info = cache[root]
+    else:
+        info = _git_repo_info(root)
+        if cache is not None:
+            cache[root] = info
+    if not info.get("is_git") or not info.get("worktree"):
+        return
+    group = info.get("repo_root") or root
+    # 仓库那个工作区还在表里才归过去。仓库工作区被删掉（或从来没登记）时
+    # 这些会话得自己成组，不能挂在一个不存在的组键上。
+    if _workspace_key(group) not in ws_snapshot:
+        return
+    row["workspace_group"] = group
+    row["worktree_branch"] = info.get("branch") or ""
+    entry = ws_snapshot.get(_workspace_key(group)) or {}
+    row["workspace_group_name"] = entry.get("name") or _workspace_display_default(group)
+
+
 def session_summaries(ws_snapshot=None) -> list[dict[str, Any]]:
     rows = []
     if ws_snapshot is None:
@@ -14697,17 +14805,26 @@ def session_summaries(ws_snapshot=None) -> list[dict[str, Any]]:
         except OSError:
             continue
         rows.append(dict(summary, uuid=match.group(3), sequence=int(match.group(1)),
-                         date=match.group(2), size=stat.st_size,
+                         date=match.group(2), size=stat.st_size, mtime=stat.st_mtime,
                          title=summary["title"] or "(无文字)"))
     # 工作区元数据来自同一请求的快照，不受 JSONL 缓存寿命影响。
+    git_calls: dict[str, Any] = {}
     for row in rows:
         root = row["workspace"]
         entry = ws_snapshot.get(_workspace_key(root), {})
         row["workspace_name"] = entry.get("name") or _workspace_display_default(root)
         row["workspace_pinned"] = bool(entry.get("pinned"))
+        _annotate_workspace_group(row, ws_snapshot, git_calls)
+    # 排序：置顶在前，然后按日期倒序、再按最后活动时间倒序。
+    # 以前只按 sequence 倒序，可 sequence 是"每个工作区目录各自从 1 数"的，
+    # worktree 里的会话在它自己的目录里是第 1 条，排到最后，明明刚建的却
+    # 显示在"今天"最底下。日期放前面是因为侧栏按日期分段，日期交错的顺序
+    # 会让同一个"今天"出现两个标题。
     rows.sort(
         key=lambda row: (
             0 if row.get("pinned") else 1,
+            -int(row.get("date") or 0),
+            -float(row.get("mtime") or 0),
             -int(row.get("sequence") or 0),
         )
     )
@@ -23977,6 +24094,1171 @@ def _structure_git_output(command: str, stdout: str) -> str:
     return f"{summary}\n{stdout}" if summary else stdout
 
 
+# ---- 工作区 Git 管理（侧栏右键 / 任务中心 / 管理面板共用） ----------------
+# 这一层只做三件事：跑 git、读状态、校验参数。上面那些 GIT_* 常量是给
+# run_command 的工具审查用的，和这里无关：那条路是「模型要跑命令」，这条路
+# 是「用户在界面上点了按钮」。区别决定了这里不需要走审批，但参数必须自己
+# 校验干净——按钮上的分支名同样来自用户输入。
+GIT_TIMEOUT_READ = 15.0
+GIT_TIMEOUT_WRITE = 60.0
+GIT_TIMEOUT_NETWORK = 300.0
+# 只读查询（状态 / 分支 / worktree 列表）的缓存时长。侧栏每次刷新、
+# 任务中心每次轮询都会问一遍，不缓存等于每个工作区每 3 秒起一次 git。
+GIT_CACHE_TTL = 3.0
+GIT_OUTPUT_LIMIT = 4000
+GIT_STATUS_FILE_LIMIT = 500
+GIT_BRANCH_NAME_MAX = 120
+GIT_URL_MAX = 2048
+GIT_URL_SCHEMES = ("http://", "https://", "ssh://", "git://", "file://")
+# `ext::sh -c ...` 这类 <transport>::<address> 语法能让 git 执行任意程序。
+GIT_URL_HELPER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+GIT_URL_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+:")
+
+
+class GitError(Exception):
+    """A git operation failed; the message is already trimmed for display."""
+
+
+# 模块级状态：git 可执行文件路径、每家仓库一把锁、只读查询缓存。
+_GIT_BIN_CACHE: dict[str, Any] = {}
+_GIT_LOCKS: dict[str, threading.RLock] = {}
+_GIT_LOCKS_LOCK = threading.RLock()
+_GIT_CACHE: dict[tuple[str, str], "_GitCacheEntry"] = {}
+
+
+def _git_bin(refresh: bool = False) -> str | None:
+    """Path to the git executable, probed once.
+
+    ``shutil.which`` walks PATH, and the sidebar asks about every workspace on
+    each refresh, so the lookup is cached. ``refresh=True`` re-probes.
+    """
+    with _GIT_LOCKS_LOCK:
+        if refresh or "path" not in _GIT_BIN_CACHE:
+            _GIT_BIN_CACHE["path"] = shutil.which("git")
+        return _GIT_BIN_CACHE["path"]
+
+
+def _git_clip(text: str, limit: int = GIT_OUTPUT_LIMIT) -> str:
+    text = str(text or "").strip()
+    if len(text) <= limit:
+        return text
+    return "…" + text[-limit:]
+
+
+def _git_run(
+    root: str,
+    args: list[str],
+    *,
+    timeout: float = GIT_TIMEOUT_WRITE,
+    read_only: bool = False,
+    check: bool = True,
+) -> tuple[int, str, str]:
+    """Run one git command in *root*; returns ``(code, stdout, stderr)``.
+
+    Everything goes through argv -- never a shell -- so a branch name or a
+    remote URL cannot turn into a command. stdin is /dev/null and interactive
+    prompting is disabled, so a request that wants credentials fails at once
+    instead of parking an HTTP worker behind a prompt nobody can see.
+    """
+    exe = _git_bin()
+    if not exe:
+        raise GitError("没有找到 git，请先安装并加入 PATH")
+    if not root or not os.path.isdir(root):
+        raise GitError(f"目录不存在: {root}")
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    if read_only:
+        # 只读命令顺手关掉 optional locks：否则 git status 会去抢 index.lock，
+        # 和同时进行的写操作互相 500ms 重试。
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        done = subprocess.run(
+            [exe, *args],
+            cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise GitError("没有找到 git，请先安装并加入 PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(
+            f"git {args[0] if args else ''} 超过 {timeout:g}s 未完成".replace("  ", " ")
+        ) from exc
+    except OSError as exc:
+        raise GitError(f"无法启动 git: {exc}") from exc
+    out = done.stdout or ""
+    err = done.stderr or ""
+    if check and done.returncode != 0:
+        detail = _git_clip((err or out).strip()) or f"退出码 {done.returncode}"
+        raise GitError(detail)
+    return done.returncode, out, err
+
+
+class _GitCacheEntry:
+    __slots__ = ("at", "value")
+
+    def __init__(self, value: Any) -> None:
+        self.at = time.monotonic()
+        self.value = value
+
+
+def _git_cache_get(key: tuple[str, str]) -> Any:
+    with _GIT_LOCKS_LOCK:
+        entry = _GIT_CACHE.get(key)
+        if entry is None or time.monotonic() - entry.at >= GIT_CACHE_TTL:
+            return None
+        return copy.deepcopy(entry.value)
+
+
+def _git_cache_put(key: tuple[str, str], value: Any) -> None:
+    with _GIT_LOCKS_LOCK:
+        _GIT_CACHE[key] = _GitCacheEntry(copy.deepcopy(value))
+
+
+def _git_cache_clear(root: str | None = None) -> None:
+    """Drop cached git reads; one repo or (``root=None``) all of them.
+
+    Called after every write: a commit must not keep showing the old status
+    for the rest of the cache window.
+    """
+    with _GIT_LOCKS_LOCK:
+        if root is None:
+            _GIT_CACHE.clear()
+            return
+        key = os.path.normcase(os.path.normpath(root))
+        for item in [k for k in _GIT_CACHE if os.path.normcase(os.path.normpath(k[1])) == key]:
+            _GIT_CACHE.pop(item, None)
+
+
+def _git_repo_lock(root: str) -> threading.RLock:
+    """One lock per repository so two clicks cannot run git in parallel."""
+    key = os.path.normcase(os.path.realpath(root))
+    with _GIT_LOCKS_LOCK:
+        lock = _GIT_LOCKS.get(key)
+        if lock is None:
+            lock = _GIT_LOCKS[key] = threading.RLock()
+        return lock
+
+
+def _git_path_value(root: str, value: str) -> str:
+    if not value:
+        return ""
+    return os.path.normpath(value if os.path.isabs(value) else os.path.join(root, value))
+
+
+def _git_repo_info(root: str) -> dict[str, Any]:
+    """Describe *root*'s repository; never raises.
+
+    Returns ``{available, is_git, repo_root, common_dir, branch, detached,
+    worktree}``. ``worktree`` is True for a linked worktree (``.git`` is a
+    file pointing back at the main repo), which the UI labels separately.
+    """
+    root = os.path.normpath(root or "")
+    cached = _git_cache_get(("info", root))
+    if cached is not None:
+        return cached
+    info: dict[str, Any] = {
+        "available": bool(_git_bin()),
+        "is_git": False,
+        "repo_root": "",
+        "toplevel": "",
+        "common_dir": "",
+        "branch": "",
+        "detached": False,
+        "worktree": False,
+        "worktree_slot": "",
+    }
+    if not info["available"] or not os.path.isdir(root):
+        _git_cache_put(("info", root), info)
+        return info
+    code, out, _err = _git_run(
+        root,
+        [
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--git-dir",
+        ],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if code != 0 or len(lines) < 4 or lines[0] != "true":
+        # 不是仓库，或者是裸仓库：两种情况下界面都只给「初始化」/不显示。
+        _git_cache_put(("info", root), info)
+        return info
+    toplevel = _git_path_value(root, lines[1])
+    common = _git_path_value(root, lines[2])
+    git_dir = _git_path_value(root, lines[3])
+    info["is_git"] = True
+    info["toplevel"] = toplevel
+    info["repo_root"] = toplevel
+    info["common_dir"] = common
+    info["worktree"] = os.path.normcase(git_dir) != os.path.normcase(common)
+    if info["worktree"]:
+        # 链接 worktree 的 --show-toplevel 是它自己；仓库根要从 common dir
+        # （主仓库的 .git）推。侧栏按它归组，worktree 的会话才会算进仓库那组。
+        parent = os.path.dirname(common)
+        if parent:
+            info["repo_root"] = parent
+    # worktree 默认落点：纯路径计算，界面拿它做预览，不必再问一次。
+    info["worktree_slot"] = _worktree_slot(info["repo_root"] or toplevel)
+    branch_code, branch_out, _ = _git_run(
+        root,
+        ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    if branch_code == 0 and branch_out.strip():
+        info["branch"] = branch_out.strip()
+    else:
+        info["detached"] = True
+        head_code, head_out, _ = _git_run(
+            root,
+            ["rev-parse", "--short", "HEAD"],
+            timeout=GIT_TIMEOUT_READ,
+            read_only=True,
+            check=False,
+        )
+        info["branch"] = head_out.strip() if head_code == 0 else ""
+    _git_cache_put(("info", root), info)
+    return info
+
+
+_GIT_STATUS_CONFLICTS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+
+
+def _git_parse_status(text: str) -> dict[str, Any]:
+    """Parse ``git status --porcelain=v1 -b`` into counts plus a file list.
+
+    The short format's two columns are stable across locales while the long
+    form's section headers are translated, so only the short form is parsed.
+    """
+    data: dict[str, Any] = {
+        "branch": "",
+        "upstream": "",
+        "ahead": 0,
+        "behind": 0,
+        "detached": False,
+        "staged": 0,
+        "unstaged": 0,
+        "untracked": 0,
+        "conflict": 0,
+        "files": [],
+        "truncated": False,
+    }
+    for line in (text or "").splitlines():
+        if line.startswith("## "):
+            head = line[3:].strip()
+            if head.startswith("HEAD (no branch)"):
+                data["detached"] = True
+            elif head.startswith("No commits yet on "):
+                data["branch"] = head[len("No commits yet on "):].strip()
+            elif head.startswith("Initial commit on "):
+                data["branch"] = head[len("Initial commit on "):].strip()
+            else:
+                marker = head.find("...[")
+                main = head[:marker] if marker >= 0 else head
+                if "..." in main:
+                    main, upstream = main.split("...", 1)
+                    data["upstream"] = upstream.strip()
+                data["branch"] = main.strip()
+                track = head[marker + 4:].split("]", 1)[0] if marker >= 0 else ""
+                for part in track.split(","):
+                    item = part.strip().split(" ")
+                    if len(item) == 2 and item[0] in ("ahead", "behind"):
+                        try:
+                            data[item[0]] = int(item[1])
+                        except ValueError:
+                            pass
+            continue
+        if len(line) < 3:
+            continue
+        index, path = line[:2], line[3:].strip()
+        if not path:
+            continue
+        if "->" in path and index[0] in "RC":
+            path = path.split("->", 1)[1].strip()
+        item = {
+            "path": path,
+            "index": index,
+            "staged": index[0] not in " ?",
+            "unstaged": index[1] not in " ?",
+            "untracked": index == "??",
+            "conflict": index in _GIT_STATUS_CONFLICTS,
+        }
+        if item["conflict"]:
+            data["conflict"] += 1
+        elif item["untracked"]:
+            data["untracked"] += 1
+        else:
+            if item["staged"]:
+                data["staged"] += 1
+            if item["unstaged"]:
+                data["unstaged"] += 1
+        if len(data["files"]) < GIT_STATUS_FILE_LIMIT:
+            data["files"].append(item)
+        else:
+            data["truncated"] = True
+    return data
+
+
+def _git_status(root: str) -> dict[str, Any]:
+    """Branch + change summary for *root*; never raises."""
+    root = os.path.normpath(root or "")
+    cached = _git_cache_get(("status", root))
+    if cached is not None:
+        return cached
+    info = _git_repo_info(root)
+    empty: dict[str, Any] = {
+        "available": info["available"],
+        "is_git": info["is_git"],
+        "repo_root": info["repo_root"],
+        "common_dir": info["common_dir"],
+        "branch": info["branch"],
+        "detached": info["detached"],
+        "worktree": info["worktree"],
+        "upstream": "",
+        "remote": "",
+        "ahead": 0,
+        "behind": 0,
+        "staged": 0,
+        "unstaged": 0,
+        "untracked": 0,
+        "conflict": 0,
+        "files": [],
+        "truncated": False,
+        "unborn": False,
+        # 界面要的三样：远端地址、worktree 默认落点。
+        "remote_url": "",
+        "worktree_slot": "",
+    }
+    if not info["is_git"]:
+        _git_cache_put(("status", root), empty)
+        return empty
+    code, out, _err = _git_run(
+        root,
+        ["status", "--porcelain=v1", "-b", "--untracked-files=normal"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    if code != 0:
+        _git_cache_put(("status", root), empty)
+        return empty
+    data = _git_parse_status(out)
+    # 刚 init、还没提交过：branch 有名字，但 HEAD 指向的分支还不存在。
+    unborn_code, _o, _e = _git_run(
+        root,
+        ["rev-parse", "--verify", "--quiet", "HEAD"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    result = dict(empty, **data, unborn=unborn_code != 0)
+    if not result["branch"]:
+        result["branch"] = info["branch"]
+    if result["upstream"]:
+        # origin/main -> 远端名 origin，界面里要单独显示远端。
+        result["remote"] = result["upstream"].split("/", 1)[0]
+    url_code, url_out, _e = _git_run(
+        root,
+        ["remote", "get-url", "origin"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    if url_code == 0:
+        result["remote_url"] = url_out.strip()
+    result["worktree_slot"] = _worktree_slot(info["repo_root"] or root)
+    _git_cache_put(("status", root), result)
+    return result
+
+
+def _git_validate_branch(root: str, name: Any) -> str:
+    """Accept only what git itself accepts as a branch name.
+
+    ``check-ref-format --branch`` is the authority; the extra checks in front
+    exist so an empty or option-looking value never reaches git at all.
+    """
+    text = str(name if name is not None else "").strip()
+    if not text:
+        raise GitError("分支名不能为空")
+    if len(text) > GIT_BRANCH_NAME_MAX:
+        raise GitError(f"分支名过长（最多 {GIT_BRANCH_NAME_MAX} 字符）")
+    if text.startswith("-"):
+        raise GitError("分支名不能以 - 开头")
+    if any(ch in text for ch in "\n\r\t\0"):
+        raise GitError("分支名里不能有控制字符")
+    exe = _git_bin()
+    if exe:
+        done = subprocess.run(
+            [exe, "check-ref-format", "--branch", text],
+            cwd=root if os.path.isdir(root) else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_READ,
+        )
+        if done.returncode != 0:
+            raise GitError(f"不是合法的分支名: {text}")
+    return text
+
+
+def _git_validate_url(url: Any) -> str:
+    """Accept remote addresses git can clone from, and nothing executable.
+
+    ``ext::`` and friends make git run a program, so any ``scheme::address``
+    is refused. A bare absolute path is allowed: cloning a local repository is
+    normal, and the tests use local bare repos.
+    """
+    text = str(url if url is not None else "").strip()
+    if not text:
+        raise GitError("远端地址不能为空")
+    if len(text) > GIT_URL_MAX:
+        raise GitError("远端地址过长")
+    if any(ch in text for ch in "\n\r\t\0"):
+        raise GitError("远端地址里不能有控制字符")
+    if text.startswith("-"):
+        raise GitError("远端地址不能以 - 开头")
+    if GIT_URL_HELPER_RE.match(text):
+        raise GitError("不支持 <transport>::<address> 形式的远端地址")
+    if text.lower().startswith(GIT_URL_SCHEMES) or GIT_URL_SCP_RE.match(text):
+        return text
+    if os.path.isabs(text):
+        return text
+    raise GitError("远端地址需是 http(s)/ssh/git/file 地址、user@host:path 或绝对路径")
+
+
+def _git_is_inside(path: str, root: str) -> bool:
+    try:
+        target = os.path.realpath(path)
+        base = os.path.realpath(root)
+        return os.path.commonpath([target, base]) == base
+    except ValueError:
+        # Windows 上跨盘符时 commonpath 会抛，那显然不在里面。
+        return False
+
+
+def _git_validate_worktree_path(path: Any, repo_root: str) -> str:
+    """Check a target directory for a new worktree.
+
+    Must be absolute, outside the repository, and not an existing non-empty
+    directory: ``git worktree add`` would happily reuse an empty dir but
+    refuses anything else, and a half-written directory is worse than an error.
+    """
+    text = str(path if path is not None else "").strip()
+    if not text:
+        raise GitError("worktree 路径不能为空")
+    if "\0" in text or "\n" in text:
+        raise GitError("worktree 路径里不能有控制字符")
+    text = _expand_user(text)
+    if not os.path.isabs(text):
+        raise GitError("worktree 路径必须是绝对路径")
+    target = os.path.normpath(text)
+    if _git_is_inside(target, repo_root):
+        raise GitError("worktree 不能放在仓库目录里面")
+    if os.path.exists(target):
+        if not os.path.isdir(target):
+            raise GitError(f"目标已存在且不是目录: {target}")
+        try:
+            if os.listdir(target):
+                raise GitError(f"目标目录不是空的: {target}")
+        except OSError as exc:
+            raise GitError(f"无法读取目标目录: {exc}") from exc
+    return target
+
+
+def _worktree_slot(repo_root: str) -> str:
+    """Per-repository directory under ``worktrees/``.
+
+    Named after the repository plus a hash of its real path, so two repos with
+    the same directory name (``~/a/app`` and ``~/b/app``) never share a slot.
+    """
+    real = os.path.normpath(os.path.realpath(repo_root))
+    digest = hashlib.sha1(real.encode("utf-8")).hexdigest()[:WORKTREE_SCOPE_HASH]
+    base = _sanitize_dir_name(os.path.basename(real) or "repo")
+    return os.path.join(WORKTREES_DIR, f"{base}-{digest}")
+
+
+def _worktree_path(repo_root: str, branch: str) -> str:
+    """Default target directory for a worktree of *branch*.
+
+    Two levels: ``worktrees/<repo-slug-hash6>/<branch-slug>``. A branch name
+    can contain ``/`` and ``:``; both are folded into ``-`` so the result is a
+    single path component. When that name is taken a short hash is appended.
+    """
+    slot = _worktree_slot(repo_root)
+    slug = _sanitize_dir_name(str(branch).replace("/", "-"))
+    candidate = os.path.join(slot, slug)
+    if not os.path.exists(candidate):
+        return candidate
+    digest = hashlib.sha1(str(branch).encode("utf-8")).hexdigest()[:4]
+    candidate = os.path.join(slot, f"{slug}-{digest}")
+    suffix = 1
+    while os.path.exists(candidate):
+        suffix += 1
+        candidate = os.path.join(slot, f"{slug}-{digest}-{suffix}")
+    return candidate
+
+
+def _git_require_repo(root: str) -> dict[str, Any]:
+    info = _git_repo_info(root)
+    if not info["available"]:
+        raise GitError("没有找到 git，请先安装并加入 PATH")
+    if not info["is_git"]:
+        raise GitError("当前目录还不是 git 仓库")
+    return info
+
+
+def _git_branch_exists(root: str, branch: str) -> bool:
+    code, _out, _err = _git_run(
+        root,
+        ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    return code == 0
+
+
+def _git_branches(root: str) -> dict[str, Any]:
+    """Local and remote branch names, plus which one is checked out."""
+    info = _git_require_repo(root)
+    _code, out, _err = _git_run(
+        root,
+        [
+            "for-each-ref",
+            "--format=%(refname:short)%00%(upstream:short)%00%(subject)",
+            "refs/heads",
+        ],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    local: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        parts = line.split("\x00")
+        if not parts or not parts[0]:
+            continue
+        local.append({
+            "name": parts[0],
+            "upstream": parts[1] if len(parts) > 1 else "",
+            "subject": parts[2] if len(parts) > 2 else "",
+            "current": parts[0] == info["branch"],
+        })
+    _code, out, _err = _git_run(
+        root,
+        ["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    remote = [
+        name for name in (line.strip() for line in out.splitlines())
+        if name and not name.endswith("/HEAD")
+    ]
+    local.sort(key=lambda row: (not row["current"], row["name"].lower()))
+    remote.sort(key=str.lower)
+    return {
+        "branch": info["branch"],
+        "detached": info["detached"],
+        "local": local,
+        "remote": remote,
+    }
+
+
+def _git_init(root: str) -> dict[str, Any]:
+    if _git_repo_info(root)["is_git"]:
+        raise GitError("这个目录已经是 git 仓库了")
+    _git_run(root, ["init", "-q"], timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    return _git_repo_info(root)
+
+
+def _git_remote(root: str, url: Any = None) -> dict[str, Any]:
+    """Read or set ``origin``. A write needs a validated URL."""
+    info = _git_require_repo(root)
+    if url is None:
+        code, out, _err = _git_run(
+            root,
+            ["remote", "get-url", "origin"],
+            timeout=GIT_TIMEOUT_READ,
+            read_only=True,
+            check=False,
+        )
+        return {"remote": "origin", "url": out.strip() if code == 0 else ""}
+    clean = _git_validate_url(url)
+    _code, out, _err = _git_run(
+        root,
+        ["remote"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    existing = {line.strip() for line in out.splitlines() if line.strip()}
+    if "origin" in existing:
+        _git_run(root, ["remote", "set-url", "origin", clean], timeout=GIT_TIMEOUT_WRITE)
+    else:
+        _git_run(root, ["remote", "add", "origin", clean], timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    return {"remote": "origin", "url": clean, "branch": info["branch"]}
+
+
+def _git_pull(root: str) -> dict[str, Any]:
+    info = _git_require_repo(root)
+    _code, out, err = _git_run(
+        root,
+        ["pull", "--ff-only"],
+        timeout=GIT_TIMEOUT_NETWORK,
+    )
+    _git_cache_clear(root)
+    return {"branch": info["branch"], "output": _git_clip(out or err)}
+
+
+def _git_checkout(
+    root: str, branch: Any, create: bool = False, start: Any = None
+) -> dict[str, Any]:
+    """Switch branches, or create one (optionally from *start*, e.g. origin/x)."""
+    _git_require_repo(root)
+    clean = _git_validate_branch(root, branch)
+    args = ["checkout", "-b", clean]
+    if create:
+        if start is not None and str(start).strip():
+            args.append(_git_validate_branch(root, start))
+    else:
+        args = ["checkout", clean]
+    _code, out, err = _git_run(root, args, timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    return {"branch": clean, "created": bool(create), "output": _git_clip(out or err)}
+
+
+def _git_stage(root: str, paths: Any = None, unstage: bool = False) -> dict[str, Any]:
+    """Stage or unstage paths; ``paths=None`` means the whole repository."""
+    _git_require_repo(root)
+    if paths is None:
+        items: list[str] = []
+    elif isinstance(paths, list) and all(isinstance(item, str) and item for item in paths):
+        items = list(paths)
+    else:
+        raise GitError("paths 必须是字符串数组")
+    for item in items:
+        if "\0" in item or "\n" in item or os.path.isabs(item) or item.startswith(".."):
+            raise GitError(f"路径不合法: {item}")
+    if unstage:
+        args = ["reset", "-q", "HEAD", "--"] + (items or ["."])
+    elif items:
+        args = ["add", "--"] + items
+    else:
+        args = ["add", "-A"]
+    _git_run(root, args, timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    return {"paths": items, "unstaged": bool(unstage)}
+
+
+GIT_DIFF_LIMIT = 200_000  # 预览就这么大：再多也看不清，只截断并标出来
+
+
+def _git_diff_file(root: str, path: Any, staged: bool = False) -> dict[str, Any]:
+    """一个改动文件的 unified diff，给「提交」列表的查看按钮用。
+
+    三种形态分开处理：已跟踪走 `git diff`（暂存/未暂存各一份），未跟踪 git
+    没有可 diff 的版本，就按"全新增"拼一个；冲突文件照常 diff（冲突标记会在
+    内容里）。只读、不进缓存（改动随时在变，缓存只会显示旧内容）。
+    """
+    info = _git_require_repo(root)
+    rel = str(path if path is not None else "").strip()
+    if not rel or "\0" in rel or "\n" in rel or os.path.isabs(rel):
+        raise GitError("path 不合法")
+    rel = os.path.normpath(rel)
+    if rel.startswith("..") or os.path.isabs(rel):
+        raise GitError(f"路径不在仓库内: {path}")
+    full = os.path.join(info["toplevel"] or root, rel)
+    if not _git_is_inside(full, info["toplevel"] or root):
+        raise GitError(f"路径不在仓库内: {path}")
+
+    def clip(text: str) -> tuple[str, bool]:
+        if len(text) <= GIT_DIFF_LIMIT:
+            return text, False
+        keep = text[:GIT_DIFF_LIMIT]
+        cut = keep.rfind("\n")
+        return (keep[:cut + 1] if cut > 0 else keep), True
+
+    # 未跟踪：git diff 什么都不给。当作全新增文件读出来（二进制只给一句说明）。
+    # 不能拿 _git_status 判断：那有 3 秒缓存，刚建的文件会漏（预览就是要看
+    # 此刻的样子）。
+    tracked_code, _tracked_out, _ = _git_run(
+        root, ["ls-files", "--error-unmatch", "--", rel],
+        timeout=GIT_TIMEOUT_READ, read_only=True, check=False,
+    )
+    if tracked_code != 0:
+        try:
+            with open(full, "rb") as handle:
+                raw = handle.read(GIT_DIFF_LIMIT + 1)
+        except OSError as exc:
+            raise GitError(f"读不到文件: {exc}") from exc
+        if b"\0" in raw:
+            return {"path": rel, "diff": f"（二进制文件，无法以文本预览，{len(raw)} 字节）",
+                    "truncated": False, "binary": True, "untracked": True}
+        text = raw.decode("utf-8", errors="replace")
+        truncated = len(raw) > GIT_DIFF_LIMIT
+        lines = text.splitlines()
+        body = "".join("+" + line + "\n" for line in lines)
+        patch = (
+            f"diff --git a/{rel} b/{rel}\n"
+            f"new file\n--- /dev/null\n+++ b/{rel}\n"
+            f"@@ -0,0 +1,{max(1, len(lines))} @@\n{body}"
+        )
+        patch, cut = clip(patch)
+        return {"path": rel, "diff": patch, "truncated": truncated or cut,
+                "binary": False, "untracked": True}
+
+    args = ["diff", "--no-color"]
+    if staged:
+        args.append("--cached")
+    args += ["--", rel]
+    _code, out, _err = _git_run(root, args, timeout=GIT_TIMEOUT_READ, read_only=True, check=False)
+    patch, cut = clip(out or "")
+    return {"path": rel, "diff": patch, "truncated": cut, "binary": False,
+            "untracked": False, "staged": bool(staged)}
+
+
+def _git_commit(
+    root: str, message: Any, paths: Any = None, all_changes: bool = False
+) -> dict[str, Any]:
+    _git_require_repo(root)
+    text = str(message if message is not None else "").strip()
+    if not text:
+        raise GitError("提交说明不能为空")
+    if len(text) > 8000:
+        raise GitError("提交说明过长")
+    if all_changes:
+        _git_stage(root, None)
+    elif paths is not None:
+        _git_stage(root, paths)
+    try:
+        _code, out, err = _git_run(root, ["commit", "-m", text], timeout=GIT_TIMEOUT_WRITE)
+    except GitError as exc:
+        detail = str(exc)
+        if "tell me who you are" in detail.lower() or "unable to auto-detect email" in detail.lower():
+            raise GitError(
+                detail + "\n请先设置提交身份：git config --global user.name / user.email"
+            ) from exc
+        raise
+    _git_cache_clear(root)
+    head_code, head_out, _err = _git_run(
+        root,
+        ["rev-parse", "--short", "HEAD"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    return {
+        "commit": head_out.strip() if head_code == 0 else "",
+        "output": _git_clip(out or err),
+    }
+
+
+def _git_push(
+    root: str, force: bool = False, hard: bool = False, confirm: bool = False
+) -> dict[str, Any]:
+    """Push the current branch. Forcing is opt-in and needs ``confirm``."""
+    info = _git_require_repo(root)
+    if (force or hard) and confirm is not True:
+        raise GitError("强制推送需要二次确认")
+    if not info["branch"]:
+        raise GitError("当前不在任何分支上（detached HEAD），无法推送")
+    args = ["push"]
+    if hard:
+        args.append("--force")
+    elif force:
+        args.append("--force-with-lease")
+    # 第一次推送时这条分支还没有 upstream，裸 `git push` 会直接报错。
+    # 界面上的按钮不该让用户再去敲 --set-upstream，这里直接补上。
+    upstream_code, _o, _e = _git_run(
+        root,
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    if upstream_code != 0:
+        args += ["-u", "origin", info["branch"]]
+    _code, out, err = _git_run(root, args, timeout=GIT_TIMEOUT_NETWORK)
+    _git_cache_clear(root)
+    return {
+        "branch": info["branch"],
+        "force": bool(force or hard),
+        "output": _git_clip(out or err),
+    }
+
+
+def _git_branch_delete(root: str, branch: Any, force: bool = False, confirm: bool = False) -> dict[str, Any]:
+    info = _git_require_repo(root)
+    clean = _git_validate_branch(root, branch)
+    if clean == info["branch"]:
+        raise GitError("不能删除当前所在的分支")
+    if force and confirm is not True:
+        raise GitError("强制删除分支需要二次确认")
+    _git_run(root, ["branch", "-D" if force else "-d", clean], timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    return {"branch": clean, "force": bool(force)}
+
+
+def _git_discard(
+    root: str,
+    staged: bool = False,
+    tracked: bool = False,
+    clean: bool = False,
+    confirm: bool = False,
+    confirm_clean: bool = False,
+) -> dict[str, Any]:
+    """Throw work away. Every part is opt-in and needs ``confirm``.
+
+    ``staged`` unstages, ``tracked`` restores modified tracked files, and
+    ``clean`` deletes untracked files/directories -- which has no undo, so it
+    takes its own confirmation on top of the first one.
+    """
+    _git_require_repo(root)
+    if not (staged or tracked or clean):
+        raise GitError("没有选择要丢弃的内容")
+    if confirm is not True:
+        raise GitError("丢弃改动需要二次确认")
+    if clean and confirm_clean is not True:
+        raise GitError("清理未跟踪文件需要单独确认")
+    done: list[str] = []
+    if staged:
+        _git_run(root, ["reset", "-q"], timeout=GIT_TIMEOUT_WRITE)
+        done.append("staged")
+    if tracked:
+        _git_run(root, ["checkout", "--", "."], timeout=GIT_TIMEOUT_WRITE)
+        done.append("tracked")
+    if clean:
+        _git_run(root, ["clean", "-fd"], timeout=GIT_TIMEOUT_WRITE)
+        done.append("untracked")
+    _git_cache_clear(root)
+    return {"discarded": done}
+
+
+def _git_worktree_list(root: str) -> dict[str, Any]:
+    """Every worktree of the repository, marking the main one and ours."""
+    info = _git_require_repo(root)
+    _code, out, _err = _git_run(
+        root,
+        ["worktree", "list", "--porcelain"],
+        timeout=GIT_TIMEOUT_READ,
+        read_only=True,
+        check=False,
+    )
+    rows: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    managed_root = os.path.normcase(os.path.normpath(WORKTREES_DIR))
+    for line in out.splitlines():
+        if not line.strip():
+            if current is not None:
+                rows.append(current)
+                current = None
+            continue
+        key, _, value = line.partition(" ")
+        if key == "worktree":
+            if current is not None:
+                rows.append(current)
+            current = {
+                "path": value,
+                "head": "",
+                "branch": "",
+                "detached": False,
+                "bare": False,
+                "locked": False,
+                "prunable": False,
+            }
+            continue
+        if current is None:
+            continue
+        if key == "HEAD":
+            current["head"] = value[:10]
+        elif key == "branch":
+            current["branch"] = value[len("refs/heads/"):] if value.startswith("refs/heads/") else value
+        elif key == "detached":
+            current["detached"] = True
+        elif key == "bare":
+            current["bare"] = True
+        elif key == "locked":
+            current["locked"] = True
+        elif key == "prunable":
+            current["prunable"] = True
+    if current is not None:
+        rows.append(current)
+    # 「当前」= 调用方所在的那个 worktree（repo_root 现在是主仓库根，要用
+    # toplevel 来比）。
+    main_path = os.path.normcase(os.path.normpath(info["toplevel"] or info["repo_root"] or ""))
+    for index, row in enumerate(rows):
+        path = os.path.normcase(os.path.normpath(row["path"]))
+        row["main"] = index == 0
+        row["current"] = path == main_path
+        row["managed"] = path == managed_root or path.startswith(managed_root + os.sep)
+        row["exists"] = os.path.isdir(row["path"])
+    return {"worktrees": rows, "worktrees_dir": WORKTREES_DIR, "root": info["repo_root"]}
+
+
+def _worktree_sessions(paths: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """每个 worktree 目录名下有哪些会话（含归档），给「worktree 管理」用。
+
+    只按会话自己的 workspace 精确匹配：worktree 里的会话虽然归到仓库那一组，
+    但转录 meta 里记的仍是 worktree 路径，删 worktree 时要按它把会话带走。
+    """
+    wanted = {_workspace_key(p) for p in paths if p}
+    table: dict[str, list[dict[str, Any]]] = {key: [] for key in wanted}
+    if not wanted:
+        return table
+    for row in session_summaries():
+        key = _workspace_key(str(row.get("workspace") or ""))
+        if key in table:
+            table[key].append({
+                "uuid": row.get("uuid") or "",
+                "title": row.get("title") or "",
+                "archived": bool(row.get("archived")),
+            })
+    return table
+
+
+def _git_worktree_add(
+    root: str, branch: Any, path: Any = None, create: bool | None = None,
+    start: Any = None,
+) -> dict[str, Any]:
+    """Add a worktree for *branch*, creating the branch if it does not exist.
+
+    ``start`` 只在新建分支时有意义：从哪条分支/提交拉出来（省略 = 当前 HEAD）。
+
+    Returns the new directory; the caller registers it as a workspace so it
+    shows up in the sidebar without another round trip.
+    """
+    info = _git_require_repo(root)
+    clean = _git_validate_branch(root, branch)
+    repo_root = info["repo_root"] or root
+    exists = _git_branch_exists(root, clean)
+    if create is True and exists:
+        raise GitError(f"分支已存在: {clean}")
+    if exists:
+        # git 自己也会拒绝，但它的报错是英文长句；先自己拦一次把话说清楚。
+        for tree in _git_worktree_list(root)["worktrees"]:
+            if tree["branch"] == clean:
+                raise GitError(f"分支 {clean} 已经检出在 {tree['path']}，不能重复建 worktree")
+    base = ""
+    if start is not None and str(start).strip():
+        if exists:
+            raise GitError("分支已存在，不需要指定起点")
+        base = _git_validate_start(root, start)
+    target = path
+    if target is None or (isinstance(target, str) and not target.strip()):
+        target = _worktree_path(repo_root, clean)
+    target = _git_validate_worktree_path(target, repo_root)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    args = ["worktree", "add"]
+    if exists:
+        args += [target, clean]
+    else:
+        args += ["-b", clean, target] + ([base] if base else [])
+    _code, out, err = _git_run(root, args, timeout=GIT_TIMEOUT_WRITE)
+    _git_cache_clear(root)
+    # 不登记成独立工作区：worktree 里的会话归它所在仓库的主工作区那一组
+    # （见 session_summaries 的 workspace_group），侧栏不会多出一堆同名的组。
+    return {
+        "path": target,
+        "branch": clean,
+        "created": not exists,
+        "output": _git_clip(out or err),
+    }
+
+
+def _git_validate_start(root: str, name: Any) -> str:
+    """新建分支的起点：必须是本地已有的分支或能解析出的提交。
+
+    分支名走和 branch 同一套校验；解析不出来就直接报错——让 git 抛
+    "not a valid object name" 那种英文长句用户看不懂。
+    """
+    text = str(name if name is not None else "").strip()
+    if not text:
+        raise GitError("起点分支不能为空")
+    if text.startswith("-") or any(ch in text for ch in "\n\r\t\0"):
+        raise GitError(f"起点不合法: {text}")
+    exists, _, _ = _git_run(
+        root, ["rev-parse", "--verify", "--quiet", text + "^{commit}"],
+        timeout=GIT_TIMEOUT_READ, read_only=True, check=False,
+    )
+    if exists != 0:
+        raise GitError(f"找不到分支或提交: {text}")
+    return text
+
+
+def _git_worktree_remove(root: str, path: Any, force: bool = False, confirm: bool = False) -> dict[str, Any]:
+    info = _git_require_repo(root)
+    target = str(path if path is not None else "").strip()
+    if not target:
+        raise GitError("缺少 worktree 路径")
+    listing = _git_worktree_list(root)
+    match = next(
+        (row for row in listing["worktrees"]
+         if os.path.normcase(os.path.normpath(row["path"])) == os.path.normcase(os.path.normpath(target))),
+        None,
+    )
+    if match is None:
+        raise GitError(f"不是这个仓库的 worktree: {target}")
+    if match["main"]:
+        raise GitError("主仓库不能作为 worktree 移除")
+    if force and confirm is not True:
+        raise GitError("强制移除 worktree 需要二次确认")
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(match["path"])
+    try:
+        _code, out, err = _git_run(root, args, timeout=GIT_TIMEOUT_WRITE)
+    except GitError:
+        # 目录已经不在了（被手动删掉、盘符没了）：git 那边只剩一条失效登记，
+        # 列在 worktree 列表里但 remove 可能因为"不是工作树"拒绝。用 prune
+        # 清掉这条残留即可——本来也没有文件可丢。
+        if os.path.isdir(match["path"]):
+            raise
+        _git_run(root, ["worktree", "prune"], timeout=GIT_TIMEOUT_WRITE)
+        out, err = "", ""
+    _git_cache_clear(root)
+    slot = os.path.dirname(match["path"])
+    if _git_is_inside(slot, WORKTREES_DIR) and os.path.isdir(slot):
+        try:
+            if not os.listdir(slot):
+                os.rmdir(slot)
+        except OSError:
+            pass
+    _git_forget_workspace(match["path"])
+    return {"path": match["path"], "out": _git_clip(out or err)}
+
+
+def _git_worktree_purge(
+    root: str, paths: Any, sessions: bool = False, force: bool = False, confirm: bool = False
+) -> dict[str, Any]:
+    """批量移除 worktree，可选连带删掉它们名下的会话。
+
+    ``force`` 要把未提交的改动一起丢掉，所以和别的破坏性动作一样要求
+    ``confirm is True``。单个 worktree 被 git 拒绝（有未提交改动且没强制）
+    时只是留下列表里说明原因，不影响其余几个——整体报错会让用户以为一个
+    都没删掉。"""
+    if not isinstance(paths, list) or not paths or any(
+        not isinstance(x, str) or not x.strip() for x in paths
+    ):
+        raise GitError("paths 必须是非空的 worktree 路径列表")
+    if force and confirm is not True:
+        raise GitError("强制移除 worktree 需要二次确认")
+    info = _git_require_repo(root)
+    listing = _git_worktree_list(root)
+    known = {os.path.normcase(os.path.normpath(row["path"])): row for row in listing["worktrees"]}
+    removed: list[str] = []
+    kept: list[dict[str, str]] = []
+    removed_sessions = 0
+    for raw in paths:
+        target = str(raw).strip()
+        row = known.get(os.path.normcase(os.path.normpath(target)))
+        if row is None:
+            raise GitError(f"不是这个仓库的 worktree: {target}")
+        if row["main"]:
+            raise GitError("主仓库不能作为 worktree 移除")
+        try:
+            _git_worktree_remove(root, row["path"], force=force, confirm=confirm)
+        except GitError as exc:
+            kept.append({"path": row["path"], "reason": _git_clip(str(exc))})
+            continue
+        removed.append(row["path"])
+        if sessions:
+            count, _leftover, _uuids = _purge_workspace_transcripts(_workspace_key(row["path"]))
+            removed_sessions += count
+            _update_workspaces(lambda rows: bool(rows.pop(_workspace_key(row["path"]), None)))
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return {
+        "root": info["repo_root"],
+        "removed": removed,
+        "kept": kept,
+        "removed_sessions": removed_sessions,
+    }
+
+
+def _git_forget_workspace(path: str) -> bool:
+    """Drop the sidebar entry for a directory that no longer exists.
+
+    Only when it holds no sessions: the workspace row is what groups the
+    transcripts, so removing it with sessions inside would orphan them.
+    """
+    if not path or os.path.isdir(path):
+        return False
+    try:
+        if _workspace_session_uuids(path):
+            return False
+    except SessionError:
+        return False
+    try:
+        _update_workspaces(lambda rows: bool(rows.pop(_workspace_key(path), None)))
+        return True
+    except SessionError:
+        return False
+    finally:
+        with _SESSION_SUMMARY_LOCK:
+            _SESSION_SUMMARY_CACHE.clear()
+
+
+def _git_clone(root: str, url: Any, target: Any) -> dict[str, Any]:
+    """Clone *url* into an empty or missing directory.
+
+    ``root`` is the workspace the user clicked from: it is used as the base
+    for a relative target and, crucially, as the ``cwd`` for git.
+    """
+    clean_url = _git_validate_url(url)
+    text = _expand_user(str(target if target is not None else "").strip())
+    if not text:
+        raise GitError("目标目录不能为空")
+    if "\0" in text or "\n" in text:
+        raise GitError("目标目录里不能有控制字符")
+    if not os.path.isabs(text):
+        raise GitError("目标目录必须是绝对路径")
+    target_path = os.path.normpath(text)
+    if os.path.exists(target_path):
+        if not os.path.isdir(target_path):
+            raise GitError(f"目标已存在且不是目录: {target_path}")
+        try:
+            if os.listdir(target_path):
+                raise GitError(f"目标目录不是空的: {target_path}")
+        except OSError as exc:
+            raise GitError(f"无法读取目标目录: {exc}") from exc
+    parent = os.path.dirname(target_path)
+    if not os.path.isdir(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            raise GitError(f"无法创建上级目录: {exc}") from exc
+    _code, out, err = _git_run(
+        root if os.path.isdir(root) else parent,
+        ["clone", "--", clean_url, target_path],
+        timeout=GIT_TIMEOUT_NETWORK,
+    )
+    _git_cache_clear(target_path)
+    try:
+        _register_workspace(target_path)
+    except SessionError:
+        pass
+    return {"path": target_path, "output": _git_clip(out or err), "url": clean_url}
+
+
+
 _RESULT_CAPTURE = ContextVar('result_capture', default=None)
 
 
@@ -31645,6 +32927,46 @@ def _center_event(phase, detail='', **fields):
         center.event(phase, detail, **fields)
 
 
+def _run_git_snapshot(ws) -> dict[str, Any] | None:
+    """Branch + change summary for a turn snapshot; ``None`` when not a repo.
+
+    Recorded at the start and the end of a turn so the task centre can say
+    "this turn ran on main with 3 changes" later on, after the working tree
+    has moved on. Never raises: git being missing or the directory being gone
+    must not break a turn.
+    """
+    try:
+        root = str(getattr(ws, "root", "") or "")
+        if not root:
+            return None
+        data = _git_status(root)
+    except Exception:
+        return None
+    if not data.get("is_git"):
+        return None
+    return {
+        "branch": data.get("branch") or "",
+        "detached": bool(data.get("detached")),
+        "worktree": bool(data.get("worktree")),
+        "changes": len(data.get("files") or []),
+        "staged": data.get("staged") or 0,
+        "unstaged": data.get("unstaged") or 0,
+        "untracked": data.get("untracked") or 0,
+        "ahead": data.get("ahead") or 0,
+        "behind": data.get("behind") or 0,
+    }
+
+
+# 回合开始与结束各记一次分支/改动；这两个阶段是「一轮的边界」。
+_GIT_SNAPSHOT_PHASES = {
+    "starting": "git_start",
+    "ended": "git_end",
+    "stopped": "git_end",
+    "cancelled": "git_end",
+    "interrupted": "git_end",
+}
+
+
 class _ChildCancel:
     def __init__(self, parent):
         self.parent = parent
@@ -31751,6 +33073,11 @@ class _TaskRun:
             data['timeline'].append(entry)
             del data['timeline'][:-120]
             data.update(last=now, budget=self.budget.snapshot())
+            git_slot = _GIT_SNAPSHOT_PHASES.get(phase) if not ident else None
+            if git_slot:
+                snapshot = _run_git_snapshot(self.ws)
+                if snapshot is not None:
+                    data[git_slot] = snapshot
             if ident:
                 row = self.children[ident][0]
                 row.update(activity=phase, last=now, detail=entry['detail'], **fields)
@@ -46192,6 +47519,51 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .session-workspace-pin { margin-left: auto; font-size: 9px; opacity: 0.85; }
 /* 空工作区：会话删光之后它还在，这里说明它是空的，不是加载失败。 */
 .session-workspace-empty { margin: 2px 0 var(--sp-1) var(--sp-4); color: var(--text-faint); font-size: var(--fs-xs); }
+/* 组头的分支标记：`⎇ main`。只读展示，右键菜单才是操作入口。 */
+.session-workspace-branch { margin-left: auto; font-size: 10px; color: var(--text-faint); white-space: nowrap; }
+.session-workspace-branch + .session-workspace-pin { margin-left: 4px; }
+.session-workspace[open] > .session-workspace-head .session-workspace-branch { color: var(--text-muted); }
+/* 工作区 git 面板里的行：左边文字、右边按钮。 */
+.wk-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--divider-soft); }
+.wk-row:last-child { border-bottom: 0; }
+.wk-row > .wk-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.wk-row > .wk-tag { font-size: var(--fs-xs); color: var(--text-faint); white-space: nowrap; }
+.wk-section { margin-top: 10px; }
+.wk-section > h4 { margin: 0 0 4px; font-size: var(--fs-xs); color: var(--text-muted); font-weight: 600; }
+.wk-scroll { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 2px 6px; }
+.wk-checks { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 4px 6px; }
+.wk-checks label { display: flex; gap: 6px; align-items: center; padding: 1px 0; font-size: var(--fs-sm); }
+.wk-checks label > span:last-child { margin-left: auto; color: var(--text-faint); font-size: var(--fs-xs); }
+/* 提交列表的一行 = 勾选（label）+ 查看差异按钮（点开单独的差异弹窗）。 */
+.wk-checks .wk-file { display: flex; gap: 6px; align-items: center; }
+.wk-checks .wk-file > label { flex: 1; min-width: 0; }
+.wk-checks .wk-file > button { flex: none; white-space: nowrap; }
+/* 差异视图（差异弹窗 + 任务中心「审查差异」共用）：整块等宽字体 + 逐行着色
+   （+ 绿底、- 红底、@@ 蓝、文件头灰）。 */
+.diff-view { margin: 0 0 var(--sp-3); padding: 8px 10px; max-height: 62vh; overflow: auto;
+  background: var(--surface-2); border: 1px solid var(--divider-soft); border-radius: var(--r-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--fs-xs);
+  line-height: 1.55; white-space: pre; tab-size: 4; }
+.diff-line { display: block; min-height: 1.55em; padding: 0 4px; border-radius: 3px; }
+.diff-line.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.diff-line.del { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.diff-line.hunk { color: var(--accent-strong); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.diff-line.meta { color: var(--text-dim); }
+.diff-line.plain { color: var(--text-body); }
+.diff-line.empty-banner { color: var(--text-dim); background: none; }
+/* 并排对比：一行拆成左右两份（旧 | 新），各带行号；删除在左、新增在右。 */
+.diff-view.split { white-space: normal; }
+.dsplit-row { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) 3.2em minmax(0, 1fr); }
+.dsplit-no { color: var(--text-faint); text-align: right; padding-right: 6px; user-select: none; }
+.dsplit-code { white-space: pre; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; }
+.dsplit-code.del { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.dsplit-code.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.dsplit-code.plain { color: var(--text-body); }
+.dsplit-code.blank { background: color-mix(in srgb, var(--text-dim) 6%, transparent); }
+.dsplit-row + .dsplit-row { border-top: 0; }
+/* 这两个弹窗里到处用 hidden 控制显隐；和设置面板一样统一收口，
+   免得每加一个元素都要补一条 `[hidden]` 规则。 */
+#workspace-git-modal [hidden], #wk-form-modal [hidden] { display: none !important; }
 /* 日期行：比会话更轻，缩进对齐会话文字（引导线 8px + 内距 8px）。 */
 .session-date { margin: var(--sp-2) 0 2px var(--sp-4); font-weight: 500; font-size: 10px; letter-spacing: 0.03em; }
 .mcp-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
@@ -46499,6 +47871,10 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 }
 .session-menu { position: fixed; z-index: 95; min-width: 120px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18); }
 .session-menu[hidden] { display: none; }
+/* 菜单项按仓库状态显示/隐藏：下面的 button 规则带 display:block，优先级高于
+   浏览器默认的 [hidden]{display:none}，不加这条的话 hidden 属性只是"标了"，
+   菜单里照样把所有项都画出来。 */
+.session-menu [hidden] { display: none; }
 .session-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-strong); cursor: pointer; font: inherit; }
 .session-menu button:hover { background: var(--hover); }
 .session-menu button.danger { color: var(--danger); }
@@ -47138,9 +48514,24 @@ option { background: var(--surface); color: var(--text); }
 }
 .modal-warning { margin-bottom: 10px; padding: 7px 9px; border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-sm); }
 .modal-note { margin: 6px 0 var(--sp-3); color: var(--text-dim); font-size: var(--fs-sm); }
+/* worktree 管理弹窗：列出 worktree + 关联会话（默认收起）。说明文字要保留换行。 */
+#wt-note { white-space: pre-wrap; }
+#wt-list .wt-sessions-fold { margin: 0 0 4px 22px; font-size: var(--fs-xs); color: var(--text-muted); }
+#wt-list .wt-sessions-fold > summary { cursor: pointer; }
+#wt-list .wt-sessions-fold > div { padding-left: 10px; }
+/* 多选对话框（删除工作区时选哪些 worktree 一起删）：每行一个复选框。 */
+.modal-choices { margin: 0 0 var(--sp-3); max-height: 40vh; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.modal-choices label { display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--text-body); cursor: pointer; }
+.modal-choices input { margin: 0; }
 .modal-status { min-height: 18px; color: var(--text-muted); font-size: var(--fs-sm); white-space: pre-wrap; }
 /* 上下文查看器：Tabs 在弹窗顶部，内容区自己滚动，避免长系统提示词撑高整页。 */
 .modal-card.context-card { width: 860px; max-height: 88vh; display: flex; flex-direction: column; }
+/* 差异弹窗：跟着窗口走，不固定宽度——主界面多大它就多大，窄屏自动收边距。 */
+.modal-card.diff-card { width: auto; flex: 1 1 auto; min-width: 0; max-width: 100%;
+  max-height: 92vh; display: flex; flex-direction: column; }
+#diff-modal { padding: clamp(8px, 2vh, 20px) clamp(8px, 2vw, 20px); }
+#diff-modal .diff-view { flex: 1; min-height: 0; max-height: none; }
+#diff-modal #diff-body.split .dsplit-code { white-space: pre-wrap; overflow-wrap: anywhere; }
 .context-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: 6px; }
 .context-tabs button { border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); padding: 5px 9px; cursor: pointer; font: inherit; }
 .context-tabs button:hover { background: var(--hover); color: var(--text-strong); }
@@ -48236,6 +49627,7 @@ option { background: var(--surface); color: var(--text); }
 .bot-row:hover .bot-gear { opacity: 1; }
 .bot-row .bot-gear:hover { color: var(--text-strong); }
 .bot-chip { font-size: var(--fs-sm); opacity: .75; margin-right: 2px; }
+.worktree-chip { font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap; }
 
 .bot-layout { display: grid; grid-template-columns: 210px 1fr; gap: var(--sp-4); align-items: start; }
 .bot-side { display: flex; flex-direction: column; gap: var(--sp-2); border-right: 1px solid var(--divider-soft); padding-right: var(--sp-3); max-height: 64vh; }
@@ -48975,10 +50367,13 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-live .tc-live-icon { display:inline-block; margin-right:4px; padding:0; border:0;
   background:none; font-size:calc(var(--fs-xs) + 1px); line-height:1.4; white-space:nowrap;
   color:light-dark(#5b54e8,#a5a0ff) }
-/* 全局摘要：一行标题 + 可展开明细，跟看哪个标签页无关 */
-#tc-summary { font-size:var(--fs-xs); color:var(--text-dim) }
+/* 全局摘要：一行标题 + 可展开明细，跟看哪个标签页无关。和上面那三行实时状态
+   之间留一点空（之前紧贴着，看着像长在一起）。 */
+#tc-summary { font-size:var(--fs-xs); color:var(--text-dim); margin-top:8px }
 #tc-summary .tc-summary-body { margin-top:4px }
 #tc-summary .tc-summary-body > * { margin: 2px 0 }
+#tc-git { font-size:var(--fs-xs); color:var(--text-muted); cursor:pointer; margin-top:6px }
+#tc-git:hover { color:var(--accent) }
 @media(max-width:1020px){#task-center { position:fixed; inset:0 0 0 auto; width:min(94vw,390px); z-index:55; box-shadow:0 0 25px #0003 } #tc-grip{display:none}}
 </style>
 </head>
@@ -49144,7 +50539,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
   <section id="task-center" hidden aria-label="任务中心">
     <div id="tc-grip" title="拖动调整宽度"></div>
     <div class="tc-head"><strong>任务中心</strong><button id="tc-hide" title="收起 (Alt+T)">收起 ×</button></div>
-    <div id="tc-live" role="status"></div><div id="tc-summary"></div><div id="tc-controls"></div>
+    <div id="tc-live" role="status"></div><div id="tc-git" hidden></div><div id="tc-summary"></div><div id="tc-controls"></div>
     <div id="tc-tabs"><button>待办</button><button>计划</button><button>代理</button></div>
     <div id="tc-body">
       <div id="tc-work"><div id="goal-dock" class="goal-dock" hidden></div><div id="tc-items"></div></div>
@@ -49230,7 +50625,97 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
   <button id="workspace-trash" class="danger" type="button">会话移到回收站</button>
   <button id="workspace-purge" class="danger" type="button">删除全部会话</button>
   <hr class="menu-sep">
+  <div id="workspace-git-block" hidden>
+    <button id="workspace-git-init" type="button">初始化 git 仓库</button>
+    <button id="workspace-git-clone" type="button">从远端地址拉取…</button>
+    <button id="workspace-git-manage" type="button">工作空间管理…</button>
+    <button id="workspace-git-commit" type="button">提交代码…</button>
+    <button id="workspace-git-pull" type="button">拉取代码</button>
+    <button id="workspace-git-push" type="button">推送</button>
+    <button id="workspace-git-branch" type="button">切换分支…</button>
+    <button id="workspace-git-worktree" type="button">新建 worktree…</button>
+    <button id="workspace-git-worktrees" type="button">worktree 管理…</button>
+    <hr class="menu-sep">
+  </div>
   <button id="workspace-delete" class="danger" type="button">删除工作区</button>
+</div>
+<div id="workspace-git-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 620px; max-width: 94vw;">
+    <div class="modal-head">
+      <strong>工作空间管理</strong>
+      <button id="wsgit-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="wsgit-path" class="modal-note"></div>
+    <div id="wsgit-uninit" class="modal-note" hidden>
+      这个工作区还不是 git 仓库。初始化后就能提交、切换分支和新建 worktree。
+    </div>
+    <div id="wsgit-body">
+      <div class="wk-section" id="wsgit-overview"></div>
+      <div class="wk-section" id="wsgit-commit"></div>
+      <div class="wk-section" id="wsgit-branches"></div>
+      <div class="wk-section" id="wsgit-worktrees"></div>
+      <div class="wk-section" id="wsgit-remote"></div>
+    </div>
+    <div id="wsgit-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="wsgit-init" class="primary" type="button" hidden>初始化 git 仓库</button>
+      <button id="wsgit-refresh" type="button">刷新</button>
+      <span class="spacer"></span>
+      <button id="wsgit-close-bottom" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="wt-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 620px; max-width: 94vw;">
+    <div class="modal-head">
+      <strong id="wt-title">worktree 管理</strong>
+      <button id="wt-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="wt-note" class="modal-note"></div>
+    <div id="wt-list" class="wk-scroll"></div>
+    <div class="form-row">
+      <label class="check"><input id="wt-sessions" type="checkbox" checked> 同时删除所选 worktree 里的会话（永久删除，不进回收站）</label>
+    </div>
+    <div class="form-row">
+      <label class="check"><input id="wt-force" type="checkbox"> 强制移除（会丢掉其中未提交的改动）</label>
+    </div>
+    <div id="wt-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="wt-delete" class="danger" type="button">删除所选</button>
+      <button id="wt-cancel" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="diff-modal" class="modal" hidden>
+  <div class="modal-card diff-card">
+    <div class="modal-head">
+      <strong id="diff-title">差异</strong>
+      <button id="diff-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="diff-note" class="modal-note"></div>
+    <pre id="diff-body" class="diff-view"></pre>
+    <div class="modal-actions">
+      <button id="diff-mode" type="button">并排对比</button>
+      <span class="spacer"></span>
+      <button id="diff-close-bottom" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="wk-form-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 500px; max-width: 94vw;">
+    <div class="modal-head">
+      <strong id="wk-form-title"></strong>
+      <button id="wk-form-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="wk-form-note" class="modal-note" hidden></div>
+    <div id="wk-form-list" class="wk-scroll" hidden></div>
+    <div id="wk-form-fields"></div>
+    <div id="wk-form-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="wk-form-ok" class="primary" type="button">确定</button>
+      <button id="wk-form-cancel" type="button">取消</button>
+    </div>
+  </div>
 </div>
 <div id="session-menu" class="session-menu" hidden>
   <button id="session-select" type="button">选择</button>
@@ -49290,6 +50775,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div class="form-row" id="prompt-field-row" hidden>
       <input id="prompt-field" autocomplete="off">
     </div>
+    <div id="prompt-choices" class="modal-choices" hidden></div>
     <div id="prompt-status" class="modal-status"></div>
     <div class="modal-actions">
       <button id="prompt-ok" class="primary" type="button">确定</button>
@@ -49331,6 +50817,19 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <option value="">选择已有工作区…</option>
       </select>
       <input id="new-session-workspace" autocomplete="off" placeholder="或输入新路径（支持 ~ 和相对路径）">
+    </div>
+    <div class="form-row" id="new-session-worktree-row" hidden>
+      <label class="check" for="new-session-worktree">
+        <input id="new-session-worktree" type="checkbox"> 在新 worktree 里工作
+      </label>
+      <div id="new-session-worktree-fields" hidden>
+        <select id="new-session-branch-pick">
+          <option value="">新建分支…</option>
+        </select>
+        <input id="new-session-branch" autocomplete="off" placeholder="新分支名，例如 wt-a1b2c3d4">
+        <select id="new-session-branch-start" title="新建分支的起点"></select>
+        <div id="new-session-worktree-note" class="modal-note"></div>
+      </div>
     </div>
     <div class="modal-note">从下拉框选一个已有工作区，或直接输入路径；留空使用当前工作空间。</div>
     <div id="new-session-status" class="modal-status"></div>
@@ -52146,6 +53645,24 @@ function tcLiveRows() {
   }
   return rows;
 }
+function tcGit() {
+  const box=tc('git'), g=tcData.git||null;
+  if (!box) return;
+  if (!g || !g.is_git) { box.hidden=true; box.textContent=''; return; }
+  const parts=[(g.detached?'detached ':'')+(g.branch||'?')];
+  const changed=(g.files||[]).length;
+  if (changed) {
+    const detail=[g.staged?g.staged+' 已暂存':'',g.unstaged?g.unstaged+' 未暂存':'',g.untracked?g.untracked+' 未跟踪':''].filter(Boolean).join(' / ');
+    parts.push('改动 '+(g.truncated?'≥':'')+changed+(detail?'（'+detail+'）':''));
+  } else parts.push('无改动');
+  if (g.behind) parts.push('落后 '+g.behind);
+  if (g.ahead) parts.push('领先 '+g.ahead);
+  if (g.worktree) parts.push('worktree');
+  box.hidden=false;
+  box.textContent='⎇ '+parts.join(' · ');
+  box.title='点击打开这个工作区的 git 管理';
+  box.onclick=()=>wsgitOpen(g.workspace||'', '');
+}
 function tcLive() {
   const r=tcData.run||{}, rows=tcProgress((tcData.todo?.items||[]).filter(x=>!x.source));
   const cur=rows.find(x=>x.status==='in_progress');
@@ -52203,6 +53720,7 @@ function tcLive() {
 function tcRender() {
   if (!tcReady) return;
   tcLive(); if(tcPanel.hidden) return;
+  tcGit();
   const {session:sid,run:r={},todo:t={}}=tcData;
   const ctl=tc('controls'),key=JSON.stringify([sid,r.turn,r.live,r.paused,r.phase==='interrupted']);
   if (ctl.dataset.key!==key) {
@@ -52580,7 +54098,9 @@ function tcSummary(r, sid) {
   // 耗时每秒都在变，不能进签名：进了就会每秒重建一次 DOM，用户刚点开的折叠
   // 块被换掉、点击落空。它单独在标题里原地改文字。
   const key = JSON.stringify([ctxText, alerts.length, r.parts, r.compression, r.children_usage,
-                              r.partial_usage, r.inputs, r.unfinished, sid]);
+                              r.partial_usage, r.inputs, r.unfinished,
+                              r.git_start && [r.git_start.branch, r.git_start.changes],
+                              r.git_end && [r.git_end.branch, r.git_end.changes], sid]);
   if (key !== tcSummaryKey) {
     tcSummaryKey = key;
     // 默认收起；用户点开过才按他的选择还原（tcFoldState）。
@@ -52607,6 +54127,17 @@ function tcSummaryBody(body, r, sid, usage, alerts) {
   if (c) tcNode(body, 'div', `最近压缩 ${c.at} · ${c.before} → ${c.after} tokens\n空摘要重试 ${c.empty_retries} · 超限重试 ${c.overflow_retries}`, 'tc-row');
   if (r.children_usage) tcNode(body, 'div', `子代理合计 ${usage(r.children_usage)}${r.partial_usage?'（部分用量未知）':''}`);
   if (r.inputs?.length) tcNode(body, 'div', '待处理指令：' + r.inputs.join('\n'), 'tc-warn');
+  // 本轮在哪条分支上跑的：开始与结束各记一次，两边都显示，能看出中途切过分支。
+  const gitLine = g => g && g.branch
+    ? `${g.detached?'detached ':'分支 '}${g.branch}${g.changes?`（改动 ${g.changes}）`:''}${g.worktree?' · worktree':''}` : '';
+  if (r.git_start || r.git_end) {
+    const start = gitLine(r.git_start), end = gitLine(r.git_end);
+    const text = start && end && start !== end ? `本轮 ${start} → ${end}` : `本轮 ${end||start}`;
+    const row = tcNode(body, 'div', text);
+    row.title = '点击打开这个工作区的 git 管理';
+    row.style.cursor = 'pointer';
+    row.onclick = () => { const g = tcData.git || {}; wsgitOpen(g.workspace||'', ''); };
+  }
   if (r.turn && !r.live) tcNode(body, 'div', `未完成 ${r.unfinished??'—'}`);
   if (alerts.length) {
     const d = tcFold(body, '近期异常及重试 · ' + alerts.length);
@@ -55343,6 +56874,14 @@ function openWorkspaceMenu(event, group) {
       ? "取消归档（" + archived + "）"
       : "归档全部会话";
   }
+  wkGitMenu(group.git);
+  // 老会话里出现过、但工作区表里没有的目录不带 git 摘要：问一次后端补上，
+  // 回来时如果这张菜单还开着就重画一次显隐。
+  if (!group.git && group.workspace) {
+    api("/api/git/status", { workspace: group.workspace }).then((data) => {
+      if (menuWorkspace === group) wkGitMenu(data);
+    }).catch(() => { /* 不是仓库也不影响其它菜单项 */ });
+  }
   workspaceMenuEl.hidden = false;
   const rect = workspaceMenuEl.getBoundingClientRect();
   const pad = 8;
@@ -55401,19 +56940,51 @@ async function renameWorkspaceFromGroupMenu() {
 
 // 删除工作区：连带删掉这个工作区的全部会话（含归档），并从侧栏移除。
 // 这是唯一能删掉工作区的地方——删单个会话不会连带删工作区。
+// 仓库的 worktree 默认一并删除，弹窗里可以逐个取消（取消的留下，重新成为
+// 自己的工作区，会话也留着）。
 async function deleteWorkspaceFromGroupMenu() {
   const group = menuWorkspace;
   hideWorkspaceMenu();
   if (!group || !group.workspace) return;
   const count = Number(workspaceSessionCounts[group.workspace] || 0);
   const archived = Number(workspaceArchivedCounts[group.workspace] || 0);
-  // 空工作区没有任何数据损失，只是从侧栏消失，不值得再让用户确认一次。
-  // 只有真的要连带删掉会话时才弹框说明代价。
-  if (count > 0) {
-    const body = "这个工作区里的 " + count + " 个会话"
+  // 仓库还要问一次 worktree：默认全勾，一起删。
+  let worktrees = [];
+  if (group.git && group.git.is_git) {
+    try {
+      const data = await gitCall("worktrees", group.workspace);
+      worktrees = (data.worktrees || []).filter((row) => !row.main);
+    } catch (err) {
+      worktrees = [];
+    }
+  }
+  let picked = worktrees.map((row) => row.path);
+  const body = count > 0
+    ? "这个工作区里的 " + count + " 个会话"
       + (archived > 0 ? "（含 " + archived + " 个归档会话）" : "")
       + "会被一起永久删除，不进回收站，无法恢复。\n\n"
-      + "只删会话、保留工作区，请改用「删除全部会话」。";
+      + "只删会话、保留工作区，请改用「删除全部会话」。"
+    : "";
+  if (worktrees.length) {
+    // 有 worktree 时用多选弹窗：列出来、默认全勾，用户可以取消勾选留下的。
+    const items = worktrees.map((row) => {
+      const n = Number(workspaceSessionCounts[row.path] || 0);
+      return {
+        value: row.path,
+        label: (row.branch || "(detached)") + " · " + (row.path || "")
+          + (n > 0 ? "（" + n + " 个会话）" : ""),
+        checked: true,
+      };
+    });
+    const result = await askChecklist({
+      title: "删除工作区「" + group.label + "」？",
+      body: (body ? body + "\n\n" : "") + "这些 worktree 默认一起删除（工作区里的会话也删）；取消勾选的会保留下来。",
+      items: items,
+      okText: "永久删除",
+    });
+    if (result === null) return;
+    picked = result;
+  } else if (count > 0) {
     const confirmed = await askConfirm({
       title: "删除工作区「" + group.label + "」？",
       body: body,
@@ -55422,12 +56993,18 @@ async function deleteWorkspaceFromGroupMenu() {
     if (!confirmed) return;
   }
   try {
-    const data = await api("/api/workspace/delete", { workspace: group.workspace });
+    const data = await api("/api/workspace/delete", { workspace: group.workspace, worktrees: picked });
     const removed = Number(data.removed_sessions || 0);
     setSessionStatus(
       "工作区已删除: " + group.label
       + (removed > 0 ? "（连同 " + removed + " 个会话）" : "")
     );
+    const kept = Array.isArray(data.worktrees_kept) ? data.worktrees_kept : [];
+    if (kept.length) {
+      setSessionStatus(
+        "工作区已删除；以下 worktree 未删：" + kept.map((row) => row.path).join("、")
+      );
+    }
     if (Number(data.leftover_sessions || 0) > 0) {
       setSessionStatus(
         "工作区已删除，但有 " + data.leftover_sessions
@@ -55545,6 +57122,1176 @@ if (workspaceDeleteEl) {
   workspaceDeleteEl.onclick = (event) => {
     event.stopPropagation();
     deleteWorkspaceFromGroupMenu();
+  };
+}
+
+// ---- 工作区 Git 管理（右键菜单 / 管理面板 / 任务中心共用）----------------
+// 一条原则：这里的动作都由用户点击触发，不带审批链；破坏性动作用
+// askConfirm 把后果写清楚，并要求后端收到 confirm:true 才肯执行。
+const workspaceGitBlockEl = document.getElementById("workspace-git-block");
+const workspaceGitInitEl = document.getElementById("workspace-git-init");
+const workspaceGitCloneEl = document.getElementById("workspace-git-clone");
+const workspaceGitManageEl = document.getElementById("workspace-git-manage");
+const workspaceGitCommitEl = document.getElementById("workspace-git-commit");
+const workspaceGitPullEl = document.getElementById("workspace-git-pull");
+const workspaceGitPushEl = document.getElementById("workspace-git-push");
+const workspaceGitBranchEl = document.getElementById("workspace-git-branch");
+const workspaceGitWorktreeEl = document.getElementById("workspace-git-worktree");
+const workspaceGitWorktreesEl = document.getElementById("workspace-git-worktrees");
+
+function wkErr(err) {
+  return String(err && err.message ? err.message : err).replace(/^Error:\s*/, "");
+}
+
+async function gitCall(action, workspace, body) {
+  return (await api("/api/git/" + action, { workspace, ...(body || {}) })) || {};
+}
+
+// 「工作空间管理…」面板和右键菜单都要在写操作之后刷新侧栏：
+// 分支名会变，worktree 会多出一行工作区。
+async function gitAfterWrite(message) {
+  if (message) setSessionStatus(message);
+  await loadSessions(true);
+}
+
+// 菜单里能看懂的状态：没装 git / 不是仓库 / 是仓库但工作区是它的子目录。
+function wkGitMenu(info) {
+  const block = workspaceGitBlockEl;
+  if (!block) return;
+  const git = info || {};
+  if (!git.available) { block.hidden = true; return; }
+  block.hidden = false;
+  const repo = !!git.is_git;
+  const set = (el, show) => { if (el) el.hidden = !show; };
+  set(workspaceGitInitEl, !repo);
+  set(workspaceGitCloneEl, !repo);
+  set(workspaceGitManageEl, repo);
+  set(workspaceGitCommitEl, repo);
+  set(workspaceGitPullEl, repo);
+  set(workspaceGitPushEl, repo);
+  set(workspaceGitBranchEl, repo);
+  set(workspaceGitWorktreeEl, repo);
+  set(workspaceGitWorktreesEl, repo);
+}
+
+async function gitInitWorkspace(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  if (!await askConfirm({
+    title: "初始化 git 仓库？",
+    body: workspace + "\n\n会在该目录执行 git init，不会提交任何文件。",
+  })) return;
+  try {
+    const data = await gitCall("init", workspace);
+    await gitAfterWrite("已初始化 git 仓库" + (data.branch ? "（分支 " + data.branch + "）" : ""));
+  } catch (err) {
+    setSessionStatus(wkErr(err));
+  }
+}
+
+async function gitCloneInto(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  const url = await askInput({
+    title: "从远端地址拉取",
+    body: "把远端仓库克隆进来：先填地址，再确认目标目录（必须是空目录）。",
+    placeholder: "https://… 或 git@host:group/repo.git",
+  });
+  if (url === null || !url.trim()) return;
+  const target = await askInput({
+    title: "目标目录",
+    body: "克隆到哪个目录，留空就用当前工作区目录。",
+    value: workspace,
+  });
+  if (target === null) return;
+  try {
+    setSessionStatus("正在拉取…");
+    const data = await gitCall("clone", workspace, {
+      url: url.trim(),
+      target: target.trim() || workspace,
+    });
+    await gitAfterWrite("已拉取代码到 " + data.path);
+  } catch (err) {
+    setSessionStatus(wkErr(err));
+  }
+}
+
+async function gitSimpleAction(group, action, label) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  try {
+    setSessionStatus(label + "中…");
+    const data = await gitCall(action, workspace);
+    await gitAfterWrite(label + "完成" + (data.branch ? "（" + data.branch + "）" : ""));
+  } catch (err) {
+    setSessionStatus(label + "失败：" + wkErr(err));
+  }
+}
+
+// 右键菜单里的「提交代码…」：把当前全部改动一起提交。
+// 要挑文件就去管理面板，那里有逐个勾选。
+async function gitCommitWorkspace(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  let status;
+  try {
+    status = await gitCall("status", workspace);
+  } catch (err) {
+    setSessionStatus(wkErr(err));
+    return;
+  }
+  const files = status.files || [];
+  if (!files.length) {
+    setSessionStatus("没有可提交的改动");
+    return;
+  }
+  const lines = files.slice(0, 20).map((f) => "  " + String(f.index).padEnd(2) + " " + f.path);
+  if (files.length > 20) lines.push("  … 还有 " + (files.length - 20) + " 个");
+  const message = await askInput({
+    title: "提交代码（" + files.length + " 个改动）",
+    body: "以下改动会先全部暂存再提交：\n" + lines.join("\n")
+      + "\n\n需要按文件挑选请用「工作空间管理」。",
+    placeholder: "提交说明",
+  });
+  if (message === null) return;
+  const text = message.trim();
+  if (!text) {
+    setSessionStatus("提交说明不能为空");
+    return;
+  }
+  try {
+    setSessionStatus("提交中…");
+    const data = await gitCall("commit", workspace, { message: text, all: true });
+    await gitAfterWrite("已提交 " + (data.commit || ""));
+  } catch (err) {
+    setSessionStatus("提交失败：" + wkErr(err));
+  }
+}
+
+// ---- 通用表单弹窗：列表选一项 + 若干输入框 ----------------------------
+// 切换分支、新建 worktree、设置远端、丢弃改动都用它：形状都一样，
+// 各写一个弹窗只会把「关闭时怎么清 resolver」抄四遍。
+const wkFormModalEl = document.getElementById("wk-form-modal");
+const wkFormTitleEl = document.getElementById("wk-form-title");
+const wkFormNoteEl = document.getElementById("wk-form-note");
+const wkFormListEl = document.getElementById("wk-form-list");
+const wkFormFieldsEl = document.getElementById("wk-form-fields");
+const wkFormStatusEl = document.getElementById("wk-form-status");
+const wkFormOkEl = document.getElementById("wk-form-ok");
+const wkFormCancelEl = document.getElementById("wk-form-cancel");
+let wkFormResolve = null;
+let wkFormPick = "";
+
+function wkFormClose(result) {
+  if (!wkFormResolve) return;
+  const resolve = wkFormResolve;
+  wkFormResolve = null;
+  wkFormModalEl.hidden = true;
+  resolve(result);
+}
+
+function wkFormOpen(options) {
+  if (!wkFormModalEl) return Promise.resolve(null);
+  if (wkFormResolve) wkFormClose(null);
+  const cfg = options || {};
+  const items = cfg.items || [];
+  const fields = cfg.fields || [];
+  wkFormTitleEl.textContent = cfg.title || "";
+  wkFormNoteEl.textContent = cfg.note || "";
+  wkFormNoteEl.hidden = !cfg.note;
+  wkFormPick = items.length ? String(items[0].value) : "";
+  wkFormListEl.textContent = "";
+  wkFormListEl.hidden = !items.length;
+  for (const item of items) {
+    const row = document.createElement("label");
+    row.className = "wk-row";
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "wk-form-pick";
+    radio.value = String(item.value);
+    radio.checked = String(item.value) === wkFormPick;
+    radio.onchange = () => { wkFormPick = String(item.value); };
+    row.appendChild(radio);
+    tcNode(row, "span", item.label || String(item.value), "wk-main");
+    if (item.hint) tcNode(row, "span", item.hint, "wk-tag");
+    wkFormListEl.appendChild(row);
+  }
+  wkFormFieldsEl.textContent = "";
+  for (const field of fields) {
+    if (field.type === "select") {
+      // 下拉选择（新建 worktree 的「起点分支」用）。
+      const row = document.createElement("div");
+      row.className = "form-row";
+      const label = document.createElement("label");
+      label.textContent = field.label || field.key;
+      const select = document.createElement("select");
+      select.dataset.key = field.key;
+      for (const opt of field.options || []) {
+        const option = document.createElement("option");
+        option.value = String(opt.value ?? "");
+        option.textContent = String(opt.label ?? opt.value ?? "");
+        select.appendChild(option);
+      }
+      select.value = field.value || "";
+      row.append(label, select);
+      wkFormFieldsEl.appendChild(row);
+      continue;
+    }
+    if (field.type === "check") {
+      const row = document.createElement("div");
+      row.className = "form-row";
+      const label = document.createElement("label");
+      label.className = "check";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.key = field.key;
+      box.checked = !!field.value;
+      label.append(box, document.createTextNode(" " + (field.label || field.key)));
+      row.appendChild(label);
+      wkFormFieldsEl.appendChild(row);
+      continue;
+    }
+    const row = document.createElement("div");
+    row.className = "form-row";
+    const label = document.createElement("label");
+    label.textContent = field.label || field.key;
+    const input = document.createElement("input");
+    input.autocomplete = "off";
+    input.dataset.key = field.key;
+    input.value = field.value || "";
+    input.placeholder = field.placeholder || "";
+    row.append(label, input);
+    wkFormFieldsEl.appendChild(row);
+  }
+  wkFormStatusEl.textContent = cfg.error || "";
+  wkFormOkEl.textContent = cfg.okText || "确定";
+  wkFormModalEl.hidden = false;
+  const first = wkFormFieldsEl.querySelector("input[data-key]") || wkFormOkEl;
+  try { first.focus(); first.select && first.select(); } catch (err) { /* 焦点失败不影响使用 */ }
+  return new Promise((resolve) => { wkFormResolve = resolve; });
+}
+
+function wkFormSubmit() {
+  if (!wkFormResolve) return;
+  const values = {};
+  for (const input of wkFormFieldsEl.querySelectorAll("input[data-key], select[data-key]")) {
+    values[input.dataset.key] = input.type === "checkbox" ? input.checked : input.value;
+  }
+  const picks = wkFormListEl.querySelectorAll("input[type=radio]");
+  wkFormClose({ item: picks.length ? wkFormPick : "", values });
+}
+
+if (wkFormModalEl) {
+  wkFormOkEl.onclick = wkFormSubmit;
+  wkFormCancelEl.onclick = () => wkFormClose(null);
+  const wkFormCloseBtn = document.getElementById("wk-form-close");
+  if (wkFormCloseBtn) wkFormCloseBtn.onclick = () => wkFormClose(null);
+  wkFormModalEl.addEventListener("click", (event) => {
+    if (event.target === wkFormModalEl) wkFormClose(null);
+  });
+  wkFormModalEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target.tagName === "INPUT") {
+      event.preventDefault();
+      wkFormSubmit();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !wkFormModalEl.hidden) {
+      event.preventDefault();
+      wkFormClose(null);
+    }
+  });
+}
+
+// 打开表单 → 执行 → 失败就带着报错重开，直到成功或取消。
+async function wkFormAsk(options, run) {
+  let error = "";
+  let fields = Array.isArray(options.fields) ? options.fields.map((f) => ({ ...f })) : [];
+  for (;;) {
+    const cfg = { ...options, fields };
+    if (error) cfg.error = error;
+    const result = await wkFormOpen(cfg);
+    if (!result) return null;
+    try {
+      return await run(result);
+    } catch (err) {
+      error = wkErr(err);
+      // 把用户刚填的值留下：重开时不该让人重新输入一遍。
+      fields = fields.map((f) =>
+        Object.prototype.hasOwnProperty.call(result.values, f.key)
+          ? { ...f, value: result.values[f.key] } : f);
+    }
+  }
+}
+
+function wkBranchSlug(name) {
+  return String(name || "").replace(/[^0-9A-Za-z._\u4e00-\u9fff-]+/g, "-").replace(/^-+|-+$/g, "")
+    || "worktree";
+}
+
+// 右键菜单里的 git 项：能直接做的直接做，要填东西的走表单。
+function wkBind(el, fn) {
+  if (!el) return;
+  el.onclick = (event) => {
+    event.stopPropagation();
+    fn(menuWorkspace);
+  };
+}
+
+// 切分支：列出本地分支，也可以直接输入一个新分支名。
+async function gitSwitchBranch(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  let branches;
+  try {
+    branches = await gitCall("branches", workspace);
+  } catch (err) {
+    setSessionStatus(wkErr(err));
+    return;
+  }
+  const items = (branches.local || []).map((row) => ({
+    value: row.name,
+    label: row.name,
+    hint: row.current ? "当前" : (row.upstream || ""),
+  }));
+  const result = await wkFormAsk({
+    title: "切换分支",
+    note: items.length ? "选一条已有分支，或在下面填一个新分支名（会新建并切过去）。" : "还没有分支，填个名字新建一条。",
+    items,
+    okText: "切换",
+    fields: [{ key: "branch", placeholder: "新建分支名（留空则切上面选中的）" }],
+  }, async (form) => {
+    const typed = String(form.values.branch || "").trim();
+    if (typed) {
+      return gitCall("checkout", workspace, { branch: typed, create: true });
+    }
+    if (!form.item) throw Error("先选一条分支");
+    return gitCall("checkout", workspace, { branch: form.item });
+  });
+  if (!result) return;
+  await gitAfterWrite("已切到 " + (result.branch || ""));
+}
+
+// 新建 worktree：分支名 + 目标目录，默认目录来自后端的配置目录。
+async function gitNewWorktree(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  let status;
+  try {
+    status = await gitCall("status", workspace);
+  } catch (err) {
+    setSessionStatus(wkErr(err));
+    return;
+  }
+  // 起点只对「新建分支」有意义：分支不存在时从哪条分支拉出来。
+  let locals = [];
+  try {
+    const branches = await gitCall("branches", workspace);
+    locals = (branches.local || []).map((row) => row.name);
+  } catch (err) {
+    locals = [];
+  }
+  const slot = status.worktree_slot || "";
+  const suggested = "wt-" + Math.random().toString(16).slice(2, 10);
+  const result = await wkFormAsk({
+    title: "新建 worktree",
+    note: "分支不存在会新建（从下面选的起点拉出来）；分支已存在则直接检出它。目录必须在仓库之外，且是空目录或还不存在。",
+    okText: "创建",
+    fields: [
+      { key: "branch", label: "分支名", value: suggested },
+      { key: "start", type: "select", label: "起点分支（新建分支时）", value: "",
+        options: [{ value: "", label: "当前 HEAD" }].concat(
+          locals.map((name) => ({ value: name, label: name }))) },
+      { key: "path", label: "目标目录", value: slot ? slot + "/" + wkBranchSlug(suggested) : "",
+        placeholder: "留空由程序在配置目录里取名" },
+    ],
+  }, async (form) => {
+    const branch = String(form.values.branch || "").trim();
+    if (!branch) throw Error("分支名不能为空");
+    const target = String(form.values.path || "").trim();
+    const start = String(form.values.start || "").trim();
+    // 分支已存在 = 直接检出，不需要起点（后端也会拒绝「已存在 + 起点」）。
+    const payload = { branch, path: target || undefined };
+    if (start && !locals.includes(branch)) payload.start = start;
+    return gitCall("worktree_add", workspace, payload);
+  });
+  if (!result) return;
+  await gitAfterWrite("已新建 worktree " + result.path);
+}
+
+// ---- worktree 管理（右键菜单那一项） -----------------------------------
+// 列出仓库的所有 worktree，每个带它的关联会话，勾选后批量删除；删除时可以
+// 选择是否把那些会话也一起删掉（默认删）。
+const wtModalEl = document.getElementById("wt-modal");
+const wtTitleEl = document.getElementById("wt-title");
+const wtNoteEl = document.getElementById("wt-note");
+const wtListEl = document.getElementById("wt-list");
+const wtSessionsEl = document.getElementById("wt-sessions");
+const wtForceEl = document.getElementById("wt-force");
+const wtStatusEl = document.getElementById("wt-status");
+const wtDeleteEl = document.getElementById("wt-delete");
+let wtWorkspace = "", wtRows = [];
+
+function wtRender() {
+  wtListEl.textContent = "";
+  for (const row of wtRows) {
+    const line = document.createElement("div");
+    line.className = "wk-row";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.path = row.path;
+    box.disabled = !!row.main;
+    box.checked = false;
+    box.onchange = wtSync;
+    line.appendChild(box);
+    const main = tcNode(line, "span", (row.branch || "(detached)") + " · " + row.path, "wk-main");
+    main.title = row.path;
+    if (row.main) tcNode(line, "span", "主仓库", "wk-tag");
+    else if (row.current) tcNode(line, "span", "当前", "wk-tag");
+    if (row.managed) tcNode(line, "span", "管理目录", "wk-tag");
+    if (!row.exists) {
+      // git 的登记还在但目录没了（被手动删掉之类）：标出来，选中删除即可清掉这条残留。
+      const gone = tcNode(line, "span", "目录已不存在", "wk-tag");
+      gone.title = "工作树目录已经不在了，只剩 git 里的失效登记；勾选后点「删除所选」就能清掉";
+    }
+    const sessions = row.sessions || [];
+    tcNode(line, "span", sessions.length + " 个会话", "wk-tag");
+    wtListEl.appendChild(line);
+    if (!sessions.length) continue;
+    // 关联会话默认收起，展开才看清单（可能很多条）。
+    const fold = document.createElement("details");
+    fold.className = "wt-sessions-fold";
+    const sum = document.createElement("summary");
+    sum.textContent = sessions.length + " 个会话";
+    fold.appendChild(sum);
+    for (const item of sessions) {
+      const one = document.createElement("div");
+      one.textContent = (item.title || "(无文字)") + " · " + String(item.uuid || "").slice(0, 4)
+        + (item.archived ? "（归档）" : "");
+      fold.appendChild(one);
+    }
+    wtListEl.appendChild(fold);
+  }
+  wtSync();
+}
+
+function wtPicked() {
+  return [...wtListEl.querySelectorAll('input[type="checkbox"]:not([disabled])')]
+    .filter((box) => box.checked).map((box) => box.dataset.path);
+}
+
+function wtSync() {
+  const n = wtPicked().length;
+  wtDeleteEl.disabled = !n;
+  wtDeleteEl.textContent = "删除所选" + (n ? " (" + n + ")" : "");
+}
+
+async function worktreeManageOpen(group) {
+  hideWorkspaceMenu();
+  const workspace = group && group.workspace;
+  if (!workspace) return;
+  wtWorkspace = workspace;
+  wtTitleEl.textContent = "worktree 管理 — " + (group.label || _basename(workspace));
+  wtNoteEl.textContent = workspace + "\n勾选要删除的 worktree；主仓库不能删。";
+  wtStatusEl.textContent = "";
+  wtSessionsEl.checked = true;
+  wtForceEl.checked = false;
+  wtRows = [];
+  wtModalEl.hidden = false;
+  await wtReload();
+}
+
+async function wtReload() {
+  try {
+    const data = await gitCall("worktrees", wtWorkspace);
+    wtRows = data.worktrees || [];
+    wtRender();
+  } catch (err) {
+    wtStatusEl.textContent = wkErr(err);
+  }
+}
+
+function wtClose() {
+  wtModalEl.hidden = true;
+  wtRows = [];
+  wtListEl.textContent = "";
+}
+
+if (wtModalEl) {
+  document.getElementById("wt-close").onclick = wtClose;
+  document.getElementById("wt-cancel").onclick = wtClose;
+  wtDeleteEl.onclick = async () => {
+    const paths = wtPicked();
+    if (!paths.length) return;
+    const sessions = wtSessionsEl.checked;
+    const force = wtForceEl.checked;
+    const body = paths.length + " 个 worktree 会被移除：\n" + paths.join("\n")
+      + (force ? "\n\n强制移除：其中未提交的改动会一起丢掉。" : "")
+      + (sessions ? "\n\n它们名下的会话会被永久删除，不进回收站。"
+                  : "\n\n会话保留，但打开后它们的工作区路径已不存在。");
+    if (!await askConfirm({ title: "删除所选 worktree？", body: body, okText: "删除" })) return;
+    wtStatusEl.textContent = "正在删除…";
+    try {
+      const data = await gitCall("worktree_purge", wtWorkspace,
+        { paths, sessions, force, confirm: true });
+      const kept = data.kept || [];
+      const removed = data.removed || [];
+      let note = "已移除 " + removed.length + " 个 worktree"
+        + (data.removed_sessions ? "（连同 " + data.removed_sessions + " 个会话）" : "");
+      if (kept.length) {
+        note += "；" + kept.map((row) => row.path + " 未删：" + (row.reason || "git 拒绝")).join("；");
+      }
+      wtStatusEl.textContent = note;
+      setSessionStatus(note);
+      await wtReload();
+      await loadSessions(true);
+    } catch (err) {
+      wtStatusEl.textContent = wkErr(err);
+    }
+  };
+}
+
+wkBind(workspaceGitInitEl, (group) => gitInitWorkspace(group));
+wkBind(workspaceGitCloneEl, (group) => gitCloneInto(group));
+wkBind(workspaceGitManageEl, (group) => { hideWorkspaceMenu(); wsgitOpen(group && group.workspace, ""); });
+wkBind(workspaceGitCommitEl, (group) => gitCommitWorkspace(group));
+wkBind(workspaceGitPullEl, (group) => gitSimpleAction(group, "pull", "拉取"));
+wkBind(workspaceGitPushEl, (group) => gitSimpleAction(group, "push", "推送"));
+wkBind(workspaceGitBranchEl, (group) => gitSwitchBranch(group));
+wkBind(workspaceGitWorktreeEl, (group) => gitNewWorktree(group));
+wkBind(workspaceGitWorktreesEl, (group) => worktreeManageOpen(group));
+
+// ---- 工作空间管理面板 -------------------------------------------------
+const wsgitModalEl = document.getElementById("workspace-git-modal");
+let wsgitWorkspace = "";
+let wsgitData = null;
+// 关掉面板时自增，用来丢弃迟到的响应：用户可能在请求还没回来时就关了。
+let wsgitTicket = 0;
+
+function wsgitEl(id) { return document.getElementById(id); }
+
+function wsgitNote(text) {
+  const node = wsgitEl("wsgit-status");
+  if (node) node.textContent = text || "";
+}
+
+function wsgitClose() {
+  if (wsgitModalEl) wsgitModalEl.hidden = true;
+  wsgitWorkspace = "";
+  wsgitData = null;
+  wsgitTicket += 1;
+}
+
+async function wsgitOpen(workspace, focus) {
+  if (!wsgitModalEl) return;
+  wsgitWorkspace = workspace || "";
+  wsgitData = null;
+  wsgitEl("wsgit-path").textContent = wsgitWorkspace;
+  wsgitModalEl.hidden = false;
+  wsgitNote("");
+  await wsgitLoad();
+  if (focus === "commit") {
+    const box = wsgitEl("wsgit-commit");
+    if (box) box.scrollIntoView({ block: "nearest" });
+  }
+}
+
+async function wsgitLoad() {
+  const workspace = wsgitWorkspace;
+  if (!workspace) return;
+  const ticket = ++wsgitTicket;
+  try {
+    const status = await gitCall("status", workspace);
+    if (ticket !== wsgitTicket || workspace !== wsgitWorkspace) return;
+    let branches = null;
+    let worktrees = null;
+    if (status.is_git) {
+      const [b, w] = await Promise.all([
+        gitCall("branches", workspace).catch(() => null),
+        gitCall("worktrees", workspace).catch(() => null),
+      ]);
+      if (ticket !== wsgitTicket || workspace !== wsgitWorkspace) return;
+      branches = b;
+      worktrees = w;
+    }
+    wsgitData = { status, branches, worktrees };
+    wsgitRender();
+  } catch (err) {
+    if (ticket !== wsgitTicket) return;
+    wsgitNote(wkErr(err));
+  }
+}
+
+// 写操作统一走这里：成功后重新读一遍状态并刷新侧栏。
+async function wsgitWrite(action, body, done) {
+  const workspace = wsgitWorkspace;
+  try {
+    wsgitNote("处理中…");
+    const result = await gitCall(action, workspace, body);
+    if (workspace === wsgitWorkspace) {
+      await wsgitLoad();
+      wsgitNote(typeof done === "function" ? done(result) : (done || ""));
+    }
+    await loadSessions(true);
+    return result;
+  } catch (err) {
+    wsgitNote(wkErr(err));
+    return null;
+  }
+}
+
+function wsgitRender() {
+  const data = wsgitData;
+  if (!data) return;
+  const { status, branches, worktrees } = data;
+  const repo = !!status.is_git;
+  wsgitEl("wsgit-uninit").hidden = repo;
+  wsgitEl("wsgit-init").hidden = repo;
+  wsgitEl("wsgit-body").hidden = !repo;
+  if (!repo) return;
+  wsgitOverview(status);
+  wsgitCommitBox(status);
+  wsgitBranches(status, branches);
+  wsgitWorktrees(status, worktrees);
+  wsgitRemoteBox(status);
+}
+
+function wsgitOverview(status) {
+  const box = wsgitEl("wsgit-overview");
+  box.textContent = "";
+  const head = status.detached
+    ? "detached HEAD " + (status.branch || "")
+    : "分支 " + (status.branch || "?");
+  const track = status.upstream
+    ? " → " + status.upstream
+    : "（未设置上游）";
+  const drift = (status.ahead || status.behind)
+    ? " · 领先 " + (status.ahead || 0) + " 落后 " + (status.behind || 0)
+    : "";
+  const row = tcNode(box, "div", head + track + drift, "wk-row");
+  row.title = status.repo_root || "";
+  if (status.worktree) tcNode(row, "span", "worktree", "wk-tag");
+
+  tcNode(box, "div", "仓库根 " + (status.repo_root || "?"), "wk-row");
+  // 「改动」按文件数算，不把 staged/unstaged 相加：一个文件两边都改时
+  // 相加会得到比实际文件数更大的数字。
+  const changes = status.files.length;
+  tcNode(box, "div",
+    changes
+      ? "改动 " + (status.truncated ? "≥" : "") + changes + "（" + status.staged + " 已暂存 / "
+        + status.unstaged + " 未暂存 / " + status.untracked + " 未跟踪"
+        + (status.conflict ? " / " + status.conflict + " 冲突" : "") + "）"
+      : "没有未提交的改动",
+    "wk-row");
+  if (status.unborn) tcNode(box, "div", "还没有任何提交（首次提交后才有 HEAD）", "wk-row");
+
+  const actions = tcNode(box, "div", "", "wk-row");
+  if (status.files.length) {
+    tcButton(actions, "全部暂存", () => wsgitWrite("stage", {}, "已全部暂存"));
+    if (status.staged) tcButton(actions, "取消暂存", () => wsgitWrite("stage", { unstage: true }, "已取消暂存"));
+    tcButton(actions, "丢弃改动…", async () => {
+      const picked = await wkFormAsk({
+        title: "丢弃改动",
+        note: "选中的内容会立刻消失，没有撤销。",
+        okText: "下一步",
+        fields: [
+          { key: "staged", type: "check", value: status.staged > 0, label: "取消暂存（" + status.staged + " 项，改动本身仍保留）" },
+          { key: "tracked", type: "check", value: status.unstaged > 0, label: "丢弃已跟踪文件的修改（" + status.unstaged + " 项，不可恢复）" },
+          { key: "clean", type: "check", value: status.untracked > 0, label: "删除未跟踪文件与目录（" + status.untracked + " 项，不可恢复）" },
+        ],
+      }, async (result) => {
+        const want = result.values;
+        if (!want.staged && !want.tracked && !want.clean) throw Error("至少选一项");
+        const lines = [];
+        if (want.staged) lines.push("取消暂存 " + status.staged + " 项");
+        if (want.tracked) lines.push("丢弃 " + status.unstaged + " 个文件的修改");
+        if (want.clean) lines.push("删除 " + status.untracked + " 个未跟踪项");
+        const ok = await askConfirm({
+          title: "确认丢弃？",
+          body: wsgitWorkspace + "\n\n" + lines.join("\n") + "\n\n这些操作无法恢复。",
+          okText: "丢弃",
+        });
+        if (!ok) throw Error("已取消");
+        return wsgitWrite("discard", {
+          staged: !!want.staged,
+          tracked: !!want.tracked,
+          clean: !!want.clean,
+          confirm: true,
+          confirm_clean: !!want.clean,
+        }, "已丢弃");
+      });
+    });
+  }
+}
+
+// ---- 差异弹窗（「查看差异」） -------------------------------------------
+// 单独一个弹窗看 diff，比在列表里挤着展开清楚得多；逐行着色，+ 绿、- 红、
+// @@ 蓝、文件头灰。内容一律走 textContent，不拼 innerHTML：diff 里就是用户的
+// 代码，不能当 HTML 解释。
+const diffModalEl = document.getElementById("diff-modal");
+const diffTitleEl = document.getElementById("diff-title");
+const diffNoteEl = document.getElementById("diff-note");
+const diffBodyEl = document.getElementById("diff-body");
+
+function diffLineClass(line) {
+  if (line.startsWith("+++") || line.startsWith("---")) return "meta";
+  if (line.startsWith("diff --git") || line.startsWith("index ")
+      || line.startsWith("new file") || line.startsWith("deleted file")
+      || line.startsWith("rename ") || line.startsWith("similarity ")) return "meta";
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  if (line.startsWith("\\")) return "meta";
+  return "plain";
+}
+
+function diffLines(text) {
+  // 末尾那个换行会分裂出一个空串，当成一行会多画一行空白。
+  const lines = String(text || "").split("\n");
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function renderDiff(text, target) {
+  const box = target || diffBodyEl;
+  box.textContent = "";
+  box.classList.remove("split");
+  for (const line of diffLines(text)) {
+    const span = document.createElement("span");
+    span.className = "diff-line " + diffLineClass(line);
+    span.textContent = line || " ";
+    box.appendChild(span);
+  }
+}
+
+// 把 unified diff 拆成"并排"的行：删除在左、新增在右，成对的删/增并到同一行。
+// 返回 [{kind:'meta'|'hunk', text} | {kind:'row', left, right}]，left/right 是
+// {no, text, cls} 或 null（那一侧没有对应行）。
+function parseDiffRows(text) {
+  const rows = [];
+  let leftNo = 0, rightNo = 0, dels = [], adds = [];
+  const flush = () => {
+    const n = Math.max(dels.length, adds.length);
+    for (let k = 0; k < n; k++) {
+      rows.push({ kind: "row",
+        left: dels[k] || null,
+        right: adds[k] || null });
+    }
+    dels = []; adds = [];
+  };
+  for (const line of diffLines(text)) {
+    if (line.startsWith("@@")) {
+      flush();
+      const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) { leftNo = Number(m[1]); rightNo = Number(m[2]); }
+      rows.push({ kind: "hunk", text: line });
+      continue;
+    }
+    if (line.startsWith("diff --git") || line.startsWith("index ")
+        || line.startsWith("new file") || line.startsWith("deleted file")
+        || line.startsWith("rename ") || line.startsWith("similarity ")
+        || line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("\\")) {
+      flush();
+      rows.push({ kind: "meta", text: line });
+      continue;
+    }
+    if (line.startsWith("-")) { dels.push({ no: leftNo++, text: line.slice(1), cls: "del" }); continue; }
+    if (line.startsWith("+")) { adds.push({ no: rightNo++, text: line.slice(1), cls: "add" }); continue; }
+    flush();
+    const body = line.startsWith(" ") ? line.slice(1) : line;
+    rows.push({ kind: "row",
+      left: { no: leftNo++, text: body, cls: "plain" },
+      right: { no: rightNo++, text: body, cls: "plain" } });
+  }
+  flush();
+  return rows;
+}
+
+function renderDiffSplit(text) {
+  diffBodyEl.textContent = "";
+  diffBodyEl.classList.add("split");
+  for (const row of parseDiffRows(text)) {
+    if (row.kind !== "row") {
+      const span = document.createElement("span");
+      span.className = "diff-line " + (row.kind === "hunk" ? "hunk" : "meta");
+      span.textContent = row.text || " ";
+      diffBodyEl.appendChild(span);
+      continue;
+    }
+    const line = document.createElement("div");
+    line.className = "dsplit-row";
+    for (const side of ["left", "right"]) {
+      const cell = row[side];
+      const num = document.createElement("span");
+      num.className = "dsplit-no";
+      num.textContent = cell ? String(cell.no) : "";
+      const code = document.createElement("span");
+      code.className = "dsplit-code " + (cell ? cell.cls : "blank");
+      code.textContent = cell ? (cell.text || " ") : " ";
+      if (cell) code.title = cell.text || "";
+      line.append(num, code);
+    }
+    diffBodyEl.appendChild(line);
+  }
+}
+
+// 并排/单列的选择记在 localStorage 里，下次打开还是上次那个看法。
+let diffSplit = false;
+try { diffSplit = localStorage.getItem("benben.diff.split") === "1"; } catch (_) {}
+let diffLast = null;   // 最近一次取回的 diff 文本，切换视图时直接重画，不再请求
+
+function paintDiff() {
+  const modeBtn = document.getElementById("diff-mode");
+  if (modeBtn) modeBtn.textContent = diffSplit ? "单列显示" : "并排对比";
+  if (!diffLast) return;
+  if (!diffSplit || !/^@@ /m.test(diffLast.text)) { renderDiff(diffLast.text); }
+  else { renderDiffSplit(diffLast.text); }
+  if (diffLast.truncated) {
+    const tail = document.createElement("span");
+    tail.className = "diff-line empty-banner";
+    tail.textContent = "… diff 太长，已截断";
+    diffBodyEl.appendChild(tail);
+  }
+}
+
+async function openDiffModal(path, staged) {
+  if (!diffModalEl) return;
+  diffTitleEl.textContent = "差异 · " + path;
+  diffNoteEl.textContent = staged
+    ? "已暂存的改动（index 对 HEAD）"
+    : "工作区里的改动（工作区对 index）";
+  diffLast = null;
+  diffBodyEl.textContent = "读取中…";
+  diffModalEl.hidden = false;
+  try {
+    const data = await gitCall("diff", wsgitWorkspace, { path, staged });
+    const text = String(data.diff || "").trim();
+    if (!text) {
+      diffNoteEl.textContent += " · 没有差异";
+      diffLast = { text: "（没有差异）", truncated: false };
+      paintDiff();
+      return;
+    }
+    diffLast = { text: data.diff, truncated: !!data.truncated };
+    paintDiff();
+    if (data.binary) diffNoteEl.textContent += " · 二进制文件";
+  } catch (err) {
+    diffLast = { text: "读取差异失败：" + wkErr(err), truncated: false };
+    paintDiff();
+  }
+}
+
+function closeDiffModal() {
+  if (diffModalEl) diffModalEl.hidden = true;
+}
+
+if (diffModalEl) {
+  document.getElementById("diff-close").onclick = closeDiffModal;
+  document.getElementById("diff-close-bottom").onclick = closeDiffModal;
+  document.getElementById("diff-mode").onclick = () => {
+    diffSplit = !diffSplit;
+    try { localStorage.setItem("benben.diff.split", diffSplit ? "1" : "0"); } catch (_) {}
+    paintDiff();
+  };
+  diffModalEl.addEventListener("click", (event) => {
+    if (event.target === diffModalEl) closeDiffModal();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !diffModalEl.hidden) {
+      event.preventDefault();
+      closeDiffModal();
+    }
+  });
+}
+
+function wsgitCommitBox(status) {
+  const box = wsgitEl("wsgit-commit");
+  box.textContent = "";
+  if (!status.files.length) return;
+  tcNode(box, "h4", "提交（勾选要提交的文件）");
+  const list = tcNode(box, "div", "", "wk-checks");
+  const shown = status.files.slice(0, 200);
+  for (const file of shown) {
+    const row = document.createElement("div");
+    row.className = "wk-file";
+    const label = document.createElement("label");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = true;
+    check.dataset.path = file.path;
+    const name = document.createElement("span");
+    name.textContent = file.path;
+    name.className = "wk-file-name";
+    const tag = document.createElement("span");
+    tag.textContent = file.untracked ? "未跟踪" : (file.conflict ? "冲突" : (file.index.trim() || "修改"));
+    label.append(check, name, tag);
+    row.appendChild(label);
+    // 改动内容的预览：点一下打开单独的差异弹窗（着色显示，每次重新取）。
+    const view = tcButton(row, "查看差异", async () => {
+      // 有未暂存改动就看工作区对 index；只剩暂存区改动就看 --cached。
+      const staged = file.staged && !file.unstaged;
+      await openDiffModal(file.path, staged);
+    });
+    list.appendChild(row);
+  }
+  if (status.files.length > shown.length) {
+    tcNode(box, "div", "… 只列出前 " + shown.length + " 个，其余请用「全部暂存」后提交", "modal-note");
+  }
+  const input = document.createElement("textarea");
+  input.placeholder = "提交说明";
+  input.rows = 2;
+  input.style.width = "100%";
+  box.appendChild(input);
+  const row = tcNode(box, "div", "", "wk-row");
+  tcButton(row, "提交所选", async () => {
+    const paths = [...box.querySelectorAll("input[data-path]")]
+      .filter((c) => c.checked).map((c) => c.dataset.path);
+    const message = input.value.trim();
+    if (!message) { wsgitNote("提交说明不能为空"); return; }
+    if (!paths.length) { wsgitNote("没有勾选要提交的文件"); return; }
+    const data = await wsgitWrite("commit", { message, paths }, (r) => "已提交 " + r.commit);
+    if (data) input.value = "";
+  });
+}
+
+function wsgitBranches(status, branches) {
+  const box = wsgitEl("wsgit-branches");
+  box.textContent = "";
+  if (!branches) return;
+  tcNode(box, "h4", "分支");
+  const row = tcNode(box, "div", "", "wk-row");
+  tcButton(row, "新建分支…", async () => {
+    const result = await wkFormAsk({
+      title: "新建分支",
+      note: "新分支从当前 HEAD 创建并切换过去。",
+      okText: "创建",
+      fields: [{ key: "branch", value: "", placeholder: "例如 feature/login" }],
+    }, async (form) => {
+      const name = String(form.values.branch || "").trim();
+      if (!name) throw Error("分支名不能为空");
+      return wsgitWrite("checkout", { branch: name, create: true }, "已切到新分支 " + name);
+    });
+    if (result) await wsgitLoad();
+  });
+  const list = tcNode(box, "div", "", "wk-scroll");
+  for (const branch of branches.local) {
+    const line = tcNode(list, "div", "", "wk-row");
+    tcNode(line, "span", branch.name, "wk-main");
+    if (branch.current) {
+      tcNode(line, "span", "当前", "wk-tag");
+      continue;
+    }
+    tcButton(line, "切换", async () => {
+      const data = await wsgitWrite("checkout", { branch: branch.name }, "已切到 " + branch.name);
+      if (data) await wsgitLoad();
+    });
+    tcButton(line, "删除", async () => {
+      if (!await askConfirm({
+        title: "删除分支 " + branch.name + "？",
+        body: "只会删除本地分支。已合并的分支可以直接删；没合并的需要再确认一次。",
+      })) return;
+      const err = await wsgitDeleteBranch(branch.name, false);
+      if (!err) return;
+      // -d 拒绝未合并的分支：问清楚再用 -D。
+      if (await askConfirm({
+        title: "强制删除 " + branch.name + "？",
+        body: "git 拒绝删除它：\n" + err + "\n\n强制删除会丢掉这条分支上还没合并的提交。",
+        okText: "强制删除",
+      })) await wsgitDeleteBranch(branch.name, true);
+    });
+  }
+  if (branches.remote && branches.remote.length) {
+    tcNode(box, "div", "远端分支", "modal-note");
+    const remoteList = tcNode(box, "div", "", "wk-scroll");
+    const localNames = new Set(branches.local.map((row) => row.name));
+    for (const name of branches.remote) {
+      const short = name.includes("/") ? name.slice(name.indexOf("/") + 1) : name;
+      const line = tcNode(remoteList, "div", "", "wk-row");
+      tcNode(line, "span", name, "wk-main");
+      if (localNames.has(short)) {
+        tcNode(line, "span", "已有本地分支", "wk-tag");
+        continue;
+      }
+      tcButton(line, "检出", async () => {
+        const data = await wsgitWrite("checkout",
+          { branch: short, create: true, start: name }, "已基于 " + name + " 建出 " + short);
+        if (data) await wsgitLoad();
+      });
+    }
+  }
+}
+
+async function wsgitDeleteBranch(name, force) {
+  const workspace = wsgitWorkspace;
+  try {
+    await gitCall("branch_delete", workspace, { branch: name, force, confirm: force });
+    if (workspace === wsgitWorkspace) {
+      await wsgitLoad();
+      wsgitNote("已删除分支 " + name);
+    }
+    await loadSessions(true);
+    return "";
+  } catch (err) {
+    const text = wkErr(err);
+    wsgitNote(text);
+    return text;
+  }
+}
+
+function wsgitWorktrees(status, worktrees) {
+  const box = wsgitEl("wsgit-worktrees");
+  box.textContent = "";
+  if (!worktrees) return;
+  tcNode(box, "h4", "worktree");
+  const add = tcNode(box, "div", "", "wk-row");
+  tcNode(add, "span", "新建目录默认放在 " + (worktrees.worktrees_dir || "配置目录"), "wk-main");
+  tcButton(add, "新建 worktree…", async () => {
+    const slot = status.worktree_slot || "";
+    const suggested = "wt-" + Math.random().toString(16).slice(2, 10);
+    await wkFormAsk({
+      title: "新建 worktree",
+      note: "分支不存在会新建。目录必须在仓库之外，且是空目录或还不存在。",
+      okText: "创建",
+      fields: [
+        { key: "branch", label: "分支名", value: suggested },
+        { key: "path", label: "目标目录", value: slot ? slot + "/" + wkBranchSlug(suggested) : "",
+          placeholder: "留空由程序在配置目录里取名" },
+      ],
+    }, async (form) => {
+      const branch = String(form.values.branch || "").trim();
+      if (!branch) throw Error("分支名不能为空");
+      const target = String(form.values.path || "").trim();
+      const data = await wsgitWrite("worktree_add",
+        { branch, path: target || undefined }, (r) => "已新建 worktree " + r.path);
+      if (!data) throw Error(wsgitEl("wsgit-status").textContent || "创建失败");
+      return data;
+    });
+    await wsgitLoad();
+  });
+  const list = tcNode(box, "div", "", "wk-scroll");
+  for (const tree of worktrees.worktrees) {
+    const line = tcNode(list, "div", "", "wk-row");
+    const main = tcNode(line, "span", tree.path, "wk-main");
+    main.title = tree.path;
+    if (tree.main) tcNode(line, "span", "主仓库", "wk-tag");
+    else if (tree.current) tcNode(line, "span", "当前", "wk-tag");
+    if (tree.managed) tcNode(line, "span", "管理目录", "wk-tag");
+    if (tree.main) continue;
+    tcButton(line, "移除", async () => {
+      if (!await askConfirm({
+        title: "移除 worktree？",
+        body: tree.path + "\n\n目录会被 git 删除。" + (tree.exists ? "" : "\n（目录已经不存在了）"),
+        okText: "移除",
+      })) return;
+      const first = await wsgitRemoveWorktree(tree.path, false);
+      if (!first && await askConfirm({
+        title: "强制移除？",
+        body: tree.path + "\n\ngit 拒绝移除它：\n" + (wsgitEl("wsgit-status").textContent || "")
+          + "\n\n强制移除会连带删掉里面未提交的改动。",
+        okText: "强制移除",
+      })) {
+        await wsgitRemoveWorktree(tree.path, true);
+      }
+    });
+  }
+}
+
+async function wsgitRemoveWorktree(path, force) {
+  const workspace = wsgitWorkspace;
+  try {
+    await gitCall("worktree_remove", workspace, { path, force, confirm: force });
+    if (workspace === wsgitWorkspace) {
+      await wsgitLoad();
+      wsgitNote("已移除 " + path);
+    }
+    await loadSessions(true);
+    return true;
+  } catch (err) {
+    wsgitNote(wkErr(err));
+    return false;
+  }
+}
+
+function wsgitRemoteBox(status) {
+  const box = wsgitEl("wsgit-remote");
+  box.textContent = "";
+  tcNode(box, "h4", "远端");
+  const row = tcNode(box, "div", "", "wk-row");
+  tcNode(row, "span", status.remote_url || "未设置 origin", "wk-main");
+  tcButton(row, "设置 origin…", async () => {
+    await wkFormAsk({
+      title: "设置 origin",
+      note: "只写本地配置，不会立刻联网。",
+      okText: "保存",
+      fields: [{ key: "url", label: "远端地址", value: status.remote_url || "",
+        placeholder: "https://… 或 git@host:group/repo.git" }],
+    }, async (form) => {
+      const url = String(form.values.url || "").trim();
+      if (!url) throw Error("远端地址不能为空");
+      return wsgitWrite("remote", { url }, "已设置 origin");
+    });
+    await wsgitLoad();
+  });
+  // 克隆入口放在远端区：`clone` 的目标是「一个目录」，和当前仓库无关，
+  // 所以它出现在面板的远端区，而不是某个仓库概览里。未初始化的工作区
+  // 也有自己的入口（右键菜单），两边走同一个接口。
+  const cloneRow = tcNode(box, "div", "", "wk-row");
+  tcNode(cloneRow, "span", "把远端仓库克隆进一个空目录，成功后自动成为工作区", "wk-main");
+  tcButton(cloneRow, "从远端地址拉取…", async () => {
+    const workspace = wsgitWorkspace;
+    const result = await wkFormAsk({
+      title: "从远端地址拉取",
+      note: "目标目录必须不存在或为空；克隆完会自动登记成工作区。",
+      okText: "拉取",
+      fields: [
+        { key: "url", label: "远端地址", value: "", placeholder: "https://… 或 git@host:group/repo.git" },
+        { key: "target", label: "目标目录", value: workspace, placeholder: "绝对路径" },
+      ],
+    }, async (form) => {
+      const url = String(form.values.url || "").trim();
+      const target = String(form.values.target || "").trim();
+      if (!url) throw Error("远端地址不能为空");
+      if (!target) throw Error("目标目录不能为空");
+      return gitCall("clone", workspace, { url, target });
+    });
+    if (!result) return;
+    await loadSessions(true);
+    if (result.path) {
+      wsgitNote("已拉取代码到 " + result.path);
+      wsgitWorkspace = result.path;
+      wsgitEl("wsgit-path").textContent = wsgitWorkspace;
+      await wsgitLoad();
+    }
+  });
+}
+
+if (wsgitModalEl) {
+  wsgitModalEl.addEventListener("click", (event) => {
+    if (event.target === wsgitModalEl) wsgitClose();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !wsgitModalEl.hidden && (wkFormModalEl ? wkFormModalEl.hidden : true)) {
+      event.preventDefault();
+      wsgitClose();
+    }
+  });
+  wsgitEl("wsgit-close").onclick = wsgitClose;
+  wsgitEl("wsgit-close-bottom").onclick = wsgitClose;
+  wsgitEl("wsgit-refresh").onclick = () => wsgitLoad();
+  wsgitEl("wsgit-init").onclick = async () => {
+    const workspace = wsgitWorkspace;
+    if (!await askConfirm({
+      title: "初始化 git 仓库？",
+      body: workspace + "\n\n会在该目录执行 git init，不会提交任何文件。",
+    })) return;
+    await wsgitWrite("init", {}, "已初始化 git 仓库");
+    await loadSessions(true);
   };
 }
 
@@ -56012,7 +58759,9 @@ function sessionDateLabel(value) {
 // 侧栏会话按「工作区 → 日期」两层组织。置顶的单独排在最前面，
 // 因为它跨工作区，塞进任何一个工作区里都不合适。
 function workspaceGroupKey(row) {
-  return row.workspace || "";
+  // 一个仓库一个组：worktree 里的会话归它所在仓库的主工作区（后端给的
+  // workspace_group）；老数据没这个字段时退回会话自己的目录。
+  return row.workspace_group || row.workspace || "";
 }
 
 // ---- 会话多选（Ctrl/Shift 点选，右键批量操作）----
@@ -56189,7 +58938,9 @@ function renderSessionRows() {
     const sample = buckets.get(key)[0];
     known.set(key, {
       workspace: key,
-      name: sample.workspace_name || "",
+      // worktree 会话的 workspace_name 是它自己的目录名；组的名字用它给的
+      // workspace_group_name（仓库主工作区的名字）。
+      name: sample.workspace_group_name || sample.workspace_name || "",
       pinned: !!sample.workspace_pinned,
     });
   }
@@ -56221,6 +58972,15 @@ function renderSessionRows() {
     nameEl.className = "session-workspace-name";
     nameEl.textContent = label;
     summary.appendChild(nameEl);
+    // 分支标记：`⎇ main`。有仓库才显示，worktree 目录多一个标记。
+    const gitInfo = meta.git || null;
+    if (gitInfo && gitInfo.is_git && gitInfo.branch) {
+      const chip = document.createElement("span");
+      chip.className = "session-workspace-branch";
+      chip.textContent = "⎇ " + gitInfo.branch + (gitInfo.worktree ? " · worktree" : "");
+      chip.title = (gitInfo.repo_root || "") + (gitInfo.detached ? "（detached HEAD）" : "");
+      summary.appendChild(chip);
+    }
     if (meta.pinned) {
       const pin = document.createElement("span");
       pin.className = "session-workspace-pin";
@@ -56234,10 +58994,12 @@ function renderSessionRows() {
       event.preventDefault();
       event.stopPropagation();
       hideSessionMenu();
+      const info = workspaceList.find((item) => String(item.workspace || "") === key);
       openWorkspaceMenu(event, {
         workspace: key,
         label: label,
         pinned: !!meta.pinned,
+        git: (info && info.git) || meta.git || null,
       });
     });
     details.appendChild(summary);
@@ -56861,6 +59623,14 @@ function sessionRowEl(s) {
     chip.className = "bot-chip";
     chip.textContent = owner ? (owner.avatar || "🤖") : "🤖";
     chip.title = owner ? ("机器人：" + owner.name) : "机器人";
+    title.appendChild(chip);
+  }
+  // 在 worktree 里跑的会话：标上分支名（组还是仓库那一组，不单独成组）。
+  if (s.worktree_branch) {
+    const chip = document.createElement("span");
+    chip.className = "worktree-chip";
+    chip.textContent = "⎇ " + s.worktree_branch;
+    chip.title = "worktree：" + (s.workspace || "");
     title.appendChild(chip);
   }
   title.appendChild(document.createTextNode(s.title));
@@ -61685,6 +64455,172 @@ function renderWorkspaceOptions(current) {
   newSessionWorkspacePickEl.value = seen.includes(String(current || "")) ? current : "";
 }
 
+// ---- 新建会话：可选「在新 worktree 里工作」 -----------------------------
+// 只有所选工作区是 git 仓库时才露出来；勾上之后才需要填分支名。
+// 目标目录由服务端按配置目录算，这里只做预览。
+const newSessionWtRowEl = document.getElementById("new-session-worktree-row");
+const newSessionWtEl = document.getElementById("new-session-worktree");
+const newSessionWtFieldsEl = document.getElementById("new-session-worktree-fields");
+const newSessionBranchEl = document.getElementById("new-session-branch");
+const newSessionBranchPickEl = document.getElementById("new-session-branch-pick");
+const newSessionBranchStartEl = document.getElementById("new-session-branch-start");
+const newSessionWtNoteEl = document.getElementById("new-session-worktree-note");
+let newSessionGit = null;
+let newSessionGitFor = "";
+let newSessionGitSeq = 0;
+// 分支下拉里的已有分支：选一条就检出它（worktree 建在那条分支上），
+// 选「新建分支…」才用输入框里的名字从当前 HEAD 新建。
+let newSessionBranches = [];   // [{name, taken}]
+let newSessionBranchesFor = "";
+
+// <select> 的 options 在真浏览器里是数组，在离线测试的桩里不是。
+function pickOptions(sel) {
+  return sel && Array.isArray(sel.options) ? [...sel.options] : [];
+}
+
+function newSessionBranchFill() {
+  if (!newSessionBranchPickEl) return;
+  const keep = newSessionBranchPickEl.value;
+  newSessionBranchPickEl.textContent = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = "新建分支…";
+  newSessionBranchPickEl.appendChild(blank);
+  for (const row of newSessionBranches) {
+    const option = document.createElement("option");
+    option.value = row.name;
+    option.textContent = row.name + (row.taken ? "（已在 worktree 检出）" : "");
+    option.disabled = !!row.taken;
+    newSessionBranchPickEl.appendChild(option);
+  }
+  // options 在极简 DOM（离线测试的桩）里不是数组，取不到就当空。
+  const stillThere = pickOptions(newSessionBranchPickEl)
+    .some((o) => o.value === keep && !o.disabled);
+  newSessionBranchPickEl.value = stillThere ? keep : "";
+  // 起点下拉：新建分支时从哪条分支拉出来（第一项是当前 HEAD）。
+  if (newSessionBranchStartEl) {
+    const keepStart = newSessionBranchStartEl.value;
+    newSessionBranchStartEl.textContent = "";
+    const head = document.createElement("option");
+    head.value = "";
+    head.textContent = "从当前 HEAD 出发";
+    newSessionBranchStartEl.appendChild(head);
+    for (const row of newSessionBranches) {
+      const option = document.createElement("option");
+      option.value = row.name;
+      option.textContent = row.name + (row.current ? "（当前分支）" : "");
+      newSessionBranchStartEl.appendChild(option);
+    }
+    const stay = pickOptions(newSessionBranchStartEl).some((o) => o.value === keepStart);
+    newSessionBranchStartEl.value = stay ? keepStart : "";
+  }
+}
+
+function newSessionWorktreeSync() {
+  const workspace = newSessionWorkspaceEl.value.trim();
+  const info = workspace && newSessionGitFor === workspace ? newSessionGit : null;
+  const isGit = !!(info && info.is_git);
+  if (newSessionWtRowEl) newSessionWtRowEl.hidden = !isGit;
+  if (!isGit && newSessionWtEl) newSessionWtEl.checked = false;
+  if (newSessionBranchPickEl && newSessionBranchPickEl.hidden !== !isGit) {
+    newSessionBranchPickEl.hidden = !isGit;
+  }
+  const on = isGit && !!newSessionWtEl && newSessionWtEl.checked;
+  if (newSessionWtFieldsEl) newSessionWtFieldsEl.hidden = !on;
+  if (!on) return;
+  if (newSessionBranchesFor !== workspace) {
+    newSessionBranches = [];
+    newSessionBranchesFor = workspace;
+    newSessionBranchFill();
+  }
+  const picked = newSessionBranchPickEl ? newSessionBranchPickEl.value : "";
+  // 选了已有分支就不必填名字；选「新建分支…」才露出输入框。
+  if (newSessionBranchEl) {
+    newSessionBranchEl.hidden = !!picked;
+    if (!picked && !newSessionBranchEl.value.trim()) {
+      newSessionBranchEl.value = "wt-" + Math.random().toString(16).slice(2, 10);
+    }
+  }
+  const branch = picked || (newSessionBranchEl ? newSessionBranchEl.value.trim() : "");
+  const start = !picked && newSessionBranchStartEl ? newSessionBranchStartEl.value : "";
+  // 「起点」只在新建分支时有用：选已有分支就是直接检出，没起点可选。
+  if (newSessionBranchStartEl) newSessionBranchStartEl.hidden = !!picked;
+  if (!newSessionWtNoteEl) return;
+  const slot = String(info.worktree_slot || "");
+  const where = slot ? slot + "/" + wkBranchSlug(branch) : "配置目录";
+  newSessionWtNoteEl.textContent = !branch
+    ? "填一个分支名，或从上面选一条已有分支。"
+    : (picked
+      ? ("将在 " + picked + " 上建 worktree（目录 " + where + "），已有分支直接检出。")
+      : ("将建在 " + where + "；从 " + (start || "当前 HEAD") + " 新建分支，新目录会作为工作区出现在侧栏。"));
+}
+
+// 先用侧栏已有的 git 摘要（不发请求），没有才问一次后端。
+async function newSessionWorktreeRefresh() {
+  const workspace = newSessionWorkspaceEl.value.trim();
+  const seq = ++newSessionGitSeq;
+  if (!workspace) {
+    newSessionGitFor = "";
+    newSessionGit = null;
+    newSessionBranches = [];
+    newSessionBranchesFor = "";
+    newSessionWorktreeSync();
+    return;
+  }
+  const hit = workspaceList.find((item) => String(item.workspace || "") === workspace);
+  let info = hit && hit.git ? hit.git : null;
+  if (!info) {
+    info = await api("/api/git/status", { workspace }).catch(() => null);
+  }
+  if (seq !== newSessionGitSeq) return;
+  newSessionGitFor = workspace;
+  newSessionGit = info || null;
+  newSessionWorktreeSync();
+  if (!(info && info.is_git)) return;
+  // 已有分支列表：会被 worktree 占用的分支（含主仓库当前分支）不能重复检出，
+  // 所以一并把 worktree 列表拿回来标出来。
+  const [branches, trees] = await Promise.all([
+    gitCall("branches", workspace).catch(() => null),
+    gitCall("worktrees", workspace).catch(() => null),
+  ]);
+  if (seq !== newSessionGitSeq) return;
+  const used = new Set(((trees && trees.worktrees) || []).map((t) => t.branch).filter(Boolean));
+  newSessionBranches = ((branches && branches.local) || []).map((row) => ({
+    name: row.name,
+    taken: used.has(row.name) || !!row.current,
+  }));
+  newSessionBranchesFor = workspace;
+  newSessionBranchFill();
+  newSessionWorktreeSync();
+}
+
+function newSessionWorktreeChoice() {
+  const visible = newSessionWtRowEl && !newSessionWtRowEl.hidden;
+  if (!visible || !newSessionWtEl || !newSessionWtEl.checked) return null;
+  const picked = newSessionBranchPickEl ? newSessionBranchPickEl.value : "";
+  const branch = picked || (newSessionBranchEl ? newSessionBranchEl.value.trim() : "");
+  if (!branch) return null;
+  // 选了已有分支 = 直接检出它（没有起点）；新建分支时才带上起点。
+  if (picked) return { branch: picked };
+  const start = newSessionBranchStartEl ? newSessionBranchStartEl.value : "";
+  // 手打的名字刚好是已有本地分支：按「检出已有分支」办，不带起点（后端会
+  // 拒绝「已存在 + 起点」）。
+  const known = newSessionBranches.some((row) => row.name === branch);
+  return start && !known ? { branch, start } : { branch };
+}
+
+function newSessionWorktreeReset() {
+  if (newSessionWtEl) newSessionWtEl.checked = false;
+  if (newSessionBranchEl) newSessionBranchEl.value = "";
+  if (newSessionBranchPickEl) newSessionBranchPickEl.value = "";
+  if (newSessionBranchStartEl) newSessionBranchStartEl.value = "";
+  newSessionBranches = [];
+  newSessionBranchesFor = "";
+  newSessionBranchFill();
+  newSessionWtRowEl && (newSessionWtRowEl.hidden = true);
+  newSessionWtFieldsEl && (newSessionWtFieldsEl.hidden = true);
+}
+
 // 预填工作区：从工作区组的右键菜单进来时带上它的路径，
 // 从侧栏"+ 新建"进来时沿用当前全局工作区。
 // botId 给了就用它（侧栏点某个机器人），否则沿用当前会话用的那个。
@@ -61702,9 +64638,12 @@ function openNewSessionDialog(workspace, botId) {
   newSessionStatusEl.textContent = value
     ? "工作空间: " + value
     : "未指定工作空间，将使用当前目录";
+  newSessionWorktreeReset();
   newSessionModalEl.hidden = false;
   newSessionWorkspaceEl.focus();
   newSessionWorkspaceEl.select();
+  // git 摘要可能不在 workspaceList 里（手打的路径）：后台补一次。
+  newSessionWorktreeRefresh().catch(() => {});
   // 机器人列表可能还没回来或上次拉失败了：在后台补一次，回来后再刷新下拉。
   // 这里刻意不 await——接口一慢，await 会让弹窗迟迟不出现。
   if (!botRows.length) {
@@ -61720,7 +64659,7 @@ function closeNewSessionDialog() {
   newSessionModalEl.hidden = true;
 }
 
-async function newSession(workspace, fromDialog = false, bot) {
+async function newSession(workspace, fromDialog = false, bot, worktree) {
   const seq = ++openSessionSeq;
   // workspace 可能是 undefined、null 或事件对象，都按空路径处理。
   const value = typeof workspace === "string" ? workspace.trim() : "";
@@ -61729,6 +64668,13 @@ async function newSession(workspace, fromDialog = false, bot) {
   // 只在机器人确实存在时才指定：下拉里残留一个刚被删掉的 id 时，
   // 服务端会回 400 unknown bot，而用户只是想开个新会话。
   if (botId && (!botRows.length || botById(botId))) body.bot = botId;
+  // 要新建 worktree：由服务端建好后把这条会话放到那个目录里。
+  const wt = worktree && typeof worktree === "object" ? worktree : null;
+  if (wt && String(wt.branch || "").trim()) {
+    body.worktree = { branch: String(wt.branch).trim() };
+    // 新建分支才带起点；选已有分支时没有这一项。
+    if (String(wt.start || "").trim()) body.worktree.start = String(wt.start).trim();
+  }
   try {
     // 用户点名了一个工作区，就让它立刻成为一个独立存在的工作区，
     // 别等会话落盘才在侧栏上冒出来。
@@ -61754,6 +64700,7 @@ async function newSession(workspace, fromDialog = false, bot) {
     filesEl.value = "";
     filesLabel.textContent = "";
     renderPreviews();
+    newSessionWorktreeReset();
     closeNewSessionDialog();
     await loadSessions();
     await loadRuntimeSettings();
@@ -61787,6 +64734,7 @@ const promptModalEl = document.getElementById("prompt-modal");
 const promptTitleEl = document.getElementById("prompt-title");
 const promptBodyEl = document.getElementById("prompt-body");
 const promptFieldRowEl = document.getElementById("prompt-field-row");
+const promptChoicesEl = document.getElementById("prompt-choices");
 const promptFieldEl = document.getElementById("prompt-field");
 const promptStatusEl = document.getElementById("prompt-status");
 const promptOkEl = document.getElementById("prompt-ok");
@@ -61803,23 +64751,39 @@ function _promptSettle(result) {
   resolve(result);
 }
 
-// kind: "confirm" 显示确定/取消；"prompt" 额外显示一个输入框。
-// 返回 Promise<boolean | string | null>：确认框给 true/false，
-// 输入框给字符串（取消给 null）。
+// kind: "confirm" 显示确定/取消；"prompt" 额外显示一个输入框；
+// "checklist" 额外显示一组复选框（items: [{value,label,checked}]）。
+// 返回 Promise<boolean | string | string[] | null>：确认框给 true/false，
+// 输入框给字符串，多选给选中值的数组；取消一律给 null。
 function askDialog({ title, body, kind = "confirm", value = "", okText = "确定",
-                     cancelText = "取消", placeholder = "", selectAll = false }) {
-  if (!promptModalEl) return Promise.resolve(kind === "prompt" ? null : false);
+                     cancelText = "取消", placeholder = "", selectAll = false, items = [] }) {
+  if (!promptModalEl) return Promise.resolve(kind === "prompt" || kind === "checklist" ? null : false);
   // 上一个还没关就当作取消，避免两个对话框抢同一个 resolver。
-  if (promptResolver) _promptSettle(kind === "prompt" ? null : false);
+  if (promptResolver) _promptSettle(kind === "prompt" || kind === "checklist" ? null : false);
   promptTitleEl.textContent = title || (kind === "prompt" ? "输入" : "请确认");
   // 说明里允许换行（删除工作区会拼多段），所以用 pre-wrap。
   promptBodyEl.textContent = body || "";
   promptBodyEl.hidden = !body;
   promptStatusEl.textContent = "";
   const isPrompt = kind === "prompt";
+  const isList = kind === "checklist";
   promptFieldRowEl.hidden = !isPrompt;
   promptFieldEl.value = isPrompt ? value : "";
   promptFieldEl.placeholder = placeholder || "";
+  promptChoicesEl.hidden = !isList;
+  promptChoicesEl.textContent = "";
+  if (isList) {
+    for (const item of items || []) {
+      const line = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = String(item.value ?? "");
+      box.checked = item.checked !== false;   // 默认全选，用户可以取消勾选
+      line.appendChild(box);
+      line.appendChild(document.createTextNode(String(item.label ?? item.value ?? "")));
+      promptChoicesEl.appendChild(line);
+    }
+  }
   promptOkEl.textContent = okText;
   promptCancelEl.textContent = cancelText;
   promptModalEl.hidden = false;
@@ -61845,8 +64809,21 @@ function askInput(options) {
   );
 }
 
+// 多选对话框：确认给选中值数组（可能为空，调用方自己决定要不要拦），取消给 null。
+function askChecklist(options) {
+  return askDialog({ ...options, kind: "checklist" }).then((value) =>
+    Array.isArray(value) ? value : null
+  );
+}
+
 function _promptSubmit() {
   if (!promptResolver) return;
+  if (!promptChoicesEl.hidden) {
+    const picked = [...promptChoicesEl.querySelectorAll('input[type="checkbox"]')]
+      .filter((box) => box.checked).map((box) => box.value);
+    _promptSettle(picked);
+    return;
+  }
   if (promptFieldRowEl.hidden) {
     _promptSettle(true);
     return;
@@ -61856,14 +64833,19 @@ function _promptSubmit() {
   _promptSettle(promptFieldEl.value);
 }
 
+// 取消时给什么：确认框是 false，带输入框/多选的是 null。
+function _promptCancelValue() {
+  return promptFieldRowEl.hidden && promptChoicesEl.hidden ? false : null;
+}
+
 if (promptModalEl) {
   promptOkEl.onclick = _promptSubmit;
-  promptCancelEl.onclick = () => _promptSettle(promptFieldRowEl.hidden ? false : null);
+  promptCancelEl.onclick = () => _promptSettle(_promptCancelValue());
   const closeBtn = document.getElementById("prompt-close");
-  if (closeBtn) closeBtn.onclick = () => _promptSettle(promptFieldRowEl.hidden ? false : null);
+  if (closeBtn) closeBtn.onclick = () => _promptSettle(_promptCancelValue());
   promptModalEl.addEventListener("click", (event) => {
     if (event.target === promptModalEl) {
-      _promptSettle(promptFieldRowEl.hidden ? false : null);
+      _promptSettle(_promptCancelValue());
     }
   });
   promptFieldEl.addEventListener("keydown", (event) => {
@@ -64642,7 +67624,8 @@ newSessionCancelEl.onclick = closeNewSessionDialog;
 newSessionStartEl.onclick = async () => {
   newSessionStartEl.disabled = true;
   try {
-    await newSession(newSessionWorkspaceEl.value, true, newSessionBotEl.value);
+    await newSession(newSessionWorkspaceEl.value, true, newSessionBotEl.value,
+      newSessionWorktreeChoice());
   } finally {
     newSessionStartEl.disabled = false;
   }
@@ -64653,10 +67636,23 @@ newSessionWorkspaceEl.addEventListener("keydown", (event) => {
     newSessionStartEl.click();
   }
 });
+if (newSessionWtEl) {
+  newSessionWtEl.addEventListener("change", () => newSessionWorktreeSync());
+}
+if (newSessionBranchEl) {
+  newSessionBranchEl.addEventListener("input", () => newSessionWorktreeSync());
+}
+if (newSessionBranchPickEl) {
+  newSessionBranchPickEl.addEventListener("change", () => newSessionWorktreeSync());
+}
+if (newSessionBranchStartEl) {
+  newSessionBranchStartEl.addEventListener("change", () => newSessionWorktreeSync());
+}
 // 选了下拉框里的工作区就填进输入框；两边始终表示同一个值。
 newSessionWorkspacePickEl.onchange = () => {
   const picked = newSessionWorkspacePickEl.value;
   if (picked) newSessionWorkspaceEl.value = picked;
+  newSessionWorktreeRefresh().catch(() => {});
 };
 // 手打路径时，如果正好等于某个已有工作区，下拉框跟着同步；否则回到占位项。
 newSessionWorkspaceEl.addEventListener("input", () => {
@@ -64664,6 +67660,7 @@ newSessionWorkspaceEl.addEventListener("input", () => {
   const options = Array.from(newSessionWorkspacePickEl.options || []);
   const hit = options.some(option => option.value && option.value === typed);
   newSessionWorkspacePickEl.value = hit ? typed : "";
+  newSessionWorktreeRefresh().catch(() => {});
 });
 compactEl.onclick = () => openCompactModal();
 sendEl.onclick = send;
@@ -69401,7 +72398,7 @@ def route_get_api_sessions(self, request):
         model, connection, bot, _ = live.sidebar_state()
         root = live.workspace_root() or workspace.root
         entry = ws_snapshot.get(_workspace_key(root), {})
-        pending.append({
+        pending_row = {
             "uuid": uuid,
             "sequence": 0,
             "date": time.strftime("%Y%m%d"),
@@ -69417,7 +72414,11 @@ def route_get_api_sessions(self, request):
             "pinned": False,
             "archived": False,
             "unsaved": True,
-        })
+        }
+        # 刚建的空会话同样要归组：在 worktree 里新建会话时 workspace 是
+        # worktree 路径，没这两个字段侧栏会在它落盘之前多出一个单独的组。
+        _annotate_workspace_group(pending_row, ws_snapshot)
+        pending.append(pending_row)
     rows[insert_at:insert_at] = reversed(pending)
     include_archived = (
         (params.get("archived") or ["0"])[0].lower()
@@ -70410,6 +73411,32 @@ def route_post_api_new(self, request):
             return
     else:
         new_root = workspace.root
+    # 可选：为这条会话新建一个 worktree，新会话的工作目录就落在它里面。
+    # 建失败要在这里就停住：先建会话再建 worktree，失败时就会留下一个
+    # 指向原目录的空会话，用户以为自己在隔离分支上干活。
+    requested_worktree = payload.get("worktree")
+    if requested_worktree is not None:
+        if not isinstance(requested_worktree, dict):
+            self._error(400, "worktree must be an object")
+            return
+        busy = _git_busy_session(getattr(app, "registry", None), new_root)
+        if busy:
+            self._error(409, "该工作区有会话正在运行，先等它停下来再新建 worktree")
+            return
+        try:
+            with _git_repo_lock(new_root):
+                result = _git_worktree_add(
+                    new_root,
+                    requested_worktree.get("branch"),
+                    requested_worktree.get("path"),
+                    requested_worktree.get("create")
+                    if isinstance(requested_worktree.get("create"), bool) else None,
+                    requested_worktree.get("start"),
+                )
+        except (GitError, SessionError) as exc:
+            self._error(400, str(exc))
+            return
+        new_root = result["path"]
     # A new conversation is just a fresh entry in the session
     # table. Nothing global is touched: the directory lives on the
     # new session, so the conversation that was already running
@@ -71289,8 +74316,10 @@ def route_post_api_workspace_delete(self, request):
     if not isinstance(raw_workspace, str) or not raw_workspace.strip():
         self._error(400, "workspace must be a non-empty string")
         return
+    # 一起删哪些 worktree：不给（None）就是全部，给了就按给的来。
+    worktrees = payload.get("worktrees")
     try:
-        result = _delete_workspace(raw_workspace.strip())
+        result = _delete_workspace(raw_workspace.strip(), worktrees)
     except SessionError as exc:
         self._error(400, str(exc))
         return
@@ -71313,6 +74342,180 @@ def route_post_api_workspace_pin(self, request):
         return
     try:
         result = _set_workspace_pinned(raw_workspace.strip(), pinned)
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
+# ---- 工作区 Git 管理路由 --------------------------------------------------
+# 单个分发器，路径最后一段就是动作名（/api/git/status、/api/git/commit…）。
+# 和 /api/ssh/{action} 一样：动作之间有共享的校验（workspace 非空、能不能写），
+# 拆成十几个函数只会把这套校验复制十几遍。
+GIT_ACTIONS_READ = frozenset({"status", "branches", "worktrees", "diff"})
+GIT_ACTIONS_WRITE = frozenset({
+    "init", "remote", "pull", "checkout", "stage", "commit", "push",
+    "discard", "branch_delete", "worktree_add", "worktree_remove", "worktree_purge", "clone",
+})
+
+
+def _git_busy_session(registry: Any, root: str) -> str:
+    """Uuid of a session in *root* with a turn in flight, else ``""``.
+
+    Commit, checkout and worktree add all rewrite files under the working
+    directory. Doing that while a turn is mid-flight would mix the user's
+    action into the agent's half-finished edit, so those actions are refused
+    with a 409 instead.
+    """
+    if registry is None or not root:
+        return ""
+    key = os.path.normcase(_workspace_key(root))
+    try:
+        sessions = registry.all()
+    except Exception:
+        return ""
+    for session in sessions:
+        try:
+            session_root = session.workspace_root()
+        except Exception:
+            continue
+        if not session_root or os.path.normcase(_workspace_key(session_root)) != key:
+            continue
+        try:
+            if session.snapshot().get("active"):
+                return str(getattr(session, "uuid", "") or "session")
+        except Exception:
+            continue
+    return ""
+
+
+def route_post_api_git(self, request):
+    app = self.app
+    payload = request.body
+    action = request.parsed.path[len("/api/git/"):].strip("/")
+    if action not in GIT_ACTIONS_READ and action not in GIT_ACTIONS_WRITE:
+        self._error(404, "unknown git action")
+        return
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    root = _workspace_key(raw_workspace)
+    registry = getattr(app, "registry", None)
+    try:
+        if action == "status":
+            result = _git_status(root)
+            self._json(200, {"ok": True, **result})
+            return
+        if action == "branches":
+            self._json(200, {"ok": True, **_git_branches(root)})
+            return
+        if action == "worktrees":
+            listing = _git_worktree_list(root)
+            # 每个 worktree 名下有哪些会话：管理面板要照着它显示"关联会话"，
+            # 也决定删除时要不要一起带走。
+            table = _worktree_sessions([row["path"] for row in listing["worktrees"]])
+            for row in listing["worktrees"]:
+                row["sessions"] = table.get(_workspace_key(row["path"]), [])
+            self._json(200, {"ok": True, **listing})
+            return
+        if action == "diff":
+            # 单个改动文件的 unified diff（「提交」列表里的「查看」）。
+            self._json(200, {"ok": True, **_git_diff_file(root, payload.get("path"),
+                                                        payload.get("staged") is True)})
+            return
+        # 以下都是写操作。
+        if action != "clone":
+            busy = _git_busy_session(registry, root)
+            if busy:
+                self._error(409, "该工作区有会话正在运行，先等它停下来再操作")
+                return
+        if action == "clone":
+            result = _git_clone(root, payload.get("url"), payload.get("target"))
+        else:
+            with _git_repo_lock(root):
+                if action == "init":
+                    result = _git_init(root)
+                elif action == "remote":
+                    result = _git_remote(root, payload.get("url"))
+                elif action == "pull":
+                    result = _git_pull(root)
+                elif action == "checkout":
+                    result = _git_checkout(
+                        root, payload.get("branch"), bool(payload.get("create")),
+                        payload.get("start"),
+                    )
+                elif action == "stage":
+                    result = _git_stage(
+                        root, payload.get("paths"), bool(payload.get("unstage"))
+                    )
+                elif action == "commit":
+                    result = _git_commit(
+                        root, payload.get("message"), payload.get("paths"),
+                        bool(payload.get("all")),
+                    )
+                elif action == "push":
+                    result = _git_push(
+                        root,
+                        bool(payload.get("force")),
+                        bool(payload.get("hard")),
+                        payload.get("confirm") is True,
+                    )
+                elif action == "discard":
+                    result = _git_discard(
+                        root,
+                        bool(payload.get("staged")),
+                        bool(payload.get("tracked")),
+                        bool(payload.get("clean")),
+                        payload.get("confirm") is True,
+                        payload.get("confirm_clean") is True,
+                    )
+                elif action == "branch_delete":
+                    result = _git_branch_delete(
+                        root,
+                        payload.get("branch"),
+                        bool(payload.get("force")),
+                        payload.get("confirm") is True,
+                    )
+                elif action == "worktree_add":
+                    result = _git_worktree_add(
+                        root, payload.get("branch"), payload.get("path"),
+                        payload.get("create") if isinstance(payload.get("create"), bool) else None,
+                        payload.get("start"),
+                    )
+                elif action == "worktree_purge":
+                    # 批量移除（管理面板的勾选删除）：有会话在跑就先整体拒绝，
+                    # 免得用户的操作和模型半成品改动混在一起。
+                    for raw in payload.get("paths") or []:
+                        if not isinstance(raw, str) or not raw.strip():
+                            continue
+                        busy = _git_busy_session(registry, raw.strip())
+                        if busy:
+                            self._error(409, "worktree 里有会话正在运行，先停掉再删除：" + raw.strip())
+                            return
+                    result = _git_worktree_purge(
+                        root,
+                        payload.get("paths"),
+                        bool(payload.get("sessions")),
+                        bool(payload.get("force")),
+                        payload.get("confirm") is True,
+                    )
+                else:
+                    target = payload.get("path")
+                    if isinstance(target, str) and target.strip():
+                        busy = _git_busy_session(registry, target)
+                        if busy:
+                            self._error(409, "这个 worktree 里有会话正在运行，先停掉再移除")
+                            return
+                    result = _git_worktree_remove(
+                        root,
+                        target,
+                        bool(payload.get("force")),
+                        payload.get("confirm") is True,
+                    )
+    except GitError as exc:
+        self._error(400, str(exc))
+        return
     except SessionError as exc:
         self._error(400, str(exc))
         return
@@ -72407,6 +75610,13 @@ def route_post_api_tasks(self, request):
             result['plan_archived'] = len(plan_archive['entries'])
             if body.get('plan_archive') is True:
                 result['plan_archive'] = plan_archive['entries']
+            # 任务中心顶部的分支/改动行：按这个会话自己的工作区算，读缓存。
+            # workspace 一并带回去，点击那行要打开对应工作区的管理面板。
+            git_root = session.workspace_root() or getattr(ws, 'root', '')
+            try:
+                result['git'] = dict(_git_status(git_root), workspace=git_root)
+            except GitError:
+                result['git'] = {'available': False, 'is_git': False, 'workspace': git_root}
             if body.get('agents_history') is True or action == 'agents_history':
                 result['agents_history'] = archived_agents
             messages = session.message_list()
@@ -77109,6 +80319,7 @@ def run_web(
     router.add("POST", "/api/workspace/register", route_post_api_workspace_register, auth="header", body=True)
     router.add("POST", "/api/workspace/delete", route_post_api_workspace_delete, auth="header", body=True)
     router.add("POST", "/api/workspace/pin", route_post_api_workspace_pin, auth="header", body=True)
+    router.add("POST", "/api/git/{action}", route_post_api_git, auth="header", body=True)
     router.add("POST", "/api/session/title", route_post_api_session_title, auth="header", body=True)
     router.add("POST", "/api/session/export", route_post_api_session_export, auth="header", body=True)
     router.add("POST", "/api/schedules/history", route_post_api_schedules_history, auth="header", body=True)

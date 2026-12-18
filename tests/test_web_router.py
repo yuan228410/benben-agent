@@ -86,7 +86,7 @@ check("no duplicate method+path", len(keys) == len(set(keys)), len(keys) - len(s
 get_count = sum(1 for method, _path in keys if method == "GET")
 post_count = sum(1 for method, _path in keys if method == "POST")
 check("GET routes present", get_count == 40, get_count)
-check("POST routes present", post_count == 79, post_count)
+check("POST routes present", post_count == 80, post_count)
 
 samples = {
     ('POST', '/api/workspace/mkdir'),
@@ -128,6 +128,10 @@ def route_matches(path):
             if pattern == path:
                 return True
         elif re.fullmatch(pattern.replace("{action}", "([^/]+)"), path):
+            return True
+        elif pattern.endswith("{action}") and path == pattern[:-len("{action}")]:
+            # 前端按 `"/api/git/" + action` 拼路径时，扫出来的只是前缀。
+            # 这仍算「有路由」：动作名是运行期拼的，不是写死的路径。
             return True
     return False
 

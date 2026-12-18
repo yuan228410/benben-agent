@@ -183,6 +183,7 @@ python3 tests/test_bots.py
 | `test_scheduler.py` | 时间表达式、任务存储、只读/完整权限、运行记录、补跑一次、CLI `/schedule`、任务文件不含 API key |
 | `test_schedule_web.py` | Web 定时任务 API、轮询通知、启停/运行/记录/删除、禁用模式 |
 | `test_memory.py` | 长期记忆、情景记忆、自动日总结、内置定时任务、只读权限、CLI `/memory` |
+| `test_git_workspace.py` | 工作区 Git 管理（真实 git、临时 HOME）：仓库识别（普通目录/仓库根/子目录/链接 worktree 四种形态）、`status` 解析（暂存·未暂存·未跟踪·unborn、upstream/ahead/behind、一行同时两列）、3 秒缓存命中与写入后失效、分支名/远端地址/worktree 路径校验（`--upload-pack=x`、`ext::sh -c`、相对路径、仓库内路径、非空目标全部拒绝）、init→commit→remote→push（首次自动 `-u origin`）→branches→checkout -b、分支删除（未合并需 `-D`、强制需 confirm、当前分支拒绝）、worktree 增删（默认两级路径落在配置目录、自动注册工作区、同仓库共用槽位、同名仓库不同槽位、脏目录需 `--force`+confirm、空槽目录清理）、stage/unstage/discard（各段需 confirm、clean 单独再确认）、强制推送（默认 `--force-with-lease`）、clone 到缺失/空目录成功并注册而到非空目录被拒、`/api/git/{action}` 路由（运行中会话 409 而只读仍可用、破坏性动作缺 confirm 400、未知动作 404、空 workspace 400）、`/api/new` 带 `worktree` 的成功与失败路径（非仓库 400、已检出 400、类型错 400，失败不留空会话）、工作区列表带 `git` 摘要与 `worktree_slot` |
 | `test_config_defaults.py` | 配置默认值、全部 defaults 优先级、首次创建、CLI 优先级、`/config save`、`--no-config` |
 | `test_model_info.py` | 模型能力目录、fallback、模态、上下文用量、远程解析、图片预检、模型能力向导、`/model info` |
 | `test_auto_compact.py` | 8 档自动压缩、自定义覆盖、空闲压缩、配置持久化、`/compact auto|idle` |

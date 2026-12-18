@@ -1138,6 +1138,11 @@ CHECK = r'''
   tcSummary(tcData.run,'abcd5678');
   check(tc('summary').textContent.includes('耗时 200s/1000s'),'全局摘要耗时应带上限 '+tc('summary').textContent.slice(0,200));
   check(tc('summary').querySelector('details')?.open===false,'全局摘要默认收起');
+  // 折叠的摘要那行和上面三行实时状态之间要留出空隙，不能贴着。
+  {
+    const gap=parseFloat(getComputedStyle(tc('summary')).marginTop)||0;
+    check(gap>=6,'摘要与上面实时状态的间距太小：'+gap+'px');
+  }
   // 标题行不标异常：那行一秒一变红，异常只在下面的「近期异常及重试」里列。
   {
     const saved = tcData.run.timeline;
@@ -1476,6 +1481,450 @@ CHECK = r'''
   }
   inputEl.value='拒绝';el('guide-send').click();await tick();check(inputEl.value==='拒绝','失败保留草稿');
   guidedPane.busy=false;syncSessionControls();check(el('guide-send').hidden&&el('guide-interrupt').hidden,'空闲隐藏引导');
+  {
+    // 工作区右键菜单的 git 区块 + 工作空间管理面板。
+    const priorApi=api, priorList=workspaceList, priorRows=sessionRows, priorLoad=loadSessions;
+    loadSessions=async()=>{};
+    const gblock=el('workspace-git-block');
+    // 看「真的画出来了没有」：只看 hidden 属性会被 `.session-menu button{display:block}`
+    // 这种规则骗过去（属性标了但元素照样显示，菜单里所有项都露出来）。
+    const shown=id=>{const b=el(id);return !!b && getComputedStyle(b).display!=='none';};
+    workspaceList=[
+      {workspace:'/tmp/plain',name:'plain',dir:'plain',pinned:false,git:{available:true,is_git:false}},
+      {workspace:'/tmp/repo',name:'repo',dir:'repo',pinned:false,git:{available:true,is_git:true,branch:'main',repo_root:'/tmp/repo',worktree:false}},
+      {workspace:'/tmp/wt',name:'wt',dir:'wt',pinned:false,git:{available:true,is_git:true,branch:'feat',repo_root:'/tmp/repo',worktree:true}},
+    ];
+    sessionRows=[];renderSessionRows();
+    const headOf=path=>[...document.querySelectorAll('.session-workspace-head')].find(h=>h.title===path);
+    const fireMenu=path=>headOf(path).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:20,clientY:20}));
+    check(headOf('/tmp/repo').textContent.includes('⎇ main'),'组头缺少分支标记 '+headOf('/tmp/repo').textContent);
+    check(headOf('/tmp/wt').textContent.includes('worktree'),'worktree 组头未标注');
+    fireMenu('/tmp/plain');await tick();
+    check(!el('workspace-menu').hidden && !gblock.hidden,'非仓库工作区没有 git 区块');
+    check(shown('workspace-git-init')&&shown('workspace-git-clone'),'未初始化只该给初始化与拉取');
+    check(!shown('workspace-git-manage')&&!shown('workspace-git-commit')&&!shown('workspace-git-push')&&!shown('workspace-git-worktree')&&!shown('workspace-git-worktrees'),'未初始化的仓库项不该出现');
+    fireMenu('/tmp/repo');await tick();
+    check(!shown('workspace-git-init')&&!shown('workspace-git-clone'),'已是仓库还显示初始化');
+    check(shown('workspace-git-manage')&&shown('workspace-git-commit')&&shown('workspace-git-pull')&&shown('workspace-git-push')&&shown('workspace-git-branch')&&shown('workspace-git-worktree')&&shown('workspace-git-worktrees'),'仓库项缺失');
+    const gitCalls=[];
+    const statusFixture={ok:true,available:true,is_git:true,branch:'main',detached:false,repo_root:'/tmp/repo',worktree:false,upstream:'origin/main',ahead:1,behind:0,staged:1,unstaged:2,untracked:1,conflict:0,truncated:false,unborn:false,
+      remote_url:'https://example.com/r.git',worktree_slot:'/home/u/.benben-agent/worktrees/repo-abc123',
+      files:[{path:'a.txt',index:'M ',staged:true,unstaged:true,untracked:false,conflict:false},
+             {path:'b.txt',index:'??',staged:false,unstaged:false,untracked:true,conflict:false}]};
+    api=async(path,body)=>{gitCalls.push([path,body]);
+      if(path==='/api/git/status')return statusFixture;
+      if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[{name:'main',upstream:'origin/main',subject:'',current:true},{name:'dev',upstream:'',subject:'',current:false}],remote:['origin/main','origin/feat']};
+      if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[{path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true},{path:'/home/u/.benben-agent/worktrees/repo-abc123/dev',branch:'dev',main:false,current:false,managed:true,exists:true}]};
+      if(path==='/api/git/checkout')return {ok:true,branch:body.branch};
+      if(path==='/api/git/worktree_add')return {ok:true,path:body.path,branch:body.branch};
+      throw Error(path);};
+    // 新建 worktree：默认路径来自后端给的 worktree_slot
+    el('workspace-git-worktree').click();await tick();
+    check(!el('wk-form-modal').hidden,'新建 worktree 弹窗未打开');
+    const pathField=el('wk-form-fields').querySelector('input[data-key="path"]');
+    check(pathField && pathField.value.startsWith('/home/u/.benben-agent/worktrees/repo-abc123/'),'worktree 默认路径不是配置目录 '+ (pathField&&pathField.value));
+    // 起点分支是下拉（wkFormAsk 的 select 字段）：第一项是当前 HEAD，后面是本地分支
+    const startSel=el('wk-form-fields').querySelector('select[data-key="start"]');
+    check(startSel && startSel.options.length===3
+      && startSel.options[0].textContent.includes('HEAD')
+      && startSel.options[1].value==='main' && startSel.options[2].value==='dev',
+      '新建 worktree 弹窗缺少起点分支下拉 '
+      + (startSel ? [...startSel.options].map(o=>o.value).join(',') : '无'));
+    // 填一个不存在的分支 + 选起点，提交时 worktree_add 带上 start
+    el('wk-form-fields').querySelector('input[data-key="branch"]').value='wt-brand-new';
+    startSel.value='dev';
+    el('wk-form-ok').click();await tick();await tick();
+    const addCall=gitCalls.filter(c=>c[0]==='/api/git/worktree_add').pop();
+    check(addCall && addCall[1].branch==='wt-brand-new' && addCall[1].start==='dev',
+      'worktree_add 没带上起点 start '+JSON.stringify(addCall&&addCall[1]));
+    // 已存在的分支（dev 在上面的 worktree 列表里被占用…这里用 main 之外的重名分支）
+    fireMenu('/tmp/repo');await tick();el('workspace-git-worktree').click();await tick();
+    el('wk-form-fields').querySelector('input[data-key="branch"]').value='dev';
+    el('wk-form-fields').querySelector('select[data-key="start"]').value='main';
+    el('wk-form-ok').click();await tick();await tick();
+    const addCall2=gitCalls.filter(c=>c[0]==='/api/git/worktree_add').pop();
+    check(addCall2 && addCall2[1].branch==='dev' && !addCall2[1].start,
+      '已有分支不该带起点 '+JSON.stringify(addCall2&&addCall2[1]));
+    el('wk-form-cancel').click();
+    // 切换分支：列出本地分支并支持新建
+    fireMenu('/tmp/repo');await tick();el('workspace-git-branch').click();await tick();
+    check(el('wk-form-list').querySelectorAll('input[type=radio]').length===2,'分支列表缺项');
+    check(el('wk-form-fields').querySelector('input[data-key="branch"]'),'切分支缺少新建输入框');
+    el('wk-form-cancel').click();
+    // worktree 管理：列出所有 worktree + 关联会话，勾选批量删除
+    {
+      const wtCalls=[];
+      api=async(path,body)=>{
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[
+          {path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true,
+           sessions:[{uuid:'aaaa1111',title:'主分支会话',archived:false}]},
+          {path:'/home/u/.benben-agent/worktrees/repo-abc123/feat-x1',branch:'feat/x1',main:false,current:false,managed:true,exists:true,
+           sessions:[{uuid:'bbbb2222',title:'worktree 会话',archived:false}]},
+          {path:'/home/u/.benben-agent/worktrees/repo-abc123/gone',branch:'gone',main:false,current:false,managed:true,exists:false,sessions:[]}]};
+        if(path==='/api/git/worktree_purge'){wtCalls.push(body);return {ok:true,removed:body.paths,kept:[],removed_sessions:1};}
+        throw Error(path);
+      };
+      const priorConfirm=askConfirm; askConfirm=async()=>true;
+      fireMenu('/tmp/repo');await tick();el('workspace-git-worktrees').click();await tick();
+      check(!el('wt-modal').hidden,'worktree 管理弹窗未打开');
+      const rows=[...el('wt-list').querySelectorAll('input[type=checkbox]')];
+      check(rows.length===3 && rows[0].disabled && !rows[1].disabled && !rows[2].disabled,
+        'worktree 列表勾选框不对（主仓库应禁用）：'+JSON.stringify(rows.map(r=>[r.dataset.path,r.disabled])));
+      check(el('wt-list').textContent.includes('主分支会话') && el('wt-list').textContent.includes('worktree 会话'),
+        'worktree 列表没显示关联会话：'+el('wt-list').textContent.slice(0,200));
+      check(el('wt-list').textContent.includes('目录已不存在'),'没标出目录已不存在');
+      check(el('wt-sessions').checked && !el('wt-force').checked,'默认应勾「同时删除会话」、不勾强制');
+      check(el('wt-delete').disabled,'没勾选 worktree 时删除按钮应禁用');
+      // 勾选两个 worktree 后删除
+      rows[1].checked=true; rows[1].dispatchEvent(new Event('change'));
+      rows[2].checked=true; rows[2].dispatchEvent(new Event('change'));
+      check(!el('wt-delete').disabled && el('wt-delete').textContent.includes('(2)'),
+        '勾选后按钮文案/状态不对：'+el('wt-delete').textContent);
+      el('wt-delete').click();await tick();await tick();
+      check(wtCalls.length===1 && wtCalls[0].paths.length===2 && wtCalls[0].sessions===true
+        && wtCalls[0].force===false && wtCalls[0].confirm===true,
+        'worktree_purge 请求不对 '+JSON.stringify(wtCalls[0]));
+      // 取消勾选「同时删除会话」
+      fireMenu('/tmp/repo');await tick();el('workspace-git-worktrees').click();await tick();
+      const rows2=[...el('wt-list').querySelectorAll('input[type=checkbox]')];
+      rows2[1].checked=true; rows2[1].dispatchEvent(new Event('change'));
+      el('wt-sessions').checked=false;
+      el('wt-delete').click();await tick();await tick();
+      check(wtCalls.length===2 && wtCalls[1].sessions===false,
+        '取消「同时删除会话」后 sessions 应传 false '+JSON.stringify(wtCalls[1]));
+      // 勾强制
+      fireMenu('/tmp/repo');await tick();el('workspace-git-worktrees').click();await tick();
+      const rows3=[...el('wt-list').querySelectorAll('input[type=checkbox]')];
+      rows3[1].checked=true; rows3[1].dispatchEvent(new Event('change'));
+      el('wt-force').checked=true;
+      el('wt-delete').click();await tick();await tick();
+      check(wtCalls.length===3 && wtCalls[2].force===true,
+        '勾强制后 force 应传 true '+JSON.stringify(wtCalls[2]));
+      el('wt-cancel').click();
+      check(el('wt-modal').hidden,'关闭按钮没关掉弹窗');
+      askConfirm=priorConfirm;
+      api=async(path,body)=>{gitCalls.push([path,body]);
+        if(path==='/api/git/status')return statusFixture;
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[{name:'main',upstream:'origin/main',subject:'',current:true},{name:'dev',upstream:'',subject:'',current:false}],remote:['origin/main','origin/feat']};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[{path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true,sessions:[]},{path:'/home/u/.benben-agent/worktrees/repo-abc123/dev',branch:'dev',main:false,current:false,managed:true,exists:true,sessions:[]}]};
+        if(path==='/api/git/checkout')return {ok:true,branch:body.branch};
+        if(path==='/api/git/worktree_add')return {ok:true,path:body.path,branch:body.branch};
+        throw Error(path);};
+    }
+    // 管理面板
+    fireMenu('/tmp/repo');await tick();el('workspace-git-manage').click();await tick();
+    check(!el('workspace-git-modal').hidden,'管理面板未打开');
+    check(el('wsgit-overview').textContent.includes('分支 main') && el('wsgit-overview').textContent.includes('领先 1'),'概览未显示分支/领先落后 '+el('wsgit-overview').textContent);
+    check(el('wsgit-overview').textContent.includes('改动 2'),'概览未显示改动数 '+el('wsgit-overview').textContent);
+    check(el('wsgit-commit').querySelectorAll('input[data-path]').length===2,'提交区缺少文件勾选');
+    check(el('wsgit-branches').textContent.includes('dev'),'分支区缺本地分支');
+    check(el('wsgit-worktrees').textContent.includes('管理目录'),'worktree 区未标管理目录');
+    check(el('wsgit-remote').textContent.includes('https://example.com/r.git'),'远端区未显示地址');
+    // 远端区的克隆入口：点开先问地址与目标目录
+    check([...el('wsgit-remote').querySelectorAll('button')].some(b=>b.textContent.includes('从远端地址拉取')),
+      '管理面板缺少克隆入口');
+    const cloneBtn=[...el('wsgit-remote').querySelectorAll('button')].find(b=>b.textContent.includes('从远端地址拉取'));
+    cloneBtn.click();await tick();
+    check(!el('wk-form-modal').hidden,'克隆弹窗未打开');
+    const cloneFields=el('wk-form-fields');
+    check(cloneFields.querySelector('input[data-key="url"]') && cloneFields.querySelector('input[data-key="target"]'),
+      '克隆弹窗缺少地址/目标目录输入');
+    check(cloneFields.querySelector('input[data-key="target"]').value==='/tmp/repo','克隆目标目录未预填当前工作区');
+    el('wk-form-cancel').click();await tick();
+    check(el('wk-form-modal').hidden,'取消后克隆弹窗没关');
+    // 提交列表里的「查看差异」：打开单独的差异弹窗，逐行着色
+    {
+      const diffCalls=[];
+      const savedApi=api;
+      api=async(path,body)=>{
+        if(path==='/api/git/diff'){diffCalls.push(body);
+          return {ok:true,path:body.path,truncated:false,
+            diff:'diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n'};}
+        if(path==='/api/git/status')return statusFixture;
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+        throw Error(path);};
+      const viewBtn=[...el('wsgit-commit').querySelectorAll('button')].find(b=>b.textContent.includes('查看差异'));
+      check(!!viewBtn,'提交列表缺少「查看差异」按钮');
+      viewBtn.click();await tick();await tick();
+      check(diffCalls.length===1 && diffCalls[0].path==='a.txt' && diffCalls[0].staged===false,
+        '查看差异请求不对 '+JSON.stringify(diffCalls));
+      check(!el('diff-modal').hidden,'差异弹窗没打开');
+      check(!el('wsgit-commit').querySelector('.wk-diff'),'不该再在列表里内联展开 diff');
+      const lines=[...el('diff-body').querySelectorAll('.diff-line')];
+      const cls=(text)=>lines.find(n=>n.textContent===text)?.className||'';
+      check(el('diff-body').textContent.includes('+new') && el('diff-title').textContent.includes('a.txt'),
+        '差异弹窗内容/标题不对：'+el('diff-title').textContent);
+      check(cls('+new').includes('add') && cls('-old').includes('del'),
+        '加减行没有分别着色：'+JSON.stringify([cls('+new'),cls('-old')]));
+      check(cls('@@ -1 +1 @@').includes('hunk') && cls('diff --git a/a.txt b/a.txt').includes('meta'),
+        '文件头或 @@ 行着色不对');
+      const colors=new Set(['add','del','hunk'].map(k=>{
+        const n=lines.find(x=>x.className.includes(k));
+        return n?getComputedStyle(n).color:'';
+      }));
+      check(colors.size===3 && !colors.has(''),'三种行颜色没区分开：'+JSON.stringify([...colors]));
+      el('diff-close').click();await tick();
+      check(el('diff-modal').hidden,'关闭按钮没关掉差异弹窗');
+      // 并排对比：同一个 diff 拆成左右两栏（左旧右新），删/增并到同一行
+      {
+        const splitCallsBefore=diffCalls.length;
+        await openDiffModal('a.txt', false);
+        check(diffCalls.length===splitCallsBefore+1,'打开差异应重新取一次');
+        el('diff-mode').click();await tick();
+        check(el('diff-body').classList.contains('split'),'切并排后没加 split 类');
+        const rows=[...el('diff-body').querySelectorAll('.dsplit-row')];
+        check(rows.length===1,'并排行数不对（删+增应并成一行）：'+rows.length);
+        const codes=[...rows[0].querySelectorAll('.dsplit-code')];
+        check(codes.length===2 && codes[0].textContent.includes('old')
+          && codes[0].className.includes('del')
+          && codes[1].textContent.includes('new') && codes[1].className.includes('add'),
+          '并排没有把删/增并成左右一对：'+rows[0].textContent);
+        const nums=[...rows[0].querySelectorAll('.dsplit-no')].map(n=>n.textContent);
+        check(nums[0]==='1' && nums[1]==='1','并排行号不对 '+JSON.stringify(nums));
+        check(el('diff-mode').textContent.includes('单列'),'并排时按钮应提示切回单列：'+el('diff-mode').textContent);
+        check(diffCalls.length===splitCallsBefore+1,'切换视图不该再发请求');
+        el('diff-mode').click();await tick();
+        check(!el('diff-body').classList.contains('split')
+          && el('diff-body').querySelectorAll('.diff-line').length>0,'切回单列没恢复');
+        check(el('diff-mode').textContent.includes('并排'),'单列时按钮应提示切到并排');
+        // 弹窗宽度跟着窗口走（不再写死 900px），窄屏也不横向溢出
+        {
+          const card=document.querySelector('#diff-modal .modal-card');
+          const box=card.getBoundingClientRect();
+          check(card.classList.contains('diff-card'),'差异弹窗缺 diff-card 类');
+          check(box.width>=innerWidth*0.9 || innerWidth<500,
+            '差异弹窗宽度没有跟窗口走：'+Math.round(box.width)+' / '+innerWidth);
+          check(box.right<=innerWidth+1 && box.left>=-1,'差异弹窗横向溢出：'+JSON.stringify([box.left,box.right]));
+          check(getComputedStyle(el('diff-body')).maxHeight==='none',
+            '内容区不该有固定 max-height（应由 flex 撑满）');
+        }
+      }
+      // 暂存区的文件：带 staged:true 再取一次
+      api=async(path,body)=>{
+        if(path==='/api/git/diff'){diffCalls.push(body);return {ok:true,path:body.path,diff:'@@ -1 +1 @@\n+x\n',truncated:false};}
+        throw Error(path);};
+      await openDiffModal('b.txt', true);
+      const lastCall=diffCalls[diffCalls.length-1];
+      check(lastCall.path==='b.txt' && lastCall.staged===true && el('diff-note').textContent.includes('已暂存'),
+        '暂存区差异的请求/说明不对 '+JSON.stringify(lastCall));
+      el('diff-modal').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      check(el('diff-modal').hidden,'点遮罩没关掉差异弹窗');
+      api=savedApi;
+    }
+    // 提交：只提交勾选的文件
+    el('wsgit-commit').querySelectorAll('input[data-path]')[1].checked=false;
+    el('wsgit-commit').querySelector('textarea').value='测试提交';
+    api=async(path,body)=>{gitCalls.push([path,body]);
+      if(path==='/api/git/commit')return {ok:true,commit:'abc1234',output:''};
+      if(path==='/api/git/status')return statusFixture;
+      if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+      if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+      throw Error(path);};
+    [...el('wsgit-commit').querySelectorAll('button')].find(b=>b.textContent.includes('提交所选')).click();await tick();
+    const commitCall=gitCalls.find(c=>c[0]==='/api/git/commit');
+    check(commitCall && commitCall[1].paths.length===1 && commitCall[1].paths[0]==='a.txt' && commitCall[1].message==='测试提交','提交未按勾选发送 '+JSON.stringify(commitCall));
+    // 未初始化态
+    api=async(path)=>{if(path==='/api/git/status')return {ok:true,available:true,is_git:false,branch:'',files:[]};throw Error(path);};
+    wsgitClose();await wsgitOpen('/tmp/plain');
+    check(!el('wsgit-uninit').hidden && !el('wsgit-init').hidden && el('wsgit-body').hidden,'未初始化面板显示不对');
+    wsgitClose();
+    // 任务中心 git 行 + 回合历史里的分支记录
+    api=async(path,body)=>{gitCalls.push([path,body]);
+      if(path==='/api/git/status')return {...statusFixture,workspace:'/tmp/repo'};
+      if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+      if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+      throw Error(path);};
+    const gitTasks={...fixture,git:{...statusFixture,workspace:'/tmp/repo'},
+      run:{...fixture.run,turn:'r9',live:false,git_start:{branch:'main',changes:1,worktree:false},
+           git_end:{branch:'dev',changes:3,worktree:true}}};
+    api=async(path,body)=>{gitCalls.push([path,body]);
+      if(path==='/api/tasks')return gitTasks;
+      if(path==='/api/git/status')return {...statusFixture,workspace:'/tmp/repo'};
+      if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+      if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+      throw Error(path);};
+    tcShow(0,false);await tcLoad('abcd5678');
+    check(!el('tc-git').hidden && el('tc-git').textContent.includes('⎇ main') && el('tc-git').textContent.includes('改动 2'),'任务中心 git 行未渲染 '+el('tc-git').textContent);
+    check(el('tc-git').textContent.includes('1 已暂存') && el('tc-git').textContent.includes('领先 1'),'任务中心 git 行缺少暂存/领先信息');
+    tcShow(3,false);await tick();
+    // 「运行」页已并进头部常驻摘要：本轮的起止分支记录现在在摘要里。
+    check(el('tc-summary').textContent.includes('本轮 分支 main（改动 1） → 分支 dev（改动 3） · worktree'),
+      '摘要缺少本轮分支记录 '+el('tc-summary').textContent.slice(0,200));
+    // 非仓库会话：那一行不显示
+    api=async(path)=>{if(path==='/api/tasks')return {...fixture,git:{available:true,is_git:false,workspace:'/tmp/plain'}};throw Error(path);};
+    await tcLoad('abcd5678');
+    check(el('tc-git').hidden,'非仓库会话不该显示 git 行');
+    tcShow(0,false);
+    // 新建会话：勾选「在新 worktree 里工作」
+    workspaceList=[];
+    newSessionWorktreeReset();
+    api=async(path,body)=>{gitCalls.push([path,body]);
+      if(path==='/api/git/status')return body.workspace==='/tmp/plain'
+        ? {ok:true,available:true,is_git:false,workspace:body.workspace}
+        : {...statusFixture,workspace:body.workspace};
+      throw Error(path);};
+    newSessionWorkspaceEl.value='/tmp/repo';
+    await newSessionWorktreeRefresh();
+    check(!el('new-session-worktree-row').hidden,'仓库工作区应给出 worktree 选项');
+    check(el('new-session-worktree-fields').hidden && !newSessionWorktreeChoice(),'没勾选不该有选择项');
+    el('new-session-worktree').checked=true;
+    newSessionWorktreeSync();
+    check(!el('new-session-worktree-fields').hidden,'勾选后应显示分支输入');
+    const suggested=el('new-session-branch').value;
+    check(/^wt-[0-9a-f]{8}$/.test(suggested),'默认分支名应为 wt-<8位>：'+suggested);
+    check(el('new-session-worktree-note').textContent.includes('/home/u/.benben-agent/worktrees/repo-abc123/'),'worktree 预览路径不是配置目录 '+el('new-session-worktree-note').textContent);
+    const wtChoice=newSessionWorktreeChoice();
+    check(wtChoice && wtChoice.branch===suggested,'worktree 选择项不对 '+JSON.stringify(wtChoice));
+    // 已有分支列表进下拉：当前分支/已被 worktree 占用的选项禁用；
+    // 选一条就检出它（不带起点），选「新建分支…」才用输入框 + 起点下拉。
+    {
+      const bStatus=async(path,body)=>{
+        if(path==='/api/git/status')return {...statusFixture,workspace:body.workspace};
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[
+          {name:'main',upstream:'origin/main',subject:'',current:true},
+          {name:'dev',upstream:'',subject:'',current:false},
+          {name:'busy',upstream:'',subject:'',current:false}],remote:[]};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[
+          {path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true,sessions:[]},
+          {path:'/home/u/.benben-agent/worktrees/repo-abc123/busy',branch:'busy',main:false,current:false,managed:true,exists:true,sessions:[]}]};
+        throw Error(path);
+      };
+      const savedApi2=api;
+      api=bStatus;
+      newSessionWorkspaceEl.value='/tmp/repo';
+      await newSessionWorktreeRefresh();
+      el('new-session-worktree').checked=true;
+      newSessionWorktreeSync();
+      const opts=[...el('new-session-branch-pick').options];
+      check(opts.map(o=>o.value).join(',')==='' + ',main,dev,busy',
+        '分支下拉项不对：'+opts.map(o=>o.value).join(','));
+      check(opts.find(o=>o.value==='main').disabled && opts.find(o=>o.value==='busy').disabled
+        && !opts.find(o=>o.value==='dev').disabled,
+        '当前分支/已占用分支应禁用');
+      // 选已有分支：名字输入框和起点都收起来，choice 只带 branch
+      el('new-session-branch-pick').value='dev';
+      el('new-session-branch-pick').dispatchEvent(new Event('change'));
+      newSessionWorktreeSync();
+      check(el('new-session-branch').hidden && el('new-session-branch-start').hidden,
+        '选已有分支时不该还显示名字/起点输入');
+      const devChoice=newSessionWorktreeChoice();
+      check(devChoice && devChoice.branch==='dev' && !devChoice.start,
+        '选已有分支的 choice 不对 '+JSON.stringify(devChoice));
+      // 回到「新建分支…」：名字框和起点下拉都出现，且起点含本地分支
+      el('new-session-branch-pick').value='';
+      el('new-session-branch-pick').dispatchEvent(new Event('change'));
+      newSessionWorktreeSync();
+      check(!el('new-session-branch').hidden && !el('new-session-branch-start').hidden,
+        '新建分支时名字/起点输入应可见');
+      const startOpts=[...el('new-session-branch-start').options].map(o=>o.value);
+      check(startOpts.join(',')==='' + ',main,dev,busy', '起点下拉项不对：'+startOpts.join(','));
+      el('new-session-branch-start').value='dev';
+      el('new-session-branch-start').dispatchEvent(new Event('change'));
+      const nameNow=el('new-session-branch').value;
+      newSessionWorktreeSync();
+      const newChoice=newSessionWorktreeChoice();
+      check(newChoice && newChoice.branch===nameNow && newChoice.start==='dev',
+        '新建分支的 choice 应带起点：'+JSON.stringify(newChoice));
+      // 手打的名字刚好是已有分支：不带起点（后端会拒绝已存在+起点）
+      el('new-session-branch').value='dev';
+      newSessionWorktreeSync();
+      check(!newSessionWorktreeChoice().start,'已有分支不该带起点 '+JSON.stringify(newSessionWorktreeChoice()));
+      api=savedApi2;
+      el('new-session-branch-pick').value='';
+      el('new-session-branch-start').value='';
+      el('new-session-branch').value='wt-aaaaaaaa';
+      newSessionWorktreeSync();
+    }
+    // 非仓库工作区：选项消失，选择项为空
+    newSessionWorkspaceEl.value='/tmp/plain';
+    await newSessionWorktreeRefresh();
+    check(el('new-session-worktree-row').hidden && !newSessionWorktreeChoice(),'非仓库工作区不该给 worktree 选项');
+    // 提交时带上 worktree 参数
+    const newBodies=[];
+    api=async(path,body)=>{newBodies.push([path,body]);
+      if(path==='/api/git/status')return {...statusFixture,workspace:body.workspace};
+      if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[
+        {name:'main',upstream:'origin/main',subject:'',current:true},
+        {name:'dev',upstream:'',subject:'',current:false}],remote:[]};
+      if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[
+        {path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true,sessions:[]}]};
+      if(path==='/api/workspace/register')return {ok:true};
+      if(path==='/api/new')return {session:'abcd5678',workspace:'/home/u/.benben-agent/worktrees/repo-abc123/'+wkBranchSlug(body.worktree&&body.worktree.branch||'')};
+      throw Error(path);};
+    newSessionWorkspaceEl.value='/tmp/repo';
+    await newSessionWorktreeRefresh();
+    el('new-session-worktree').checked=true;
+    newSessionBranchEl.value='feat/x1';
+    // 新建分支 + 指定起点：/api/new 的 worktree 里要带上 start
+    el('new-session-branch-start').value='dev';
+    el('new-session-branch-start').dispatchEvent(new Event('change'));
+    newSessionWorktreeSync();
+    await newSession('/tmp/repo',true,'',newSessionWorktreeChoice());
+    const newBody=newBodies.find(c=>c[0]==='/api/new');
+    check(newBody && newBody[1].worktree && newBody[1].worktree.branch==='feat/x1','/api/new 未带上 worktree 参数 '+JSON.stringify(newBody));
+    check(newBody[1].worktree.start==='dev','/api/new 未带上起点 start '+JSON.stringify(newBody[1].worktree));
+    check(currentWorkspace.includes('/worktrees/repo-abc123/feat-x1'),'新会话工作目录没切到 worktree：'+currentWorkspace);
+    api=priorApi;workspaceList=priorList;sessionRows=priorRows;loadSessions=priorLoad;renderSessionRows();
+  }
+  {
+    // worktree 会话归到仓库那一组（侧栏只一个组），行上有分支 chip；
+    // 删除工作区时弹出多选，默认勾选所有 worktree，用户可以取消勾选。
+    const priorApi=api, priorList=workspaceList, priorRows=sessionRows, priorLoad=loadSessions;
+    const priorCounts=workspaceSessionCounts;
+    loadSessions=async()=>{};
+    workspaceList=[{workspace:'/tmp/repo',name:'repo',dir:'repo',pinned:false,
+      git:{available:true,is_git:true,branch:'main',repo_root:'/tmp/repo',worktree:false}}];
+    sessionRows=[
+      {uuid:'s1',title:'主分支会话',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
+       workspace_name:'repo',workspace_group_name:'repo',worktree_branch:''},
+      {uuid:'s2',title:'worktree 会话',workspace:'/tmp/wt',workspace_group:'/tmp/repo',
+       workspace_name:'wt',workspace_group_name:'repo',worktree_branch:'feat/x1'},
+    ];
+    renderSessionRows();
+    const heads=[...document.querySelectorAll('.session-workspace-head')];
+    check(heads.length===1 && heads[0].title==='/tmp/repo',
+      'worktree 会话没归到仓库组：'+heads.map(h=>h.title).join(','));
+    const chips=[...document.querySelectorAll('.session .worktree-chip')];
+    check(chips.length===1 && chips[0].textContent==='⎇ feat/x1',
+      'worktree 会话缺分支 chip：'+chips.map(c=>c.textContent).join(','));
+    // 删除工作区：多选弹窗，默认全选 worktree
+    workspaceSessionCounts={'/tmp/repo':1,'/tmp/wt':1};
+    const calls=[]; let deleted=null;
+    api=async(path,body)=>{
+      calls.push([path,body]);
+      if(path==='/api/git/worktrees')return {ok:true,worktrees:[
+        {path:'/tmp/repo',branch:'main',main:true},
+        {path:'/tmp/wt',branch:'feat/x1',main:false}]};
+      if(path==='/api/workspace/delete'){deleted=body;return {ok:true,removed_sessions:2,worktrees_removed:['/tmp/wt'],worktrees_kept:[]};}
+      throw Error(path);
+    };
+    const head=()=>document.querySelector('.session-workspace-head');
+    const openMenu=async()=>{head().dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:20,clientY:20}));await tick();};
+    await openMenu();el('workspace-delete').click();await tick();
+    const boxes=[...el('prompt-choices').querySelectorAll('input[type=checkbox]')];
+    check(!el('prompt-choices').hidden && boxes.length===1 && boxes[0].checked
+      && boxes[0].value==='/tmp/wt','删除弹窗未列出 worktree 或没默认勾选 '+JSON.stringify(boxes.map(b=>[b.value,b.checked])));
+    el('prompt-ok').click();await tick();await tick();
+    check(deleted && Array.isArray(deleted.worktrees) && deleted.worktrees.join(',')==='/tmp/wt',
+      '默认应把所有 worktree 一起删：'+JSON.stringify(deleted&&deleted.worktrees));
+    // 取消勾选：只删工作区本身，worktree 留着
+    deleted=null;
+    await openMenu();el('workspace-delete').click();await tick();
+    const box2=[...el('prompt-choices').querySelectorAll('input[type=checkbox]')][0];
+    check(box2 && box2.checked,'第二次弹窗同样默认勾选');
+    box2.checked=false;
+    el('prompt-ok').click();await tick();await tick();
+    check(deleted && Array.isArray(deleted.worktrees) && deleted.worktrees.length===0,
+      '取消勾选后不该删 worktree：'+JSON.stringify(deleted&&deleted.worktrees));
+    // 弹窗里取消：什么都不发
+    deleted=null;
+    await openMenu();el('workspace-delete').click();await tick();
+    el('prompt-cancel').click();await tick();await tick();
+    check(deleted===null,'取消弹窗后仍发了删除请求');
+    api=priorApi;workspaceList=priorList;sessionRows=priorRows;loadSessions=priorLoad;
+    workspaceSessionCounts=priorCounts;renderSessionRows();
+  }
   {
     // 恢复回收站里某个"原工作区已经不在了"的会话：要给出提示，不能只说已恢复。
     const priorApi=api, priorLoad=loadSessions;

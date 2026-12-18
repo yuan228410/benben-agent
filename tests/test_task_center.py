@@ -434,6 +434,27 @@ class Tasks(unittest.TestCase):
         self.assertEqual(body['agents_history'],[])
         self.assertEqual(post(action='agents_history',value={'delete':['none']})[0],400)
 
+    def test_tasks_api_exposes_git(self):
+        a,ws=self.a,self.ws
+        repo=Path(self.root)/'api-git-repo'; repo.mkdir()
+        a._git_run(str(repo),['init','-q'])
+        a._git_run(str(repo),['-c','user.email=t@e','-c','user.name=t','commit','-q','--allow-empty','-m','init'])
+        (repo/'api-git.txt').write_text('x')
+        web=a.WebSession(ws.session_uuid,self.history[0],conn_resolver=None,client_factory=None,timeout_applier=None,default_workspace=ws)
+        web.bind_workspace(str(repo))
+        results=[]
+        request=SimpleNamespace(app=SimpleNamespace(workspace=ws,registry=SimpleNamespace(ensure=lambda _:web)),
+                                _json=lambda status,x:results.append((status,x)),_error=lambda status,x:results.append((status,x)),require_idle=lambda *_:True)
+        a._git_cache_clear()
+        a.route_post_api_tasks(request,SimpleNamespace(body=dict(session=web.uuid)))
+        status,body=results[-1]
+        self.assertEqual(status,200)
+        self.assertTrue(body['git']['is_git'])
+        self.assertTrue(body['git']['branch'])
+        self.assertEqual(body['git']['workspace'],str(repo))
+        self.assertEqual(body['git']['untracked'],1,body['git'])
+        self.assertEqual(len(body['git']['files']),1)
+
     def test_batches_and_guards(self):
         a,w=self.a,self.ws
         w.todo([dict(title='one',status='completed'),dict(title='two')],0)
@@ -518,6 +539,29 @@ class Tasks(unittest.TestCase):
         self.assertEqual(len(sent),2)
         self.assertNotIn('Before finishing',str(sent))
         self.assertIn('in_progress',self.ws.todo())
+
+    def test_git_snapshot_in_turn(self):
+        a=self.a
+        # 一个全新的仓库：分支名读得到，改动统计随工作区变化。
+        repo=Path(self.root)/'gitrepo'; repo.mkdir()
+        a._git_run(str(repo),['init','-q'])
+        a._git_run(str(repo),['-c','user.email=t@e','-c','user.name=t','commit','-q','--allow-empty','-m','init'])
+        (repo/'new.txt').write_text('x')
+        a._git_cache_clear()
+        snap=a._run_git_snapshot(SimpleNamespace(root=str(repo)))
+        self.assertTrue(snap['branch'])
+        self.assertEqual((snap['untracked'],snap['changes']),(1,1),snap)
+        # 真实回合：开始与结束各记一次。
+        root=self.ws.root
+        a._git_run(root,['init','-q'])
+        a._git_run(root,['-c','user.email=t@e','-c','user.name=t','commit','-q','--allow-empty','-m','init'])
+        a._git_cache_clear()
+        self.assertTrue(self.run_script([dict(role='assistant',content='ok')]))
+        run=a._last_run(self.ws,self.ws.session_uuid)
+        for key in ('git_start','git_end'):
+            self.assertIn(key,run)
+            self.assertTrue(run[key]['branch'])
+            self.assertFalse(run[key]['detached'])
 
     def test_reminders_never_intervene(self):
         sent=[]
