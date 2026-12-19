@@ -47872,10 +47872,24 @@ try {
      块自己一律 margin:0，不再出现 -2px/-4px 那种互相压叠的负间距；
      --msg-pad 所有块的内容左缘离容器左缘的距离，统一规则是
        border-left + padding-left = --msg-pad，粗细不同的左边条自动换算；
-     --msg-max 左对齐块的宽度上限，窄屏那档在 @media(max-width:760px) 里放宽。 */
+     --msg-max 左对齐块的宽度上限 = 一条阅读列（--read-col，约 82 字符），窄屏那档放宽到 98%。 */
   --msg-gap: 10px;
   --msg-pad: 12px;
-  --msg-max: 95%;
+  /* 阅读列：长回答不再一路铺到 95%（内容多宽就多宽，右缘一条锯齿），封在
+     46rem = 736px（14px 正文下约 82 个字符）。
+     两个实测出来的取舍：
+     - 用 rem 而不是 ch —— ch 跟着写字号走，12px 的 thinking-block 会和 14px 的
+       气泡算出两个不同的列宽（实测 580px vs 677px）；阅读列是同一根线，
+       必须是一个物理宽度。
+     - 46rem 而不是更窄的 42rem —— 输入框下面那排控件（模型/机器人两个下拉、
+       计划模式、目标、高级 + 压缩/发送）在 672px 时会被挤成两行（实测
+       composer-bar 高度 68 → 35），46rem 刚好一行放下。
+     日志区靠 padding-inline 把内容挤成这条居中的列，输入区
+     （.composer-box / .composer-bar / #tc-bar）用 margin-inline 停在同一根线上
+     ——「消息左缘 == 输入框左缘」这条老规矩仍然成立，只是两边从贴左改成居中。 */
+  --read-col: 46rem;
+  --read-gap: 12px;   /* 列装不下时留的最小边距（窄屏） */
+  --msg-max: min(100%, var(--read-col));
   /* 字号拉开层级：11 说明文字、12 次要标签、13 正文、15 标题。
      侧栏原来标题 12、工作区 11、会话 12 全都挤在 1px 内，读不出结构。 */
   --fs-2xs: 10px;   /* 极小标注：ID、序号、时间戳 */
@@ -47914,7 +47928,7 @@ try {
   --accent-bg: #e2e8f7;
   --accent-bg-3: #eef2fa;
   --accent-border: #bac6e4;
-  --user-bubble: #e4e9f6;
+  --user-bubble: #f2f5f9;
   --danger: #d52525;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
@@ -48454,7 +48468,10 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px var(--sp-3) 4px; display: flex; flex-direction: column; gap: var(--msg-gap); }
+/* 阅读列居中：左右 padding 用同一个式子算出，列就落在正中间。
+   列装不下时（任务中心开着 + 窗口窄）退到 --read-gap 这条最小边距，
+   不再一路压到贴边。 */
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px max(var(--read-gap), calc((100% - var(--read-col)) / 2)) var(--sp-3) max(var(--read-gap), calc((100% - var(--read-col)) / 2)); display: flex; flex-direction: column; gap: var(--msg-gap); }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -48465,7 +48482,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 会话级模型：只影响当前对话，和设置里的默认值分开；单个下拉同时展示
    提供者、模型名和能力配置状态，禁止 flex 压缩，空间一紧时允许横向滚动。 */
 .session-model { font-size: var(--fs-sm); flex: 0 0 auto; text-overflow: ellipsis; }
-#session-model { width: 240px; max-width: 60vw; }
+/* 模型下拉原来固定 240px：在一整行 1190px 的工具条上没感觉，但工具栏跟着
+   阅读列收到 736px 之后它一个人就吃掉三分之一。改成 180px（长名字仍走
+   ellipsis + title 悬浮提示）。 */
+#session-model { width: 180px; max-width: 40vw; }
 .session-model:disabled { opacity: 0.55; }
 /* 侧栏的状态圆点：跑着=强调色，等确认=琥珀，出错=红。 */
 .running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
@@ -48499,7 +48519,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .msg { max-width: 92%; margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border-radius: var(--r-md); white-space: pre-wrap; word-break: break-word; }
 /* 用户气泡靠右：不参与 12px 内容线（它自成一列），但上方多让 4px，配合 gap 把
    新一轮提问和上一轮回答拉开成 14px，一屏里一眼看出回合边界。 */
-.msg.user { align-self: flex-end; background: var(--user-bubble); padding: 7px 11px; margin: var(--sp-1) 0 0; }
+.msg.user { align-self: flex-end; max-width: var(--msg-max); background: var(--user-bubble); border: 1px solid var(--border); padding: 7px 11px; margin: var(--sp-1) 0 0; }
 .msg.user > div:first-child { display: inline; }
 /* 助手消息是 L0：白底卡片 + 1px 边框。min-width 给一个下限：卡片外形，
    但宽度只被 max-width 封了上限，内容短就缩成 90px 的小标签（「好。」）——
@@ -48660,7 +48680,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-history summary { cursor: pointer; color: var(--text-muted); }
 .plan-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--border); }
 /* 与任务中心共用一行，按输入区实际宽度压缩次要信息。 */
-#tc-bar, .composer-box { margin-inline: 4px; }
+/* 输入区（任务中心条、输入框、按钮行）和阅读列同宽同居中：消息左缘与输入框
+   左缘仍然对齐同一条线，只是这条线现在是列线而不是窗口边。 */
+#tc-bar, .composer-box, .composer-bar { margin-inline: max(var(--read-gap), calc((100% - var(--read-col)) / 2)); }
 #tc-bar { display:flex; align-items:center; gap:8px; margin-bottom:6px; container-type:inline-size; }
 .ctx-meter { display: block; flex: 0 0 auto; max-width:calc(100% - 6em - 8px); min-width:0; margin-left:auto; overflow-wrap:anywhere; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none;  font-family: var(--font-mono);}
 .ctx-meter[hidden] { display: none; }
@@ -48687,7 +48709,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 @media (max-width: 760px) {
   aside { width: 200px; padding: 10px 10px 3px; }
-  #log { padding: 12px 12px 12px 0; }
+  /* 原来这里给 #log 加右侧 padding 是给滚动条/贴边留空；现在阅读列的
+     左右边距由 .session-log 自己的 padding 对称给出，再加一层就只往右压，
+     会让消息右缘和输入框右缘差出 10px（实测）。 */
   .msg { max-width: 98%; }
   :root { --msg-max: 98%; }
   .empty-hints { gap: 6px; }
@@ -48699,7 +48723,6 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   #new, #trash-open { padding: 3px 6px; font-size: var(--fs-xs); }
   .side-subbar { margin-top: 6px; padding-top: 6px; }
   .subbar-button { padding: 3px 6px; font-size: var(--fs-2xs); }
-  #log { padding: 10px 10px 10px 0; }
   .composer-bar, .composer-left, .composer-right { gap: 6px; }
   #files-label { max-width: 90px; }
   .empty-title { font-size: var(--fs-lg); }
@@ -48934,19 +48957,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 #stop:hover { background: var(--danger-bg); }
 #stop:disabled { color: var(--text-hint); border-color: var(--border-strong); cursor: default; }
 #stop[hidden] { display: none; }
-/* 压缩是次要操作：无边框、灰字，hover 才显出底色，让发送保持唯一的实心按钮。 */
-#compact {
-  padding: 7px 12px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-dim);
-  font-size: var(--fs-md);
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-#compact:hover:not(:disabled) { background: var(--hover-2); color: var(--text-body); }
-#compact:disabled { color: var(--text-hint); cursor: default; }
+/* 压缩挪进了「⚙ 高级」：它只在上下文快满时才用，常驻在发送旁边会变成
+   第二个"看起来像主操作"的按钮。菜单里的样式走 .composer-more-action，
+   这里只留禁用态。 */
+#compact:disabled { opacity: .55; cursor: default; }
 /* 排队发送（预留位）：和"发送"同一行的次要操作。样式沿用 #compact 的
    灰字基调，hover 时才带上一点强调色，避免和实心主按钮抢视觉。
    默认 hidden，主代理需要时去掉 hidden 即可，这里只做视觉兜底。 */
@@ -49418,7 +49432,7 @@ option { background: var(--surface); color: var(--text); }
     --accent-bg: #2b3457;
     --accent-bg-3: #222a44;
     --accent-border: #3b4670;
-    --user-bubble: #2b3457;
+    --user-bubble: #23242b;
     --danger: #f87171;
     --danger-strong: #fca5a5;
     --danger-border: #7f1d1d;
@@ -49466,7 +49480,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg: #e6ecfa;
   --accent-bg-3: #f0f4fc;
   --accent-border: #bcc8e6;
-  --user-bubble: #e6ecfa;
+  --user-bubble: #f4f4f5;
   --danger: #d52525;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
@@ -49821,7 +49835,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg: #2b3457;
   --accent-bg-3: #222a44;
   --accent-border: #3b4670;
-  --user-bubble: #2b3457;
+  --user-bubble: #23242b;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -51068,13 +51082,14 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
                   <option value="max">最大</option>
                 </select>
               </div>
+              <button type="button" id="compact" class="composer-more-action"
+                      title="把较早的对话总结成摘要，减少上下文（上下文快满了才需要）">压缩上下文…</button>
               <button type="button" id="undo-last" class="composer-more-action"
                       title="把上一次 write_file / edit_file 的改动撤回（写前快照；run_command 改的不算）">撤销上一次改动…</button>
             </div>
           </details>
         </div>
         <div class="composer-right">
-          <button id="compact" type="button" title="把较早的对话总结成摘要，减少上下文">压缩</button>
           <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停">排队发送</button>
           <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束">立即引导</button>
           <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改">中断引导</button>

@@ -543,14 +543,32 @@ CHECK = r'''
   };
   function checkSides(parent,label){
     const user=parent.querySelector(':scope > .msg.user'), model=parent.querySelector(':scope > .msg.assistant');
-    check(getComputedStyle(user).maxWidth===(innerWidth<=760?'98%':'92%') && getComputedStyle(model).maxWidth===(innerWidth<=760?'98%':'95%'),label+' 气泡最大宽度');
+    // 阅读列：两侧气泡都封在同一个上限上（桌面 min(100%, 76ch)，窄屏 98%），
+    // 所以左边收窄到 76ch 后右边也跟着——不能一边 76ch 一边 92%。
+    const userMax=getComputedStyle(user).maxWidth, modelMax=getComputedStyle(model).maxWidth;
+    const narrow=innerWidth<=760;
+    check(modelMax===userMax && (narrow ? modelMax==='98%' : modelMax.startsWith('min(100%,')),
+      label+' 气泡最大宽度（阅读列）: user='+userMax+' model='+modelMax);
+    if(!narrow){
+      const measure=parseFloat(modelMax.replace(/min\(100%,\s*/, ''));
+      // 阅读列该落在「装得下输入区那一排控件、又不至于把长回答铺满」的区间
+      check(measure>=600 && measure<=820, label+' 阅读列宽度不合理：'+measure+'px');
+    }
     const u=user.getBoundingClientRect(), m=model.getBoundingClientRect(), box=parent.getBoundingClientRect();
     const composerLeft=inputEl.closest('.composer-box').getBoundingClientRect().left;
     const track=parent.classList.contains('session-log')?parent:parent.closest('.session-log');
     const right=box.left+parent.clientWidth-parseFloat(getComputedStyle(parent).paddingRight);
     check(Math.abs(u.right-right)<1 && u.left>box.left+5 && u.width<parent.clientWidth/2,label+' 用户气泡未靠右 '+[u.left,u.right,right]);
     check(Math.abs(m.left-composerLeft)<1 && m.width<parent.clientWidth/2,label+' 模型气泡左缘未对齐输入框 '+[m.left,composerLeft,box.left,parseFloat(getComputedStyle(track).paddingLeft)]);
-    check(Math.abs(m.left-track.getBoundingClientRect().left-4)<1 && parseFloat(getComputedStyle(track).paddingLeft)===4,label+' 消息区左边距未对齐输入框');
+    // 阅读列居中之后，左缘不再是固定 4px 而是「列线」：padding-left 等于
+    // (轨道宽 - 列宽)/2（窄到装不下列时退到 4px），且必须和输入框左缘是同一条线。
+    const trackCS=getComputedStyle(track);
+    const padLeft=parseFloat(trackCS.paddingLeft), padRight=parseFloat(trackCS.paddingRight);
+    const trackW=track.getBoundingClientRect().width;
+    check(Math.abs(padLeft-padRight)<1, label+' 消息区左右 padding 不对称（列没居中）：'+padLeft+'/'+padRight);
+    check(Math.abs(m.left-track.getBoundingClientRect().left-padLeft)<1,
+      label+' 消息块不在列线上 '+[m.left,track.getBoundingClientRect().left,padLeft]);
+    check(padLeft>=4 && padLeft<trackW/2, label+' 列边距异常：'+padLeft);
   }
   // 真实观察器触发预加载，响应到达前用户继续上翻。测屏幕位置而非 scrollTop。
   const initialPage = makePage(450);
@@ -2755,6 +2773,44 @@ CHECK = r'''
     }
     api=priorApi6;askConfirm=priorConfirm6;
   }
+  {
+    // 批次 B：阅读列居中、底部只有一个实心主色、「压缩」收进「⚙ 高级」。
+    visit('read-col');
+    logEl.textContent = '';
+    const ts = '2026-12-19T01:02:03.000Z';
+    addUserMessage('问题', [], false, ts);
+    addMarkdown('回答正文', [], ts);
+    const log = logEl;
+    const cs = getComputedStyle(log);
+    const padL = parseFloat(cs.paddingLeft), padR = parseFloat(cs.paddingRight);
+    check(Math.abs(padL - padR) < 1, '阅读列没居中（左右 padding 不等）：' + padL + '/' + padR);
+    const boxEl = document.querySelector('.composer-box');
+    const modelMsg = log.querySelector('.msg.assistant');
+    const userMsg = log.querySelector('.msg.user');
+    check(Math.abs(modelMsg.getBoundingClientRect().left - boxEl.getBoundingClientRect().left) < 1,
+      '消息列左缘没和输入框左缘对齐');
+    // 消息区有纵向滚动条时，滚动条会从右边吃掉一截（经典滚动条约 15px），
+    // 所以右缘允许差一个滚动条的宽度；没有滚动条时必须严丝合缝。
+    const scrollbar = log.offsetWidth - log.clientWidth;
+    check(Math.abs(userMsg.getBoundingClientRect().right - boxEl.getBoundingClientRect().right) <= scrollbar + 1,
+      '用户气泡右缘没和输入框右缘对齐：差 '
+      + Math.round(boxEl.getBoundingClientRect().right - userMsg.getBoundingClientRect().right)
+      + 'px（滚动条 ' + scrollbar + 'px）');
+    check(getComputedStyle(modelMsg).maxWidth === getComputedStyle(userMsg).maxWidth,
+      '两侧气泡宽度上限不一致：' + getComputedStyle(modelMsg).maxWidth + ' / ' + getComputedStyle(userMsg).maxWidth);
+    const barRight = [...document.querySelector('.composer-right').children].filter(n => !n.hidden);
+    const solid = barRight.filter(n => {
+      const s = getComputedStyle(n);
+      const filled = s.backgroundColor !== 'rgba(0, 0, 0, 0)' && s.backgroundColor !== 'transparent';
+      return filled && n.id === 'send';
+    });
+    check(solid.length === 1, '底部右侧应只有发送是实心主色：' + barRight.map(n => n.id).join(','));
+    check(!document.querySelector('.composer-right #compact') && !document.querySelector('.composer-left > #compact'),
+      '压缩不该还常驻在底部条上');
+    const inMore = document.querySelector('#composer-more #compact');
+    check(!!inMore, '压缩没被收进「⚙ 高级」');
+    check(inMore && inMore.textContent.includes('压缩'), '「⚙ 高级」里的压缩按钮文案不对：' + (inMore && inMore.textContent));
+  }
   // 消息显示区的布局规范：一串不同类型的块铺在一起，检查三条线。
   // 放在最后，因为它会切到一格新会话，改动 logEl 指向。
   {
@@ -2775,6 +2831,11 @@ CHECK = r'''
     const lineLeft=box.left+parseFloat(getComputedStyle(track).paddingLeft);
     check(getComputedStyle(track).rowGap==='10px','消息区未用统一的 10px 间距：'+getComputedStyle(track).rowGap);
     const leftAligned=[...track.children].filter(n=>!n.matches('.msg.user'));
+    const modelMaxOf=(node)=>{
+      const sample=node.querySelector('.msg.assistant');
+      return sample ? getComputedStyle(sample).maxWidth : '';
+    };
+    check(modelMaxOf(track).startsWith('min(100%,') || innerWidth<=760, '基准阅读列没取到：'+modelMaxOf(track));
     check(leftAligned.length>=7,
       '消息区块类型不全：'+leftAligned.length+' '+[...track.children].map(n=>n.className).join('|'));
     for(const node of leftAligned){
@@ -2784,7 +2845,8 @@ CHECK = r'''
         '内容左缘不在 12px 这条线上：'+node.className+' '+(start-lineLeft));
       check(cs.marginTop==='0px'&&cs.marginBottom==='0px',
         '块自带上下 margin，间距不受 gap 控制：'+node.className+' '+cs.marginTop+'/'+cs.marginBottom);
-      check(cs.maxWidth===(innerWidth<=760?'98%':'95%'),
+      // 所有左侧块共用同一条阅读列：桌面 min(100%, 76ch)，窄屏 98%。
+      check(cs.maxWidth===(innerWidth<=760?'98%':modelMaxOf(track)),
         '左对齐块宽度上限不统一：'+node.className+' '+cs.maxWidth);
     }
     const kids=[...track.children];
