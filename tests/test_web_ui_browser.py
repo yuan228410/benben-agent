@@ -543,16 +543,21 @@ CHECK = r'''
   };
   function checkSides(parent,label){
     const user=parent.querySelector(':scope > .msg.user'), model=parent.querySelector(':scope > .msg.assistant');
-    // 阅读列：两侧气泡都封在同一个上限上（桌面 min(100%, 76ch)，窄屏 98%），
-    // 所以左边收窄到 76ch 后右边也跟着——不能一边 76ch 一边 92%。
+    // 气泡宽度上限有两种布局：默认「铺满」（用户 92% / 模型 95%，窄屏都 98%）与
+    // 「居中阅读」（两侧都等于同一条阅读列 min(100%, Npx)，窄屏 98%）。
+    const centered=document.documentElement.dataset.layout==='centered';
     const userMax=getComputedStyle(user).maxWidth, modelMax=getComputedStyle(model).maxWidth;
     const narrow=innerWidth<=760;
-    check(modelMax===userMax && (narrow ? modelMax==='98%' : modelMax.startsWith('min(100%,')),
-      label+' 气泡最大宽度（阅读列）: user='+userMax+' model='+modelMax);
-    if(!narrow){
-      const measure=parseFloat(modelMax.replace(/min\(100%,\s*/, ''));
-      // 阅读列该落在「装得下输入区那一排控件、又不至于把长回答铺满」的区间
-      check(measure>=600 && measure<=820, label+' 阅读列宽度不合理：'+measure+'px');
+    if(centered){
+      check(modelMax===userMax && (narrow ? modelMax==='98%' : modelMax.startsWith('min(100%,')),
+        label+' 阅读列两侧气泡上限应一致: user='+userMax+' model='+modelMax);
+      if(!narrow){
+        const measure=parseFloat(modelMax.replace(/min\(100%,\s*/, ''));
+        check(measure>=600 && measure<=820, label+' 阅读列宽度不合理：'+measure+'px');
+      }
+    }else{
+      check(userMax===(narrow?'98%':'92%') && modelMax===(narrow?'98%':'95%'),
+        label+' 铺满模式气泡最大宽度: user='+userMax+' model='+modelMax);
     }
     const u=user.getBoundingClientRect(), m=model.getBoundingClientRect(), box=parent.getBoundingClientRect();
     const composerLeft=inputEl.closest('.composer-box').getBoundingClientRect().left;
@@ -565,10 +570,13 @@ CHECK = r'''
     const trackCS=getComputedStyle(track);
     const padLeft=parseFloat(trackCS.paddingLeft), padRight=parseFloat(trackCS.paddingRight);
     const trackW=track.getBoundingClientRect().width;
-    check(Math.abs(padLeft-padRight)<1, label+' 消息区左右 padding 不对称（列没居中）：'+padLeft+'/'+padRight);
+    // 居中阅读：左右 padding 必须相等（列正好居中）且大于 4px；铺满：就是原来的
+    // 左 4 / 右 14（老几何，不能被改动）。
+    if(centered) check(Math.abs(padLeft-padRight)<1, label+' 消息区左右 padding 不对称（列没居中）：'+padLeft+'/'+padRight);
+    else check(Math.abs(padLeft-4)<1 && Math.abs(padRight-14)<1, label+' 铺满模式的 padding 不是左4右14：'+padLeft+'/'+padRight);
     check(Math.abs(m.left-track.getBoundingClientRect().left-padLeft)<1,
       label+' 消息块不在列线上 '+[m.left,track.getBoundingClientRect().left,padLeft]);
-    check(padLeft>=4 && padLeft<trackW/2, label+' 列边距异常：'+padLeft);
+    check(padLeft>=4 && padLeft<trackW/2, label+' 左侧边距异常：'+padLeft);
   }
   // 真实观察器触发预加载，响应到达前用户继续上翻。测屏幕位置而非 scrollTop。
   const initialPage = makePage(450);
@@ -716,10 +724,11 @@ CHECK = r'''
     {id:'aold1',run:'r0',batch:'b0',task:'旧批次任务',status:'completed',end:1,steps:1,usage:{total_tokens:5},trace:[{kind:'tool',id:'c0',step:1,name:'read_file',args:'{"path":"old.py"}',result:'旧内容',status:'ok',duration_ms:10,start:1}]},
     {id:'aold2',run:'r1',batch:'b1',task:'旧批次二',status:'failed',end:1,steps:1,usage:{},trace:[]}
   ];
-  const mutations=[];
+  const mutations=[], resumes=[];
   api=async(path,args)=>{
     if(path!=='/api/tasks') throw Error(path);
     if(args.action==='pause'){ mutations.push(args); fixture.run.paused=true; }
+    if(args.action==='resume'){ resumes.push(args); fixture.run.paused=false; }
     if(args.action==='todo'){
       mutations.push(args);
       if(args.value?.[0]?.delete_history){const ids=new Set(args.value[0].delete_history);fixture.todo.history=fixture.todo.history.filter(r=>!ids.has(r.id));}
@@ -1455,8 +1464,24 @@ CHECK = r'''
     check(tc('plan').querySelector('.plan-status').dataset.tone==='warn','待批准提示色');
   }
   if(originalTheme) document.documentElement.dataset.theme=originalTheme;else delete document.documentElement.dataset.theme;
-  tc('controls').querySelector('button').click();await tick();
-  check(mutations[0].turn==='r1' && tc('controls').textContent.includes('恢复'),'暂停请求未绑定回合');
+  // 暂停/恢复现在在输入框那一排（任务中心里那三个重复按钮已经删了）：
+  // 点一下要发 pause 并带上当前回合号，按钮文案跟着变成「恢复」。
+  {
+    const pauseBtn = el('pause');
+    check(!!pauseBtn && !pauseBtn.hidden, '输入框底部没有暂停按钮，或者有回合在跑时它是隐藏的');
+    check(pauseBtn.textContent === '暂停', '暂停按钮初始文案不对：' + pauseBtn.textContent);
+    pauseBtn.click(); await tick();
+    check(mutations[0].turn === 'r1' && mutations[0].action === 'pause',
+      '暂停请求未绑定回合：' + JSON.stringify(mutations[0]));
+    check(pauseBtn.textContent === '恢复', '点完暂停后按钮文案没变成恢复：' + pauseBtn.textContent);
+    check(!tc('controls').querySelector('button'),
+      '任务中心里还会渲染按钮（暂停/停止/追加指令应已迁走）：' + tc('controls').textContent);
+    // 再点一下是 resume
+    pauseBtn.click(); await tick();
+    check(resumes.length === 1 && resumes[0].action === 'resume' && resumes[0].turn === 'r1'
+      && pauseBtn.textContent === '暂停',
+      '第二次点应该发 resume 并把按钮改回「暂停」：' + JSON.stringify(resumes));
+  }
   const priority=[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('优先级'));
   priority.click();await tick();check(mutations[1].version===3&&fixture.todo.items[0].priority==='high','增量编辑');
   check(!tc('items').textContent.includes('test.py'),'历史按需加载');
@@ -2774,7 +2799,48 @@ CHECK = r'''
     api=priorApi6;askConfirm=priorConfirm6;
   }
   {
-    // 批次 B：阅读列居中、底部只有一个实心主色、「压缩」收进「⚙ 高级」。
+    // 布局两选一：默认「铺满」，设置里能切成「居中阅读」。这一段先验默认
+    // 铺满回到了老几何，再切到居中阅读验阅读列。
+    visit('layout-modes');
+    logEl.textContent = '';
+    {
+      const ts = '2026-12-19T01:02:03.000Z';
+      addUserMessage('问题', [], false, ts);
+      addMarkdown('回答正文', [], ts);
+    }
+    {
+      // 默认必须是铺满：html 上没有 data-layout，消息区 padding 是老的左4右14，
+      // 气泡上限 92% / 95%，输入框贴边 4px。
+      check(!document.documentElement.dataset.layout, '默认布局不该给 html 挂 data-layout：'
+        + document.documentElement.dataset.layout);
+      const log0 = logEl, cs0 = getComputedStyle(log0);
+      check(Math.abs(parseFloat(cs0.paddingLeft) - 4) < 1 && Math.abs(parseFloat(cs0.paddingRight) - 14) < 1,
+        '默认（铺满）布局的消息区 padding 应是老的左4右14：' + cs0.paddingLeft + '/' + cs0.paddingRight);
+      const box0 = document.querySelector('.composer-box');
+      check(Math.abs(parseFloat(getComputedStyle(box0).marginLeft) - 4) < 1,
+        '默认（铺满）布局的输入框贴边应是 4px：' + getComputedStyle(box0).marginLeft);
+      const wantModel = innerWidth <= 760 ? '98%' : '95%';
+      const wantUser = innerWidth <= 760 ? '98%' : '92%';
+      check(getComputedStyle(log0.querySelector('.msg.assistant')).maxWidth === wantModel,
+        '默认（铺满）布局的助手气泡上限应是 ' + wantModel + '：' + getComputedStyle(log0.querySelector('.msg.assistant')).maxWidth);
+      check(getComputedStyle(log0.querySelector('.msg.user')).maxWidth === wantUser,
+        '默认（铺满）布局的用户气泡上限应是 ' + wantUser + '：' + getComputedStyle(log0.querySelector('.msg.user')).maxWidth);
+    }
+    // 设置里那两格：点「居中阅读」→ html 拿到 data-layout、几何变化、写进 localStorage
+    {
+      const opts = document.querySelectorAll('#layout-options [data-layout-id]');
+      check(opts.length === 2 && opts[0].dataset.layoutId === 'wide' && opts[1].dataset.layoutId === 'centered',
+        '设置里没有「消息区布局」两格：' + [...opts].map(o => o.dataset.layoutId).join(','));
+      check(document.querySelector('#layout-options [data-layout-id="wide"]').getAttribute('aria-checked') === 'true',
+        '默认选中的应是「铺满」');
+      try { localStorage.removeItem('benben.layout'); } catch (e) {}
+      selectLayout('centered');
+      check(document.documentElement.dataset.layout === 'centered', '切到居中阅读后 html 上没挂 data-layout');
+      check(document.querySelector('#layout-options [data-layout-id="centered"]').getAttribute('aria-checked') === 'true',
+        '切到居中阅读后选中态没跟上');
+      try { check(localStorage.getItem('benben.layout') === 'centered', '布局选择没写进 localStorage'); } catch (e) {}
+    }
+    // 批次 B 的居中阅读几何（现在是「居中阅读」模式下验的）
     visit('read-col');
     logEl.textContent = '';
     const ts = '2026-12-19T01:02:03.000Z';
@@ -2810,6 +2876,69 @@ CHECK = r'''
     const inMore = document.querySelector('#composer-more #compact');
     check(!!inMore, '压缩没被收进「⚙ 高级」');
     check(inMore && inMore.textContent.includes('压缩'), '「⚙ 高级」里的压缩按钮文案不对：' + (inMore && inMore.textContent));
+    // 列宽是自适应的（不是写死 736）：主区变宽它要跟着长，封顶 62rem（992px）。
+    {
+      const m = document.querySelector('main');
+      const saved = [m.style.flex, m.style.width];
+      const colOf = () => {
+        const c = getComputedStyle(log);
+        return log.clientWidth - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight);
+      };
+      const before = colOf();
+      m.style.flex = 'none';
+      m.style.width = '2000px';
+      const grown = colOf();
+      m.style.flex = saved[0];
+      m.style.width = saved[1];
+      check(grown > before + 100, '大屏下阅读列没跟着主区长宽：' + before + ' -> ' + grown);
+      check(Math.abs(grown - 2000 * 0.58) < 4 || Math.abs(grown - 992) < 4,
+        '列宽没按 58cqw / 62rem 封顶算：' + grown);
+      check(getComputedStyle(m).containerType.includes('inline-size') || getComputedStyle(m).containerType === 'size',
+        'main 不是尺寸容器（cqw 就无从算）：' + getComputedStyle(m).containerType);
+    }
+    // 居中阅读的「页边线」：两条 1px 竖线画在列外 10px（不压卡片），
+    // 铺满模式下不该有；滚动条用 thin（列宽百分比算，细一点跳变小）。
+    {
+      const logCS = getComputedStyle(log);
+      check(logCS.backgroundImage.split("linear-gradient").length - 1 === 2,
+        '居中阅读应有两条页边线：' + logCS.backgroundImage);
+      // 宽主区时按列居中定位（calc(50% …)）；主区装不下列时退到 padding 里侧
+      // （12px 那种），两种写法都算对——这里把 main 临时拉宽验证前者。
+      {
+        const m = document.querySelector('main');
+        const saved = [m.style.flex, m.style.width];
+        m.style.flex = 'none';
+        m.style.width = '1600px';
+        check(getComputedStyle(log).backgroundPosition.includes('calc(50%'),
+          '宽主区下页边线没按列居中定位：' + getComputedStyle(log).backgroundPosition);
+        m.style.flex = saved[0];
+        m.style.width = saved[1];
+      }
+      check(logCS.scrollbarWidth === 'thin', '居中阅读的滚动条没设 thin：' + logCS.scrollbarWidth);
+      const cs2 = getComputedStyle(log);
+      const contentLeft = log.getBoundingClientRect().left + parseFloat(cs2.paddingLeft);
+      check(contentLeft >= boxEl.getBoundingClientRect().left - 1,
+        '内容左缘跑到了输入框左缘外面：' + contentLeft + ' / ' + boxEl.getBoundingClientRect().left);
+      // 铺满模式（默认）不该有这两条线
+      selectLayout('wide');
+      check(getComputedStyle(log).backgroundImage === 'none', '铺满模式不该画页边线：' + getComputedStyle(log).backgroundImage);
+      selectLayout('centered');
+    }
+    // 状态行（红字报错）也在同一条列线上，不掉出列外
+    {
+      const st = document.getElementById('status');
+      const savedText = st.textContent, savedHidden = st.hidden;
+      st.textContent = '任务中心: Error: 离线';
+      st.hidden = false;
+      check(Math.abs(st.getBoundingClientRect().left - boxEl.getBoundingClientRect().left) < 1,
+        '状态行没和输入框左缘对齐：' + st.getBoundingClientRect().left + ' / ' + boxEl.getBoundingClientRect().left);
+      st.textContent = savedText;
+      st.hidden = savedHidden;
+    }
+    // 验完把布局切回默认（铺满），后面的用例按默认几何跑。
+    selectLayout('wide');
+    check(!document.documentElement.dataset.layout && document.querySelector('#layout-options [data-layout-id="wide"]').getAttribute('aria-checked') === 'true',
+      '切回铺满后状态不对');
   }
   // 消息显示区的布局规范：一串不同类型的块铺在一起，检查三条线。
   // 放在最后，因为它会切到一格新会话，改动 logEl 指向。
@@ -2835,7 +2964,10 @@ CHECK = r'''
       const sample=node.querySelector('.msg.assistant');
       return sample ? getComputedStyle(sample).maxWidth : '';
     };
-    check(modelMaxOf(track).startsWith('min(100%,') || innerWidth<=760, '基准阅读列没取到：'+modelMaxOf(track));
+    check(document.documentElement.dataset.layout==='centered'
+      ? (modelMaxOf(track).startsWith('min(100%,') || innerWidth<=760)
+      : modelMaxOf(track)===(innerWidth<=760?'98%':'95%'),
+      '助手气泡的宽度上限不对：'+modelMaxOf(track));
     check(leftAligned.length>=7,
       '消息区块类型不全：'+leftAligned.length+' '+[...track.children].map(n=>n.className).join('|'));
     for(const node of leftAligned){
@@ -2845,9 +2977,11 @@ CHECK = r'''
         '内容左缘不在 12px 这条线上：'+node.className+' '+(start-lineLeft));
       check(cs.marginTop==='0px'&&cs.marginBottom==='0px',
         '块自带上下 margin，间距不受 gap 控制：'+node.className+' '+cs.marginTop+'/'+cs.marginBottom);
-      // 所有左侧块共用同一条阅读列：桌面 min(100%, 76ch)，窄屏 98%。
-      check(cs.maxWidth===(innerWidth<=760?'98%':modelMaxOf(track)),
-        '左对齐块宽度上限不统一：'+node.className+' '+cs.maxWidth);
+      // 左侧块的上限要么是「铺满」的 95%（窄屏 98%），要么是「居中阅读」的列宽——
+      // 无论哪种都要和助手气泡一致。
+      const expect=(innerWidth<=760)?'98%':(document.documentElement.dataset.layout==='centered'?modelMaxOf(track):'95%');
+      check(cs.maxWidth===expect,
+        '左对齐块宽度上限不统一：'+node.className+' '+cs.maxWidth+' 期望 '+expect);
     }
     const kids=[...track.children];
     for(let i=1;i<kids.length;i++){

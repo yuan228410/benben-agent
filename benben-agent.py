@@ -47872,10 +47872,12 @@ try {
      块自己一律 margin:0，不再出现 -2px/-4px 那种互相压叠的负间距；
      --msg-pad 所有块的内容左缘离容器左缘的距离，统一规则是
        border-left + padding-left = --msg-pad，粗细不同的左边条自动换算；
-     --msg-max 左对齐块的宽度上限 = 一条阅读列（--read-col，约 82 字符），窄屏那档放宽到 98%。 */
+     --msg-max 左对齐块的宽度上限：铺满模式 95%（窄屏 98%），居中阅读时 = 一条
+       阅读列（--read-col）。 */
   --msg-gap: 10px;
   --msg-pad: 12px;
-  /* 阅读列：长回答不再一路铺到 95%（内容多宽就多宽，右缘一条锯齿），封在
+  --msg-max: 95%;
+  /* 居中阅读列（只有 html[data-layout="centered"] 时才用得上；默认是铺满）。长回答不再一路铺到 95%（内容多宽就多宽，右缘一条锯齿），封在
      46rem = 736px（14px 正文下约 82 个字符）。
      两个实测出来的取舍：
      - 用 rem 而不是 ch —— ch 跟着写字号走，12px 的 thinking-block 会和 14px 的
@@ -47886,10 +47888,14 @@ try {
        composer-bar 高度 68 → 35），46rem 刚好一行放下。
      日志区靠 padding-inline 把内容挤成这条居中的列，输入区
      （.composer-box / .composer-bar / #tc-bar）用 margin-inline 停在同一根线上
-     ——「消息左缘 == 输入框左缘」这条老规矩仍然成立，只是两边从贴左改成居中。 */
-  --read-col: 46rem;
+     ——「消息左缘 == 输入框左缘」这条老规矩仍然成立，只是两边从贴左改成居中。
+     列宽是**自适应**的：min 46rem（输入区那一排控件刚好放得下的下限），
+     中间跟主区宽度走（58cqw，cqw 相对 main 这块容器），max 62rem（992px，
+     一行约 70 个汉字）封顶 —— 1920 宽时列 969px、1600 时 783px，不再超过
+     一千像素。这个 clamp 写在 main 的子元素上，
+     因为 cqw 只在容器**内部**才有意义（:root 上没有「最近的容器」）。 */
+  --read-col: 46rem;   /* :root 里是兜底值，main 内会按 cqw 覆盖 */
   --read-gap: 12px;   /* 列装不下时留的最小边距（窄屏） */
-  --msg-max: min(100%, var(--read-col));
   /* 字号拉开层级：11 说明文字、12 次要标签、13 正文、15 标题。
      侧栏原来标题 12、工作区 11、会话 12 全都挤在 1px 内，读不出结构。 */
   --fs-2xs: 10px;   /* 极小标注：ID、序号、时间戳 */
@@ -48276,6 +48282,30 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .theme-card .caption .check { color: var(--accent); font-weight: 600; }
 .theme-card[aria-pressed="true"] .caption { color: var(--text-strong); font-weight: 600; }
 @media (max-width: 700px) { .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* 消息区布局（铺满 / 居中阅读）：两张小卡，各自画一个缩略示意 —— 铺满的
+   横条占满整块，居中的横条缩在中间，一眼能看出区别。 */
+.layout-block { margin-top: 18px; }
+.layout-block-title { margin-bottom: 4px; color: var(--text-strong); font-size: var(--fs-md); font-weight: 600; }
+.layout-options { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.layout-option { display: flex; flex-direction: column; gap: 0; width: 180px; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: var(--r-md); background: none; cursor: pointer; text-align: left;
+  transition: border-color .12s ease, box-shadow .12s ease; }
+.layout-option:hover { border-color: var(--accent-border); }
+.layout-option[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }
+.layout-preview { display: flex; flex-direction: column; gap: 5px; padding: 10px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.layout-preview i { display: block; height: 6px; border-radius: 3px; background: var(--border-muted); }
+.layout-preview i:nth-child(1) { width: 100%; }
+.layout-preview i:nth-child(2) { width: 82%; }
+.layout-preview i:nth-child(3) { width: 60%; }
+/* 居中那格：三条缩到中间、左右留出可见的空白。 */
+.layout-preview.centered { padding-inline: 32px; }
+.layout-option .layout-caption { display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 7px 10px; background: var(--surface-2); color: var(--text-body); font-size: var(--fs-sm); }
+.layout-option[aria-checked="true"] .layout-caption { color: var(--text-strong); font-weight: 600; }
+.layout-option .layout-caption .check { color: var(--accent); font-weight: 600; }
+/* 缩略示意再拉开一点：铺满那条撑到边，居中那格明显收进中间、两侧留白看得见。 */
+.layout-preview { padding: 10px 8px; }
+.layout-preview.centered { padding-inline: 46px; }
 .model-settings-page { max-width: 1500px; margin: 0 auto; padding: 6px 8px 52px; }
 .raw-models-page { padding-bottom: 24px; }
 .raw-models-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
@@ -48431,7 +48461,9 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
    border-left 画在 margin 内侧、padding 外侧，所以这里用 padding-left
    给虚线到文字的距离，margin-left 控制整块相对组头的缩进。 */
 .session-row { display: flex; gap: var(--sp-1); margin-bottom: 1px; margin-left: var(--sp-2); padding-left: var(--sp-2); border-left: 1px solid var(--divider-soft); }
-.session { display: block; flex: 1; min-width: 0; text-align: left; padding: 5px var(--sp-2); border: 1px solid transparent; background: transparent; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-md); line-height: 1.4; color: var(--text-body); }
+/* 会话项：上下 padding 从 5px 收到 4px（行高 46 -> 44），一屏多放一行。
+   标题/元信息两行的行高不动，字也没变小 —— 只是把上下空气各让出 1px。 */
+.session { display: block; flex: 1; min-width: 0; text-align: left; padding: 4px var(--sp-2); border: 1px solid transparent; background: transparent; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-md); line-height: 1.4; color: var(--text-body); }
 .session:hover { background: var(--hover); }
 .session.active { background: var(--accent-bg); border-color: var(--accent-border); }
 /* 多选中的会话：和「当前打开」用不同的视觉，否则分不清哪个是正在看的、
@@ -48465,13 +48497,62 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 }
 .session .title { display: block; font-weight: 500; font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+/* main 是阅读列的尺寸容器：里面用 cqw 算列宽（46rem ~ 62rem 之间跟主区走）。 */
+main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; container-type: inline-size; container-name: chatcol; }
+/* 消息区布局两选一（设置 → 主题 → 消息区布局），默认铺满：
+   · 铺满（默认，没这个属性）—— 消息占满主区（95%）、左对齐、输入区贴边 4px；
+   · 居中阅读（html[data-layout="centered"]）—— 收成一条居中的阅读列。
+   下面的规则只在 centered 下命中。自适应列宽：主区多宽列就占 58%（夹在
+   46rem 与 62rem 之间），要同时写在 .session-log（算左右 padding）和输入区
+   三块（算 margin-inline）上，否则两边列线会错开。 */
+:root[data-layout="centered"] main :is(.session-log, #tc-bar, .composer-box, .composer-bar, #status) {
+  --read-col: clamp(46rem, 58cqw, 62rem);
+  /* --msg-max 也得在这里重算：它声明在 :root，`min(100%, var(--read-col))`
+     在 :root 就替换成 46rem 的字面值再被后代继承（实测：气泡上限停在
+     736px，而列已经 837px，两者不一致）。自定义属性是在「声明的那个元素」
+     上算完才继承的。 */
+  --msg-max: min(100%, var(--read-col));
+}
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* 阅读列居中：左右 padding 用同一个式子算出，列就落在正中间。
-   列装不下时（任务中心开着 + 窗口窄）退到 --read-gap 这条最小边距，
-   不再一路压到贴边。 */
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px max(var(--read-gap), calc((100% - var(--read-col)) / 2)) var(--sp-3) max(var(--read-gap), calc((100% - var(--read-col)) / 2)); display: flex; flex-direction: column; gap: var(--msg-gap); }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px var(--sp-3) 4px; display: flex; flex-direction: column; gap: var(--msg-gap); }
+/* 居中阅读：左右 padding 用同一个式子算出，列就落在正中间；列装不下时
+   （任务中心开着 + 窗口窄）退到 --read-gap + --read-inset 这条最小边距。
+
+   列本身没有可见边界（短消息只占左半边，右缘只在出现用户气泡时才显形），
+   所以给它画两条「页边线」：
+     · 纯 background-image，不加节点、不改内容宽度；
+     · 线画在列的**外面** --read-inset（10px），不是压在列边上 —— 压在边上的话
+       卡片左缘会把左线整段盖住（试过：线只在卡片缝隙里断续露出），画在外面
+       才是一条连续的边。
+   水平几何（padding / margin）里那个 --read-inset 是给窄屏留的：列装不下时
+   内容跟着线一起内缩 10px，线才不会落到内容底下。 */
+:root[data-layout="centered"] .session-log {
+  --read-inset: 10px;
+  scrollbar-width: thin;
+  padding-inline: max(calc(var(--read-gap) + var(--read-inset)), calc((100% - var(--read-col)) / 2));
+  /* 线的颜色比卡片边框再淡半档会被背景吃掉（--border 在 --bg 上只有 1.21:1，
+     实测截图里几乎看不见）；取 --border-strong：浅色 1.48:1、深色 2.72:1，
+     看得见但不抢戏。 */
+  background-image: linear-gradient(var(--border-strong), var(--border-strong)),
+                    linear-gradient(var(--border-strong), var(--border-strong));
+  background-size: 1px 100%, 1px 100%;
+  background-repeat: no-repeat;
+  background-position:
+    calc(50% - var(--read-col) / 2 - var(--read-inset)) 0,
+    calc(50% + var(--read-col) / 2 + var(--read-inset) - 1px) 0;
+}
+/* 输入区跟内容在同一条列线上（列装不下时一起内缩 --read-inset）。 */
+:root[data-layout="centered"] :is(#tc-bar, .composer-box, .composer-bar, #status) {
+  margin-inline: max(calc(var(--read-gap) + 10px), calc((100% - var(--read-col)) / 2));
+}
+/* 列装不下时（主区 < --read-col + 2×边距）列宽其实是「100% − 2×边距」，
+   线若还按 --read-col 画会跑到屏幕外：改画在 padding 里侧那 10px。 */
+@container chatcol (max-width: 800px) {
+  :root[data-layout="centered"] .session-log {
+    background-position: var(--read-gap) 0, calc(100% - var(--read-gap) - 1px) 0;
+  }
+}
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -48519,7 +48600,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .msg { max-width: 92%; margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border-radius: var(--r-md); white-space: pre-wrap; word-break: break-word; }
 /* 用户气泡靠右：不参与 12px 内容线（它自成一列），但上方多让 4px，配合 gap 把
    新一轮提问和上一轮回答拉开成 14px，一屏里一眼看出回合边界。 */
-.msg.user { align-self: flex-end; max-width: var(--msg-max); background: var(--user-bubble); border: 1px solid var(--border); padding: 7px 11px; margin: var(--sp-1) 0 0; }
+.msg.user { align-self: flex-end; max-width: 92%; background: var(--user-bubble); border: 1px solid var(--border); padding: 7px 11px; margin: var(--sp-1) 0 0; }
+/* 居中阅读时两侧气泡共用同一条列宽上限（铺满时用户气泡仍是原来的 92%）。 */
+:root[data-layout="centered"] .msg.user { max-width: var(--msg-max); }
 .msg.user > div:first-child { display: inline; }
 /* 助手消息是 L0：白底卡片 + 1px 边框。min-width 给一个下限：卡片外形，
    但宽度只被 max-width 封了上限，内容短就缩成 90px 的小标签（「好。」）——
@@ -48680,9 +48763,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-history summary { cursor: pointer; color: var(--text-muted); }
 .plan-history-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--border); }
 /* 与任务中心共用一行，按输入区实际宽度压缩次要信息。 */
-/* 输入区（任务中心条、输入框、按钮行）和阅读列同宽同居中：消息左缘与输入框
-   左缘仍然对齐同一条线，只是这条线现在是列线而不是窗口边。 */
-#tc-bar, .composer-box, .composer-bar { margin-inline: max(var(--read-gap), calc((100% - var(--read-col)) / 2)); }
+/* 输入区横向几何：铺满时贴边 4px（老规矩）；居中阅读时和阅读列同宽同居中，
+   消息左缘与输入框左缘仍然对齐同一条线。 */
+#tc-bar, .composer-box { margin-inline: 4px; }
+
 #tc-bar { display:flex; align-items:center; gap:8px; margin-bottom:6px; container-type:inline-size; }
 .ctx-meter { display: block; flex: 0 0 auto; max-width:calc(100% - 6em - 8px); min-width:0; margin-left:auto; overflow-wrap:anywhere; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; font-variant-numeric: tabular-nums; text-align: right; cursor: default; user-select: none;  font-family: var(--font-mono);}
 .ctx-meter[hidden] { display: none; }
@@ -48709,10 +48793,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 @media (max-width: 760px) {
   aside { width: 200px; padding: 10px 10px 3px; }
-  /* 原来这里给 #log 加右侧 padding 是给滚动条/贴边留空；现在阅读列的
-     左右边距由 .session-log 自己的 padding 对称给出，再加一层就只往右压，
-     会让消息右缘和输入框右缘差出 10px（实测）。 */
+  /* 窄屏一律 98%（居中模式下 --msg-max 在 main 作用域里被重算过，得在这里
+     再覆盖一次，不然窄屏会拿到 100%）。 */
+  :root[data-layout="centered"] main :is(.session-log, #tc-bar, .composer-box, .composer-bar, #status) { --msg-max: 98%; }
   .msg { max-width: 98%; }
+  .msg.user { max-width: 98%; }
   :root { --msg-max: 98%; }
   .empty-hints { gap: 6px; }
   .empty-hints button { padding: 6px 10px; font-size: var(--fs-xs); }
@@ -48964,7 +49049,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 排队发送（预留位）：和"发送"同一行的次要操作。样式沿用 #compact 的
    灰字基调，hover 时才带上一点强调色，避免和实心主按钮抢视觉。
    默认 hidden，主代理需要时去掉 hidden 即可，这里只做视觉兜底。 */
-#queue-send, #guide-send, #guide-interrupt {
+#pause, #queue-send, #guide-send, #guide-interrupt {
   padding: 7px 12px;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
@@ -48978,7 +49063,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 #queue-send:hover:not(:disabled) { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-strong); }
 #queue-send:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
 #queue-send:disabled { color: var(--text-hint); border-color: var(--border); cursor: default; }
-#queue-send[hidden], #guide-send[hidden], #guide-interrupt[hidden] { display: none; }
+#pause[hidden], #queue-send[hidden], #guide-send[hidden], #guide-interrupt[hidden] { display: none; }
 #guide-send { color:var(--accent); border-color:var(--accent-border); }
 #guide-interrupt { color:var(--warn); }
 #guide-send:hover, #guide-interrupt:hover { background:var(--hover-2); }
@@ -48986,7 +49071,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .composer-right { flex-wrap:wrap; justify-content:flex-end; }
 /* 状态栏当前没有对应 CSS 规则（高度 0 不占位），补一条保底：
    出现文字时能正常换行，aria-live 区域不会被裁剪。 */
-#status { font-size: var(--fs-sm); color: var(--text-dim); overflow-wrap: anywhere;  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
+/* 状态行是主区的直接子元素，不挂在 #composer 里：居中模式下由上面那条
+   :is(...) 规则给它同一个 margin-inline，归到列线上。 */
+#status { font-size: var(--fs-sm); color: var(--text-dim); overflow-wrap: anywhere;  font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 /* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
 :root { color-scheme: light; }
@@ -51093,6 +51180,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
           <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停">排队发送</button>
           <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束">立即引导</button>
           <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改">中断引导</button>
+          <button id="pause" type="button" hidden
+                  title="暂停当前回合：在下一个模型请求或工具调用前停住，等「恢复」继续；不取消已发出的请求">暂停</button>
           <button id="send">发送</button>
           <button id="stop" type="button" hidden>停止</button>
         </div>
@@ -52552,6 +52641,20 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
           <div class="settings-page theme-page">
             <div class="modal-note">点一张色卡即可切换，选择会记住。跟随系统会按系统的深色偏好自动选深色或浅色。</div>
             <div class="theme-grid" id="theme-grid"></div>
+            <div class="layout-block">
+              <div class="layout-block-title">消息区布局</div>
+              <div class="modal-note">铺满：消息用满主区宽度，和以前一样。居中阅读：消息收成一条居中的阅读列，大屏上不会一行上百字。选择会记住。</div>
+              <div class="layout-options" id="layout-options" role="radiogroup" aria-label="消息区布局">
+                <button type="button" class="layout-option" role="radio" data-layout-id="wide" aria-checked="true">
+                  <span class="layout-preview" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span class="layout-caption">铺满（默认）</span>
+                </button>
+                <button type="button" class="layout-option" role="radio" data-layout-id="centered" aria-checked="false">
+                  <span class="layout-preview centered" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span class="layout-caption">居中阅读</span>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -53329,6 +53432,71 @@ function selectTheme(id) {
 }
 
 renderThemeGrid();
+
+// ---- 消息区布局：铺满（默认）/ 居中阅读 -------------------------------------
+// 和主题一样存在 localStorage（这是本机显示偏好，不进服务端配置）：
+// 记住的是浏览器里的选择，换台机器是各自的。默认「铺满」= 加这个开关之前的
+// 几何（消息占满主区、左对齐、输入区贴边 4px）。
+const LAYOUT_KEY = "benben.layout";
+const LAYOUT_DEFAULT = "wide";
+let currentLayout = LAYOUT_DEFAULT;
+try {
+  if (localStorage.getItem(LAYOUT_KEY) === "centered") currentLayout = "centered";
+} catch (e) { /* 隐私模式忽略 */ }
+
+// 只在 centered 时给 <html> 挂 data-layout：CSS 里那套居中阅读列全部挂在
+// :root[data-layout="centered"] 下面，默认（铺满）一个属性都不用写。
+function applyLayout(id) {
+  if (id === "centered") document.documentElement.dataset.layout = "centered";
+  else delete document.documentElement.dataset.layout;
+}
+
+const layoutOptionsEl = document.getElementById("layout-options");
+function renderLayoutOptions() {
+  if (!layoutOptionsEl) return;
+  for (const button of layoutOptionsEl.querySelectorAll("[data-layout-id]")) {
+    const on = button.dataset.layoutId === currentLayout;
+    button.setAttribute("aria-checked", String(on));
+    button.tabIndex = on ? 0 : -1;
+    // 选中态那枚 ✓ 和上面主题色卡同一个写法（caption 里加一个 .check）。
+    const caption = button.querySelector(".layout-caption");
+    if (caption) {
+      const had = caption.querySelector(".check");
+      if (on && !had) {
+        const check = document.createElement("span");
+        check.className = "check";
+        check.textContent = "✓";
+        caption.appendChild(check);
+      } else if (!on && had) {
+        had.remove();
+      }
+    }
+  }
+}
+
+function selectLayout(id) {
+  currentLayout = id === "centered" ? "centered" : LAYOUT_DEFAULT;
+  applyLayout(currentLayout);
+  try { localStorage.setItem(LAYOUT_KEY, currentLayout); } catch (e) { /* 隐私模式忽略 */ }
+  renderLayoutOptions();
+}
+
+applyLayout(currentLayout);
+renderLayoutOptions();
+if (layoutOptionsEl) {
+  layoutOptionsEl.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-layout-id]");
+    if (button) selectLayout(button.dataset.layoutId);
+  });
+  // 和主题色卡一样当单选组用：方向键在两项之间切换。
+  layoutOptionsEl.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    selectLayout(currentLayout === "centered" ? "wide" : "centered");
+    const active = layoutOptionsEl.querySelector('[aria-checked="true"]');
+    if (active) active.focus();
+  });
+}
 // 空状态里的示例按钮只把提示词填进输入框，不直接发送：用户可能想改一改再发。
 if (emptyStateEl) {
   emptyStateEl.addEventListener("click", (event) => {
@@ -54380,6 +54548,9 @@ function tcLive() {
   const budgetText=r.turn
     ?`本轮耗时 ${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`:'';
   tcMini(r,tone,phaseText,actDetail,actSecs,budgetText);
+  // 暂停按钮的文案/可用态跟着回合走：面板收起时 tcLive 下面会提前 return，
+  // 所以必须在 tcMini 这一行之前更新，不然关了面板按钮就不刷新。
+  syncPauseButton();
   // 秒数每秒都得走，面板收起时也要（按钮旁边那段简报在数秒），所以定时器在
   // 上面那一堆之前就管：面板开着时跟以前一样，收起后不再白停表。
   if (r.live && !tcTimer) tcTimer=setInterval(tcLive,1000);
@@ -54440,17 +54611,13 @@ function tcRender() {
   tcLive(); if(tcPanel.hidden) return;
   tcGit();
   const {session:sid,run:r={},todo:t={}}=tcData;
-  const ctl=tc('controls'),key=JSON.stringify([sid,r.turn,r.live,r.paused,r.phase==='interrupted']);
+  const ctl=tc('controls'),key=JSON.stringify([sid,r.turn,r.live,r.phase==='interrupted']);
   if (ctl.dataset.key!==key) {
     ctl.dataset.key=key; ctl.textContent='';
-    if (r.live) {
-      tcButton(ctl,r.paused?'恢复':'暂停',()=>tcAction(r.paused?'resume':'pause','',sid,r.turn));
-      tcButton(ctl,'停止',()=>stopEl.click());
-      tcButton(ctl,'追加指令',async()=>{
-        const v=await askInput({title:'下一次模型请求生效',body:'不会撤销已执行的操作。下一轮消息请用输入框的排队功能。'});
-        if(v) tcAction('instruction',v,sid,r.turn);
-      });
-    } else if (r.phase==='interrupted'||r.phase==='stopped'||r.phase==='cancelled') {
+    // 回合在跑时这里**不再放按钮**：暂停/恢复、停止、把一句话塞进当前回合
+    // （追加指令 = 输入框底部的「立即引导」）都在输入框那一排里 —— 同一件事
+    // 只有一个入口，不搞两份文案两个地方。这里只剩「中断后用新一轮接着做」。
+    if (!r.live && (r.phase==='interrupted'||r.phase==='stopped'||r.phase==='cancelled')) {
       tcButton(ctl,'检查现场并继续',async()=>{
         if (await askConfirm({title:'新一轮继续',body:'先核对文件、未完成项及结果未知的调用，不自动重放命令。'}) && sid===activeSessionId() && r.turn===tcData.run?.turn)
           send('继续中断的任务。先用 todo 和 get_changes 核对现场，检查文件版本和上轮结果；不要重放结果不明的写入，缺少授权时先询问。');
@@ -68335,8 +68502,26 @@ async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
   }
 }
 
+// 暂停/恢复按钮：这一轮还有没有在跑决定它出不出现，文案跟着 run.paused 走。
+// 暂停是「在下一个边界停住、等恢复」，不取消已发出的请求 —— 和「停止」是
+// 两回事，两个按钮都留着。
+function syncPauseButton() {
+  const btn = document.getElementById('pause');
+  if (!btn) return;
+  // 判据是「这一轮还有没有在跑」（tcData.run），不是 pane.busy：暂停动作打的
+  // 就是 tcData.run.turn，两者必须同源，否则会出现按钮在但它要暂停的回合已经
+  // 结束了（或反过来，回合在跑却没有入口）。
+  const run = tcData.run;
+  const live = !!(run && run.live && run.turn);
+  btn.hidden = !live;
+  btn.disabled = !live;
+  const paused = !!(live && run.paused);
+  btn.textContent = paused ? '恢复' : '暂停';
+  btn.dataset.paused = paused ? '1' : '';
+}
 function syncComposerActions(pane) {
   const queued = pane?.queued;
+  syncPauseButton();
   const button = document.getElementById('queue-send');
   button.hidden = !pane?.busy || queued?.items.length >= 20;
   for(const id of ['guide-send','guide-interrupt']) {
@@ -68438,6 +68623,15 @@ async function guideCurrentTurn(interrupt) {
     if (sid===activeSessionId()) syncComposerActions(pane);
   }
 }
+document.getElementById('pause').onclick = () => {
+  const run = tcData.run;
+  if (!run || !run.live || !run.turn) return;
+  tcAction(run.paused ? 'resume' : 'pause', '', tcData.session, run.turn);
+  // 乐观改字：点击后立刻显示「恢复」（/api/tasks 回包里也带 paused，迟到的
+  // 快照会把它纠正回来）。
+  const btn = document.getElementById('pause');
+  if (btn) { btn.textContent = run.paused ? '暂停' : '恢复'; btn.dataset.paused = run.paused ? '' : '1'; }
+};
 document.getElementById('guide-send').onclick=()=>guideCurrentTurn(false);
 document.getElementById('guide-interrupt').onclick=()=>guideCurrentTurn(true);
 document.getElementById('queue-send').onclick = () => {
