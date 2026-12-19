@@ -21830,13 +21830,17 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes (or send []) to read current rows; history/proof opt in to archives/evidence. Atomic patches: omit id to add a title; use returned id to update. Send current version (0 initially). One in_progress. Give reasons for blocked/cancelled. Plan/Goal rows are read-only; archive/clear/restore/delete are user-only, not model patches.',
-         dict(version=integer, history={'type':'boolean'}, proof={'type':'boolean'},
+        ('todo', 'Session checklist. Omit changes (or send []) to read current rows; history/proof opt in to archives/evidence. Atomic patches: omit id to add a new row (the server assigns the next id, never invent one or continue numbering from an archived batch); pass an id you just read to update that row. Send current version on every call that changes anything. One in_progress. Give reasons for blocked/cancelled. Pass batch_title (top-level, not a row title inside changes) to name the batch — what this checklist is for; it becomes the panel heading and stays with the archived batch. A row with user_title or user_details was edited by the user: keep that text as-is and update only status; ask them if it needs changing. Rows with source=plan/goal are mirrors: change them with update_plan_step/update_goal_progress, not todo. Plan/Goal rows are read-only; archive/clear/restore/delete are user-only, not model patches.',
+         dict(version=dict(integer, description='Checklist version; REQUIRED whenever changes/rules are sent. 0 only before this session file was ever written; it NEVER resets — finishing and archiving a batch does not restart it. Each successful call bumps it by 1, so read again before a second call.'),
+              history=dict({'type':'boolean'}, description='Include archived batches (read-only).'),
+              proof=dict({'type':'boolean'}, description='Include recorded file/command evidence per row.'),
+              batch_title=dict(string, description='Batch title shown on the checklist heading (and in history): what this batch is for. Separate from a row title inside changes.'),
               summary=dict(string, description='Final summary once every item is finished.'),
               changes=dict(type='array', items=dict(type='object', additionalProperties=False,
-              properties=dict(id=string, title=string, status=dict(type='string', enum=list(TODO_STATES)), reason=string,
+              properties=dict(id=dict(string, description='Omit to ADD a new row (server assigns the id). Give an id only for a row that exists in the list you just read; ids from archived batches cannot be reused.'),
+                              title=string, status=dict(type='string', enum=list(TODO_STATES)), reason=string,
                               details=dict(string, description='Optional specifics shown when the row is expanded.'),
-                              evidence=dict(string, description='Required when marking an item completed.'))))), []),
+                              evidence=dict(string, description='How you verified it; required when todo strict mode is on.'))))), []),
         ('read_symbol', 'Read Python definitions by name or Class.method, including decorators.',
          dict(path=string, symbols=strings, signatures_only={'type':'boolean'}, limit=integer), ['path','symbols']),
         ('diagnostics', 'Static Python/JSON/XML syntax and trailing whitespace checks; never runs code.',
@@ -32312,6 +32316,8 @@ def _copy_todos(source, target, move=False):
 TODO_DETAILS_LIMIT = 2000
 TODO_EVIDENCE_LIMIT = 500
 TODO_SUMMARY_LIMIT = 4000
+# 一批待办自己的标题（「这一批是干什么的」），显示在折叠标题上。
+TODO_TITLE_LIMIT = 80
 
 
 def _todo_text(value, limit=240):
@@ -32361,6 +32367,11 @@ def _archive_todos(state):
         if summary_text:
             state.setdefault('batch_summaries', {})[str(batch)] = summary_text
         state['summary'] = ''
+        # 批次标题也一样跟着走，归档后仍能看出那一批是干什么的。
+        title_text = str(state.get('batch_title') or '').strip()
+        if title_text:
+            state.setdefault('batch_titles', {})[str(batch)] = title_text
+        state['batch_title'] = ''
         state['batch'] = batch + 1
 
 
@@ -32368,9 +32379,77 @@ def _archive_todos(state):
 TODO_USER_ONLY_FIELDS = frozenset({'restore', 'position', 'priority'})
 
 
-def _patch_todos(state, changes, version, user, strict=False):
+def _todo_version_error(state, version) -> ToolError:
+    """版本不匹配的两种情况分开说，模型才知道下一步该干嘛。
+
+    以前两者共用一句 "read todo before editing"：漏传 version 的模型会
+    以为自己传了最新值，再试一遍还是同一个错。
+    """
+    current = state['version']
+    if version is None:
+        # 漏传：它不是必填，模型常常忘。「读回当前版本」比「冲突」更准确。
+        return ToolError(
+            f"todo needs version={current}: call todo with no changes to read the list, "
+            "then send the same changes with that version"
+        )
+    if type(version) is not int:
+        return ToolError(
+            f"todo version must be an integer, got {version!r} (current {current}): "
+            "call todo with no changes to read it"
+        )
+    if version > current:
+        # 比磁盘上的还新：多半是文件被清空/换了一个会话（version 重新从 0 起）。
+        return ToolError(
+            f"todo version {version} is newer than the stored one ({current}); "
+            "the list was reset or replaced — call todo with no changes to read it"
+        )
+    extra = ''
+    if version == 0:
+        # 日志里真实发生过：上一批归档后模型以为开新批次 version 从 0 重新数。
+        extra = (" The version is per session file and never resets — "
+                 "archiving a batch does not restart it.")
+    return ToolError(
+        f"todo version conflict: you sent {version}, current is {current} — "
+        f"call todo with no changes to read the list and resend the same changes{extra}"
+    )
+
+
+def _todo_unknown_id_error(state, key, linked) -> ToolError:
+    """`id` 找不到时，把「为什么找不到」说清楚。
+
+    以前一律回 "unknown or linked id; use update_plan_step or
+    update_goal_progress for linked items"：把「这个 id 是计划/目标的行」
+    和「根本没有这个 id / 已经归档了」混成一句。实测日志（会话 873c6f60）
+    里两次失败根本不是 plan/goal：模型开新一批时自己给新行编了 id
+    （t1..t7 / t16..），拿到那句提示后完全不知道自已错在哪。
+    现在三种情况分开，并且「新增行不要写 id」直接写在提示里。
+    """
+    for row in linked:
+        if row.get('id') == key:
+            source = row.get('source') or ''
+            tool = 'update_plan_step' if source == 'plan' else 'update_goal_progress'
+            return ToolError(
+                f"{key} is a {source} row mirrored in the checklist: update it with "
+                f"{tool}, not todo (todo cannot change it)"
+            )
+    archived = next((r for r in state.get('history', []) if r.get('id') == key), None)
+    if archived is not None:
+        return ToolError(
+            f"{key} is already archived (batch {archived.get('batch','?')}): "
+            "archived rows are read-only in todo; the user can restore it from the panel. "
+            "To add a fresh row, omit id — the server assigns the next one"
+        )
+    known = ', '.join(r['id'] for r in state['items'] if r.get('id'))
+    return ToolError(
+        f'unknown todo id {key!r}: '
+        + (f'current ids are {known}; ' if known else 'the checklist is empty; ')
+        + 'to add a new row, omit id (the server assigns it) — do not invent ids'
+    )
+
+
+def _patch_todos(state, changes, version, user, strict=False, linked=()):
     if type(version) is not int or version != state['version']:
-        raise ToolError(f"todo version conflict: current {state['version']}; read todo before editing")
+        raise _todo_version_error(state, version)
     if not isinstance(changes, list) or not changes:
         raise ToolError('changes must be a nonempty list')
     items = state['items']
@@ -32450,7 +32529,7 @@ def _patch_todos(state, changes, version, user, strict=False):
             raise ToolError(
                 f"changes[{index}].id must be a string or omitted, got {key!r}"
             )
-        if user and patch.get('status') not in (None,'cancelled'):
+        if user and patch.get('status') not in (None,'cancelled','pending'):
             raise ToolError('user changes cannot certify completion')
         if user and patch.get('restore') and key:
             row = next((r for r in items if r['id'] == key and r.get('user_cancelled')), None)
@@ -32466,11 +32545,13 @@ def _patch_todos(state, changes, version, user, strict=False):
                 raise ToolError('duplicate or user-cancelled todo')
             row.pop('user_cancelled',None)
             row.update(status='pending', reason='')
+            # 重新打开后不再有「完成时间」。
+            row.pop('done_at', None)
             continue
         if key:
             row = next((r for r in items if r['id'] == key), None)
             if not row:
-                raise ToolError('unknown or linked id; use update_plan_step or update_goal_progress for linked items')
+                raise _todo_unknown_id_error(state, key, linked)
             if row.get('user_cancelled'):
                 raise ToolError('cancelled by user; do not resume or recreate')
         else:
@@ -32500,7 +32581,21 @@ def _patch_todos(state, changes, version, user, strict=False):
         if status in ('blocked','cancelled') and not reason:
             raise ToolError('blocked/cancelled requires reason')
         if 'details' in patch:
-            row['details'] = _todo_block(patch.get('details') or '', TODO_DETAILS_LIMIT)
+            incoming = _todo_block(patch.get('details') or '', TODO_DETAILS_LIMIT)
+            current = str(row.get('details') or '')
+            # 用户写的细节要求归用户：模型不能改写（和 user_title 同理）。
+            # 写回同样的内容不算改写，不用特判。
+            if not user and row.get('user_details') and incoming != current:
+                raise ToolError(
+                    'details set by the user; keep it and ask them instead of rewriting it'
+                )
+            row['details'] = incoming
+            if user:
+                # 空 = 用户撤回了自己的要求，此后模型可以再写。
+                if incoming:
+                    row['user_details'] = True
+                else:
+                    row.pop('user_details', None)
         if 'evidence' in patch:
             row['evidence'] = _todo_block(patch.get('evidence') or '', TODO_EVIDENCE_LIMIT)
         # 严格模式（defaults.todo.strict）下，标完成必须给一句可核对的证据：
@@ -32511,7 +32606,19 @@ def _patch_todos(state, changes, version, user, strict=False):
                 'completed requires evidence: say how you verified it '
                 '(command + result, or file:line)'
             )
+        # 时间戳（epoch 秒）：什么时候开始干的、什么时候结束的。
+        # 只看状态的变化打一次：同一状态反复 patch 不重置。
+        previous_status = row.get('status')
         row.update(title=title, status=status, reason=reason)
+        stamp = round(time.time(), 3)
+        if status == 'in_progress' and not row.get('started_at'):
+            row['started_at'] = stamp
+        if status in ('completed', 'cancelled'):
+            if previous_status != status:
+                row['done_at'] = stamp
+        else:
+            # 重开后不再有「完成时间」。
+            row.pop('done_at', None)
         if 'priority' in patch:
             if patch['priority'] not in ('high','normal','low'):
                 raise ToolError('invalid priority')
@@ -32530,12 +32637,12 @@ def _patch_todos(state, changes, version, user, strict=False):
 
 
 def _todos(ws, changes=None, version=None, *, user=False, evidence=None, sid=None, rules=None,
-           history=False, proof=True, summary=None):
+           history=False, proof=True, summary=None, batch_title=None):
     sid = sid or _turn_context().todo_session or _state_session_uuid(ws) or ''
     path = _todo_path(sid)
     linked = _linked_todos(ws.plan_result, ws.goal_result)
     writing = (changes is not None or evidence is not None or rules is not None
-               or summary is not None)
+               or summary is not None or batch_title is not None)
     strict = bool(getattr(ws, "todo_strict", False))
     with _todo_lock(path) if writing else _transcript_lock(path or 'local-todo'):
         state = dict(version=0, next=1, items=[], proof={})
@@ -32556,21 +32663,29 @@ def _todos(ws, changes=None, version=None, *, user=False, evidence=None, sid=Non
                 or any(not isinstance(k,str) for k in state.get('cancelled_keys',[]))
                 or not isinstance(state.get('rules',{}),dict)
                 or not isinstance(state.get('summary',''),str)
+                or not isinstance(state.get('batch_title',''),str)
                 or not isinstance(state.get('batch_summaries',{}),dict)
                 or any(not isinstance(k,str) or not isinstance(v,str)
                        for k,v in state.get('batch_summaries',{}).items())
+                or not isinstance(state.get('batch_titles',{}),dict)
+                or any(not isinstance(k,str) or not isinstance(v,str)
+                       for k,v in state.get('batch_titles',{}).items())
                 or any(not isinstance(r,dict) or not isinstance(r.get('title'),str)
                        or not isinstance(r.get('id'),str) or r.get('status') not in TODO_STATES
                        or not isinstance(r.get('reason',''),str)
                        or not isinstance(r.get('details',''),str)
                        or not isinstance(r.get('evidence',''),str)
+                       or any(r.get(k) is not None and not isinstance(r.get(k),(int,float))
+                              for k in ('started_at','done_at'))
                        for r in state['items']+state.get('history',[]))
                 or any(type(r.get('batch')) is not int or r['status'] not in ('completed','cancelled') for r in state.get('history',[]))
                 or any(not isinstance(v,dict) or set(v)-{'files','events'} for v in state['proof'].values())):
             raise ToolError('invalid todo file; original retained')
         if rules is not None:
-            if not user or type(version) is not int or version != state['version']:
-                raise ToolError('todo version conflict; refresh')
+            if not user:
+                raise ToolError('rules can only be set by the user in the task panel')
+            if type(version) is not int or version != state['version']:
+                raise _todo_version_error(state, version)
             if not isinstance(rules, dict) or set(rules)-{'notes','no_agents','no_http','no_shell'}:
                 raise ToolError('invalid rules')
             notes = rules.get('notes','')
@@ -32579,9 +32694,11 @@ def _todos(ws, changes=None, version=None, *, user=False, evidence=None, sid=Non
             state['rules'] = dict(rules, notes=_compact_clean(notes.strip()))
             state['version'] += 1
         elif changes is not None:
-            touched = _patch_todos(state, changes, version, user, strict=strict)
+            touched = _patch_todos(state, changes, version, user, strict=strict, linked=linked)
         if summary is not None:
             state['summary'] = _todo_block(summary, TODO_SUMMARY_LIMIT)
+        if batch_title is not None:
+            state['batch_title'] = _todo_text(batch_title, TODO_TITLE_LIMIT)
         if strict and changes is not None and not user:
             # 严格模式下清单全部结束时要有一句总结：没有总结的"做完了"看不出
             # 结果如何。默认不强制。
@@ -32632,6 +32749,11 @@ def _todos(ws, changes=None, version=None, *, user=False, evidence=None, sid=Non
         summaries = state.get('batch_summaries')
         if isinstance(summaries, dict) and summaries and history:
             result['batch_summaries'] = dict(summaries)
+        if str(state.get('batch_title') or '').strip():
+            result['batch_title'] = state['batch_title']
+        titles = state.get('batch_titles')
+        if isinstance(titles, dict) and titles and history:
+            result['batch_titles'] = dict(titles)
         return result
 
 
@@ -32763,15 +32885,18 @@ def _todo_command(ws, arg):
         state = _todos(ws, [dict(delete_history=arg.split()[1:])], state['version'], user=True)
     elif arg not in ('', 'show','history','all'):
         raise ToolError('usage: /todo [show|all|history|archive|clear|delete ID [ID...]|add 标题|cancel ID [原因]|restore ID]')
-    lines = [f"TODO v{state['version']}"]
+    lines = [f"TODO v{state['version']}" + (f" · {state['batch_title']}" if state.get('batch_title') else '')]
     batch = None
     number = 0
+    titles = state.get('batch_titles') or {}
     rows = ([] if arg=='history' else state['items']) + state.get('history',[])
     for r in rows:
         if r.get('batch') != batch:
             batch = r['batch']
             number = 0
-            lines.append(f'历史任务 · 批次 {batch}')
+            # 批次行也带上它自己的标题，历史里才看得出那一批是干什么的。
+            title = str(titles.get(str(batch), '') or '') if batch else ''
+            lines.append(f'历史任务 · 批次 {batch}' + (f' · {title}' if title else ''))
         number += 1
         lines.append(f"{number}. [{r['status']}] {r['title']} · ID: {r['id']} {r.get('reason','')}")
         for f in r.get('files', []):
@@ -37678,7 +37803,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         except Exception:  # noqa: BLE001 - auditing is best effort
             return
 
-    def todo(self, changes=None, version=None, history=False, proof=False, summary=None):
+    def todo(self, changes=None, version=None, history=False, proof=False, summary=None, batch_title=None):
         if self.plan_mode or self.scheduled_run or self.memory_only or session_read_only(self) or _CHILD.get():
             raise ToolError('todo unavailable in this mode')
         # An empty list means "no changes" the same way omitting it does; models
@@ -37687,7 +37812,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         if isinstance(changes, list) and not changes:
             changes = None
         state = _todos(self, changes, version, history=history and not changes,
-                       proof=proof and not changes, summary=summary)
+                       proof=proof and not changes, summary=summary, batch_title=batch_title)
         if changes:
             state.pop('rules', None)
         return json.dumps(state, ensure_ascii=False, separators=(',', ':'))
@@ -41074,12 +41199,13 @@ def _run_turn_impl(
 
         When the turn made a single model call, the ``total`` block is identical
         to the ``last`` block, so it is dropped to keep the line short.
+
+        There is no ``model:`` or ``effort:`` segment: the web already shows
+        the model name and the reasoning level right above the composer (the
+        usage meter gets both from the structured snapshot, not from this
+        text), so repeating them here only made the line longer.
         """
         parts = []
-        model_name = str(getattr(client, "model", "") or "")
-        if model_name:
-            parts.append(f"model:{model_name}")
-        parts.append("effort:" + client_reasoning_level(client))
         # last: 最后一次模型调用；total: 整轮所有调用累计。
         if last_call_usage:
             metrics = _cache_metrics(last_call_usage)
@@ -41132,6 +41258,10 @@ def _run_turn_impl(
                 total_tokens = total_input + total_output
             total_parts.append(f"tokens:{total_tokens}")
             parts.append("total: " + " ".join(total_parts))
+        # 去掉 model:/effort: 之后，极端情况下（只有 usage_total、没有单次明细
+        # 也没有上下文窗口）parts 可能为空，这时不吐一个只有前缀的空行。
+        if not parts:
+            return ""
         return "[usage] " + " | ".join(parts)
 
     loop_detector = TurnLoopDetector()
@@ -48149,10 +48279,17 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-constraint { padding: 2px 0; font-size: var(--fs-sm); color: var(--text-body); }
 /* 待办条目的内部 ID：只作对照用，方括号 + 小字号 + 浅色，与标题分开。 */
 .todo-id { font-size: 10px; color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+/* 「这条有细节要求」的小记号：收起时也看得出，悬停看全文。 */
+.todo-flag { font-size: 10px; font-weight: 400; color: var(--text-faint); }
+/* 待办的起止时间（展开区里）。 */
+.todo-time { margin-top: 3px; font-size: var(--fs-xs); color: var(--text-faint); }
 /* 待办展开区里的具体内容、证据与总结；换行按原样显示。 */
 .todo-details { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-body); white-space: pre-wrap; }
 .todo-evidence { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; }
 .todo-summary-body { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-body); white-space: pre-wrap; }
+/* 当前清单的总结：直接接在待办后面的一段，不再是一个折叠块。 */
+.todo-summary { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--divider-soft); }
+.todo-summary-head { font-size: var(--fs-xs); color: var(--text-muted); font-weight: 600; }
 .plan-summary { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-body); white-space: pre-wrap; }
 .plan-answer-row { display: flex; gap: 6px; margin-top: 5px; }
 .plan-answer-row input { flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid var(--border-input); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; }
@@ -53389,6 +53526,8 @@ let tcData = {}, tcTab = 0, tcTicket = 0, tcTimer = null, tcReady = false;
 let tcBudgetStamp = null; // monotonic local base for interpolating elapsed between snapshots
 function tcNowMs(){ return typeof performance!=='undefined' && performance.now ? performance.now() : Date.now(); }
 let tcTodoSelection = new Set(), tcAgentSelection = new Set();
+// 当前清单的勾选集（批量取消用）；历史批次的分批选择用上面那个 tcTodoSelection。
+let tcTodoPick = new Set();
 let tcPlanKey = '', tcWorkKey = '', tcAgentsKey = '', tcSummaryKey = '', tcPlanSeen = '', tcTodoSeen = '', tcPlanScope = '', tcPref = '', tcPaint = null;
 const tcLabels = {starting:'准备中',request:'等待模型响应',thinking:'思考中',output:'输出中',tool:'执行工具',
   retry:'网络重试',fallback:'协议降级',compacting:'压缩中',compact:'已压缩',agents:'等待子代理',
@@ -53479,6 +53618,7 @@ function tcSwitch(sid) {
   tcTicket++; tcData={session:sid}; tcPlanKey=tcWorkKey=tcAgentsKey=tcSummaryKey=tcPlanArchiveKey=''; tcPlanSeen=''; tcTodoSeen='';
   tcBudgetStamp=null;
   tcTodoSelection.clear(); tcAgentSelection.clear(); tcPlanSelection.clear();
+  tcTodoPick.clear();
   for (const id of ['plan','items','agents','summary','controls']) tc(id).textContent='';
   goalDockEl.hidden=true; currentGoal=null;
   if(tcPref==='open' && innerWidth>1020 && tcPanel.hidden) tcShow(tcTab,false);
@@ -53949,6 +54089,55 @@ function tcRender() {
   else if(tcTab===1) tcPlan(tcData.plan);
   else tcAgents(r,sid);
 }
+// 待办时间戳：后端存 epoch 秒。显示成 HH:MM（今天）或 MM-DD HH:MM。
+function todoClock(seconds) {
+  const ms=Number(seconds)*1000;
+  if(!isFinite(ms)||ms<=0) return '';
+  return formatMessageTime(new Date(ms).toISOString());
+}
+// 起止都有的耗时：秒 →「45s」「3 分钟」「1 小时 5 分」。
+function todoDuration(seconds) {
+  const s=Math.max(0,Math.round(Number(seconds)||0));
+  if(s<60) return s+'s';
+  const m=Math.round(s/60);
+  if(m<60) return m+' 分钟';
+  return Math.floor(m/60)+' 小时 '+(m%60)+' 分';
+}
+// 待办表单：标题 + 可选的「细节要求」（多行）。新增与修改共用同一套。
+async function todoFormAsk({heading, title, details, okText}, submit) {
+  await wkFormAsk({
+    title: heading,
+    note: "标题和细节要求都会给模型看；细节要求可以留空。",
+    okText: okText || "保存",
+    fields: [
+      { key: "title", label: "标题", value: title || "" },
+      { key: "details", label: "细节要求（可选）", type: "textarea", rows: 3,
+        value: details || "", placeholder: "验收标准、注意点、不要动哪些文件…" },
+    ],
+  }, async (form) => {
+    const value = String(form.values.title || "").trim();
+    if (!value) throw Error("标题不能为空");
+    await submit(value, String(form.values.details || ""));
+    return true;
+  });
+}
+// 修改待办：细节留空 = 清掉；没改就不传 details（随手改个标题不该把细节冲掉）。
+function editTodoRow(row, change) {
+  const before = String(row.details || "");
+  return todoFormAsk({heading:"修改待办", title:row.title, details:before}, async (title, details) => {
+    const patch = { id: row.id, title };
+    if (details !== before) patch.details = details;
+    await change(patch);
+  });
+}
+// 新建待办：和修改用同一套字段（以前只能填一个标题）。
+function addTodoRow(change) {
+  return todoFormAsk({heading:"新建待办", okText:"添加"}, async (title, details) => {
+    const patch = { title };
+    if (details) patch.details = details;
+    await change(patch);
+  });
+}
 function tcWork(t,sid) {
   const key=sid+JSON.stringify(t); if (tcWorkKey===key) return;
   const box=tc('items');
@@ -53966,14 +54155,21 @@ function tcWork(t,sid) {
     const validBatches = new Set(history.map(r=>String(r.batch)));
     for (const key of [...tcTodoSelection]) if (!validBatches.has(key)) tcTodoSelection.delete(key);
   }
-  let todoBulkSync = null;
+  let todoBulkSync = null, todoPickSync = null;
   const currentRows=tcProgress(rows), total=currentRows.length;
   const done=rows.filter(x=>x.status==='completed').length;
   const change=patch=>tcAction('todo',[patch],sid,null,t.version);
-  const list=tcFold(box,`待办 · ${done}/${total}`);
+  // 最外层折叠行的标题：模型给这一批起的名字（这是什么活）优先，
+  // 没有名字时退回「待办 · 进度」。进度始终跟在后面。
+  const batchTitle=String(t.batch_title||'').trim();
+  const list=tcFold(box,`${batchTitle?batchTitle+' · ':'待办 · '}${done}/${total}`);
   list.dataset.id='todo-list';
   if(total){const bar=tcNode(list,'progress');bar.max=total;bar.value=done;}
-  // 已完成项保留原位，操作仍绑定唯一 ID。
+  // 已完成项留在原位（不另外成组）；勾选状态按 id 记，清单换一批后旧 id 要清掉。
+  const openList=currentRows.filter(r=>r.status!=='completed');
+  const openIds=new Set(openList.map(r=>r.id));
+  for (const pick of [...tcTodoPick]) if (!openIds.has(pick)) tcTodoPick.delete(pick);
+  // 项上的序号和位置按整份清单算（它是和模型对账用的），操作仍绑唯一 ID。
   const numbers=new Map(rows.map((row,i)=>[row.id,i+1]));
   function renderRow(parent,row,index,number=numbers.get(row.id)) {
     const id=row.id;
@@ -53987,18 +54183,46 @@ function tcWork(t,sid) {
       idTag.title = 'ID: ' + id;
     }
     d.firstElementChild.title=`ID: ${id}`;
+    // 有「细节要求」的项在收起时也给个记号，不然点了保存之后看不出有没有写进去。
+    if(row.details) {
+      const flag=tcNode(d.firstElementChild,'span',' · 细节','todo-flag');
+      flag.title=row.details;
+    }
     d.dataset.id=id;
     d.dataset.tone=tcTone(row.status);
     tcBadge(d.firstElementChild,row.status);
+    // 未结束的项带一个勾选框（和历史批次同一套外观）；勾中后底部才出现批量操作。
+    // 只有一项未结束时不给勾选框：那时也没有「取消所选」按钮，摆着多余。
+    // 不再跟一个「选」字：旁边就是复选框，多余。
+    if(index>=0 && openList.length>1) {
+      const pick=tcNode(d.firstElementChild,'label','','tc-pick');
+      pick.onclick=event=>event.stopPropagation();
+      const pickBox=tcNode(pick,'input');
+      pickBox.type='checkbox'; pickBox.dataset.todoPick=id;
+      pickBox.checked=tcTodoPick.has(id);
+      pickBox.setAttribute('aria-label','选择待办 '+id);
+      pickBox.title='勾选后可批量取消（面板底部「取消所选」）';
+      pickBox.onchange=()=>{ if(pickBox.checked) tcTodoPick.add(id); else tcTodoPick.delete(id); todoPickSync?.(); };
+    }
     if(row.reason) tcNode(d,'div',row.reason);
     // 具体内容与验收证据都在展开区里：默认折叠时只看标题一行。
     if(row.details) tcNode(d,'div',row.details,'todo-details');
     if(row.evidence) tcNode(d,'div','证据：'+row.evidence,'todo-evidence');
     for(const file of row.files||[]) tcNode(d,'div',file.path+' · '+file.status);
     for(const e of row.events||[]) tcNode(d,'div',`${e.name} · ${e.state} ${e.exit_code??''}`);
+    // 时间：什么时候开始、什么时候结束（起止都有时再算一下用时）。
+    if(row.started_at || row.done_at) {
+      const when=[];
+      const startedAt=todoClock(row.started_at), doneAt=todoClock(row.done_at);
+      if(startedAt) when.push('开始 '+startedAt);
+      if(doneAt) when.push((row.status==='cancelled'?'取消 ':'完成 ')+doneAt);
+      if(startedAt && doneAt && row.done_at>row.started_at)
+        when.push('用时 '+todoDuration(row.done_at-row.started_at));
+      if(when.length) tcNode(d,'div', when.join(' · '), 'todo-time');
+    }
     if(row.batch || row.user_cancelled) tcButton(d,'恢复',()=>change({id,restore:true}));
     else if(index>=0) {
-      tcButton(d,'修改',async()=>{const title=await askInput({title:'修改待办',value:row.title}); if(title) change({id,title});});
+      tcButton(d,'修改',()=>editTodoRow(row,change));
       if(index) tcButton(d,'上移',()=>change({id,position:rows.indexOf(currentRows[index-1])}));
       if(index<total-1) tcButton(d,'下移',()=>change({id,position:rows.indexOf(currentRows[index+1])}));
       tcButton(d,'优先级 · '+({high:'高',low:'低'}[row.priority]||'中'),()=>change({id,priority:row.priority==='high'?'low':row.priority==='low'?'normal':'high'}));
@@ -54006,6 +54230,9 @@ function tcWork(t,sid) {
         const reason=await askInput({title:'取消待办',value:'用户取消',body:'停止正在运行的命令请使用停止按钮。'});
         if(reason) change({id,status:'cancelled',reason});
       });
+    } else if(row.status==='completed' || row.status==='cancelled') {
+      // 结束的项可以重新打开（用户只能改回 pending，标完成仍归模型）。
+      tcButton(d,'重开',()=>change({id,status:'pending'}));
     }
   }
   currentRows.forEach((row,i)=>renderRow(list,row,row.status==='completed' ? -1 : i));
@@ -54016,9 +54243,11 @@ function tcWork(t,sid) {
   }
   section(list,'cancelled','已取消',rows.filter(r=>r.status==='cancelled'));
   // 清单全部结束时的总结：和批次一起归档，下一批开始后不再显示。
+  // 直接接在待办后面（不另起一个折叠块）：结论就是要看的，多一层点击没必要。
   if(String(t.summary||'').trim()) {
-    const sum=tcFold(list,'总结');
+    const sum=tcNode(list,'div','','todo-summary');
     sum.dataset.id='todo-summary';
+    tcNode(sum,'div','总结','todo-summary-head');
     tcNode(sum,'div',t.summary,'todo-summary-body');
   }
   if(done || total<rows.length) tcButton(box,'归档已结束任务',()=>change({archive:true}));
@@ -54038,9 +54267,17 @@ function tcWork(t,sid) {
     archive.dataset.id='history';
     const populate=()=>{
       if(!archive.open||archive.childElementCount>1)return;
+      const batchTitles=t.batch_titles||{};
       for(const [key,entries] of [...batches].reverse()) {
-        const fold=tcFold(archive,`批次 ${key} (${entries.length})`);
+        // 历史批次的标题：优先用它自己的标题，旧批次只有总结时取总结的首行，
+        // 都没有就只剩编号。
+        const batchSummary=String((t.batch_summaries||{})[key]||'').trim();
+        const rawTitle=String(batchTitles[key]||'').trim()
+          || (batchSummary ? batchSummary.split('\n')[0].trim() : '');
+        const shownTitle=rawTitle.length>34?rawTitle.slice(0,34)+'…':rawTitle;
+        const fold=tcFold(archive,`批次 ${key}${shownTitle?' · '+shownTitle:''} (${entries.length})`);
         fold.dataset.id='batch'+key;
+        if(rawTitle&&rawTitle!==shownTitle) fold.firstElementChild.title=rawTitle;
         const pick=tcNode(fold.firstElementChild,'label','','tc-pick');
         pick.onclick=event=>event.stopPropagation();
         const check=tcNode(pick,'input'); check.type='checkbox'; check.dataset.batch=key;
@@ -54048,7 +54285,6 @@ function tcWork(t,sid) {
         check.setAttribute('aria-label','选择历史任务批次 '+key);
         check.onchange=()=>{ if(check.checked) tcTodoSelection.add(key); else tcTodoSelection.delete(key); todoBulkSync?.(); };
         tcNode(pick,'span','选择批次');
-        const batchSummary=String((t.batch_summaries||{})[key]||'').trim();
         if(batchSummary) {
           const sum=tcFold(fold,'总结');
           sum.dataset.id='batch-summary'+key;
@@ -54081,8 +54317,9 @@ function tcWork(t,sid) {
     tcApplyFoldState(box);   // 先还原展开状态：populate 靠 archive.open 决定要不要填内容
     populate();
   }
-  tcButton(box,'＋ 添加待办',async()=>{const title=await askInput({title:'新待办'});if(title) change({title});});
-  const openRows=currentRows.filter(r=>!['completed','cancelled'].includes(r.status));
+  tcButton(box,'＋ 添加待办',()=>addTodoRow(change));
+  // 未结束的项 = 主列表里那批（已完成/已取消已分出去），不再重复过滤一遍。
+  const openRows=openList;
   // 继续：模型停下来了但清单还没做完时，一键发一句话让它接着做。只发一句，
   // 现场核对和逐条收尾交给模型（每轮的待办摘要本来就跟着请求走）。
   // 计划待批准时不给过：那要用户先批准；本轮还在跑时也不新开一轮。
@@ -54099,6 +54336,32 @@ function tcWork(t,sid) {
       body:'只标状态，不会停止正在运行的命令；取消后可在各条上点「恢复」。'});
     if(reason) tcAction('todo',openRows.map(r=>({id:r.id,status:'cancelled',reason})),sid,null,t.version);
   });
+  // 勾选后只取消选中的那几项（「取消未完成」是一刀切）。
+  if(openList.length>1) {
+    const picked=()=>openList.filter(r=>tcTodoPick.has(r.id));
+    let selBtn=null, allBtn=null;
+    todoPickSync=()=>{
+      if(!selBtn) return;
+      const n=picked().length;
+      selBtn.disabled=!n; selBtn.textContent=`取消所选 (${n})`;
+      if(allBtn) allBtn.textContent=n===openList.length?'取消全选':'全选';
+    };
+    selBtn=tcButton(box,'取消所选',async()=>{
+      const targets=picked();
+      if(!targets.length) return;
+      const reason=await askInput({title:`取消所选 ${targets.length} 项`,value:'用户取消',
+        body:'只标状态，不会停止正在运行的命令；取消后可在各条上点「恢复」。'});
+      if(reason) tcAction('todo',targets.map(r=>({id:r.id,status:'cancelled',reason})),sid,null,t.version);
+    });
+    allBtn=tcButton(box,'全选',()=>{
+      const all=picked().length===openList.length;
+      for(const r of openList) { if(all) tcTodoPick.delete(r.id); else tcTodoPick.add(r.id); }
+      for(const input of box.querySelectorAll('input[data-todo-pick]'))
+        input.checked=tcTodoPick.has(input.dataset.todoPick);
+      todoPickSync?.();
+    });
+    todoPickSync();
+  }
   const rules=t.rules||{}, form=tcFold(box,'会话约束 · 手动设置');
   form.dataset.id='rules';
   const notes=tcNode(form,'textarea');notes.value=saved??rules.notes??'';notes.oninput=()=>notes.dataset.dirty='1';
@@ -57574,6 +57837,21 @@ function wkFormOpen(options) {
       wkFormFieldsEl.appendChild(row);
       continue;
     }
+    if (field.type === "textarea") {
+      // 多行文本（待办的「细节要求」用）：长的验收标准、注意点要能换行。
+      const row = document.createElement("div");
+      row.className = "form-row";
+      const label = document.createElement("label");
+      label.textContent = field.label || field.key;
+      const area = document.createElement("textarea");
+      area.dataset.key = field.key;
+      area.rows = Number(field.rows) || 3;
+      area.value = field.value || "";
+      area.placeholder = field.placeholder || "";
+      row.append(label, area);
+      wkFormFieldsEl.appendChild(row);
+      continue;
+    }
     const row = document.createElement("div");
     row.className = "form-row";
     const label = document.createElement("label");
@@ -57597,7 +57875,7 @@ function wkFormOpen(options) {
 function wkFormSubmit() {
   if (!wkFormResolve) return;
   const values = {};
-  for (const input of wkFormFieldsEl.querySelectorAll("input[data-key], select[data-key]")) {
+  for (const input of wkFormFieldsEl.querySelectorAll("input[data-key], select[data-key], textarea[data-key]")) {
     values[input.dataset.key] = input.type === "checkbox" ? input.checked : input.value;
   }
   const picks = wkFormListEl.querySelectorAll("input[type=radio]");

@@ -377,6 +377,113 @@ class Tasks(unittest.TestCase):
         self.assertEqual(hist['batch_summaries'][str(hist['history'][0]['batch'])],'配置改完，测试通过')
         self.assertEqual([r['title'] for r in hist['history']],['改配置'])
 
+    def test_todo_user_details_reopen_and_times(self):
+        """用户写的细节归用户；结束的项用户能重开；起止时间打点。"""
+        a,w=self.a,self.ws
+        state=json.loads(w.todo([dict(title='改配置',status='in_progress')],0))
+        row=state['items'][0]; tid=row['id']
+        self.assertIsInstance(row.get('started_at'),float)
+        self.assertNotIn('done_at',row)
+        state=json.loads(w.todo([dict(id=tid,status='completed',evidence='pytest 3 passed')],state['version']))
+        self.assertIsInstance(state['items'][0].get('done_at'),float)
+        # 用户重开：只能改回 pending（标完成仍归模型），完成时间清掉、开始时间留着
+        state=a._todos(w,[dict(id=tid,status='pending')],state['version'],user=True)
+        self.assertEqual(state['items'][0]['status'],'pending')
+        self.assertNotIn('done_at',state['items'][0])
+        self.assertIsInstance(state['items'][0].get('started_at'),float)
+        with self.assertRaises(a.ToolError):
+            a._todos(w,[dict(id=tid,status='completed')],state['version'],user=True)
+        # 用户写细节：user_details 保护，模型不能改写（和 user_title 同理）
+        state=a._todos(w,[dict(id=tid,details='必须带单测\n并更新 README')],state['version'],user=True)
+        self.assertEqual(state['items'][0]['details'],'必须带单测\n并更新 README')
+        self.assertTrue(state['items'][0].get('user_details'))
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id=tid,status='in_progress',details='模型自己的')],state['version'])
+        self.assertIn('details set by the user',str(ctx.exception))
+        # 模型只改状态（不动细节）照旧可以
+        state=json.loads(w.todo([dict(id=tid,status='in_progress')],state['version']))
+        self.assertEqual(state['items'][0]['details'],'必须带单测\n并更新 README')
+        # 用户清空 = 撤回自己的要求，之后模型可以再写
+        state=a._todos(w,[dict(id=tid,details='')],state['version'],user=True)
+        self.assertNotIn('user_details',state['items'][0])
+        state=json.loads(w.todo([dict(id=tid,details='模型补充')],state['version']))
+        self.assertEqual(state['items'][0]['details'],'模型补充')
+
+    def test_todo_version_messages(self):
+        """版本不匹配的几种情况各有各的话，模型才知道下一步做什么。"""
+        a,w=self.a,self.ws
+        w.todo([dict(title='一')],0)
+        w.todo([dict(title='二')],1)
+        state=json.loads(w.todo())
+        current=state['version']
+        # 漏传 version（不是必填，最常见）
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='漏传')])
+        self.assertIn(f'needs version={current}',str(ctx.exception))
+        # 传旧值：把两边数字都说出来
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='旧值')],current-1)
+        self.assertIn(f'you sent {current-1}, current is {current}',str(ctx.exception))
+        # 比磁盘还新：文件被换/清过
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='未来')],current+5)
+        self.assertIn('newer than the stored one',str(ctx.exception))
+        # 类型不对
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='字符串')],str(current))
+        self.assertIn('must be an integer',str(ctx.exception))
+        # 对了就照常成功
+        after=json.loads(w.todo([dict(title='对')],current))
+        self.assertEqual(after['version'],current+1)
+        self.assertEqual(after['items'][-1]['title'],'对')
+        # rules 只给用户，模型传要被明确拒
+        with self.assertRaises(a.ToolError) as ctx:
+            a._todos(w,rules={'notes':'x'},version=after['version'])
+        self.assertIn('only be set by the user',str(ctx.exception))
+        # 用户传错版本也走同一套提示
+        with self.assertRaises(a.ToolError) as ctx:
+            a._todos(w,rules={'notes':'x'},version=0,user=True)
+        self.assertIn('current is '+str(after['version']),str(ctx.exception))
+
+    def test_todo_unknown_id_messages(self):
+        """id 找不到的三种原因分开说：计划/目标行、已归档、根本没有。"""
+        a,w=self.a,self.ws
+        state=json.loads(w.todo([dict(title='普通项')],0))
+        # 1) 根本没有这个 id（列出当前 id）
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id='t99',status='completed')],state['version'])
+        self.assertIn("unknown todo id 't99'",str(ctx.exception))
+        self.assertIn('current ids are',str(ctx.exception))
+        # 2) 计划/目标投影出来的行：说清用哪个工具改，而不是笼统一句
+        w.plan_result=dict(id='p1',approval=dict(step_ids=['s1']),
+                           steps=[dict(id='s1',title='计划步骤',status='running')])
+        state=json.loads(w.todo())
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id='plan:p1:s1',status='completed',evidence='x')],state['version'])
+        self.assertIn('is a plan row',str(ctx.exception))
+        self.assertIn('update_plan_step',str(ctx.exception))
+        self.assertNotIn('unknown todo id',str(ctx.exception))
+        w.goal_result=dict(id='g1',status='paused',milestones=[dict(id='m1',title='里程碑',status='pending')])
+        state=json.loads(w.todo())
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id='goal:g1:m1',status='completed')],state['version'])
+        self.assertIn('is a goal row',str(ctx.exception))
+        self.assertIn('update_goal_progress',str(ctx.exception))
+        # 3) 已归档的 id：只读，等用户在面板里恢复
+        w.plan_result=None
+        w.goal_result=None
+        state=json.loads(w.todo())
+        state=json.loads(w.todo([dict(id='t1',status='completed',evidence='ok')],state['version']))
+        state=json.loads(w.todo([dict(title='下一批')],state['version']))
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(id='t1',status='pending')],state['version'])
+        self.assertIn('already archived',str(ctx.exception))
+        # 4) 空清单时的提示
+        other=self.a.Workspace(self.root/'empty-ws')
+        with self.assertRaises(a.ToolError) as ctx:
+            other.todo([dict(id='t1',status='completed')],0)
+        self.assertIn('the checklist is empty',str(ctx.exception))
+
     def test_agent_history_archive_and_delete(self):
         a,ws=self.a,self.ws
         sid='abc12345'

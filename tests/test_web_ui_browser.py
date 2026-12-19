@@ -1390,9 +1390,11 @@ CHECK = r'''
     const evidence=row.querySelector('.todo-evidence');
     check(!!evidence && evidence.textContent.startsWith('证据：') && evidence.textContent.includes('pytest 3 passed'),
       '待办证据未显示 '+(evidence&&evidence.textContent));
+    // 总结直接接在待办后面，不再是一个折叠块（不必先点开才看得到结论）。
     const summaryBox=tc('items').querySelector('[data-id="todo-summary"]');
-    check(!!summaryBox && !summaryBox.open && summaryBox.textContent.includes('本批全部跑完'),
-      '待办总结未显示 '+(summaryBox&&summaryBox.textContent));
+    check(!!summaryBox && summaryBox.tagName!=='DETAILS' && summaryBox.textContent.includes('本批全部跑完'),
+      '待办总结未显示或仍是折叠块 '+(summaryBox&&summaryBox.tagName+' / '+summaryBox.textContent.slice(0,80)));
+    check(!tc('items').querySelector('details[data-id="todo-summary"]'),'总结不该再是折叠块');
   }
   // 序号为主、内部 ID 以小字跟在后面（两者都可见，便于对照）
   {
@@ -1408,7 +1410,10 @@ CHECK = r'''
     const badges=[...tc('items').querySelectorAll('.tc-badge')];
     check(badges.map(b=>b.dataset.tone).join(',')==='active,ok,warn,neutral,off','待办原序及状态映射');
     const list=tc('items').querySelector('progress').parentElement;
-    check([...list.querySelectorAll(':scope > details[data-id]')].map(d=>d.dataset.id).join(',')==='t28,t2,t3,t4,cancelled,todo-summary' && list.querySelector('[data-id="t2"] > summary').getClientRects().length,'已完成项未在原位显示');
+    // 已完成项留在原位（只有已取消收进分组），不在额外的「已完成」分组里。
+    check([...list.querySelectorAll(':scope > details[data-id]')].map(d=>d.dataset.id).join(',')==='t28,t2,t3,t4,cancelled' && list.querySelector('[data-id="t2"] > summary').getClientRects().length,'已完成项未在原位显示');
+    check(list.lastElementChild?.dataset.id==='todo-summary','总结应接在待办后面（最后一个子节点）');
+    check(!list.querySelector('[data-id="completed"]'),'已完成项不该另起分组');
     check(list.querySelector('progress').max===4 && list.querySelector('progress').value===1 && !list.querySelector('[data-id="cancelled"]').open,'取消项折叠并排除在进度外');
     check(new Set(badges.slice(0,5).map(b=>getComputedStyle(b).color)).size===5,
       '主题状态色未区分（已取消也要有自己的颜色）'+theme+' '
@@ -1508,6 +1513,83 @@ CHECK = r'''
     askConfirm=savedConfirm; tcData.plan=savedPlan; tcData.run=savedRun;
     window.fetch=savedFetch;
   }
+  // 修改待办：表单里改标题 + 可选的「细节要求」（多行）。以前只有单行标题。
+  {
+    // 用「第一个带修改按钮的待办行」定位，不写死 ID：前面的恢复步骤把
+    // fixture 里的 id 改过，ID 会变。
+    const editBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent==='修改');
+    const row=()=>editBtn().closest('details');
+    check(!!editBtn(), '待办缺「修改」按钮');
+    const rowId=row().dataset.id;
+    const before=mutations.length;
+    editBtn().click(); await tick();
+    check(!el('wk-form-modal').hidden,'修改待办没打开表单');
+    // 表单每次重开都会重建节点（提交失败后也重开一次），所以用函数每次现取。
+    const titleInput=()=>el('wk-form-fields').querySelector('input[data-key="title"]');
+    const detailArea=()=>el('wk-form-fields').querySelector('textarea[data-key="details"]');
+    check(!!titleInput() && titleInput().value.includes('排版'),
+      '修改表单缺标题或没带回原值 '+(titleInput()&&titleInput().value));
+    check(!!detailArea(),'修改表单缺「细节要求」多行输入');
+    // 空标题要被拦下，且表单不关
+    titleInput().value='   '; detailArea().value='带单测';
+    el('wk-form-ok').click(); await tick();
+    check(!el('wk-form-modal').hidden && el('wk-form-status').textContent.includes('标题不能为空'),
+      '空标题没被拦住 '+(el('wk-form-status')&&el('wk-form-status').textContent));
+    check(mutations.length===before,'空标题不该发请求');
+    // 填好标题与细节 → 请求里同时带上 details
+    titleInput().value='排版（改）'; detailArea().value='必须带单测\n并更新 README';
+    el('wk-form-ok').click(); await tick(); await tick();
+    const patch=mutations[mutations.length-1].value[0];
+    check(mutations.length===before+1 && patch.id===rowId && patch.title==='排版（改）'
+      && patch.details==='必须带单测\n并更新 README',
+      '修改未带上细节要求 '+(patch&&JSON.stringify(patch)));
+    check(el('wk-form-modal').hidden,'保存后表单没关');
+    // 收起状态下有细节的项带一个「细节」记号，展开能看到正文
+    const flag=row().querySelector('summary .todo-flag');
+    check(!!flag && flag.title.includes('必须带单测'),'有细节的待办收起时没记号 '+(flag&&flag.title));
+    check(row().querySelector('.todo-details')?.textContent.includes('必须带单测'),
+      '细节没显示在展开区 '+row().textContent.slice(0,120));
+    // 只改标题不动细节：请求里不该出现 details（免得把细节冲成空）
+    editBtn().click(); await tick();
+    check(detailArea().value.includes('必须带单测'),'再次打开时细节没带回原值 '+JSON.stringify(detailArea().value));
+    titleInput().value='排版（再改）'; el('wk-form-ok').click(); await tick(); await tick();
+    const patch2=mutations[mutations.length-1].value[0];
+    check(!('details' in patch2),'没改细节却把 details 发了 '+JSON.stringify(patch2));
+    // 清空细节：留空提交 = 清掉
+    editBtn().click(); await tick();
+    detailArea().value='';
+    el('wk-form-ok').click(); await tick(); await tick();
+    const patch3=mutations[mutations.length-1].value[0];
+    check(patch3.details==='','清空细节没发空字符串 '+JSON.stringify(patch3));
+    // 取消不改任何东西
+    const savedCount=mutations.length;
+    editBtn().click(); await tick();
+    titleInput().value='不该生效';
+    el('wk-form-cancel').click(); await tick();
+    check(mutations.length===savedCount && el('wk-form-modal').hidden,'取消修改仍发了请求');
+  }
+  // 添加待办：和修改同一套表单（标题 + 可选的细节要求）
+  {
+    const addBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('添加待办'));
+    check(!!addBtn(),'缺「添加待办」按钮');
+    const before=mutations.length;
+    addBtn().click(); await tick();
+    check(!el('wk-form-modal').hidden,'添加待办没打开表单');
+    check(!!el('wk-form-fields').querySelector('textarea[data-key="details"]'),'添加待办表单缺「细节要求」');
+    el('wk-form-fields').querySelector('input[data-key="title"]').value='新的一条';
+    el('wk-form-fields').querySelector('textarea[data-key="details"]').value='别动 app.py';
+    el('wk-form-ok').click(); await tick(); await tick();
+    const patch=mutations[mutations.length-1].value[0];
+    check(mutations.length===before+1 && patch.title==='新的一条' && patch.details==='别动 app.py',
+      '添加待办请求不对 '+JSON.stringify(patch));
+    // 不填细节就不带 details 字段
+    addBtn().click(); await tick();
+    el('wk-form-fields').querySelector('input[data-key="title"]').value='只有标题';
+    el('wk-form-ok').click(); await tick(); await tick();
+    const patch2=mutations[mutations.length-1].value[0];
+    check(patch2.title==='只有标题' && !('details' in patch2),
+      '不带细节的添加不该发 details '+JSON.stringify(patch2));
+  }
   // 整批取消：一键把未结束的几项标成已取消（同一批提交，只填一次原因）
   {
     const bulkBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('取消未完成'));
@@ -1528,6 +1610,49 @@ CHECK = r'''
       '批量取消请求不对 '+JSON.stringify(bulk.value));
     check(bulk.version===fixture.todo.version-1,'批量取消没带当前版本号 '+bulk.version);
     askInput=originalInput;
+  }
+  // 当前清单的勾选批量：勾几项就只取消那几项（「取消未完成」是一刀切）。
+  {
+    const picks=()=>[...tc('items').querySelectorAll('input[data-todo-pick]')];
+    check(picks().length>=2,'当前清单未结束项缺勾选框：'+picks().length);
+    const selBtn=()=>[...tc('items').querySelectorAll('button')].find(b=>b.textContent.startsWith('取消所选'));
+    check(!!selBtn() && selBtn().disabled && selBtn().textContent.includes('(0)'),
+      '没勾选时「取消所选」应禁用：'+(selBtn()&&selBtn().textContent));
+    picks()[0].click(); await tick(); picks()[1].click(); await tick();
+    check(selBtn().textContent.includes('(2)') && !selBtn().disabled,
+      '勾选后按钮文案/状态不对：'+selBtn().textContent);
+    const originalInput=askInput;
+    askInput=async()=>'勾选的不要了';
+    const before=mutations.length;
+    selBtn().click(); await tick();
+    const call=mutations[mutations.length-1];
+    check(mutations.length===before+1 && Array.isArray(call.value) && call.value.length===2
+      && call.value.every(p=>p.status==='cancelled' && p.reason==='勾选的不要了'),
+      '批量取消所选请求不对 '+JSON.stringify(call.value));
+    askInput=originalInput;
+  }
+  // 已完成项：收进「已完成」分组，可以「重开」；展开区显示起止时间。
+  {
+    const completedRow=()=>tc('items').querySelector('[data-id="todo-list"] > details[data-id="t2"]');
+    check(!!completedRow(),'已完成项应留在主列表原位');
+    const reopen=[...completedRow().querySelectorAll('button')].find(b=>b.textContent==='重开');
+    check(!!reopen,'已完成项缺「重开」按钮');
+    const beforeReopen=mutations.length;
+    reopen.click(); await tick();
+    const patch=mutations[mutations.length-1].value[0];
+    check(mutations.length===beforeReopen+1 && patch.id==='t2' && patch.status==='pending',
+      '重开请求不对 '+JSON.stringify(patch));
+    // 起止时间
+    const saved=tcData.todo.items[0];
+    const start=Date.now()/1000-90, end=Date.now()/1000-30;
+    tcData.todo.items[0]={...saved, started_at:start, done_at:end, status:'completed'};
+    tcWork(tcData.todo,'abcd5678');
+    const timeEl=tc('items').querySelector('[data-id="'+saved.id+'"] .todo-time');
+    check(!!timeEl && timeEl.textContent.includes('开始 ') && timeEl.textContent.includes('完成 ')
+      && timeEl.textContent.includes('用时 1 分钟'),
+      '待办起止时间没显示：'+(timeEl&&timeEl.textContent));
+    tcData.todo.items[0]=saved;
+    tcWork(tcData.todo,'abcd5678');
   }
   tc('tabs').children[2].click();await tick();check(tc('agents').textContent.includes('停止'),'代理详情');
   check(tc('agents').querySelector('[data-id="a2"] .tc-badge').dataset.tone==='fail','失败代理');
