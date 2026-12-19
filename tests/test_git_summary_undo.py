@@ -30,11 +30,13 @@ spec.loader.exec_module(ba)
 failures = []  # type: list
 
 
-def check(name: str, cond: bool, detail: str = "") -> None:
+def check(name: str, cond: bool, detail: object = "") -> None:
     if cond:
         print("ok   " + name)
     else:
-        print("FAIL " + name + (" " + detail if detail else ""))
+        # detail 常常是快照/条目列表：不转字符串的话，真失败时 print 会抛
+        # TypeError，把「哪条断言挂了」淹没在异常栈里。
+        print("FAIL " + name + (" " + str(detail) if detail else ""))
         failures.append(name)
 
 
@@ -500,6 +502,348 @@ ws.undo()
 with open(crlf_file2, "rb") as handle:
     restored2 = handle.read()
 check("write_file 后 undo 恢复 CRLF", restored2 == b"keep\r\n", repr(restored2))
+
+# ---------------------------------------------------------------------------
+print("\n== 18. 超过快照上限的批次：宁可不记，也不留撤不动的半成品 ==")
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+over = []
+for index in range(ba.CHECKPOINTS_MAX + 5):
+    name = f"over{index}.txt"
+    with open(os.path.join(ws.root, name), "w", encoding="utf-8") as handle:
+        handle.write("old\n")
+    over.append({"path": name, "old_string": "old", "new_string": "new"})
+report = ws.multi_edit("", over)
+check("超上限批次整批不记快照", ws.checkpoint_store.list(ws._checkpoint_namespace()) == [],
+      len(ws.checkpoint_store.list(ws._checkpoint_namespace())))
+check("返回里说明整批撤不了", "batch undo unavailable" in report, report[-160:])
+try:
+    ws.undo(batch=True)
+    check("超上限批次之后没有可撤的快照", False, "没有报错")
+except ba.ToolError as exc:
+    check("超上限批次之后没有可撤的快照", "no checkpoints" in str(exc), str(exc))
+
+# 淘汰要以「批次」为单位：两批各 30 个（合计 60 > 50）时，旧批整组淘汰、新批完整可撤。
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+def _batch(prefix, count):
+    edits = []
+    for index in range(count):
+        name = f"{prefix}{index}.txt"
+        with open(os.path.join(ws.root, name), "w", encoding="utf-8") as handle:
+            handle.write("old\n")
+        edits.append({"path": name, "old_string": "old", "new_string": "new"})
+    return ws.multi_edit("", edits)
+_batch("px", 30)
+_batch("py", 30)
+items = ws.checkpoint_store.list(ws._checkpoint_namespace())
+groups = {item["group"] for item in items}
+check("上限内只留得下一整批", len(items) == 30 and len(groups) == 1, (len(items), len(groups)))
+check("留下的是新批（旧批整组淘汰）",
+      all(not item["path"].endswith(".txt") or os.path.basename(item["path"]).startswith("py") for item in items),
+      sorted({os.path.basename(item["path"]) for item in items})[:3])
+check("新批仍能整批撤销", "undid batch of 30 files" in ws.undo(batch=True))
+
+# ---------------------------------------------------------------------------
+print("\n== 19. 批次报错说清原因 / 单文件 undo 命中组员要提示 ==")
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+for name in ("q1.txt", "q2.txt"):
+    with open(os.path.join(ws.root, name), "w", encoding="utf-8") as handle:
+        handle.write("1")
+ws.multi_edit("", [{"path": "q1.txt", "old_string": "1", "new_string": "2"},
+                    {"path": "q2.txt", "old_string": "1", "new_string": "2"}])
+msg = ws.undo()
+check("单文件撤销会说这是批次的一部分", "part of a 2-file batch" in msg, msg)
+check("单文件撤销会说整批已不能整批撤", "no longer be undone as a whole" in msg, msg)
+try:
+    ws.undo(batch=True)
+    check("撤了一部分之后 batch=true 要拒绝", False, "没有报错")
+except ba.ToolError as exc:
+    check("撤了一部分之后 batch=true 要拒绝", "batch is incomplete" in str(exc), str(exc))
+    check("报错写明记了几个 / 剩几个", "recorded 2 file(s) but only 1" in str(exc), str(exc))
+
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+with open(os.path.join(ws.root, "solo.txt"), "w", encoding="utf-8") as handle:
+    handle.write("1")
+ws.write_file("solo.txt", "2")
+try:
+    ws.undo(batch=True)
+    check("单文件快照用 batch=true 要被指出", False, "没有报错")
+except ba.ToolError as exc:
+    check("单文件快照用 batch=true 要被指出", "not a multi-file batch" in str(exc), str(exc))
+
+# ---------------------------------------------------------------------------
+print("\n== 20. 非 UTF-8 文件：write_file 要说清不支持，而不是报冲突 ==")
+ws = fresh_workspace()
+gbk = os.path.join(ws.root, "gbk.txt")
+with open(gbk, "wb") as handle:
+    handle.write("中文一行\n".encode("gbk"))
+try:
+    ws.write_file("gbk.txt", "新内容\n")
+    check("非 UTF-8 文件 write_file 被拒", False, "没有报错")
+except ba.ToolError as exc:
+    check("非 UTF-8 文件 write_file 被拒", "not a UTF-8 text file" in str(exc), str(exc))
+    check("报的不是冲突（否则模型会死循环重试）", "conflict" not in str(exc), str(exc))
+with open(gbk, "rb") as handle:
+    check("被拒后文件原样", handle.read() == "中文一行\n".encode("gbk"))
+try:
+    ws.edit_file("gbk.txt", old_string="x", new_string="y")
+    check("edit_file 的报错与 write_file 一致", False, "没有报错")
+except ba.ToolError as exc:
+    check("edit_file 的报错与 write_file 一致", "not a UTF-8 text file" in str(exc), str(exc))
+
+# ---------------------------------------------------------------------------
+print("\n== 21. checkpoints() 状态与 checkpoints_text() ==")
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+p1 = os.path.join(ws.root, "st1.txt")
+with open(p1, "w", encoding="utf-8") as handle:
+    handle.write("A")
+ws.write_file("st1.txt", "B")
+items = ws.checkpoints()
+check("写完之后状态是 ready", items and items[-1]["state"] == "ready", items[-1] if items else None)
+check("条目带路径与预览", items[-1]["path"].endswith("st1.txt") and items[-1]["preview"] == "A", items[-1])
+with open(p1, "w", encoding="utf-8") as handle:
+    handle.write("外部改的")
+check("外部改过之后状态是 conflict", ws.checkpoints()[-1]["state"] == "conflict", ws.checkpoints()[-1])
+os.unlink(p1)
+check("文件没了之后状态是 missing", ws.checkpoints()[-1]["state"] == "missing", ws.checkpoints()[-1])
+text = ws.checkpoints_text()
+check("清单文本带路径与 stamp", "st1.txt" in text and ws.checkpoints()[-1]["stamp"] in text, text)
+check("清单文本指出文件没了", "已经不在了" in text, text)
+check("空清单也有说明", "没有可撤销的快照" in fresh_workspace().checkpoints_text())
+
+# ---------------------------------------------------------------------------
+print("\n== 22. /undo 开放给人：斜杠命令 + 接口 + Web 入口 ==")
+check("undo 斜杠命令对 cli 与 web 都可用",
+      ba.SLASH_BY_NAME.get("undo") is not None and ba.SLASH_BY_NAME["undo"].scopes == ba.BOTH,
+      ba.SLASH_BY_NAME.get("undo"))
+check("undo 命令带 list/batch/stamp 子项",
+      {"list", "batch"} <= {node.word for node in ba.SLASH_BY_NAME["undo"].children},
+      [node.word for node in ba.SLASH_BY_NAME["undo"].children])
+source = open(os.path.join(_root, "benben-agent.py"), encoding="utf-8").read()
+check("接入 /api/checkpoints 路由",
+      'router.add("POST", "/api/checkpoints", route_post_api_checkpoints' in source)
+check("Web 的 api() 会自动带上 session",
+      '"/api/checkpoints",' in source.split("const SESSION_SCOPED_PATHS")[1].split("]);")[0])
+check("Web 分派 /undo", r"text.match(/^\/undo(?:\s+(.*))?$/)" in source)
+check("CLI 分派 /undo", 'user_input == "/undo"' in source)
+check("TUI 分派 /undo", 'line == "/undo"' in source)
+check("Web 有 /undo 处理函数", "async function handleUndoCommand(" in ba.WEB_HTML)
+check("「高级」菜单里有撤销入口", 'id="undo-last"' in ba.WEB_HTML and "handleUndoCommand(\"\")" in ba.WEB_HTML)
+
+from types import SimpleNamespace
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+web = ba.WebSession(ws.session_uuid, {"role": "system", "content": "s"},
+                    conn_resolver=None, client_factory=None, timeout_applier=None,
+                    default_workspace=ws)
+web.bind_workspace(ws.root)
+results = []
+request = SimpleNamespace(
+    app=SimpleNamespace(workspace=ws, registry=SimpleNamespace(ensure=lambda _: web)),
+    _json=lambda status, payload: results.append((status, payload)),
+    _error=lambda status, payload: results.append((status, payload)),
+    require_idle=lambda *_: True,
+)
+def cp_post(**kw):
+    ba.route_post_api_checkpoints(request, SimpleNamespace(
+        body=dict(session=ws.session_uuid, **kw)))
+    return results[-1]
+
+target = os.path.join(ws.root, "api.txt")
+with open(target, "w", encoding="utf-8") as handle:
+    handle.write("ORIG\n")
+ws.write_file("api.txt", "CHANGED\n")
+status, body = cp_post(action="list")
+check("接口 list 拿到快照", status == 200 and len(body["checkpoints"]) == 1, body)
+check("接口 list 带状态与上限", body["checkpoints"][0]["state"] == "ready"
+      and body["max"] == ba.CHECKPOINTS_MAX, body["checkpoints"][0])
+status, body = cp_post(action="undo")
+check("不带 confirm 的 undo 被拒", status == 400 and "confirm" in body, (status, body))
+check("被拒时文件没变", open(target, encoding="utf-8").read() == "CHANGED\n")
+status, body = cp_post(action="undo", confirm=True)
+check("带 confirm 的 undo 成功并回文", status == 200 and "undid the last change" in body.get("message", ""), (status, body))
+check("接口 undo 真把文件恢复了", open(target, encoding="utf-8").read() == "ORIG\n")
+check("undo 不需要背后的审批通道（人已经点过确认）", not ws.checkpoint_store.list(ws._checkpoint_namespace()))
+status, body = cp_post(action="undo", confirm=True)
+check("没有快照时 undo 是 400 并说清原因", status == 400 and "no checkpoints" in body, (status, body))
+status, body = cp_post(action="bogus")
+check("未知 action 是 400", status == 400, (status, body))
+request.require_idle = lambda *_: False
+cp_post(action="undo", confirm=True)
+check("会话运行中不许撤销", results[-1][0] != 200 or results[-1][1] == "busy", results[-1])
+
+# ---------------------------------------------------------------------------
+print("\n== 23. 快照在写盘之前记 / 体积上限 ==")
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+target = os.path.join(ws.root, "before-write.txt")
+with open(target, "w", encoding="utf-8") as handle:
+    handle.write("ORIGINAL")
+# 写盘失败时，这一批已记的快照要一起丢掉（不能留下孤儿：文件没变、却多一份快照）。
+with mock.patch.object(ba.os, "replace", side_effect=OSError("disk full")):
+    try:
+        ws.write_file("before-write.txt", "NEW")
+        check("写盘失败要报错", False, "没有抛出")
+    except ba.ToolError:
+        check("写盘失败要报错", True)
+check("写盘失败后不留孤儿快照",
+      ws.checkpoint_store.list(ws._checkpoint_namespace()) == [],
+      ws.checkpoint_store.list(ws._checkpoint_namespace()))
+check("写盘失败后文件没变", open(target, encoding="utf-8").read() == "ORIGINAL")
+# 写成功：快照在（说明是写前/写后都无所谓的语义仍在，但不再依赖写盘成功才记）
+ws.write_file("before-write.txt", "NEW")
+check("写成功后有一份快照", len(ws.checkpoint_store.list(ws._checkpoint_namespace())) == 1)
+
+# 单份体积上限：超了就不记（份数有上限但体积没有 = 没上限）
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+huge = os.path.join(ws.root, "huge.txt")
+with open(huge, "w", encoding="utf-8") as handle:
+    handle.write("a" * 16)
+saved_cap = ba.CHECKPOINT_MAX_BYTES
+try:
+    ba.CHECKPOINT_MAX_BYTES = 1024
+    with open(huge, "w", encoding="utf-8") as handle:
+        handle.write("a" * 4096)   # 旧内容 4096 字节 > 上限
+    ws.write_file("huge.txt", "small")
+    check("超单份上限的快照不记", ws.checkpoint_store.list(ws._checkpoint_namespace()) == [],
+          ws.checkpoint_store.list(ws._checkpoint_namespace()))
+    check("写入本身照常成功", open(huge, encoding="utf-8").read() == "small")
+finally:
+    ba.CHECKPOINT_MAX_BYTES = saved_cap
+
+# 单会话总字节预算：超了按「整组淘汰最旧」压回来，不超预算
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+saved_budget = ba.CHECKPOINT_BUDGET_BYTES
+try:
+    ba.CHECKPOINT_BUDGET_BYTES = 40 * 1024
+    store_x = ws.checkpoint_store
+    body = "b" * (10 * 1024)
+    for index in range(6):
+        store_x.save(ws._checkpoint_namespace(), f"/tmp/x{index}.txt", body)
+    items = store_x.list(ws._checkpoint_namespace())
+    total = sum(item["bytes"] for item in items)
+    check("字节预算生效（不留 6 份）", len(items) < 6, (len(items), total))
+    check("总字节不超预算", total <= ba.CHECKPOINT_BUDGET_BYTES, (total, ba.CHECKPOINT_BUDGET_BYTES))
+    check("留的是最新的", items[-1]["path"].endswith("x5.txt"), items[-1]["path"])
+finally:
+    ba.CHECKPOINT_BUDGET_BYTES = saved_budget
+
+# ---------------------------------------------------------------------------
+print("\n== 24. observe_paths 里的文件：命令改过就能 undo ==")
+ws = fresh_workspace()
+ws.allow_shell = True
+ws._approve = lambda *a, **k: True
+obs_file = os.path.join(ws.root, "obs.txt")
+with open(obs_file, "w", encoding="utf-8") as handle:
+    handle.write("old\n")
+ws.run_command("sed -i 's/old/new/' obs.txt", timeout_seconds=10, observe_paths=["obs.txt"])
+check("命令改过的被观察文件有快照",
+      len(ws.checkpoint_store.list(ws._checkpoint_namespace())) == 1,
+      ws.checkpoint_store.list(ws._checkpoint_namespace()))
+ws.undo()
+check("undo 把 shell 改的文件也放回去了", open(obs_file, encoding="utf-8").read() == "old\n",
+      open(obs_file, encoding="utf-8").read())
+
+# 内容没变的不记（只是被 observe 了，不是改动）
+ws = fresh_workspace()
+ws.allow_shell = True
+ws._approve = lambda *a, **k: True
+plain_file = os.path.join(ws.root, "same.txt")
+with open(plain_file, "w", encoding="utf-8") as handle:
+    handle.write("same\n")
+ws.run_command("true", timeout_seconds=10, observe_paths=["same.txt"])
+check("内容没变的被观察文件不记快照",
+      ws.checkpoint_store.list(ws._checkpoint_namespace()) == [],
+      ws.checkpoint_store.list(ws._checkpoint_namespace()))
+
+# 一次命令改两个被观察文件 → 归成一批，能整批撤
+ws = fresh_workspace()
+ws.allow_shell = True
+ws._approve = lambda *a, **k: True
+for name in ("m1.txt", "m2.txt"):
+    with open(os.path.join(ws.root, name), "w", encoding="utf-8") as handle:
+        handle.write("old\n")
+ws.run_command("sed -i 's/old/new/' m1.txt m2.txt", timeout_seconds=10,
+               observe_paths=["m1.txt", "m2.txt"])
+items = ws.checkpoint_store.list(ws._checkpoint_namespace())
+check("两个文件归成一批", len(items) == 2 and len({item["group"] for item in items}) == 1
+      and items[0]["group"], items)
+check("整批撤销成功", "undid batch of 2 files" in ws.undo(batch=True))
+
+# 没在 observe_paths 里的文件被命令改了：仍然没有快照（老边界不变）
+ws = fresh_workspace()
+ws.allow_shell = True
+ws._approve = lambda *a, **k: True
+hidden = os.path.join(ws.root, "not-observed.txt")
+with open(hidden, "w", encoding="utf-8") as handle:
+    handle.write("old\n")
+ws.run_command("sed -i 's/old/new/' not-observed.txt", timeout_seconds=10)
+check("没被观察的文件改完仍然没有快照",
+      ws.checkpoint_store.list(ws._checkpoint_namespace()) == [],
+      ws.checkpoint_store.list(ws._checkpoint_namespace()))
+
+# ---------------------------------------------------------------------------
+print("\n== 25. 文件被删掉之后的 undo 报错要说得明白 ==")
+ws = fresh_workspace()
+ws._approve = lambda *a, **k: True
+gone = os.path.join(ws.root, "gone.txt")
+with open(gone, "w", encoding="utf-8") as handle:
+    handle.write("v1\n")
+ws.write_file("gone.txt", "v2\n")
+os.unlink(gone)
+try:
+    ws.undo()
+    check("文件没了之后 undo 要拒绝", False, "没有报错")
+except ba.ToolError as exc:
+    text = str(exc)
+    check("文件没了之后 undo 要拒绝", "no longer exists" in text, text)
+    check("报错说明了是「不存在」而不是「内容变了」",
+          "post-image" not in text and "增" not in text, text)
+    check("报错说快照还在（可再试）", "checkpoint retained" in text, text)
+check("被删的文件没被偷偷写回来", not os.path.exists(gone))
+check("快照还在", len(ws.checkpoint_store.list(ws._checkpoint_namespace())) == 1)
+
+# ---------------------------------------------------------------------------
+print("\n== 26. 变更日志：按会话分桶 + 报可读的「前后」 ==")
+journal = ba._ChangeJournal()
+jf = os.path.join(ws.root, "journal.txt")
+with open(jf, "w", encoding="utf-8") as handle:
+    handle.write("5 个字节")
+with journal.watch("sess-A", [jf], "direct"):
+    with open(jf, "w", encoding="utf-8") as handle:
+        handle.write("十一个字节的内容")
+text = journal.report("sess-A", set())
+check("report 用大小而不是哈希", " -> " in text and "字节" in text
+      and not any(long in text for long in ("a1b2",)), text)
+check("report 仍带 <动作> <种类> <路径>", " direct " in text and jf in text, text)
+check("recent 的形状不变（Web 面板在用）",
+      journal.recent("sess-A") and set(journal.recent("sess-A")[0]) == {"kind", "path", "before", "after"},
+      journal.recent("sess-A"))
+# 别的会话写得再多，也不会把 A 的记录挤掉（以前是全进程一个 512 条 deque）
+for _ in range(600):
+    with journal.watch("sess-B", [jf], "observed"):
+        with open(jf, "a", encoding="utf-8") as handle:
+            handle.write("x")
+check("别的会话挤不掉本会话的记录", len(journal.recent("sess-A")) == 1,
+      len(journal.recent("sess-A")))
+check("单个会话有自己的上限", len(journal.buckets["sess-B"]) == journal.PER_OWNER,
+      len(journal.buckets["sess-B"]))
+check("桶数量有上限（超了丢最早的）", len(journal.buckets) <= journal.OWNERS,
+      len(journal.buckets))
+# 文件从不存在 → 存在的记录里，前值是「不存在」（以前只印一个哈希看不出）
+journal2 = ba._ChangeJournal()
+fresh_file = os.path.join(ws.root, "appears.txt")
+with journal2.watch("sess-C", [fresh_file], "observed"):
+    with open(fresh_file, "w", encoding="utf-8") as handle:
+        handle.write("hi")
+check("文件从无到有记成「不存在 -> N 字节」",
+      "不存在 -> " in journal2.report("sess-C", set()), journal2.report("sess-C", set()))
 
 # ---------------------------------------------------------------------------
 print()

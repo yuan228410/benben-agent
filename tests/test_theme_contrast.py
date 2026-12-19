@@ -50,28 +50,35 @@ for match in re.finditer(r':root\[data-theme="([^"]+)"\]\s*\{(.*?)\n\}', text, r
 check("theme blocks found", len(blocks) >= 10, sorted(blocks))
 check("only one manual dark block", text.count(':root[data-theme="dark"]') == 1,
       text.count(':root[data-theme="dark"]'))
+# 基础 :root 块（没设 data-theme 时的默认浅色）以前没查，一并纳入。
+blocks["base"] = base
 
 for name, values in blocks.items():
     bg = rgb(values.get("bg", ""))
     surface = rgb(values.get("surface", ""))
+    surface2 = rgb(values.get("surface-2", ""))
     if bg is None or surface is None:
         continue
-    required = ("text-muted", "text-dim", "text-faint-2", "accent-strong")
+    surfaces = [("bg", bg), ("surface", surface)] + ([("surface-2", surface2)] if surface2 else [])
+    # text-faint 现在是「元信息」级（时间戳/ID/分支标签），要看得清；
+    # 占位符与禁用态走 --text-hint（故意淡，不查对比度）。
+    required = ("text-muted", "text-dim", "text-faint", "accent-strong")
     for key in required:
         color = rgb(values.get(key, ""))
         if color is None:
             check(f"{name}: {key} exists", False, values)
             continue
-        check(f"{name}: {key} on bg", contrast(color, bg) >= 4.5,
-              f"{values.get(key)} {contrast(color, bg):.2f}")
-        check(f"{name}: {key} on surface", contrast(color, surface) >= 4.5,
-              f"{values.get(key)} {contrast(color, surface):.2f}")
+        for bg_name, bg_color in surfaces:
+            check(f"{name}: {key} on {bg_name}", contrast(color, bg_color) >= 4.5,
+                  f"{values.get(key)} {contrast(color, bg_color):.2f}")
+    check(f"{name}: text-hint exists", rgb(values.get("text-hint", "")) is not None, values)
     for key in ("ok", "ok-2", "warn", "danger"):
         color = rgb(values.get(key, ""))
         if color is None:
             continue
-        check(f"{name}: {key} readable", contrast(color, surface) >= 4.5,
-              f"{values.get(key)} {contrast(color, surface):.2f}")
+        for bg_name, bg_color in surfaces[1:]:
+            check(f"{name}: {key} readable on {bg_name}", contrast(color, bg_color) >= 4.5,
+                  f"{values.get(key)} {contrast(color, bg_color):.2f}")
 
 manual_dark = blocks.get("dark", {})
 auto = re.search(

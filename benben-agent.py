@@ -505,6 +505,11 @@ GOALS_DIR = os.path.join(SESSION_DIR, "goals")
 # 一个会话最多留多少个快照。超出就丢最旧的：undo 是「撤销刚才几步」，不是
 # 版本库，留着几百个只会让 undo 的语义变成考古。
 CHECKPOINTS_MAX = 50
+# 单份快照的原文字节上限：再大就不记了 —— 一个数据文件被改 50 次能撑爆磁盘，
+# 而「撤销一次大文件的改动」本来也不是 undo 最要紧的用途。
+CHECKPOINT_MAX_BYTES = 2 * 1024 * 1024
+# 单个会话快照目录的总字节预算：超了按「整组淘汰最旧」压回来。
+CHECKPOINT_BUDGET_BYTES = 64 * 1024 * 1024
 MEMORY_DIR = os.path.join(SESSION_DIR, "memory")
 MEMORY_FILE = os.path.join(MEMORY_DIR, "MEMORY.md")
 MEMORY_EPISODES_DIR = os.path.join(MEMORY_DIR, "episodes")
@@ -18285,6 +18290,10 @@ class CheckpointStore:
 
     def __init__(self, root: str | None = None) -> None:
         self.root = root or CHECKPOINTS_DIR
+        # 同一会话的写入现在是串行的（只有只读工具会并发），但这把锁得真用上：
+        # 否则一旦哪天写工具也并发，或者同一个会话开了两个 turn，save / _trim /
+        # list / discard 会互相踩（一个在 list 时另一个在 unlink）。RLock 因为
+        # save 里还会调 _trim，而 _trim 自己也要持锁。
         self._lock = threading.RLock()
 
     def _dir_for(self, namespace: str) -> str:
@@ -18306,41 +18315,48 @@ class CheckpointStore:
         """
         if not namespace:
             return ""
-        directory = self._dir_for(namespace)
+        # 太大的原文不存：份数有上限但体积没有，那就等于没有上限。
         try:
-            os.makedirs(directory, mode=0o700, exist_ok=True)
-            # The id doubles as the filename, so it has to be filesystem-safe
-            # on its own; the real path goes in the manifest instead.
-            stamp = f"{time.time_ns()}-{secrets.token_hex(4)}"
-            handle_path = os.path.join(directory, f"{stamp}.bak")
-            manifest_path = os.path.join(directory, f"{stamp}.json")
-            # newline="" keeps the snapshot byte-identical to the file: in
-            # text mode Windows would turn every "\n" into "\r\n", so a CRLF
-            # file would come back as "\r\r\n" and undo would write it back
-            # with a blank line between every line.
-            with open(
-                handle_path, "w", encoding="utf-8", errors="replace", newline=""
-            ) as handle:
-                handle.write(content)
-            with open(manifest_path, "w", encoding="utf-8") as handle:
-                json.dump({"path": path, "stamp": stamp, "after_sha256": after_sha256,
-                           "group": group, "count": count}, handle, ensure_ascii=False)
-        except OSError:
+            if len(content.encode("utf-8", "replace")) > CHECKPOINT_MAX_BYTES:
+                return ""
+        except (UnicodeError, MemoryError):
             return ""
-        self._trim(directory)
-        return stamp
+        directory = self._dir_for(namespace)
+        with self._lock:
+            try:
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+                # The id doubles as the filename, so it has to be filesystem-safe
+                # on its own; the real path goes in the manifest instead.
+                stamp = f"{time.time_ns()}-{secrets.token_hex(4)}"
+                handle_path = os.path.join(directory, f"{stamp}.bak")
+                manifest_path = os.path.join(directory, f"{stamp}.json")
+                # newline="" keeps the snapshot byte-identical to the file: in
+                # text mode Windows would turn every "\n" into "\r\n", so a CRLF
+                # file would come back as "\r\r\n" and undo would write it back
+                # with a blank line between every line.
+                with open(
+                    handle_path, "w", encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    handle.write(content)
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump({"path": path, "stamp": stamp, "after_sha256": after_sha256,
+                               "group": group, "count": count}, handle, ensure_ascii=False)
+            except OSError:
+                return ""
+            self._trim(directory)
+            return stamp
 
     def preview(self, namespace: str, stamp: str, limit: int = 300) -> str:
         """The first ``limit`` characters of a snapshot, for an approval prompt.
 
-        Reading the snapshot before restoring it matters: ``restore`` deletes
-        the file, so a prompt built afterwards would have nothing to show and a
-        rejected approval would already have consumed the only copy.
+        审批提示得先看到「要恢复成什么」才能决定。``preview`` 只读、不消耗快照；
+        真正消耗发生在写入成功之后的 ``discard``（见 ``restore``），所以即使在
+        这里预览完用户拒绝，快照也还在。
         """
         if not stamp or not re.fullmatch(r"[0-9]+-[0-9a-f]+", stamp):
             return ""
         try:
-            with open(
+            with self._lock, open(
                 os.path.join(self._dir_for(namespace), f"{stamp}.bak"),
                 "r", encoding="utf-8", errors="replace", newline="",
             ) as handle:
@@ -18349,44 +18365,85 @@ class CheckpointStore:
             return ""
 
     def _trim(self, directory: str) -> None:
-        """Drop the oldest checkpoints once the group is over the cap."""
-        entries = self._entries(directory)
-        stamps = sorted({name.split('.')[0] for name in entries if re.fullmatch(r'[0-9]+-[0-9a-f]+\.(?:bak|json)', name)})
-        excess = len(stamps) - CHECKPOINTS_MAX
-        for stamp in stamps[: max(0, excess)]:
-            for suffix in (".bak", ".json"):
+        """Drop the oldest checkpoints once the bucket is over the cap.
+
+        两个上限：份数（``CHECKPOINTS_MAX``）与总字节（``CHECKPOINT_BUDGET_BYTES``）。
+        淘汰以「批次」为单位：``multi_edit`` 一次改多个文件时那几个快照共用一个
+        ``group``，只删组里最旧的几份会留下一个残缺的组——``_undo_group`` 要求
+        组员数与 ``count`` 一致，残缺就整组撤不了，而单文件 undo 只能把整批
+        撤成一半。所以要么整组留、要么整组删；没进批次的单条快照自成一组。
+        """
+        with self._lock:
+            entries = self._entries(directory)
+            stamps = sorted({name.split('.')[0] for name in entries if re.fullmatch(r'[0-9]+-[0-9a-f]+\.(?:bak|json)', name)})
+            if not stamps:
+                return
+            sizes: dict[str, int] = {}
+            total = 0
+            for stamp in stamps:
                 try:
-                    os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
+                    sizes[stamp] = os.path.getsize(os.path.join(directory, f"{stamp}.bak"))
                 except OSError:
+                    sizes[stamp] = 0
+                total += sizes[stamp]
+            if len(stamps) <= CHECKPOINTS_MAX and total <= CHECKPOINT_BUDGET_BYTES:
+                return
+            units: list[list[str]] = []
+            first_of: dict[str, int] = {}
+            for stamp in stamps:
+                group = ""
+                try:
+                    with open(os.path.join(directory, f"{stamp}.json"), "r", encoding="utf-8") as handle:
+                        group = str(json.load(handle).get("group") or "")
+                except (OSError, ValueError):
+                    group = ""
+                if group and group in first_of:
+                    units[first_of[group]].append(stamp)
                     continue
+                if group:
+                    first_of[group] = len(units)
+                units.append([stamp])
+            remaining = len(stamps)
+            for members in units:
+                if remaining <= CHECKPOINTS_MAX and total <= CHECKPOINT_BUDGET_BYTES:
+                    break
+                for stamp in members:
+                    total -= sizes.get(stamp, 0)
+                    for suffix in (".bak", ".json"):
+                        try:
+                            os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
+                        except OSError:
+                            continue
+                remaining -= len(members)
 
     def list(self, namespace: str) -> list[dict[str, Any]]:
         """What can be undone, oldest first."""
         out: list[dict[str, Any]] = []
-        for name in self._entries(namespace):
-            if not name.endswith(".json"):
-                continue
-            stamp = name[: -len(".json")]
-            manifest = os.path.join(self._dir_for(namespace), name)
-            try:
-                with open(manifest, "r", encoding="utf-8") as handle:
-                    meta = json.load(handle)
-            except (OSError, ValueError):
-                continue
-            backup = os.path.join(self._dir_for(namespace), f"{stamp}.bak")
-            if not os.path.isfile(backup):
-                continue
-            try:
-                size = os.path.getsize(backup)
-            except OSError:
-                size = 0
-            out.append({
-                "stamp": stamp,
-                "path": str(meta.get("path") or ""),
-                "after_sha256": meta.get("after_sha256"),
-                "group": meta.get('group', ''), 'count': meta.get('count', 1),
-                "bytes": size,
-            })
+        with self._lock:
+            for name in self._entries(namespace):
+                if not name.endswith(".json"):
+                    continue
+                stamp = name[: -len(".json")]
+                manifest = os.path.join(self._dir_for(namespace), name)
+                try:
+                    with open(manifest, "r", encoding="utf-8") as handle:
+                        meta = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                backup = os.path.join(self._dir_for(namespace), f"{stamp}.bak")
+                if not os.path.isfile(backup):
+                    continue
+                try:
+                    size = os.path.getsize(backup)
+                except OSError:
+                    size = 0
+                out.append({
+                    "stamp": stamp,
+                    "path": str(meta.get("path") or ""),
+                    "after_sha256": meta.get("after_sha256"),
+                    "group": meta.get('group', ''), 'count': meta.get('count', 1),
+                    "bytes": size,
+                })
         out.sort(key=lambda item: item["stamp"])
         return out
 
@@ -18402,25 +18459,26 @@ class CheckpointStore:
         directory = self._dir_for(namespace)
         if not stamp or not re.fullmatch(r"[0-9]+-[0-9a-f]+", stamp):
             raise CheckpointError("invalid checkpoint id")
-        backup = os.path.join(directory, f"{stamp}.bak")
-        manifest = os.path.join(directory, f"{stamp}.json")
-        if not os.path.isfile(backup):
-            raise CheckpointError(f"no such checkpoint: {stamp}")
-        try:
-            with open(manifest, "r", encoding="utf-8") as handle:
-                meta = json.load(handle)
-        except (OSError, ValueError) as exc:
-            raise CheckpointError(f"checkpoint manifest unreadable: {exc}") from exc
-        path = str(meta.get("path") or "")
-        if not path:
-            raise CheckpointError("checkpoint has no recorded path")
-        try:
-            with open(
-                backup, "r", encoding="utf-8", errors="replace", newline=""
-            ) as handle:
-                content = handle.read()
-        except OSError as exc:
-            raise CheckpointError(str(exc)) from exc
+        with self._lock:
+            backup = os.path.join(directory, f"{stamp}.bak")
+            manifest = os.path.join(directory, f"{stamp}.json")
+            if not os.path.isfile(backup):
+                raise CheckpointError(f"no such checkpoint: {stamp}")
+            try:
+                with open(manifest, "r", encoding="utf-8") as handle:
+                    meta = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise CheckpointError(f"checkpoint manifest unreadable: {exc}") from exc
+            path = str(meta.get("path") or "")
+            if not path:
+                raise CheckpointError("checkpoint has no recorded path")
+            try:
+                with open(
+                    backup, "r", encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    content = handle.read()
+            except OSError as exc:
+                raise CheckpointError(str(exc)) from exc
         return path, content
 
     def discard(self, namespace: str, stamp: str) -> None:
@@ -18432,11 +18490,12 @@ class CheckpointStore:
         space, but raising here would report a write that actually succeeded.
         """
         directory = self._dir_for(namespace)
-        for suffix in (".bak", ".json"):
-            try:
-                os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
-            except OSError:
-                continue
+        with self._lock:
+            for suffix in (".bak", ".json"):
+                try:
+                    os.unlink(os.path.join(directory, f"{stamp}{suffix}"))
+                except OSError:
+                    continue
 
 
 
@@ -21908,7 +21967,7 @@ def _register_code_tools():
     props('run_command')['tail_lines'] = dict(integer, description='1-500 stdout lines, default 30 for tail/summary. Summary also keeps up to 20 issue lines.')
     props('list_dir')['depth'] = dict(integer, description='Directory levels, 1-8. Default 1.')
     props('list_dir')['max_entries'] = dict(integer, description='Entry cap, default 300.')
-    props('run_command')['observe_paths'] = dict(strings, description='Foreground only: compare up to 20 paths. Omit or use [] for background.')
+    props('run_command')['observe_paths'] = dict(strings, description='Foreground only: compare up to 20 paths (fingerprints, plus a pre-command snapshot so undo can restore files this command changed). Omit or use [] for background.')
     props('search').update(literal={'type':'boolean','description':'Treat pattern as literal text, not a regex.'},
                            whole_word={'type':'boolean','description':'Match whole words only.'},
                            start_line=dict(integer, description='First line, 1-based.'),
@@ -29323,24 +29382,40 @@ def _embedded_js(text, path):
 
 
 class _ChangeJournal:
-    """进程内有界操作日志。观察到变化不代表命令是唯一作者。"""
+    """进程内有界操作日志。观察到变化不代表命令是唯一作者。
+
+    按会话分桶（以前是一个进程级 512 条的 deque，一个忙的会话能把别人的
+    「近期变化」全挤掉），每条记（动作、种类、路径、变更前后的人话描述）。
+    ``report`` 以前直接印指纹哈希，读的人根本看不出发生了什么；现在印
+    「大小 → 大小」这种能读的，指纹只留在 ``recent`` 的兼容字段里。
+    """
+
+    PER_OWNER = 512     # 单个会话最多留多少条
+    OWNERS = 128        # 最多留多少个会话的桶（超了丢最久没写过的）
+
     def __init__(self):
         self.lock = threading.Lock()
         self.active = {}
-        self.entries = deque(maxlen=512)
+        self.buckets: dict[str, deque] = {}
 
     @staticmethod
-    def fingerprint(path):
+    def probe(path):
+        """(指纹, 人话描述)。指纹只用来判等，描述是给人看的。"""
         try:
             info = os.stat(path)
             if not os.path.isfile(path) or info.st_size > 2_000_000:
-                return f'metadata:{info.st_size}:{info.st_mtime_ns}'
-            with open(path, 'rb') as f:
-                return hashlib.sha256(f.read(2_000_001)).hexdigest()[:16]
+                return f'metadata:{info.st_size}:{info.st_mtime_ns}', f'{info.st_size} 字节（只看大小与时间）'
+            with open(path, 'rb') as handle:
+                data = handle.read(2_000_001)
+            return hashlib.sha256(data).hexdigest()[:16], f'{len(data)} 字节'
         except FileNotFoundError:
-            return 'absent'
+            return 'absent', '不存在'
         except OSError:
-            return 'unknown'
+            return 'unknown', '读不到'
+
+    @classmethod
+    def fingerprint(cls, path):
+        return cls.probe(path)[0]
 
     @contextlib.contextmanager
     def watch(self, owner, paths, source):
@@ -29357,33 +29432,48 @@ class _ChangeJournal:
                 overlap.update(shared)
             self.active[operation] = (paths, overlap)
         try:
-            before = {p:self.fingerprint(p) for p in paths}
+            before = {p: self.probe(p) for p in paths}
             try:
                 yield
             finally:
-                after = {p:self.fingerprint(p) for p in paths}
+                after = {p: self.probe(p) for p in paths}
                 with self.lock:
+                    bucket = self.buckets.get(owner)
+                    if bucket is None:
+                        bucket = deque(maxlen=self.PER_OWNER)
+                        self.buckets[owner] = bucket
+                        while len(self.buckets) > self.OWNERS:
+                            self.buckets.pop(next(iter(self.buckets)))
                     for p in sorted(paths):
-                        if before[p] == after[p] and p not in overlap:
+                        if before[p][0] == after[p][0] and p not in overlap:
                             continue
                         kind = 'concurrent' if p in overlap else source
-                        if 'unknown' in (before[p],after[p]):
+                        if 'unknown' in (before[p][0], after[p][0]):
                             kind = 'unknown'
-                        self.entries.append((owner,operation,kind,p,before[p],after[p]))
+                        bucket.append((operation, kind, p, before[p][0], after[p][0],
+                                       before[p][1], after[p][1]))
         finally:
             with self.lock:
-                self.active.pop(operation,None)
+                self.active.pop(operation, None)
 
     def recent(self, owner):
+        """最近 30 条（Web 上下文面板用）。"""
         with self.lock:
-            return [dict(kind=kind, path=_compact_clean(path)[:240], before=old, after=new)
-                    for sid, op, kind, path, old, new in self.entries if owner and sid == owner][-30:]
+            rows = list(self.buckets.get(owner) or ()) if owner else []
+        return [dict(kind=kind, path=_compact_clean(path)[:240],
+                     before=before_text, after=after_text)
+                for _op, kind, path, _old, _new, before_text, after_text in rows][-30:]
 
     def report(self, owner, selected):
+        """给模型看的活动记录：`<动作> <种类> <路径>: <前后变化>`。"""
         with self.lock:
-            rows = list(self.entries)
-        return '\n'.join(f'{op} {kind} {path}: {old} -> {new}'
-            for sid,op,kind,path,old,new in rows if sid==owner and (not selected or path in selected)) or '(no recorded changes)'
+            rows = list(self.buckets.get(owner) or ()) if owner else []
+        lines = []
+        for op, kind, path, _old, _new, before_text, after_text in rows:
+            if selected and path not in selected:
+                continue
+            lines.append(f'{op} {kind} {path}: {before_text} -> {after_text}')
+        return '\n'.join(lines) or '(no recorded changes)'
 
 
 _CHANGE_JOURNAL = _ChangeJournal()
@@ -30554,15 +30644,66 @@ class FileToolsMixin:
         return _offload_namespace_for(uuid)
 
     def _snapshot(self, full, original, after_sha256=None, **batch):
+        """存一份写前快照，返回 checkpoint id；失败返回空串。"""
         try:
-            return bool(self.checkpoint_store.save(self._checkpoint_namespace(), full, original,
-                                       after_sha256=after_sha256 or _disk_digest(full), **batch))
+            return self.checkpoint_store.save(self._checkpoint_namespace(), full, original,
+                                       after_sha256=after_sha256 or _disk_digest(full), **batch) or ''
         except Exception:
             # 已提交的写入不能因可选的撤销记录失败而自动重试。
-            return False
+            return ''
 
     def _version_key(self, path):
         return self._checkpoint_namespace() or id(self), os.path.normcase(path)
+
+    def _observed_originals(self, paths) -> dict[str, tuple[str, str]]:
+        """run_command 的 observe_paths：命令之前的原文（用来记写前快照）。
+
+        只收「已经存在、读得成 UTF-8、不超过单份上限」的文件：不存在的没有
+        「改之前」的内容可存，非 UTF-8 的读出来已经失真、写回去就是另一堆字节。
+        """
+        originals: dict[str, tuple[str, str]] = {}
+        for path in paths:
+            try:
+                if not os.path.isfile(path):
+                    continue
+                if os.path.getsize(path) > CHECKPOINT_MAX_BYTES:
+                    continue
+                with open(path, "r", encoding="utf-8", newline="") as handle:
+                    text = handle.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            digest = _disk_digest(path)
+            if digest is None:
+                continue
+            originals[path] = (text, digest)
+        return originals
+
+    def _snapshot_observed(self, originals) -> int:
+        """命令跑完之后，给内容真的变了的被观察文件各记一份写前快照。
+
+        内容没变的不记（只是被 observe 了一下，不是改动）。变了多个文件就归成
+        一批，`undo(batch=true)` 可以一起撤。
+        """
+        changed = []
+        for path, (text, digest) in originals.items():
+            after = _disk_digest(path)
+            if after is None or after == digest:
+                continue
+            changed.append((path, text))
+        if not changed or len(changed) > CHECKPOINTS_MAX:
+            return 0
+        group = secrets.token_hex(12) if len(changed) > 1 else ''
+        stamps: list[str] = []
+        for path, text in changed:
+            stamp = self._snapshot(path, text, None, group=group, count=len(changed))
+            if not stamp:
+                break
+            stamps.append(stamp)
+        if len(stamps) != len(changed):
+            # 一批要么全在要么全不在，不留残缺的组。
+            self._discard_stamps(stamps)
+            return 0
+        return len(stamps)
 
     def _remember_version(self, path, version):
         key = self._version_key(path)
@@ -30571,6 +30712,14 @@ class FileToolsMixin:
             _READ_VERSIONS.move_to_end(key)
             while len(_READ_VERSIONS) > 2048:
                 _READ_VERSIONS.popitem(last=False)
+
+    def _discard_stamps(self, stamps) -> None:
+        """丢掉这一批已经存下去的写前快照（写入没成，或批次不完整）。"""
+        if not stamps:
+            return
+        namespace = self._checkpoint_namespace()
+        for stamp in stamps:
+            self.checkpoint_store.discard(namespace, stamp)
 
     def _commit_edits(self, pending, *, snapshot=True):
         scope = _TASK_SCOPE.get()
@@ -30584,6 +30733,29 @@ class FileToolsMixin:
                     previous = _READ_VERSIONS.get(key)
                 if (previous is not None and previous != _file_version(p)) or _disk_digest(p) != versions[p]:
                     raise ToolError(f'conflict: {self._display(p)} changed; read again before editing')
+            # 写前快照在写盘**之前**存：先写后存的话，两步之间进程被杀（或机器
+            # 断电）就留下「文件已经改了、却没有可撤销的快照」。写盘 / 校验失败时
+            # 下面会把这一批已存的快照丢掉，所以不会留下孤儿。
+            # 新建文件（旧内容 None）没有「改之前」的内容，本来就不存快照。
+            targets = [(p, old, new) for p, old, new in pending if old is not None] if snapshot else []
+            # 一批超过上限：整批都不存。只存得下一部分的话剩下的是个残缺的组：
+            # undo(batch=true) 会因为「组不全」整组撤不了，单个 undo 又会把批次
+            # 撤成一半——两头都不是用户要的。宁可不记，并如实回报撤不了。
+            if len(targets) > CHECKPOINTS_MAX:
+                targets = []
+            group = secrets.token_hex(12) if len(targets) > 1 else ''
+            stamps: list[str] = []
+            if targets:
+                for p, old, new in targets:
+                    stamp = self._snapshot(p, old, _digest_text(new), group=group, count=len(targets))
+                    if not stamp:
+                        break
+                    stamps.append(stamp)
+                if len(stamps) != len(targets):
+                    # 同一批次要么全在、要么全不在：中途存不下来就整批丢掉，
+                    # 不留一个残缺的组。
+                    self._discard_stamps(stamps)
+                    stamps = []
             completed = []
             try:
                 for p in versions:
@@ -30603,26 +30775,34 @@ class FileToolsMixin:
                             self._remember_version(p, _file_version(p))
                     except OSError:
                         failed.append(p)
+                self._discard_stamps(stamps)
                 note = f'; rollback incomplete: {failed}' if failed else ''
                 raise ToolError(str(exc) + note) from exc
             capture = _EDIT_CAPTURE.get()
             if capture is not None:
                 capture.extend((self._display(p), old, new) for p, old, new in completed)
-            group = secrets.token_hex(12) if snapshot and len(completed) > 1 else ''
-            recorded = len(completed) <= CHECKPOINTS_MAX
-            for p, old, new in completed:
+            for p, _old, _new in completed:
                 self._remember_version(p, _file_version(p))
-                if snapshot and old is not None:
-                    if not self._snapshot(p, old, _digest_text(new), group=group, count=len(completed)):
-                        recorded = False
-            return recorded
+            if not snapshot:
+                return True
+            return bool(stamps)
 
     def _undo_group(self, namespace, target, pending):
+        if not target['group']:
+            raise ToolError(
+                'not a multi-file batch: this checkpoint was a single-file edit; '
+                'call undo without batch'
+            )
         members = [m for m in pending if m['group'] == target['group']]
         paths = [m['path'] for m in members]
-        if (not target['group'] or len(set(map(os.path.normcase, paths))) != len(paths)
-                or any(m['count'] != len(paths) for m in members)):
-            raise ToolError('batch unavailable or incomplete; checkpoints retained')
+        expected = max((m['count'] for m in members), default=0)
+        if len(members) != expected or len(set(map(os.path.normcase, paths))) != len(paths):
+            raise ToolError(
+                f'batch is incomplete: it recorded {expected} file(s) but only '
+                f'{len(members)} checkpoint(s) are left (the rest were undone one by one, '
+                'or evicted by the snapshot cap); checkpoints retained — pass stamp to '
+                'undo one file'
+            )
         changes = []
         for member in members:
             path, old = self.checkpoint_store.restore(namespace, member['stamp'])
@@ -30681,8 +30861,9 @@ class FileToolsMixin:
                 return self._undo_group(namespace, target, pending)
             except (CheckpointError, OSError, UnicodeError) as exc:
                 raise ToolError(f'undo conflict: cannot restore batch: {exc}') from exc
-        # 审批必须在消费快照之前：restore() 会把快照删掉，先审批后取的话，
-        # 用户拒绝一次就把唯一的回滚机会消耗掉了，想撤也撤不了。
+        # 审批必须在消费快照之前：restore() 之后还要把内容写回磁盘，只要写盘这步
+        # 失败（权限/磁盘满）快照就得留着供重试；如果先消费再审批，用户拒绝一次
+        # 就把唯一的回滚机会消耗掉了，想撤也撤不了。
         skipped = self._writes_without_asking(target["path"])
         content_preview = self.checkpoint_store.preview(
             namespace, target["stamp"]
@@ -30696,8 +30877,17 @@ class FileToolsMixin:
             raise ToolError("permission denied by user")
         with _lock_files([target['path']]):
             expected = target.get('after_sha256')
+            if not os.path.exists(target['path']):
+                # 文件被删了（可能是 shell 删的，也可能是用户自己删的）：以前这里
+                # 报的是「current file differs from checkpoint post-image」，读起来
+                # 像是内容变了，查半天。现在直说文件没了，并且不擅自把它写回来
+                # ——那可能正是用户想要的结果。快照留着，要还原就拿 stamp 来。
+                raise ToolError(
+                    f"undo conflict: {self._display(target['path'])} no longer exists "
+                    "(deleted or moved); checkpoint retained"
+                )
             if not expected or _disk_digest(target['path']) != expected:
-                raise ToolError('undo conflict: current file differs from checkpoint post-image or version unavailable; checkpoint retained')
+                raise ToolError('undo conflict: current file differs from checkpoint post-image — it was changed after that edit, so restoring would clobber it; checkpoint retained')
             try:
                 path, content = self.checkpoint_store.restore(namespace, target["stamp"])
             except CheckpointError as exc:
@@ -30720,10 +30910,71 @@ class FileToolsMixin:
             self._remember_version(path, _file_version(path))
             self.checkpoint_store.discard(namespace, target["stamp"])
         remaining = len(self.checkpoint_store.list(namespace))
-        return (
+        message = (
             f"undid the last change to {self._display(path)} "
             f"({len(content)} characters restored); {remaining} checkpoint(s) left"
         )
+        # 这个快照原本属于一批多文件 multi_edit：单文件撤销后那批就不再能整批
+        # 撤了（组里少了一个），说清楚，否则下次 undo(batch=true) 报「组不全」
+        # 看起来像 bug。还剩下的兄弟数目一并告诉它。
+        if target.get('group'):
+            siblings = [m for m in self.checkpoint_store.list(namespace)
+                        if m.get('group') == target['group']]
+            if siblings:
+                message += (
+                    f"; it was part of a {target.get('count', 0)}-file batch — "
+                    f"{len(siblings)} file(s) of that batch are still snapshotted, but the batch "
+                    'can no longer be undone as a whole (undo them one by one with stamp)'
+                )
+        return message
+
+    def checkpoints_text(self) -> str:
+        """把 ``checkpoints()`` 渲染成一段可读文本（CLI / Web 共用）。"""
+        items = self.checkpoints()
+        if not items:
+            return ("没有可撤销的快照：只有 write_file / edit_file / multi_edit "
+                    "会记快照，run_command 改的文件不算。")
+        marks = {'ready': '', 'conflict': '  ← 文件后来被改过，撤了会把它盖回去',
+                 'missing': '  ← 文件已经不在了'}
+        lines = [f"可撤销的快照（{len(items)}/{CHECKPOINTS_MAX}，新的在后面）:"]
+        for index, item in enumerate(items[-20:], start=max(1, len(items) - 19)):
+            batch = f" [批次 {item['count']} 文件]" if item['group'] else ''
+            lines.append(
+                f"  {index}. {item['path']}  {item['bytes'] // 1024} KB"
+                f"  [{item['stamp']}]{batch}{marks.get(item['state'], '')}"
+            )
+        lines.append("撤销最近一次：/undo　　整批撤销：/undo batch　　撤销指定快照：/undo <stamp>")
+        return "\n".join(lines)
+
+    def checkpoints(self) -> list[dict[str, Any]]:
+        """这一会话还能撤销的快照清单（给人看的，带状态与预览）。
+
+        ``state``：``ready``（磁盘上仍是那次写入的结果，能撤）、``conflict``
+        （文件后来被改过，撤了会盖掉新内容）、``missing``（文件不在了）。
+        只读，不消耗快照。
+        """
+        namespace = self._checkpoint_namespace()
+        out: list[dict[str, Any]] = []
+        for item in self.checkpoint_store.list(namespace):
+            path = item['path']
+            digest = _disk_digest(path)
+            if digest is None:
+                state = 'missing'
+            elif digest == item.get('after_sha256'):
+                state = 'ready'
+            else:
+                state = 'conflict'
+            out.append({
+                'stamp': item['stamp'],
+                'path': self._display(path),
+                'full': path,
+                'bytes': item.get('bytes', 0),
+                'group': item.get('group', ''),
+                'count': item.get('count', 1),
+                'state': state,
+                'preview': self.checkpoint_store.preview(namespace, item['stamp'], 200),
+            })
+        return out
 
     def _write_text(self, full: str, text: str, newline: str | None = None) -> None:
         """Atomically replace a text file using a sibling temporary file."""
@@ -30764,10 +31015,18 @@ class FileToolsMixin:
                 # has to reproduce the file byte for byte. The diff below
                 # compares against the model's content, which is LF, so that
                 # side gets a normalised view instead.
+                #
+                # 严格 utf-8（不带 errors="replace"）：带替换符读出来的原文已经
+                # 失真，拿它去和磁盘字节对指纹的 verify() 必然不相等，报出
+                # 「conflict: … changed; read again before editing」——而模型重读
+                # 再试永远对不上（read_file 也是 replace），死循环。和 edit_file
+                # 一样直接说不支持就好。
                 with open(
-                    full, "r", encoding="utf-8", errors="replace", newline=""
+                    full, "r", encoding="utf-8", newline=""
                 ) as handle:
                     original = handle.read()
+            except UnicodeDecodeError as exc:
+                raise ToolError(f"not a UTF-8 text file: {path}") from exc
             except OSError:
                 original = None
         patch = (
@@ -35396,10 +35655,16 @@ class ShellToolsMixin:
         watched = [self._resolve(p) for p in observe_paths or []]
         checks = _CHECK_CAPTURE.get()
         before = _checked_versions(watched) if checks is not None else {}
+        # observe_paths 命中的文件：命令前后内容对比，真变了就记一份写前快照。
+        # 以前只有 write_file / edit_file / multi_edit 记快照，格式化工具
+        # （prettier --write / gofmt / black）、sed -i 这些走 shell 改的一律撤不了，
+        # 而那恰好是最容易一次改坏一大片的路径。
+        seen_before = self._observed_originals(watched)
         with _CHANGE_JOURNAL.watch(self._checkpoint_namespace(), watched, 'observed'):
             result = self._run_command_full(command, timeout_seconds, shell, background, preapproved)
         if before:
             checks.update(_stable_checks(self, before, 'observed'))
+        self._snapshot_observed(seen_before)
         if background or output == 'full' or 'stdout:\n' not in result:
             return result
         header, _, body = result.partition('stdout:\n')
@@ -37359,8 +37624,10 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         # 多个会话读同一批文件、共用一把锁。没注入时 runner 自己建一个，
         # 所以 CLI 和 Web 两条路径都能读到真实文件。
         self.task_profile_store: "TaskProfileStore" = TaskProfileStore()
-        # 写文件前的原文快照。write_file / edit_file / multi_edit 在落盘前存
-        # 一份，undo 用它把文件放回去。按会话分目录，随会话删除清理。
+        # 写文件的原文快照。write_file / edit_file / multi_edit 在写盘成功之后
+        # 存一份改前内容（落盘前存的话，那两步之间崩溃就会留下「已改但无快照」
+        # 的半成品；写盘失败时本来也不该有快照），undo 用它把文件放回去。
+        # 按会话分目录，随会话删除清理。
         self.checkpoint_store: "CheckpointStore" = CheckpointStore()
         # 入口按 defaults.create_bot 设置，未配置时不暴露该工具。
         self.create_bot_enabled = False
@@ -38279,6 +38546,22 @@ def _turn_context() -> TurnContext:
     """The bound turn, or the process-wide fallback for CLI/headless callers."""
     bound = _turn.get()
     return bound if bound is not None else _fallback_turn
+
+
+@contextlib.contextmanager
+def _session_turn(session=None, workspace=None, approval=None, cancel=None):
+    """临时绑一个 TurnContext。
+
+    给「用户已经在弹窗里点过确认」的路径用：``undo()`` 里的 ``_approve`` 会去
+    要一次审批，而 TUI 的审批 Modal 只能在它自己的主循环里画（同一个线程里同步
+    等只会卡到超时），所以先把确认问完，再用这个把这一步绑成「已知会」。
+    """
+    token = _turn.set(TurnContext(session=session, workspace=workspace,
+                                  approval=approval, cancel=cancel))
+    try:
+        yield
+    finally:
+        _turn.reset(token)
 
 
 class _SessionScope:
@@ -46275,6 +46558,14 @@ SLASH_COMMANDS: "list[SlashCommand]" = [
             _lit("all", "以上全部"),
         ],
     ),
+    SlashCommand(
+        "undo", "撤销文件改动（写前快照）", scopes=BOTH,
+        children=[
+            _lit("list", "列出还能撤销的快照"),
+            _lit("batch", "整批撤销上一次多文件编辑"),
+            _free("stamp", "撤销指定快照"),
+        ],
+    ),
     SlashCommand("commands", "列出用户自定义命令", scopes=CLI_ONLY, aliases=("custom",)),
     SlashCommand(
         "permissions", "授权模式与规则", scopes=CLI_ONLY,
@@ -47580,9 +47871,11 @@ try {
   --msg-max: 95%;
   /* 字号拉开层级：11 说明文字、12 次要标签、13 正文、15 标题。
      侧栏原来标题 12、工作区 11、会话 12 全都挤在 1px 内，读不出结构。 */
+  --fs-2xs: 10px;   /* 极小标注：ID、序号、时间戳 */
   --fs-xs: 11px;
   --fs-sm: 12px;
   --fs-md: 13px;
+  --fs-base: 14px;  /* 正文与消息体 */
   --fs-lg: 15px;
   /* 中性灰配色：纯灰底（不带蓝调），文字四级、差距拉开，
      强调色换成靛蓝。原来 6 级灰里相邻两级几乎看不出来，白底上
@@ -47599,44 +47892,41 @@ try {
   --border: #e4e4e7;
   --border-strong: #d1d1d6;
   --border-input: #d8d8dd;
-  --border-mid: #d1d1d6;
   --border-muted: #c4c4ca;
   --text: #18181b;
   --text-strong: #27272a;
   --text-body: #3f3f46;
-  --text-muted: #6f6f70;
-  --text-dim: #76767c;
-  --text-faint: #8b8b93;
-  --text-faint-2: #76767b;
+  --text-muted: #6e6e6f;
+  --text-dim: #6e6e73;
+  --text-faint: #6e6e73;
+  --text-hint: #8b8b93;
   --accent: #4f46e5;
   --accent-strong: #4338ca;
-  --accent-strong-2: #4338ca;
   --accent-soft-2: #c7d2fe;
   --accent-bg: #eef2ff;
-  --accent-bg-2: #eef2ff;
   --accent-bg-3: #f5f6ff;
   --accent-border: #c7d2fe;
   --user-bubble: #eef2ff;
-  --danger: #dc2626;
+  --danger: #d52525;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fca5a5;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
+  --warn: #9e6007;
   --warn-text: #a16207;
-  --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0b7f75;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #157f3c;
+  --ok-2: #0b7c73;
   --thinking: #7c3aed;
   --thinking-line: #ddd6fe;
 }
 
 
 * { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
+body { margin: 0; font: var(--fs-base)/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
 /* 表单控件不继承主题色：浏览器的 UA 样式给 button / select / input /
    textarea 自己一套颜色（buttontext / Field），在深色主题下就是黑字 + 白底。
    凡是没被组件规则明确写过 color / background 的控件（工作空间管理里的按钮
@@ -47675,11 +47965,41 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); flex: none; }
 /* 标题用大写感的小字号：位置固定、重复出现，不需要和会话项争字号。 */
 .side-title { color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
-/* 侧栏底部：添加工作区、显示归档、回收站固定在会话列表下方。 */
-.side-subbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); padding-top: var(--sp-2); border-top: 1px solid var(--divider-soft); flex: none; }
+/* 侧栏底部：添加工作区、显示归档、回收站固定在会话列表下方。
+   上面那一条 border-top 已经去掉了：它到 .side-toolbar 又有一条，
+   两条相距 36px、一条几乎看不见，看着像脏了。只留 tool-bar 那条。 */
+.side-subbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); padding-top: var(--sp-2); flex: none; }
 .side-subbar-actions { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
-.subbar-button { padding: 3px 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-dim); border-radius: var(--r-sm); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
+/* 这一行里三个控件以前三种样子（虚线按钮 26px / checkbox 18px / 实框按钮
+   27px + 12px 字）。统一成 26px 高、11px 字，一行看着才不乱。 */
+.subbar-button { display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-dim); border-radius: var(--r-sm); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
 .subbar-button:hover { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
+/* 复选框那项没有边框：加框会多占 18px，这一行在 250px 侧栏下就塞不下了。
+   高度对齐到 26px（和两个按钮一样），靠 align-items: center 居中。 */
+.side-subbar .archived-toggle { height: 26px; }
+.side-subbar #trash-open { display: inline-flex; align-items: center; height: 26px; padding: 0 8px; font-size: var(--fs-xs); }
+/* 侧栏窄的时候（窗口变小、20vw 让侧栏缩到 240px 以下，或手动拖窄）这一行会折成
+   两行，第一行只剩一个按钮，看着像坏了。用容器查询把内边距和字号收一收塞回一行。
+   container 挂在 .sessions-group 上：跟着侧栏实际宽度走，不只是窗口宽度。 */
+.sessions-group { container-type: inline-size; container-name: sidepanel; }
+/* 三档：219px（侧栏约 240px 以下）先缩内边距，199px 以下缩字号，175px 再让一档。 */
+@container sidepanel (max-width: 219px) {
+  .side-subbar, .side-subbar-actions { gap: 4px; }
+  .subbar-button { padding: 0 6px; }
+  .side-subbar #trash-open { padding: 0 6px; }
+}
+@container sidepanel (max-width: 199px) {
+  .subbar-button { padding: 0 4px; font-size: var(--fs-2xs); }
+  .side-subbar .archived-toggle { gap: 2px; font-size: var(--fs-2xs); }
+  .side-subbar #trash-open { padding: 0 4px; font-size: var(--fs-2xs); }
+}
+/* 拖到最窄（190px）时再让一点，仍保持一行。 */
+@container sidepanel (max-width: 175px) {
+  .side-subbar, .side-subbar-actions { gap: 2px; }
+  .subbar-button { padding: 0 3px; }
+  .side-subbar #trash-open { padding: 0 3px; }
+  .side-subbar .archived-toggle { gap: 1px; }
+}
 .group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--text-body); font-size: var(--fs-sm); font-weight: 600; }
 .group-head > span { min-width: 0; }
 #sessions { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
@@ -47732,11 +48052,11 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
    所以文字截断靠下面的 .session-workspace-name 而不是父级。 */
 .session-workspace-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 置顶的工作区组：组头加个小标记，和"置顶"会话区呼应。 */
-.session-workspace-pin { margin-left: auto; font-size: 9px; opacity: 0.85; }
+.session-workspace-pin { margin-left: auto; font-size: var(--fs-2xs); opacity: 0.85; }
 /* 空工作区：会话删光之后它还在，这里说明它是空的，不是加载失败。 */
 .session-workspace-empty { margin: 2px 0 var(--sp-1) var(--sp-4); color: var(--text-faint); font-size: var(--fs-xs); }
 /* 组头的分支标记：`⎇ main`。只读展示，右键菜单才是操作入口。 */
-.session-workspace-branch { margin-left: auto; font-size: 10px; color: var(--text-faint); white-space: nowrap; }
+.session-workspace-branch { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-faint); white-space: nowrap; }
 .session-workspace-branch + .session-workspace-pin { margin-left: 4px; }
 .session-workspace[open] > .session-workspace-head .session-workspace-branch { color: var(--text-muted); }
 /* 工作区 git 面板里的行：左边文字、右边按钮。 */
@@ -47746,6 +48066,20 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .wk-row > .wk-tag { font-size: var(--fs-xs); color: var(--text-faint); white-space: nowrap; }
 .wk-section { margin-top: 10px; }
 .wk-section > h4 { margin: 0 0 4px; font-size: var(--fs-xs); color: var(--text-muted); font-weight: 600; }
+/* git 操作结果弹窗：把 git 的原始输出摆出来。以前这些只在底部状态栏闪一句
+   「拉取完成」，几秒后就被别的提示顶掉，远端到底拉了什么、推送是不是真的推了
+   完全看不到。现在统一用一个弹窗：成功/失败 + git 输出。 */
+#git-result-summary { margin: 0 0 4px; white-space: pre-wrap; }
+#git-result-summary[data-level="ok"] { color: var(--ok); font-weight: 600; }
+#git-result-summary[data-level="error"] { color: var(--danger); font-weight: 600; }
+#git-result-where { margin: 0 0 var(--sp-2); word-break: break-all; }
+#git-result-where:empty { display: none; }
+#git-result-output { margin: 0 0 var(--sp-2); padding: 8px 10px; max-height: 42vh; overflow: auto;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--fs-xs);
+  line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+#git-result-output:empty { display: none; }
+#git-result-output[data-empty="1"] { color: var(--text-muted); }
 .wk-scroll { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 2px 6px; }
 .wk-checks { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 4px 6px; }
 .wk-checks label { display: flex; gap: 6px; align-items: center; padding: 1px 0; font-size: var(--fs-sm); }
@@ -47781,7 +48115,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
    免得每加一个元素都要补一条 `[hidden]` 规则。 */
 #workspace-git-modal [hidden], #wk-form-modal [hidden] { display: none !important; }
 /* 日期行：比会话更轻，缩进对齐会话文字（引导线 8px + 内距 8px）。 */
-.session-date { margin: var(--sp-2) 0 2px var(--sp-4); font-weight: 500; font-size: 10px; letter-spacing: 0.03em; }
+.session-date { margin: var(--sp-2) 0 2px var(--sp-4); font-weight: 600; font-size: var(--fs-xs); letter-spacing: 0.03em; }
 .mcp-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
 .mcp-item .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-item .name { font-weight: 600; }
@@ -47855,11 +48189,16 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .ws-browser-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: 6px var(--sp-2); border-top: 1px solid var(--border); background: var(--surface-2); }
 .ws-browser-actions { flex-wrap: wrap; }
 .ws-browser-actions .modal-note { margin: 0; overflow-wrap: anywhere; }
+/* 「选这个目录」是这一步的主操作：和弹窗里其他 .primary 一样用强调色实心，
+   以前它只在 .modal-actions 里才上色，放在自己这一行里看不出是主按钮。
+   取消放在它左边，两个按钮靠右成组，别和左边的「新建文件夹」被 space-between 拉开。 */
+.ws-browser-buttons { display: flex; gap: var(--sp-2); margin-left: auto; }
+.ws-browser-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); font-weight: 600; }
 .ws-browser-actions .modal-note:not(:empty) { flex-basis: 100%; }
 .ws-browser-actions[hidden] { display: none; }
 #workspace-folder-name { flex: 1; width: 0; min-width: 80px; padding: 5px; background: var(--surface); color: var(--text-body); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
 .ws-browser-actions button { flex: none; padding: 4px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; }
-.ws-browser-actions button:hover { background: var(--accent-bg-2); }
+.ws-browser-actions button:hover { background: var(--accent-bg); }
 /* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
    否则会被后面定义的 .modal-card 宽度和 max-height 覆盖掉。 */
 #settings-modal { padding: 0; }
@@ -47876,7 +48215,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .modal-card.settings-card .settings-tabs { flex: 1; min-height: 0; }
 .settings-tabs { display: flex; gap: 18px; flex: 1; min-height: 0; }
 .settings-tabbar { flex: none; width: 138px; display: flex; flex-direction: column; gap: 2px; border-right: 1px solid var(--border); padding-right: 12px; }
-.settings-tab-group { margin: 10px 0 2px; padding: 0 4px; color: var(--text-muted); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.settings-tab-group { margin: 10px 0 2px; padding: 0 4px; color: var(--text-muted); font-size: var(--fs-2xs); font-weight: 700; letter-spacing: .12em; }
 .settings-tab-group:first-child { margin-top: 0; }
 .settings-tab-group:not(:first-child) { padding-top: 10px; border-top: 1px solid var(--border); }
 .settings-tab { text-align: left; padding: 8px 10px 8px 16px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-md); }
@@ -47895,7 +48234,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
   transition: border-color .12s ease, box-shadow .12s ease, transform .12s ease;
 }
 .theme-card:hover { border-color: var(--accent-border); transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.10); }
-.theme-card[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg-2), 0 4px 12px rgba(0,0,0,.10); }
+.theme-card[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg), 0 4px 12px rgba(0,0,0,.10); }
 /* 预览区用色卡自己的变量着色：内联 style 里带 --pv-*，不改全局主题。 */
 .theme-card .preview { padding: 10px 10px 8px; background: var(--pv-bg); border-bottom: 1px solid var(--pv-border); }
 .theme-card .pv-line { height: 6px; border-radius: var(--r-sm); margin-bottom: 5px; }
@@ -47932,10 +48271,10 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .raw-models-table tbody tr:hover { background: var(--hover); }
 .raw-models-table .raw-model-id { color: var(--text-strong); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-word; }
 .raw-models-table .raw-model-time, .raw-models-table .raw-model-limit { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.raw-model-none { color: var(--text-faint); }
+.raw-model-none { color: var(--text-hint); }
 .raw-models-json-title { margin: 14px 0 0; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
-.raw-models-json { margin: 6px 0 0; padding: 14px 16px; min-height: 220px; max-height: calc(100vh - 300px); overflow: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-body); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; white-space: pre; tab-size: 2; }
-.raw-models-json:empty::before { content: "尚未加载"; color: var(--text-faint); }
+.raw-models-json { margin: 6px 0 0; padding: 14px 16px; min-height: 220px; max-height: calc(100vh - 300px); overflow: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-body); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--fs-sm); line-height: 1.55; white-space: pre; tab-size: 2; }
+.raw-models-json:empty::before { content: "尚未加载"; color: var(--text-hint); }
 @media (max-width: 760px) {
   .raw-models-actions { justify-content: flex-start; }
   .raw-models-actions select { flex: 1; min-width: 0; }
@@ -47944,7 +48283,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .model-topbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .model-topbar-left h2 { margin: 0; color: var(--text-strong); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
-.model-default-meta { display: inline-flex; align-items: center; max-width: 420px; padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: 11px; line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-default-meta { display: inline-flex; align-items: center; max-width: 420px; padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .model-connect-button { flex: none; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .model-connect-button:hover { background: var(--hover); color: var(--text-strong); border-color: var(--accent-border); }
 .model-default-panel { padding: 13px 14px 11px; border: 1px solid var(--border); border-radius: var(--r-md); background: linear-gradient(180deg, var(--surface-2), var(--surface)); }
@@ -47954,7 +48293,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-row select { width: 100%; padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
 .model-row select:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
 .model-default-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
-.model-default-hint { color: var(--text-faint); font-size: var(--fs-xs); }
+.model-default-hint { color: var(--text-hint); font-size: var(--fs-xs); }
 .model-info { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; word-break: break-word; }
 .model-info:empty { display: none; }
 .model-info::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: .65; }
@@ -47978,12 +48317,12 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-provider-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 13px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
 .model-cap-provider-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .model-cap-provider-name { color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
-.model-cap-provider-count { padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: 10px; white-space: nowrap; }
+.model-cap-provider-count { padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: var(--fs-2xs); white-space: nowrap; }
 .model-cap-provider-conns { color: var(--text-faint); font-size: var(--fs-xs); }
 .model-cap-provider-body { padding: 10px 12px 12px; }
 .model-cap-block + .model-cap-block { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
 .model-cap-block-title { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
-.model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-faint); font-size: 10px; font-weight: 500; }
+.model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-faint); font-size: var(--fs-2xs); font-weight: 500; }
 .model-cap-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
 .model-cap-table { width: 100%; min-width: 1220px; border-collapse: collapse; font-size: var(--fs-xs); }
 .model-cap-table th:nth-child(2), .model-cap-table td:nth-child(2) { min-width: 190px; max-width: 260px; }
@@ -48005,7 +48344,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-table tbody tr.dirty td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .model-cap-table tbody tr.locked { color: var(--text-dim); }
 .model-cap-table tbody tr.locked td { background: color-mix(in srgb, var(--surface) 65%, transparent); }
-.model-cap-table input[type="number"], .model-cap-table input[type="text"], .model-cap-table select { width: 100%; min-width: 0; padding: 4px 5px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-body); font: inherit; font-size: 11px; }
+.model-cap-table input[type="number"], .model-cap-table input[type="text"], .model-cap-table select { width: 100%; min-width: 0; padding: 4px 5px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-body); font: inherit; font-size: var(--fs-xs); }
 .model-cap-table input[type="number"] { width: 88px; }
 .model-cap-table input[type="text"] { min-width: 0; }
 .model-cap-table input:hover, .model-cap-table select:hover { border-color: var(--border); background: var(--surface); }
@@ -48014,7 +48353,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-model-name { color: var(--text-strong); font-weight: 600; line-height: 1.35; word-break: break-word; }
 .model-cap-conn { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.35; word-break: break-word; }
 .model-cap-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
-.model-cap-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: 10px; line-height: 1.5; white-space: nowrap; }
+.model-cap-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-2xs); line-height: 1.5; white-space: nowrap; }
 .model-cap-badge.dirty { background: var(--accent-bg); color: var(--accent); }
 .model-cap-badge.locked { background: var(--warn-bg); color: var(--warn-text); }
 .cap-mod-cell { display: flex; align-items: center; min-height: 34px; padding: 5px 7px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
@@ -48022,7 +48361,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .cap-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .cap-pill { position: relative; display: inline-flex; cursor: pointer; }
 .cap-pill input { position: absolute; width: 0; height: 0; opacity: 0; }
-.cap-pill span { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: 11px; line-height: 1.35; }
+.cap-pill span { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.35; }
 .cap-pill input:checked + span { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent); font-weight: 600; }
 .cap-pill input:disabled + span { opacity: .58; cursor: not-allowed; }
 .cap-pill input:focus-visible + span { outline: 2px solid var(--accent-border); outline-offset: 1px; }
@@ -48065,7 +48404,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 #trash-open { font-weight: 400; }
 /* 新建是主动作，用强调色把它和旁边的工具按钮分开。 */
 #new.primary-action { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
-#new.primary-action:hover { background: var(--accent-bg-2); color: var(--accent-strong); }
+#new.primary-action:hover { background: var(--accent-bg); color: var(--accent-strong); }
 /* 会话项：缩进进工作区里，并用一条左侧引导线把它和组头分开。
    border-left 画在 margin 内侧、padding 外侧，所以这里用 padding-left
    给虚线到文字的距离，margin-left 控制整块相对组头的缩进。 */
@@ -48134,7 +48473,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .empty-hints { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 8px; max-width: 40em; }
 .empty-hints button { padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .empty-hints button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
-.empty-tip { margin-top: 12px; font-size: var(--fs-xs); color: var(--text-faint); }
+.empty-tip { margin-top: 12px; font-size: var(--fs-xs); color: var(--text-hint); }
 @supports (content-visibility: auto) {
   .msg:nth-last-child(n+25), .tool-detail:nth-last-child(n+25) {
     content-visibility: auto;
@@ -48154,8 +48493,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    新一轮提问和上一轮回答拉开成 14px，一屏里一眼看出回合边界。 */
 .msg.user { align-self: flex-end; background: var(--user-bubble); padding: 7px 11px; margin: var(--sp-1) 0 0; }
 .msg.user > div:first-child { display: inline; }
-/* 助手消息是 L0：白底卡片 + 1px 边框。 */
-.msg.assistant { align-self: flex-start; max-width: var(--msg-max); background: var(--surface); border: 1px solid var(--border); white-space: normal; }
+/* 助手消息是 L0：白底卡片 + 1px 边框。min-width 给一个下限：卡片外形，
+   但宽度只被 max-width 封了上限，内容短就缩成 90px 的小标签（「好。」）——
+   下限让它保持卡片的体量，长回答不受影响。 */
+.msg.assistant { align-self: flex-start; max-width: var(--msg-max); min-width: min(45%, 320px); background: var(--surface); border: 1px solid var(--border); white-space: normal; }
 .msg-time { display: inline-block; margin-left: 6px; white-space: nowrap; font-weight: normal; align-self: flex-end; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.1; font-variant-numeric: tabular-nums; user-select: none; }
 /* 斜杠指令的输出。以前是 12px 淡灰无边框的一行，还带负的上边距，和上下
    对话糊在一起、分不出是「命令结果」还是「模型正文」。现在做成一张独立卡片：
@@ -48189,7 +48530,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .tool-detail[data-state="error"] { border-left-color: var(--danger); }
 .tool-detail > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; }
 .tool-detail > summary::-webkit-details-marker { display: none; }
-.tool-detail > summary::before { content: "▸"; color: var(--text-faint); flex: none; font-size: 10px; }
+.tool-detail > summary::before { content: "▸"; color: var(--text-hint); flex: none; font-size: var(--fs-2xs); }
 .tool-detail[open] > summary::before { content: "▾"; }
 .tool-name { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-sm); color: var(--text-body); font-weight: 600; }
 .tool-args { flex: 0 1 auto; min-width: 0; max-width: 90%; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -48204,7 +48545,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .thinking-block { align-self: flex-start; width: 100%; max-width: var(--msg-max); margin: 0; font-size: var(--fs-sm); border-left: 2px dashed var(--thinking-line); padding-left: calc(var(--msg-pad) - 2px); }
 .thinking-block > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; color: var(--text-muted); }
 .thinking-block > summary::-webkit-details-marker { display: none; }
-.thinking-block > summary::before { content: "◇"; flex: none; font-size: 10px; color: var(--thinking); }
+.thinking-block > summary::before { content: "◇"; flex: none; font-size: var(--fs-2xs); color: var(--thinking); }
 .thinking-block[open] > summary::before { content: "◆"; }
 .thinking-body { margin-top: 4px; padding: 6px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; font-style: italic; }
 .tool-detail pre.tool-result { background: var(--surface); }
@@ -48212,24 +48553,24 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 提醒条（Note 层）：以前只有黄字/红字，裸排在彩色卡片中间最不显眼，
    左缘还直接贴在容器边上（缩进 0，和上下块差 12px）。现在复刻 L1 的几何：
    2px 色条 + 同缩进 + 淡底色，颜色语义不变（黄=提醒，红=报错）。 */
-.warning { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--warn-text); background: color-mix(in srgb, var(--warn) 8%, transparent); border-left: 2px solid var(--warn); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
+.warning { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--warn-text); background: var(--warn-bg); border-left: 2px solid var(--warn); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
 /* 待办收尾提示后面的直达按钮：提示是黄字，动作在任务面板里 */
 .warning button { margin-left: 8px; padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--warn-text); cursor: pointer; font: inherit; font-size: var(--fs-xs); }
 /* 真正的报错走独立类：.warning 已改成黄色提醒，两者不能共用一个类，
    否则 error 事件（SSE type=error）会跟着变黄，看日志分不出轻重。 */
-.error { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border-left: 2px solid var(--danger); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
+.error { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--danger); background: var(--danger-bg); border-left: 2px solid var(--danger); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
 .compact { align-self: stretch; max-width: var(--msg-max); margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border: 1px dashed var(--border-strong); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-sm); white-space: normal; }
 .compact summary { cursor: pointer; }
 .compact-body { margin-top: 6px; color: var(--text-strong); font-size: var(--fs-md); }
 .compact-body p { margin: 6px 0; }
-.compact-body h1, .compact-body h2, .compact-body h3 { margin: 8px 0 4px; font-size: 14px; }
+.compact-body h1, .compact-body h2, .compact-body h3 { margin: 8px 0 4px; font-size: var(--fs-base); }
 .compact-body ul, .compact-body ol { margin: 6px 0; padding-left: 22px; }
 .compact-body code { background: var(--hover-2); padding: 1px 4px; border-radius: var(--r-sm); }
 .plan { align-self: stretch; max-width: var(--msg-max); margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border: 1px solid var(--accent-border); border-radius: var(--r-md); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-md); white-space: normal; }
 .plan-title { font-weight: 600; color: var(--accent-strong); margin-bottom: 4px; }
-.plan-body h1, .plan-body h2, .plan-body h3 { margin: 8px 0 4px; font-size: 14px; }
+.plan-body h1, .plan-body h2, .plan-body h3 { margin: 8px 0 4px; font-size: var(--fs-base); }
 .plan-body ul, .plan-body ol { margin: 6px 0; padding-left: 22px; }
-.plan-body code { background: var(--accent-bg-2); padding: 1px 4px; border-radius: var(--r-sm); }
+.plan-body code { background: var(--accent-bg); padding: 1px 4px; border-radius: var(--r-sm); }
 .plan-actions { display: flex; gap: 8px; margin-top: 10px; }
 .plan-actions button { padding: 4px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .plan-actions button.primary { border-color: var(--accent); background: var(--accent); color: var(--surface); }
@@ -48257,7 +48598,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-step input { margin-top: 2px; }
 .plan-step-main { min-width: 0; flex: 1; }
 .plan-step-title { font-weight: 600; color: var(--text-strong); }
-.plan-step-id { margin-left: 8px; font-size: 10px; color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+.plan-step-id { margin-left: 8px; font-size: var(--fs-2xs); color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 .plan-step-meta { margin-top: 3px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
 .plan-step[data-approved="true"] { border-left: 2px solid var(--accent-border); padding-left: 6px; }
 .plan-questions { margin-top: 8px; font-size: var(--fs-sm); color: var(--text-body); display: flex; flex-direction: column; gap: 6px; }
@@ -48278,9 +48619,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-step-edit button { padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; }
 .plan-constraint { padding: 2px 0; font-size: var(--fs-sm); color: var(--text-body); }
 /* 待办条目的内部 ID：只作对照用，方括号 + 小字号 + 浅色，与标题分开。 */
-.todo-id { font-size: 10px; color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+.todo-id { font-size: var(--fs-2xs); color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 /* 「这条有细节要求」的小记号：收起时也看得出，悬停看全文。 */
-.todo-flag { font-size: 10px; font-weight: 400; color: var(--text-faint); }
+.todo-flag { font-size: var(--fs-2xs); font-weight: 400; color: var(--text-faint); }
 /* 待办的起止时间（展开区里）。 */
 .todo-time { margin-top: 3px; font-size: var(--fs-xs); color: var(--text-faint); }
 /* 待办展开区里的具体内容、证据与总结；换行按原样显示。 */
@@ -48317,9 +48658,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
-.ctx-meter .seg-inputs { color: var(--text-faint-2); }
+.ctx-meter .seg-inputs { color: var(--text-faint); }
 .ctx-meter .seg-hit { color: var(--ok-2); }
-.ctx-meter .seg-ctx { color: var(--accent-strong-2); }
+.ctx-meter .seg-ctx { color: var(--accent-strong); }
 .ctx-meter .seg-sep { color: var(--border-muted); }
 /* 上下文紧张时只让 ctx 段变色，不影响 hit 和输入构成。 */
 .ctx-meter.warn .seg-ctx { color: var(--warn); }
@@ -48349,7 +48690,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   /* 窄屏下两个按钮挤一行会换行，改成图标化的短标签并允许收缩。 */
   #new, #trash-open { padding: 3px 6px; font-size: var(--fs-xs); }
   .side-subbar { margin-top: 6px; padding-top: 6px; }
-  .subbar-button { padding: 3px 6px; font-size: 10px; }
+  .subbar-button { padding: 3px 6px; font-size: var(--fs-2xs); }
   #log { padding: 10px 10px 10px 0; }
   .composer-bar, .composer-left, .composer-right { gap: 6px; }
   #files-label { max-width: 90px; }
@@ -48371,7 +48712,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 .composer-box:focus-within {
   border-color: var(--accent-border);
-  box-shadow: 0 0 0 3px var(--accent-bg-2), 0 6px 18px -14px rgba(79, 70, 229, 0.45);
+  box-shadow: 0 0 0 3px var(--accent-bg), 0 6px 18px -14px rgba(79, 70, 229, 0.45);
 }
 #input {
   display: block;
@@ -48383,12 +48724,12 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--fs-base);
   line-height: 1.55;
   caret-color: var(--accent);
   overflow-y: auto;
 }
-#input::placeholder { color: var(--text-faint); }
+#input::placeholder { color: var(--text-hint); }
 .composer-box .previews { margin: 0; padding: 2px 12px 8px; }
 #input:focus-visible { outline: none; }
 /* 斜杠命令候选浮层。挂在 composer 上向上展开，位置由 JS 按输入行算，
@@ -48563,7 +48904,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 带下拉的行：文字贴左，下拉贴右，两行对齐得整齐。 */
 .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text-body); font-size: var(--fs-sm); }
 .toggle-row select { padding: 4px 6px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); font: inherit; font-size: var(--fs-sm); max-width: 130px; }
-#reasoning:disabled { color: var(--text-faint); background: var(--surface-3); }
+/* 「高级」菜单里的动作项（撤销上一次改动）：占满一行，和上面的设置行区分开 ——
+   它是个点击动作，不是选项。 */
+.composer-more-action { width: 100%; margin-top: 2px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-more-action:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+#reasoning:disabled { color: var(--text-hint); background: var(--surface-3); }
 #files-label { color: var(--text-dim); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
 #send {
   padding: 7px 20px;
@@ -48579,7 +48924,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 #send:disabled { background: var(--accent-soft-2); cursor: default; }
 #stop { padding: 7px 16px; border: 1px solid var(--danger-border); border-radius: var(--r-sm); background: var(--surface); color: var(--danger); font-size: var(--fs-md); cursor: pointer; }
 #stop:hover { background: var(--danger-bg); }
-#stop:disabled { color: var(--text-faint); border-color: var(--border-strong); cursor: default; }
+#stop:disabled { color: var(--text-hint); border-color: var(--border-strong); cursor: default; }
 #stop[hidden] { display: none; }
 /* 压缩是次要操作：无边框、灰字，hover 才显出底色，让发送保持唯一的实心按钮。 */
 #compact {
@@ -48593,7 +48938,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   transition: background 0.15s ease, color 0.15s ease;
 }
 #compact:hover:not(:disabled) { background: var(--hover-2); color: var(--text-body); }
-#compact:disabled { color: var(--text-faint); cursor: default; }
+#compact:disabled { color: var(--text-hint); cursor: default; }
 /* 排队发送（预留位）：和"发送"同一行的次要操作。样式沿用 #compact 的
    灰字基调，hover 时才带上一点强调色，避免和实心主按钮抢视觉。
    默认 hidden，主代理需要时去掉 hidden 即可，这里只做视觉兜底。 */
@@ -48610,7 +48955,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 #queue-send:hover:not(:disabled) { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-strong); }
 #queue-send:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
-#queue-send:disabled { color: var(--text-faint); border-color: var(--border); cursor: default; }
+#queue-send:disabled { color: var(--text-hint); border-color: var(--border); cursor: default; }
 #queue-send[hidden], #guide-send[hidden], #guide-interrupt[hidden] { display: none; }
 #guide-send { color:var(--accent); border-color:var(--accent-border); }
 #guide-interrupt { color:var(--warn); }
@@ -48624,7 +48969,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
 :root { color-scheme: light; }
 
-input::placeholder, textarea::placeholder { color: var(--text-faint); }
+input::placeholder, textarea::placeholder { color: var(--text-hint); }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--accent-border);
@@ -48638,14 +48983,14 @@ option { background: var(--surface); color: var(--text); }
 .msg.assistant h1 { font-size: 20px; }
 .msg.assistant h2 { font-size: 18px; }
 .msg.assistant h3 { font-size: 16px; }
-.msg.assistant h4, .msg.assistant h5, .msg.assistant h6 { font-size: 14px; }
+.msg.assistant h4, .msg.assistant h5, .msg.assistant h6 { font-size: var(--fs-base); }
 .msg.assistant pre { background: var(--hover-2); padding: 10px; border-radius: var(--r-sm); overflow-x: auto; }
 .msg.assistant code { background: var(--hover-2); padding: 1px 4px; border-radius: var(--r-sm); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-md); }
 .msg.assistant pre code { background: none; padding: 0; }
-.msg.assistant blockquote { border-left: 3px solid var(--border-mid); margin: 6px 0; padding-left: 10px; color: var(--text-muted); }
+.msg.assistant blockquote { border-left: 3px solid var(--border-strong); margin: 6px 0; padding-left: 10px; color: var(--text-muted); }
 .msg.assistant ul, .msg.assistant ol { margin: 6px 0; padding-left: 22px; }
 .msg.assistant table { border-collapse: collapse; margin: 8px 0; font-size: var(--fs-md); }
-.msg.assistant th, .msg.assistant td { border: 1px solid var(--border-mid); padding: 4px 8px; }
+.msg.assistant th, .msg.assistant td { border: 1px solid var(--border-strong); padding: 4px 8px; }
 .msg.assistant th { background: var(--hover-2); }
 .msg.assistant a { color: var(--accent); }
 .msg.assistant hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
@@ -48663,14 +49008,14 @@ option { background: var(--surface); color: var(--text); }
 .msg.user.markdown h1 { font-size: 20px; }
 .msg.user.markdown h2 { font-size: 18px; }
 .msg.user.markdown h3 { font-size: 16px; }
-.msg.user.markdown h4, .msg.user.markdown h5, .msg.user.markdown h6 { font-size: 14px; }
+.msg.user.markdown h4, .msg.user.markdown h5, .msg.user.markdown h6 { font-size: var(--fs-base); }
 .msg.user.markdown pre { background: var(--hover-2); padding: 10px; border-radius: var(--r-sm); overflow-x: auto; }
 .msg.user.markdown code { background: var(--hover-2); padding: 1px 4px; border-radius: var(--r-sm); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-md); }
 .msg.user.markdown pre code { background: none; padding: 0; }
-.msg.user.markdown blockquote { border-left: 3px solid var(--border-mid); margin: 6px 0; padding-left: 10px; color: var(--text-muted); }
+.msg.user.markdown blockquote { border-left: 3px solid var(--border-strong); margin: 6px 0; padding-left: 10px; color: var(--text-muted); }
 .msg.user.markdown ul, .msg.user.markdown ol { margin: 6px 0; padding-left: 22px; }
 .msg.user.markdown table { border-collapse: collapse; margin: 8px 0; font-size: var(--fs-md); }
-.msg.user.markdown th, .msg.user.markdown td { border: 1px solid var(--border-mid); padding: 4px 8px; }
+.msg.user.markdown th, .msg.user.markdown td { border: 1px solid var(--border-strong); padding: 4px 8px; }
 .msg.user.markdown th { background: var(--hover-2); }
 .msg.user.markdown a { color: var(--accent); }
 .msg.user.markdown hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
@@ -48738,7 +49083,7 @@ option { background: var(--surface); color: var(--text); }
 .modal-actions button { padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); cursor: pointer; }
 .modal-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .modal-actions button.danger { color: var(--danger); }
-.modal-actions button:disabled { color: var(--text-faint); cursor: default; }
+.modal-actions button:disabled { color: var(--text-hint); cursor: default; }
 /* 设置弹窗底部：状态在左，操作集中在右，重置降级为文字按钮。 */
 .settings-footer { flex: none; display: flex; align-items: center; gap: 12px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
 .settings-footer[hidden], .settings-footer-actions button[hidden] { display: none; }
@@ -48827,7 +49172,7 @@ option { background: var(--surface); color: var(--text); }
   padding: 12px;
   background: var(--surface);
 }
-.skill-placeholder { color: var(--text-faint); font-size: var(--fs-md); text-align: center; padding: 40px 0; }
+.skill-placeholder { color: var(--text-hint); font-size: var(--fs-md); text-align: center; padding: 40px 0; }
 /* 分组标题是"来源"，也就是技能的 scope。 */
 .skill-group-title {
   margin: 8px 4px 4px;
@@ -48878,7 +49223,7 @@ option { background: var(--surface); color: var(--text); }
   .skill-split { flex-direction: column; max-height: none; }
   .skill-side { flex: none; max-height: 200px; }
 }
-.approval-detail { margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); white-space: pre-wrap; word-break: break-word; max-height: 45vh; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.approval-detail { margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); white-space: pre-wrap; word-break: break-word; max-height: 45vh; overflow: auto; font: var(--fs-sm)/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .settings-section { border-top: 1px solid var(--divider-soft); padding: 8px 0; }
 .settings-section summary { cursor: pointer; color: var(--text-strong); font-weight: 600; margin-bottom: 6px; }
 .settings-section .form-row { margin-bottom: 8px; }
@@ -48895,8 +49240,8 @@ option { background: var(--surface); color: var(--text); }
 .task-add-btn:hover { border-color: var(--accent); color: var(--accent); }
 .task-detail { flex: 1; min-width: 0; overflow-y: auto; }
 .task-detail .form-row { margin-bottom: 10px; }
-.task-detail textarea { width: 100%; font-size: 12px; resize: vertical; font-family: inherit; }
-.task-detail .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 3px; background: var(--hover); color: var(--text-muted); margin-left: 6px; }
+.task-detail textarea { width: 100%; font-size: var(--fs-sm); resize: vertical; font-family: inherit; }
+.task-detail .badge { display: inline-block; font-size: var(--fs-xs); padding: 1px 6px; border-radius: 3px; background: var(--hover); color: var(--text-muted); margin-left: 6px; }
 .task-detail .detail-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .task-detail .detail-head strong { font-size: 15px; }
 .task-detail .detail-actions { margin-left: auto; display: flex; gap: 6px; }
@@ -48908,7 +49253,7 @@ option { background: var(--surface); color: var(--text); }
 .defaults-page .settings-section { margin: 0 0 12px; padding: 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
 .defaults-page .settings-section summary { display: flex; align-items: center; gap: 8px; margin: 0; padding: 11px 14px; background: var(--surface-2); color: var(--text-strong); font-size: var(--fs-sm); font-weight: 600; cursor: pointer; list-style: none; user-select: none; }
 .defaults-page .settings-section summary::-webkit-details-marker { display: none; }
-.defaults-page .settings-section summary::before { content: "▸"; color: var(--text-faint); font-size: 11px; transition: transform .15s ease; }
+.defaults-page .settings-section summary::before { content: "▸"; color: var(--text-hint); font-size: var(--fs-xs); transition: transform .15s ease; }
 .defaults-page .settings-section[open] summary { border-bottom: 1px solid var(--border); }
 .defaults-page .settings-section[open] summary::before { transform: rotate(90deg); }
 .defaults-page .settings-section > :not(summary) { margin-left: 14px; margin-right: 14px; }
@@ -48925,9 +49270,9 @@ option { background: var(--surface); color: var(--text); }
 .defaults-page .form-row label { margin-bottom: 4px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; }
 .defaults-page .form-row input:not([type="checkbox"]), .defaults-page .form-row select, .defaults-page .form-row textarea { width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
 .defaults-page .form-row input:focus, .defaults-page .form-row select:focus, .defaults-page .form-row textarea:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
-.defaults-page .form-row textarea { min-height: 66px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
+.defaults-page .form-row textarea { min-height: 66px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--fs-sm); line-height: 1.55; }
 .defaults-page .form-row-wide { grid-column: 1 / -1; }
-.defaults-page .field-hint { margin-top: 4px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.45; }
+.defaults-page .field-hint { margin-top: 4px; color: var(--text-hint); font-size: var(--fs-xs); line-height: 1.45; }
 .defaults-page .settings-grid .form-row label.toggle { display: flex; align-items: center; gap: 7px; min-height: 32px; margin: 0; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font-size: var(--fs-sm); font-weight: 500; white-space: normal; cursor: pointer; }
 .defaults-page .settings-grid .form-row label.toggle:hover { border-color: var(--accent-border); background: var(--hover); }
 .defaults-page .settings-grid .form-row label.toggle input { margin: 0; accent-color: var(--accent); }
@@ -48946,9 +49291,9 @@ option { background: var(--surface); color: var(--text); }
 .settings-page .form-row label.toggle, .settings-page .form-row label.check { margin-bottom: 0; color: var(--text-body); font-size: var(--fs-sm); font-weight: 500; }
 .settings-page .form-row input:not([type="checkbox"]), .settings-page .form-row select, .settings-page .form-row textarea { padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
 .settings-page .form-row input:focus, .settings-page .form-row select:focus, .settings-page .form-row textarea:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
-.settings-page .form-row textarea { min-height: 68px; font-size: 12px; line-height: 1.55; }
+.settings-page .form-row textarea { min-height: 68px; font-size: var(--fs-sm); line-height: 1.55; }
 .settings-page .modal-note { margin: 6px 0 10px; }
-.settings-page .field-hint { margin-top: 4px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.45; }
+.settings-page .field-hint { margin-top: 4px; color: var(--text-hint); font-size: var(--fs-xs); line-height: 1.45; }
 .bots-page .bot-intro-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; background: var(--surface-2); }
 .bot-intro-copy { min-width: 0; flex: 1; }
 .bot-intro-copy strong { color: var(--text-strong); font-size: var(--fs-md); }
@@ -48964,7 +49309,7 @@ option { background: var(--surface); color: var(--text); }
 .bots-page .bot-side input[type="search"]:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
 .bots-page .bot-side .bot-row { padding: 6px 8px; border-radius: var(--r-sm); }
 .bots-page #bot-create { width: 100%; padding: 7px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; font-size: var(--fs-sm); font-weight: 600; }
-.bots-page #bot-create:hover { background: var(--accent-bg-2); color: var(--accent-strong); }
+.bots-page #bot-create:hover { background: var(--accent-bg); color: var(--accent-strong); }
 .bots-page .bot-main { padding: 16px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); gap: 0; }
 .bot-section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
 .bot-section:last-of-type { padding-bottom: 0; margin-bottom: 10px; border-bottom: 0; }
@@ -49051,41 +49396,36 @@ option { background: var(--surface); color: var(--text); }
     --border: #43444c;
     --border-strong: #585960;
     --border-input: #4f5058;
-    --border-mid: #585960;
     --border-muted: #717278;
     --text: #f4f4f6;
     --text-strong: #cbcbcd;
     --text-body: #a6a6a9;
-    --text-muted: #8a8a8d;
-    --text-dim: #82828e;
-    --text-faint: #7f7f8c;
-    --text-faint-2: #82828d;
+    --text-muted: #8c8c8f;
+    --text-dim: #8c8c97;
+    --text-faint: #8c8c97;
+    --text-hint: #7f7f8c;
     --accent: #818cf8;
     --accent-strong: #878dcf;
-    --accent-strong-2: #878dcf;
     --accent-soft-2: #43487b;
     --accent-bg: #3a3f70;
-    --accent-bg-2: #3a3f70;
     --accent-bg-3: #292c4b;
     --accent-border: #3a3f70;
     --user-bubble: #3a3f70;
     --danger: #f87171;
     --danger-strong: #fca5a5;
     --danger-border: #7f1d1d;
-    --danger-bg: #2d1317;
+    --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
     --danger-bg-2: #201215;
     --danger-border-2: #6c1a1c;
     --danger-border-3: #6c1a1c;
     --danger-text: #fca5a5;
     --warn: #facc15;
     --warn-text: #fde047;
-    --warn-bg: #2f2712;
+    --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
     --ok: #4ade80;
     --ok-2: #2dd4bf;
     --thinking: #6e77d3;
     --thinking-line: #2c2f4d;
-    /* 跟着系统变深时也要声明，否则下拉箭头、滚动条这些 UA 绘制的东西
-       还是浅色的（手动切到 data-theme="dark" 那份里有这一行）。 */
     color-scheme: dark;
   }
 }
@@ -49104,37 +49444,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #d2d2d4;
   --border-strong: #bababd;
   --border-input: #c4c4c6;
-  --border-mid: #bababd;
   --border-muted: #9e9ea0;
   --text: #18181b;
   --text-strong: #424244;
   --text-body: #676769;
-  --text-muted: #6f6f70;
-  --text-dim: #76767c;
-  --text-faint: #78787f;
-  --text-faint-2: #76767b;
+  --text-muted: #6e6e6f;
+  --text-dim: #6e6e73;
+  --text-faint: #6e6e73;
+  --text-hint: #78787f;
   --accent: #4f46e5;
   --accent-strong: #615bc1;
-  --accent-strong-2: #615bc1;
   --accent-soft-2: #b0acf3;
   --accent-bg: #edecfc;
-  --accent-bg-2: #edecfc;
   --accent-bg-3: #f4f4fd;
   --accent-border: #d8d6f9;
   --user-bubble: #edecfc;
-  --danger: #dc2626;
+  --danger: #d52525;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #a16207;
+  --warn: #9e6007;
   --warn-text: #a16207;
-  --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-2: #0b7f75;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #157f3c;
+  --ok-2: #0b7c73;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49151,37 +49488,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #d1c6b0;
   --border-strong: #bab09d;
   --border-input: #c3b9a5;
-  --border-mid: #bab09d;
   --border-muted: #9e9685;
   --text: #221a10;
   --text-strong: #494137;
   --text-body: #6b6459;
   --text-muted: #6e6860;
-  --text-dim: #7d6e56;
-  --text-faint: #7d6e56;
-  --text-faint-2: #7b6d5a;
+  --text-dim: #766751;
+  --text-faint: #766751;
+  --text-hint: #7d6e56;
   --accent: #b45309;
   --accent-strong: #8b562d;
-  --accent-strong-2: #8b562d;
   --accent-soft-2: #daac84;
   --accent-bg: #f8eee6;
-  --accent-bg-2: #f8eee6;
   --accent-bg-3: #f9f0e7;
   --accent-border: #eed9c9;
   --user-bubble: #f8eee6;
-  --danger: #d12424;
+  --danger: #cb2323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #9b5e07;
+  --warn: #965b07;
   --warn-text: #9b5e07;
-  --warn-bg: #fefce8;
-  --ok: #147c3b;
-  --ok-2: #0b786e;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137839;
+  --ok-2: #0b766c;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49198,37 +49532,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #b3c7d8;
   --border-strong: #9fb1c0;
   --border-input: #a7baca;
-  --border-mid: #9fb1c0;
   --border-muted: #8796a3;
   --text: #0a1f2e;
   --text-strong: #324553;
   --text-body: #566774;
   --text-muted: #5d6871;
-  --text-dim: #557187;
-  --text-faint: #5b7a91;
-  --text-faint-2: #587183;
+  --text-dim: #506a7f;
+  --text-faint: #506a7f;
+  --text-hint: #5b7a91;
   --accent: #0369a1;
   --accent-strong: #2b6687;
-  --accent-strong-2: #2b6687;
   --accent-soft-2: #82b5d2;
   --accent-bg: #e6f0f6;
-  --accent-bg-2: #e6f0f6;
   --accent-bg-3: #e8f1f8;
   --accent-border: #c8deea;
   --user-bubble: #e6f0f6;
-  --danger: #cd2323;
+  --danger: #c92222;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #975c07;
+  --warn: #945a07;
   --warn-text: #975c07;
-  --warn-bg: #fefce8;
-  --ok: #147a3a;
-  --ok-2: #0a766d;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137638;
+  --ok-2: #0a746b;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49245,37 +49576,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #dcb8c1;
   --border-strong: #c3a3ab;
   --border-input: #cdabb4;
-  --border-mid: #c3a3ab;
   --border-muted: #a68b92;
   --text: #2b0f16;
   --text-strong: #51383e;
   --text-body: #725c61;
-  --text-muted: #746468;
-  --text-dim: #8a5d68;
-  --text-faint: #8a5d68;
-  --text-faint-2: #8b646e;
+  --text-muted: #736367;
+  --text-dim: #875b66;
+  --text-faint: #875b66;
+  --text-hint: #8a5d68;
   --accent: #be123c;
   --accent-strong: #a93a55;
-  --accent-strong-2: #a93a55;
   --accent-soft-2: #e18ca1;
   --accent-bg: #f8e7ec;
-  --accent-bg-2: #f8e7ec;
   --accent-bg-3: #faebef;
   --accent-border: #f1cbd4;
   --user-bubble: #f8e7ec;
-  --danger: #cf2424;
+  --danger: #c92323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #995d07;
+  --warn: #945a07;
   --warn-text: #995d07;
-  --warn-bg: #fefce8;
-  --ok: #147b3b;
-  --ok-2: #0b786e;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137739;
+  --ok-2: #0b746b;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49292,37 +49620,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #b7ccb7;
   --border-strong: #a2b6a2;
   --border-input: #abbfab;
-  --border-mid: #a2b6a2;
   --border-muted: #8a9a8a;
   --text: #0d1f12;
   --text-strong: #36463a;
   --text-body: #5a685d;
   --text-muted: #626b63;
-  --text-dim: #5b7560;
-  --text-faint: #5f7a64;
-  --text-faint-2: #5f7563;
+  --text-dim: #566f5b;
+  --text-faint: #566f5b;
+  --text-hint: #5f7a64;
   --accent: #15803d;
   --accent-strong: #326d49;
-  --accent-strong-2: #326d49;
   --accent-soft-2: #8cc19e;
   --accent-bg: #e8f2ec;
-  --accent-bg-2: #e8f2ec;
   --accent-bg-3: #eaf4ed;
   --accent-border: #cce3d4;
   --user-bubble: #e8f2ec;
-  --danger: #cf2424;
+  --danger: #cb2323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #995d07;
+  --warn: #965b07;
   --warn-text: #995d07;
-  --warn-bg: #fefce8;
-  --ok: #147b3b;
-  --ok-2: #0b786e;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137739;
+  --ok-2: #0b766c;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49339,37 +49664,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #b7bbc8;
   --border-strong: #a2a6b2;
   --border-input: #abafba;
-  --border-mid: #a2a6b2;
   --border-muted: #8a8d97;
   --text: #0f1424;
   --text-strong: #373b49;
   --text-body: #5a5e6b;
-  --text-muted: #63656d;
-  --text-dim: #5f6879;
-  --text-faint: #5f6879;
-  --text-faint-2: #646c7a;
+  --text-muted: #61636b;
+  --text-dim: #5b6474;
+  --text-faint: #5b6474;
+  --text-hint: #5f6879;
   --accent: #4338ca;
   --accent-strong: #5952af;
-  --accent-strong-2: #5952af;
   --accent-soft-2: #a09ce1;
   --accent-bg: #ecebfa;
-  --accent-bg-2: #ecebfa;
   --accent-bg-3: #ececf8;
   --accent-border: #d6d3f3;
   --user-bubble: #ecebfa;
-  --danger: #c82323;
+  --danger: #c02222;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #945a06;
+  --warn: #8e5606;
   --warn-text: #945a06;
-  --warn-bg: #fefce8;
-  --ok: #147739;
-  --ok-2: #0a756b;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137237;
+  --ok-2: #0a6f66;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49386,37 +49708,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #cac5b7;
   --border-strong: #b3afa2;
   --border-input: #bcb8ab;
-  --border-mid: #b3afa2;
   --border-muted: #98958a;
   --text: #1a1a17;
   --text-strong: #42413e;
   --text-body: #656460;
   --text-muted: #6a6965;
-  --text-dim: #727066;
-  --text-faint: #78766b;
-  --text-faint-2: #727167;
+  --text-dim: #6b6960;
+  --text-faint: #6b6960;
+  --text-hint: #78766b;
   --accent: #3f3f46;
   --accent-strong: #626267;
-  --accent-strong-2: #626267;
   --accent-soft-2: #a4a3a2;
   --accent-bg: #ececec;
-  --accent-bg-2: #ececec;
   --accent-bg-3: #f0f0ed;
   --accent-border: #d5d5d6;
   --user-bubble: #ececec;
-  --danger: #d12424;
+  --danger: #cb2323;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #9b5e07;
+  --warn: #965b07;
   --warn-text: #9b5e07;
-  --warn-bg: #fefce8;
-  --ok: #147c3b;
-  --ok-2: #0b7970;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137839;
+  --ok-2: #0b756d;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49433,37 +49752,34 @@ option { background: var(--surface); color: var(--text); }
   --border: #c8bfd8;
   --border-strong: #b2aac0;
   --border-input: #bab2ca;
-  --border-mid: #b2aac0;
   --border-muted: #9790a3;
   --text: #1c1330;
   --text-strong: #433b55;
   --text-body: #655e75;
   --text-muted: #696573;
-  --text-dim: #6f6288;
-  --text-faint: #6f6288;
-  --text-faint-2: #75698b;
+  --text-dim: #6d6085;
+  --text-faint: #6d6085;
+  --text-hint: #6f6288;
   --accent: #7c3aed;
   --accent-strong: #734cb5;
-  --accent-strong-2: #734cb5;
   --accent-soft-2: #be9ff5;
   --accent-bg: #f2ebfd;
-  --accent-bg-2: #f2ebfd;
   --accent-bg-3: #f3edfc;
   --accent-border: #e2d4fb;
   --user-bubble: #f2ebfd;
-  --danger: #cd2323;
+  --danger: #c72222;
   --danger-strong: #b91c1c;
   --danger-border: #fca5a5;
-  --danger-bg: #fef2f2;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #fff5f5;
   --danger-border-2: #fecaca;
   --danger-border-3: #fecaca;
   --danger-text: #7f1d1d;
-  --warn: #975c07;
+  --warn: #925907;
   --warn-text: #975c07;
-  --warn-bg: #fefce8;
-  --ok: #147b3b;
-  --ok-2: #0b786e;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
+  --ok: #137639;
+  --ok-2: #0b736a;
   --thinking: #7c3aed;
   --thinking-line: #e5d8fb;
 }
@@ -49483,35 +49799,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #43444c;
   --border-strong: #585960;
   --border-input: #4f5058;
-  --border-mid: #585960;
   --border-muted: #717278;
   --text: #f4f4f6;
   --text-strong: #cbcbcd;
   --text-body: #a6a6a9;
-  --text-muted: #8a8a8d;
-  --text-dim: #82828e;
-  --text-faint: #7f7f8c;
-  --text-faint-2: #82828d;
+  --text-muted: #8c8c8f;
+  --text-dim: #8c8c97;
+  --text-faint: #8c8c97;
+  --text-hint: #7f7f8c;
   --accent: #818cf8;
   --accent-strong: #878dcf;
-  --accent-strong-2: #878dcf;
   --accent-soft-2: #43487b;
   --accent-bg: #3a3f70;
-  --accent-bg-2: #3a3f70;
   --accent-bg-3: #292c4b;
   --accent-border: #3a3f70;
   --user-bubble: #3a3f70;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #2d1317;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #201215;
   --danger-border-2: #6c1a1c;
   --danger-border-3: #6c1a1c;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #2f2712;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #6e77d3;
@@ -49531,35 +49844,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #384661;
   --border-strong: #4e5a72;
   --border-input: #45526b;
-  --border-mid: #4e5a72;
   --border-muted: #697387;
   --text: #e3ecfa;
   --text-strong: #bcc4d3;
   --text-body: #99a1b0;
-  --text-muted: #848b98;
-  --text-dim: #6a86a8;
-  --text-faint: #6a86a8;
-  --text-faint-2: #6d85a2;
+  --text-muted: #868d9a;
+  --text-dim: #7690af;
+  --text-faint: #7690af;
+  --text-hint: #6a86a8;
   --accent: #3b82f6;
   --accent-strong: #6d93d3;
-  --accent-strong-2: #6d93d3;
   --accent-soft-2: #204380;
   --accent-bg: #1b3a6f;
-  --accent-bg-2: #1b3a6f;
   --accent-bg-3: #14294f;
   --accent-border: #1b3a6f;
   --user-bubble: #1b3a6f;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #271321;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #1b1220;
   --danger-border-2: #681a23;
   --danger-border-3: #681a23;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #29271d;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #326ed1;
@@ -49579,35 +49889,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #344e40;
   --border-strong: #4a6155;
   --border-input: #415a4d;
-  --border-mid: #4a6155;
   --border-muted: #65796f;
   --text: #dff2e8;
   --text-strong: #b8cac1;
   --text-body: #96a69e;
-  --text-muted: #828f88;
-  --text-dim: #628c77;
-  --text-faint: #5f8a74;
-  --text-faint-2: #678b79;
+  --text-muted: #86928c;
+  --text-dim: #729885;
+  --text-faint: #729885;
+  --text-hint: #5f8a74;
   --accent: #10b981;
   --accent-strong: #38a481;
-  --accent-strong-2: #38a481;
   --accent-soft-2: #0c5d41;
   --accent-bg: #07533a;
-  --accent-bg-2: #07533a;
   --accent-bg-3: #073928;
   --accent-border: #07533a;
   --user-bubble: #07533a;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #261510;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #19140f;
   --danger-border-2: #671b18;
   --danger-border-3: #671b18;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #28290c;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #0e9d6e;
@@ -49627,35 +49934,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #4b395d;
   --border-strong: #5f4f6f;
   --border-input: #574668;
-  --border-mid: #5f4f6f;
   --border-muted: #776985;
   --text: #f0e6fa;
   --text-strong: #c8bfd2;
   --text-body: #a59caf;
   --text-muted: #8d8695;
-  --text-dim: #9275ae;
-  --text-faint: #8a6ba8;
-  --text-faint-2: #8f76a7;
+  --text-dim: #9a7fb4;
+  --text-faint: #9a7fb4;
+  --text-hint: #8a6ba8;
   --accent: #a855f7;
   --accent-strong: #a97dd4;
-  --accent-strong-2: #a97dd4;
   --accent-soft-2: #572d7f;
   --accent-bg: #4c266f;
-  --accent-bg-2: #4c266f;
   --accent-bg-3: #361c4e;
   --accent-border: #4c266f;
   --user-bubble: #4c266f;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #30101d;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #240e1d;
   --danger-border-2: #6e1820;
   --danger-border-3: #6e1820;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #322319;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #8f48d2;
@@ -49675,35 +49979,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #54402f;
   --border-strong: #675546;
   --border-input: #5f4d3d;
-  --border-mid: #675546;
   --border-muted: #7e6f62;
   --text: #faeee1;
   --text-strong: #d1c6ba;
   --text-body: #aca297;
-  --text-muted: #918980;
-  --text-dim: #a08060;
-  --text-faint: #a08060;
-  --text-faint-2: #997d61;
+  --text-muted: #928a81;
+  --text-dim: #a48566;
+  --text-faint: #a48566;
+  --text-hint: #a08060;
   --accent: #f97316;
   --accent-strong: #cf7d43;
-  --accent-strong-2: #cf7d43;
   --accent-soft-2: #7c3c0e;
   --accent-bg: #70340a;
-  --accent-bg-2: #70340a;
   --accent-bg-3: #4c2509;
   --accent-border: #70340a;
   --user-bubble: #70340a;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #32120c;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #26110a;
   --danger-border-2: #6f1916;
   --danger-border-3: #6f1916;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #342608;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #d46213;
@@ -49723,35 +50024,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #3a3a3d;
   --border-strong: #505052;
   --border-input: #47474a;
-  --border-mid: #505052;
   --border-muted: #6a6a6c;
   --text: #fafafa;
   --text-strong: #cecece;
   --text-body: #a7a7a7;
-  --text-muted: #838383;
-  --text-dim: #7b7b81;
-  --text-faint: #7a7a80;
-  --text-faint-2: #7b7b81;
+  --text-muted: #848484;
+  --text-dim: #838389;
+  --text-faint: #838389;
+  --text-hint: #7a7a80;
   --accent: #d4d4d8;
   --accent-strong: #a5a5a8;
-  --accent-strong-2: #a5a5a8;
   --accent-soft-2: #626264;
   --accent-bg: #5f5f61;
-  --accent-bg-2: #5f5f61;
   --accent-bg-3: #3b3b3d;
   --accent-border: #5f5f61;
   --user-bubble: #5f5f61;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #230a0a;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #160809;
   --danger-border-2: #661414;
   --danger-border-3: #661414;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #251d06;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #b4b4b8;
@@ -49771,35 +50069,32 @@ option { background: var(--surface); color: var(--text); }
   --border: #3e4e73;
   --border-strong: #536182;
   --border-input: #4a5a7c;
-  --border-mid: #536182;
   --border-muted: #6d7995;
   --text: #dbe7f5;
   --text-strong: #b6c1d0;
   --text-body: #96a0af;
-  --text-muted: #888f9c;
-  --text-dim: #6e89aa;
-  --text-faint: #6b87a8;
-  --text-faint-2: #7289a5;
+  --text-muted: #8e95a1;
+  --text-dim: #7e96b3;
+  --text-faint: #7e96b3;
+  --text-hint: #6b87a8;
   --accent: #7dd3fc;
   --accent-strong: #62a5c5;
-  --accent-strong-2: #62a5c5;
   --accent-soft-2: #406a86;
   --accent-bg: #385f71;
-  --accent-bg-2: #385f71;
   --accent-bg-3: #284153;
   --accent-border: #385f71;
   --user-bubble: #385f71;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #2c1726;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #1f1626;
   --danger-border-2: #6b1d26;
   --danger-border-3: #6b1d26;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #2e2b22;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #6ab3d6;
@@ -49819,7 +50114,6 @@ option { background: var(--surface); color: var(--text); }
   --border: #503541;
   --border-strong: #644c56;
   --border-input: #5c434e;
-  --border-mid: #644c56;
   --border-muted: #7b6770;
   --text: #f7e9ee;
   --text-strong: #cec1c6;
@@ -49827,27 +50121,25 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #8f8489;
   --text-dim: #a67d8b;
   --text-faint: #a67d8b;
-  --text-faint-2: #9a7581;
+  --text-hint: #a67d8b;
   --accent: #fb7185;
   --accent-strong: #cd7380;
-  --accent-strong-2: #cd7380;
   --accent-soft-2: #7c3844;
   --accent-bg: #71333c;
-  --accent-bg-2: #71333c;
   --accent-bg-3: #4c232a;
   --accent-border: #71333c;
   --user-bubble: #71333c;
   --danger: #f87171;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
-  --danger-bg: #310e11;
+  --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --danger-bg-2: #250c10;
   --danger-border-2: #6f1719;
   --danger-border-3: #6f1719;
   --danger-text: #fca5a5;
   --warn: #facc15;
   --warn-text: #fde047;
-  --warn-bg: #33220d;
+  --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #4ade80;
   --ok-2: #2dd4bf;
   --thinking: #d56071;
@@ -49874,8 +50166,15 @@ option { background: var(--surface); color: var(--text); }
 .bot-row .bot-gear:hover { color: var(--text-strong); }
 .bot-chip { font-size: var(--fs-sm); opacity: .75; margin-right: 2px; }
 /* 会话行上的分支标签：worktree 与普通仓库工作区（主分支）共用，worktree
-   那条额外带 worktree-chip 类，便于区分与测试。 */
-.branch-chip, .worktree-chip { font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap; }
+   那条额外带 worktree-chip 类，便于区分与测试。
+   1) 宽度封顶 38%：以前一个 feat/x1-long-branch · worktree 就占地 184px，
+      title 只有 192px，标题被挤得一个字都看不见。现在长分支名自己截断，
+      标题至少能留 6 成宽度。
+   2) worktree 不再写「· worktree」（四个字再加空格），改成淡靛蓝胶囊：
+      颜色已经把两者分开了，文字不必再占位。
+   inline-block 才能让 max-width 生效，vertical-align 对齐文字基线。 */
+.branch-chip, .worktree-chip { display: inline-block; max-width: 38%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap; }
+.worktree-chip { padding: 0 4px; border-radius: 999px; background: var(--accent-bg); color: var(--accent); font-size: var(--fs-2xs); }
 
 .bot-layout { display: grid; grid-template-columns: 210px 1fr; gap: var(--sp-4); align-items: start; }
 .bot-side { display: flex; flex-direction: column; gap: var(--sp-2); border-right: 1px solid var(--divider-soft); padding-right: var(--sp-3); max-height: 64vh; }
@@ -50214,7 +50513,7 @@ option { background: var(--surface); color: var(--text); }
   border-radius: 50%;
   background: var(--ok-2);
 }
-.terminal-tab.exited .terminal-dot { background: var(--text-faint); }
+.terminal-tab.exited .terminal-dot { background: var(--text-hint); }
 .terminal-tab-label { overflow: hidden; text-overflow: ellipsis; }
 .terminal-tab-close {
   border: 0;
@@ -50222,7 +50521,7 @@ option { background: var(--surface); color: var(--text); }
   color: var(--text-dim);
   cursor: pointer;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--fs-base);
   line-height: 1;
   padding: 0 1px;
 }
@@ -50261,7 +50560,7 @@ option { background: var(--surface); color: var(--text); }
 .terminal-menu-title {
   padding: 5px 8px 3px;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -50280,8 +50579,8 @@ option { background: var(--surface); color: var(--text); }
   text-align: left;
 }
 .terminal-menu button:hover { background: var(--hover); }
-.terminal-menu button:disabled { color: var(--text-faint); cursor: default; }
-.terminal-menu .hint { display: block; color: var(--text-dim); font-size: 10px; }
+.terminal-menu button:disabled { color: var(--text-hint); cursor: default; }
+.terminal-menu .hint { display: block; color: var(--text-dim); font-size: var(--fs-2xs); }
 .terminal-body { flex: 1; min-height: 0; position: relative; background: var(--surface); --sftp-width: min(640px, calc(100% - 220px)); }
 .terminal-pane { position: absolute; inset: 0; display: none; padding: 6px 8px 4px; }
 .terminal-pane.active { display: block; }
@@ -50418,7 +50717,7 @@ option { background: var(--surface); color: var(--text); }
   color: var(--text-dim);
   cursor: pointer;
   font: inherit;
-  font-size: 11px;
+  font-size: var(--fs-xs);
 }
 .terminal-sftp-row button:hover { background: var(--hover-2); color: var(--text-body); }
 .terminal-sftp-row button.danger:hover { color: var(--danger); }
@@ -50428,7 +50727,7 @@ option { background: var(--surface); color: var(--text); }
   padding: 3px 7px;
   border-top: 1px solid var(--divider-soft);
   color: var(--text-dim);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -50445,14 +50744,14 @@ option { background: var(--surface); color: var(--text); }
 /* 会话操作：状态与编辑区分开，长文本不挤走按钮。 */
 #turn-notice:not([hidden]), #queue-note:not([hidden]) {
   display:flex; align-items:center; gap:8px; padding:5px 14px;
-  font-size:13px; background:var(--surface); border-top:1px solid var(--border);
+  font-size: var(--fs-md); background:var(--surface); border-top:1px solid var(--border);
 }
 #turn-label, #queue-text { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 #queue-note button, #turn-notice button, .previews button { padding:4px 8px; }
 #send[hidden], #compact[hidden] { display:none; }
 .running-dot[data-state="unread"] { background:var(--ok); box-shadow:0 0 0 3px var(--accent-bg); }
 .tool-group { margin: 0; max-width: var(--msg-max); border-left: 2px solid var(--accent-border); padding-left: calc(var(--msg-pad) - 2px); }
-.tool-group > summary { cursor:pointer; font-size:13px; padding:6px; color:var(--text-muted); overflow-wrap:anywhere; }
+.tool-group > summary { cursor:pointer; font-size: var(--fs-md); padding:6px; color:var(--text-muted); overflow-wrap:anywhere; }
 .tool-group:not([open]) { content-visibility:auto; contain-intrinsic-size:auto 32px; }
 .tool-group > summary:hover { color:var(--accent); }
 .session-log > .msg:not(:last-child) { content-visibility:auto; contain-intrinsic-size:auto 100px; }
@@ -50476,7 +50775,10 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 .patch-del { color:var(--danger); background:color-mix(in srgb, var(--danger) 12%, transparent); }
 #side-grip { display:none; }
 @media(min-width:901px) {
-  #app:not(.sidebar-collapsed) aside { width:min(var(--user-side,250px),40vw); }
+  /* 默认宽度跟着窗口缩：1440 宽时 250px，1280 时 250（20vw=256→封顶 250），
+     1024 时 205px —— 以前固定 250px，1024 窗口下主区只剩 424px。
+     拖过之后 --user-side 接管（JS 写死像素），这里就不再影响。 */
+  #app:not(.sidebar-collapsed) aside { width:min(var(--user-side, clamp(200px, 20vw, 250px)),40vw); }
   #app:not(.sidebar-collapsed) #side-grip { display:block; width:8px; margin:0 -4px; z-index:3; touch-action:none; cursor:col-resize; }
   #side-grip:hover { background:var(--accent-bg); }
   #app.resizing aside { transition:none; }
@@ -50502,18 +50804,18 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #settings-modal .modal-head>strong{width:186px;flex:none}
 #prefs-title{font-weight:600;margin-right:auto}
 #settings-modal .settings-tab,#prefs-launch,.prefs-line{display:flex;align-items:center;gap:9px}
-#prefs-launch{flex:none;padding:9px 10px;border:1px solid var(--border);border-radius:9px;color:var(--text-muted);background:var(--bg);margin-bottom:10px;font-size:13px}
+#prefs-launch{flex:none;padding:9px 10px;border:1px solid var(--border);border-radius:var(--r-md);color:var(--text-muted);background:var(--bg);margin-bottom:10px;font-size: var(--fs-md)}
 #prefs-launch:hover{border-color:var(--accent)}
-#prefs-launch kbd{margin-left:auto;font-size:10px}
+#prefs-launch kbd{margin-left:auto;font-size: var(--fs-2xs)}
 #settings-modal .settings-tab::after{margin-left:auto}
 #settings-modal .settings-tab svg,#prefs-launch svg,.prefs-line svg{width:17px;height:17px;flex:none}
 #settings-modal #prefs-palette{margin:10vh auto auto;padding:0;width:min(520px,92vw);background:var(--surface);box-shadow:0 18px 70px #0003;overflow:hidden}
 .prefs-line{padding:10px 16px;border-bottom:1px solid var(--border);color:var(--text-muted)}
 #settings-modal #prefs-search{flex:1;min-width:0;border:none;background:none;box-shadow:none;padding:6px;font-size:16px}
-#prefs-dismiss,#settings-modal #prefs-filter{border:none;background:transparent;color:var(--text-muted);width:auto;padding:6px;font-size:13px}
+#prefs-dismiss,#settings-modal #prefs-filter{border:none;background:transparent;color:var(--text-muted);width:auto;padding:6px;font-size: var(--fs-md)}
 #prefs-dismiss{font-size:20px}
 #prefs-results{max-height:50vh;max-height:50dvh;overflow:auto;padding:8px;overscroll-behavior:contain}
-.prefs-help,#prefs-results strong{display:block;font-size:12px;color:var(--text-muted);padding:9px 12px}
+.prefs-help,#prefs-results strong{display:block;font-size: var(--fs-sm);color:var(--text-muted);padding:9px 12px}
 .prefs-help{border-top:1px solid var(--border)}
 #prefs-results button{display:flex;gap:12px;align-items:center;width:100%;white-space:normal;text-align:left;background:transparent;border:0;padding:10px 12px;color:inherit;overflow-wrap:anywhere}
 #prefs-results small{margin-left:auto;color:var(--text-muted);text-align:right}
@@ -50526,32 +50828,32 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 }
 #settings-modal .settings-panels{min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
 #prefs-results button:hover,#prefs-results button:focus{background:var(--accent-bg)}
-.settings-tab[data-count]::after{content:attr(data-count);float:right;background:var(--accent);color:white;padding:0 5px;border-radius:10px;font-size:11px}
+.settings-tab[data-count]::after{content:attr(data-count);float:right;background:var(--accent);color:white;padding:0 5px;border-radius:var(--r-md);font-size: var(--fs-xs)}
 #settings-modal .form-row{min-width:0;scroll-margin:24px}
 #settings-modal input[type=checkbox]{accent-color:var(--accent)}
-.prefs-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);margin-top:4px;flex-wrap:wrap}
-#settings-modal .prefs-reset{border:0;background:transparent;color:var(--accent);font-size:12px;padding:2px 5px;margin-left:auto}
+.prefs-meta{display:flex;align-items:center;gap:6px;font-size: var(--fs-xs);color:var(--text-muted);margin-top:4px;flex-wrap:wrap}
+#settings-modal .prefs-reset{border:0;background:transparent;color:var(--accent);font-size: var(--fs-sm);padding:2px 5px;margin-left:auto}
 .prefs-changed,.prefs-target{box-shadow:inset 3px 0 var(--accent);padding-left:8px}
 .prefs-target{background:var(--accent-bg)}
-.prefs-error,#prefs-alert{color:var(--danger,#d95645);font-size:13px;overflow-wrap:anywhere}
+.prefs-error,#prefs-alert{color:var(--danger,#d95645);font-size: var(--fs-md);overflow-wrap:anywhere}
 #settings-modal [aria-invalid=true]{border-color:var(--danger,#d95645)}
 #settings-modal .settings-footer{flex-wrap:wrap}
 #settings-modal .settings-footer-actions{flex-wrap:wrap}
 #settings-modal .settings-footer .modal-status{overflow-wrap:anywhere;min-width:0;max-height:12vh;overflow:auto}
-#settings-modal dialog{background:var(--panel,Canvas);color:var(--text-body);border:1px solid var(--border);border-radius:14px;max-width:90vw}
+#settings-modal dialog{background:var(--panel,Canvas);color:var(--text-body);border:1px solid var(--border);border-radius:var(--r-lg);max-width:90vw}
 #settings-modal dialog::backdrop{background:#0005}
 #settings-modal #task-create{width:min(720px,92vw);max-height:88dvh;padding:0;background:var(--surface);overflow:auto}
 #task-create form{padding:16px;display:grid;gap:12px;min-width:0}
 #task-create .tc-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-#task-create label:not(.toggle){display:grid;gap:4px;min-width:0;font-size:13px}
+#task-create label:not(.toggle){display:grid;gap:4px;min-width:0;font-size: var(--fs-md)}
 #task-create :is(input:not([type=checkbox]),select,textarea),.task-tool-search{width:100%;min-width:0;box-sizing:border-box}
 #task-create footer{position:sticky;bottom:0;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px;background:var(--surface);padding:10px 0;border-top:1px solid var(--border)}
-#task-create [role=alert]{flex:1;color:var(--danger);font-size:12px;overflow-wrap:anywhere}
+#task-create [role=alert]{flex:1;color:var(--danger);font-size: var(--fs-sm);overflow-wrap:anywhere}
 .task-sets{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
-.task-sets button{font-size:12px;padding:5px 9px;border-radius:12px}
+.task-sets button{font-size: var(--fs-sm);padding:5px 9px;border-radius:var(--r-md)}
 .task-sets button[aria-pressed=true],.task-choice:has(:checked){background:var(--accent-bg);color:var(--accent);border-color:var(--accent)}
-.task-choice{padding:6px;border:1px solid var(--border);border-radius:7px;cursor:pointer;min-width:0}
-.task-choice small{display:block;color:var(--text-muted);font-size:11px}
+.task-choice{padding:6px;border:1px solid var(--border);border-radius:var(--r-sm);cursor:pointer;min-width:0}
+.task-choice small{display:block;color:var(--text-muted);font-size: var(--fs-xs)}
 #task-profile-list{overflow:auto;min-height:0}
 .task-sidebar-item{overflow-wrap:anywhere}
 @media(max-width:640px){#task-create .tc-fields{grid-template-columns:1fr}#settings-modal .task-layout{flex-direction:column;max-height:none}#settings-modal .task-sidebar{flex:auto;padding:0;border:0}#task-profile-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));max-height:145px}.task-detail .detail-head,.task-detail .form-row{flex-wrap:wrap}}
@@ -50564,7 +50866,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
  #settings-modal .settings-panels{padding:0;scrollbar-gutter:auto}
  #settings-modal .settings-footer{gap:4px;padding-top:6px;margin-top:4px}
  #settings-modal .settings-footer-actions{display:flex;gap:4px;width:100%;flex-direction:row}
- #settings-modal .settings-footer-actions button{width:auto;flex:1;padding:8px 3px;font-size:12px;white-space:normal}
+ #settings-modal .settings-footer-actions button{width:auto;flex:1;padding:8px 3px;font-size: var(--fs-sm);white-space:normal}
 }
 /* 面板宽度：夹在 300px 与 70vw 之间，默认 350px。以前上限是 42vw，在 1280 宽
    的窗口上只能拖到 537px，父/子代理的用量与工具输出挤得没法看；45vw 的余量
@@ -50574,6 +50876,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-grip { position:absolute; left:-4px; top:0; height:100%; width:8px; cursor:ew-resize; touch-action:none }
 #tc-open,#task-center button,#task-center select { padding:4px 7px; font:inherit; color:var(--text-body); border:1px solid var(--border); background:var(--surface-2); border-radius:var(--r-sm); cursor:pointer; margin:2px }
 #tc-open { display:block; flex:0 1 auto; min-width:6em; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:var(--fs-xs); margin:0; color:var(--accent) }
+/* 入口按钮里的「阻塞 / 待批准」用和面板里一样的 warn 色，不跟按钮本体一样蓝紫 */
+#tc-open .tc-open-issue { color:var(--warn); font-weight:600 }
 /* 面板收起时按钮旁边那段实时简报：它现在是「在跑什么」唯一看得见的地方
    （阶段 + 当前活动 + 待发引导 + 本轮预算，不含上下文占用）。
    以前这些字直接拼在按钮里，阶段名每秒都变，按钮宽度一抖，右边的用量条
@@ -50601,7 +50905,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #task-center [data-tone="fail"] { --tone:var(--danger) }
 #task-center [data-tone="off"] { --tone:#8250df; --tone:light-dark(#8250df,#a78bfa) } /* 已取消用紫：原来跟 neutral 一样的灰，看不出是状态 */
 #task-center :is(.tc-badge,.plan-status,.plan-step-status,.goal-badge)[data-tone] {
-  display:inline-block; padding:1px 6px; border-radius:6px; font-size:var(--fs-xs); font-weight:600;
+  display:inline-block; padding:1px 6px; border-radius:var(--r-sm); font-size:var(--fs-xs); font-weight:600;
   white-space:nowrap; color:var(--tone); border:0; background:color-mix(in srgb,var(--tone) 10%,transparent);
 }
 #task-center .tc-badge { margin-right:5px }
@@ -50756,6 +51060,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
                   <option value="max">最大</option>
                 </select>
               </div>
+              <button type="button" id="undo-last" class="composer-more-action"
+                      title="把上一次 write_file / edit_file 的改动撤回（写前快照；run_command 改的不算）">撤销上一次改动…</button>
             </div>
           </details>
         </div>
@@ -50936,6 +51242,23 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     </div>
   </div>
 </div>
+<div id="git-result-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 620px; max-width: 94vw;">
+    <div class="modal-head">
+      <strong id="git-result-title">git 操作结果</strong>
+      <button id="git-result-close" class="close" type="button" title="关闭">×</button>
+    </div>
+    <div id="git-result-summary" class="modal-note"></div>
+    <div id="git-result-where" class="modal-note"></div>
+    <pre id="git-result-output"></pre>
+    <div id="git-result-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="git-result-copy" type="button">复制输出</button>
+      <span class="spacer"></span>
+      <button id="git-result-ok" class="primary" type="button">知道了</button>
+    </div>
+  </div>
+</div>
 <div id="wt-modal" class="modal" hidden>
   <div class="modal-card" style="width: 620px; max-width: 94vw;">
     <div class="modal-head">
@@ -51094,11 +51417,22 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <input id="new-session-worktree" type="checkbox"> 在新 worktree 里工作
       </label>
       <div id="new-session-worktree-fields" hidden>
+        <select id="new-session-worktree-pick" title="直接使用一个已经存在的 worktree" hidden>
+          <option value="">新建 worktree…</option>
+        </select>
         <select id="new-session-branch-pick">
           <option value="">新建分支…</option>
         </select>
         <input id="new-session-branch" autocomplete="off" placeholder="新分支名，例如 wt-a1b2c3d4">
         <select id="new-session-branch-start" title="新建分支的起点"></select>
+        <div class="form-row" id="new-session-wt-path-row">
+          <label for="new-session-wt-path">worktree 目录（留空用默认）</label>
+          <div class="ws-path-row">
+            <input id="new-session-wt-path" autocomplete="off"
+                   placeholder="自定义路径，支持 ~ 和绝对路径">
+            <button id="new-session-wt-browse" type="button">浏览…</button>
+          </div>
+        </div>
         <div id="new-session-worktree-note" class="modal-note"></div>
       </div>
     </div>
@@ -51125,6 +51459,26 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
       </div>
       <datalist id="workspace-add-options"></datalist>
     </div>
+    <div class="modal-note">添加只登记工作区，不新建会话。新建文件夹会立即写入磁盘。</div>
+    <div class="form-row">
+      <label for="workspace-add-name">名称</label>
+      <input id="workspace-add-name" autocomplete="off"
+             placeholder="默认取目录名，可以改">
+    </div>
+    <div class="modal-note">只改显示名，磁盘上的目录不受影响。</div>
+    <div id="workspace-add-status" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="workspace-add-ok" class="primary" type="button">添加</button>
+      <button id="workspace-add-cancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+<div id="folder-browser-modal" class="modal" hidden>
+  <div class="modal-card" style="width: 560px;">
+    <div class="modal-head">
+      <strong id="folder-browser-title">选择目录</strong>
+      <button id="folder-browser-close" class="close" type="button" title="关闭">×</button>
+    </div>
     <div id="workspace-browser" class="ws-browser" hidden>
       <div class="ws-browser-head">
         <button id="workspace-browser-up" class="ws-up" type="button" title="上级目录">↑</button>
@@ -51142,20 +51496,11 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
       <div class="ws-browser-actions">
         <span id="workspace-browser-note" class="modal-note" role="status"></span>
         <button id="workspace-folder-new" type="button">新建文件夹</button>
-        <button id="workspace-browser-pick" class="primary" type="button">选这个目录</button>
+        <span class="ws-browser-buttons">
+          <button id="folder-browser-cancel" type="button">取消</button>
+          <button id="workspace-browser-pick" class="primary" type="button">选这个目录</button>
+        </span>
       </div>
-    </div>
-    <div class="modal-note">添加只登记工作区，不新建会话。新建文件夹会立即写入磁盘。</div>
-    <div class="form-row">
-      <label for="workspace-add-name">名称</label>
-      <input id="workspace-add-name" autocomplete="off"
-             placeholder="默认取目录名，可以改">
-    </div>
-    <div class="modal-note">只改显示名，磁盘上的目录不受影响。</div>
-    <div id="workspace-add-status" class="modal-status"></div>
-    <div class="modal-actions">
-      <button id="workspace-add-ok" class="primary" type="button">添加</button>
-      <button id="workspace-add-cancel" type="button">取消</button>
     </div>
   </div>
 </div>
@@ -52844,23 +53189,23 @@ const THEME_CATALOG = [
     { id: "auto", label: "跟随系统", auto: true },
   ]},
   { group: "浅色", items: [
-    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#6f6f70", accent: "#4f46e5", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
+    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#6e6e6f", accent: "#4f46e5", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
     { id: "sand", label: "沙丘", bg: "#faf4e8", border: "#d1c6b0", text: "#221a10", dim: "#6e6860", accent: "#b45309", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
     { id: "ocean", label: "海雾", bg: "#eaf3fb", border: "#b3c7d8", text: "#0a1f2e", dim: "#5d6871", accent: "#0369a1", ok: "#147a3a", warn: "#975c07", danger: "#cd2323" },
-    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#746468", accent: "#be123c", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
+    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#736367", accent: "#be123c", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
     { id: "forest", label: "林间", bg: "#eef6ee", border: "#b7ccb7", text: "#0d1f12", dim: "#626b63", accent: "#15803d", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
-    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#63656d", accent: "#4338ca", ok: "#147739", warn: "#945a06", danger: "#c82323" },
+    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#61636b", accent: "#4338ca", ok: "#147739", warn: "#945a06", danger: "#c82323" },
     { id: "paper", label: "米黄", bg: "#f7f5ee", border: "#cac5b7", text: "#1a1a17", dim: "#6a6965", accent: "#3f3f46", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
     { id: "lilac", label: "薰衣草", bg: "#f4f1fb", border: "#c8bfd8", text: "#1c1330", dim: "#696573", accent: "#7c3aed", ok: "#147b3b", warn: "#975c07", danger: "#cd2323" },
   ]},
   { group: "深色", items: [
-    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#8a8a8d", accent: "#818cf8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#848b98", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#828f88", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#8c8c8f", accent: "#818cf8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#868d9a", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#86928c", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
     { id: "plum", label: "梅紫", bg: "#140c1c", border: "#4b395d", text: "#f0e6fa", dim: "#8d8695", accent: "#a855f7", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#918980", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#838383", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#888f9c", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#928a81", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#848484", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#8e95a1", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
     { id: "wine", label: "酒红", bg: "#150a0e", border: "#503541", text: "#f7e9ee", dim: "#8f8489", accent: "#fb7185", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
   ]},
 ];
@@ -53983,7 +54328,11 @@ function tcLive() {
   const n=(r.agents||[]).filter(a=>!a.end&&r.live).length;
   // 入口按钮只说「这一轮的任务是什么」，不说阶段名：阶段每秒都变，按钮宽度一抖，
   // 右边的用量条就被挤得重新折行。在跑什么交给按钮旁边的 #tc-mini。
-  tc('open').textContent='任务中心'+progress+(issue?' · '+issue:'')+(n?' · 代理 '+n:'')+(cur?' · '+cur.title:'');
+  // 入口按钮的字：阻塞/待批准那段用 warn 色（和面板里「阻塞」的黄色一致，
+  // 以前整个按钮都是蓝紫，看颜色分不出轻重）。标题是用户/模型给的文本，要转义。
+  tc('open').innerHTML=escapeHtml('任务中心'+progress)
+    +(issue?' · <span class="tc-open-issue">'+escapeHtml(issue)+'</span>':'')
+    +escapeHtml((n?' · 代理 '+n:'')+(cur?' · '+cur.title:''));
   // 只认主任务自己的事件：时间线里也混着子代理的工具调用，取最后一条就会
   // 在「等待模型响应」和子代理的「执行工具」之间来回跳。子代理的去「代理」页看。
   const own=(r.timeline||[]).filter(e=>!e.agent);
@@ -54014,12 +54363,12 @@ function tcLive() {
   if (!r.live && tcTimer) { clearInterval(tcTimer); tcTimer=null; }
   if (tcPanel.hidden) return;
   const live=tcLiveRows();
-  // 第一行：耗时/预算 · 模型调用 · 工具调用 · 上下文占用（带图标，它本来
-  // 只在上面那个折叠的摘要里，现在标题换成估算 token 构成了，这里就是唯一的常驻位置）。
-  // 数字进常驻子节点，图标不会被冲掉。
+  // 第一行：上下文占用 → 本轮耗时 → 模型调用 → 工具调用（带图标；上下文占用
+  // 排最前：面板默认 350px 时这行已经快占满，被省略号切掉的总是末尾，
+  // 而上下文占用是这行里最该看到的数）。数字进常驻子节点，图标不会被冲掉。
   const short= tcShortNum;
-  const ctx=r.context?.window?` · 上下文 ${r.context.estimated?'约':''}${short(r.context.tokens)}/${short(r.context.window)}`:'';
-  live.budgetText.textContent=r.turn?budgetText+ctx:'尚无执行记录';
+  const ctxPrefix=r.context?.window?`上下文 ${r.context.estimated?'约':''}${short(r.context.tokens)}/${short(r.context.window)}`+(r.turn?' · ':''):'';
+  live.budgetText.textContent=r.turn?ctxPrefix+budgetText:'尚无执行记录';
   // 第二行最前面的阶段徽章（常驻子节点，按状态上色）：圆点 + 阶段名。
   if(live.badgePhase!==phaseText||live.badgeTone!==tone){
     live.badgePhase=phaseText; live.badgeTone=tone;
@@ -54729,6 +55078,11 @@ const wsBrowserHiddenEl = document.getElementById("workspace-browser-hidden");
 const wsBrowserListEl = document.getElementById("workspace-browser-list");
 const wsBrowserNoteEl = document.getElementById("workspace-browser-note");
 const wsBrowserPickEl = document.getElementById("workspace-browser-pick");
+// 目录选择器那个独立弹窗（添加工作区 / 新建会话的 worktree 目录共用）。
+const folderBrowserModalEl = document.getElementById("folder-browser-modal");
+const folderBrowserTitleEl = document.getElementById("folder-browser-title");
+const folderBrowserCloseEl = document.getElementById("folder-browser-close");
+const folderBrowserCancelEl = document.getElementById("folder-browser-cancel");
 const sessionMenuEl = document.getElementById("session-menu");
 const sessionRenameEl = document.getElementById("session-rename");
 const sessionPinEl = document.getElementById("session-pin");
@@ -55182,7 +55536,7 @@ const SESSION_SCOPED_PATHS = new Set([
   "/api/reasoning",
   "/api/plan/approve", "/api/plan/reject",
   "/api/plan/answer", "/api/plan/rollback",
-  "/api/compact", "/api/approvals/respond",
+  "/api/compact", "/api/approvals/respond", "/api/checkpoints",
 ]);
 const SESSION_SCOPED_GET = [
   "/api/state", "/api/runtime", "/api/stream", "/api/models", "/api/model/info",
@@ -57629,6 +57983,47 @@ async function gitCall(action, workspace, body) {
   return (await api("/api/git/" + action, { workspace, ...(body || {}) })) || {};
 }
 
+// ---- git 操作结果弹窗 ----------------------------------------------------
+// 以前拉取/推送/提交只在底部状态栏闪一句「拉取完成」，几秒后被别的提示顶掉，
+// 远端到底拉了什么、推送有没有真的推上去都看不到；面板里也只留一句「已提交」。
+// 现在每个写操作都弹一个结果框：成功/失败 + git 自己的输出（可复制）。
+const GIT_ACTION_TITLES = {
+  pull: "拉取代码", push: "推送", commit: "提交代码", checkout: "切换分支",
+  stage: "暂存", discard: "丢弃改动", init: "初始化仓库", clone: "克隆仓库",
+  remote: "设置远端", branch_delete: "删除分支", worktree_add: "新建 worktree",
+  worktree_remove: "移除 worktree", worktree_purge: "清理失效 worktree",
+};
+function gitActionTitle(action) { return GIT_ACTION_TITLES[action] || String(action || "git"); }
+
+const gitResultModalEl = document.getElementById("git-result-modal");
+const gitResultTitleEl = document.getElementById("git-result-title");
+const gitResultSummaryEl = document.getElementById("git-result-summary");
+const gitResultWhereEl = document.getElementById("git-result-where");
+const gitResultOutputEl = document.getElementById("git-result-output");
+const gitResultCopyEl = document.getElementById("git-result-copy");
+let gitResultLastOutput = "";
+
+function gitResultClose() {
+  if (gitResultModalEl) gitResultModalEl.hidden = true;
+}
+
+// ok=false 时 summary 放错误消息（git 的 stderr 就在里面），output 一样显示。
+function gitResultShow({ title, ok = true, summary = "", output = "", workspace = "" }) {
+  if (!gitResultModalEl) return;
+  const text = String(output || "").trim();
+  gitResultLastOutput = text;
+  gitResultTitleEl.textContent = (title || "git 操作") + " · " + (ok ? "成功" : "失败");
+  gitResultSummaryEl.textContent = summary || (ok ? "已完成" : "操作失败");
+  gitResultSummaryEl.dataset.level = ok ? "ok" : "error";
+  gitResultWhereEl.textContent = workspace || "";
+  gitResultOutputEl.textContent = text || (ok ? "（git 没有输出）" : "");
+  gitResultOutputEl.dataset.empty = text ? "0" : "1";
+  if (gitResultCopyEl) gitResultCopyEl.disabled = !text;
+  const status = document.getElementById("git-result-status");
+  if (status) status.textContent = "";
+  gitResultModalEl.hidden = false;
+}
+
 // 「工作空间管理…」面板和右键菜单都要在写操作之后刷新侧栏：
 // 分支名会变，worktree 会多出一行工作区。
 async function gitAfterWrite(message) {
@@ -57666,9 +58061,13 @@ async function gitInitWorkspace(group) {
   })) return;
   try {
     const data = await gitCall("init", workspace);
-    await gitAfterWrite("已初始化 git 仓库" + (data.branch ? "（分支 " + data.branch + "）" : ""));
+    const done = "已初始化 git 仓库" + (data.branch ? "（分支 " + data.branch + "）" : "");
+    await gitAfterWrite(done);
+    gitResultShow({ title: "初始化仓库", ok: true, summary: done, output: data.output, workspace });
   } catch (err) {
-    setSessionStatus(wkErr(err));
+    const msg = wkErr(err);
+    setSessionStatus(msg);
+    gitResultShow({ title: "初始化仓库", ok: false, summary: msg, output: msg, workspace });
   }
 }
 
@@ -57694,9 +58093,13 @@ async function gitCloneInto(group) {
       url: url.trim(),
       target: target.trim() || workspace,
     });
-    await gitAfterWrite("已拉取代码到 " + data.path);
+    const done = "已拉取代码到 " + data.path;
+    await gitAfterWrite(done);
+    gitResultShow({ title: "克隆仓库", ok: true, summary: done, output: data.output, workspace });
   } catch (err) {
-    setSessionStatus(wkErr(err));
+    const msg = wkErr(err);
+    setSessionStatus(msg);
+    gitResultShow({ title: "克隆仓库", ok: false, summary: msg, output: msg, workspace });
   }
 }
 
@@ -57707,9 +58110,14 @@ async function gitSimpleAction(group, action, label) {
   try {
     setSessionStatus(label + "中…");
     const data = await gitCall(action, workspace);
-    await gitAfterWrite(label + "完成" + (data.branch ? "（" + data.branch + "）" : ""));
+    const done = label + "完成" + (data.branch ? "（" + data.branch + "）" : "");
+    await gitAfterWrite(done);
+    // 把 git 自己的输出摆出来：远端拉了什么、推了哪条分支只有这里面有。
+    gitResultShow({ title: label, ok: true, summary: done, output: data.output, workspace });
   } catch (err) {
-    setSessionStatus(label + "失败：" + wkErr(err));
+    const text = wkErr(err);
+    setSessionStatus(label + "失败：" + text);
+    gitResultShow({ title: label, ok: false, summary: label + "失败：" + text, output: text, workspace });
   }
 }
 
@@ -57748,9 +58156,13 @@ async function gitCommitWorkspace(group) {
   try {
     setSessionStatus("提交中…");
     const data = await gitCall("commit", workspace, { message: text, all: true });
-    await gitAfterWrite("已提交 " + (data.commit || ""));
+    const done = "已提交 " + (data.commit || "");
+    await gitAfterWrite(done);
+    gitResultShow({ title: "提交代码", ok: true, summary: done, output: data.output, workspace });
   } catch (err) {
-    setSessionStatus("提交失败：" + wkErr(err));
+    const msg = wkErr(err);
+    setSessionStatus("提交失败：" + msg);
+    gitResultShow({ title: "提交代码", ok: false, summary: "提交失败：" + msg, output: msg, workspace });
   }
 }
 
@@ -57971,7 +58383,10 @@ async function gitSwitchBranch(group) {
     return gitCall("checkout", workspace, { branch: form.item });
   });
   if (!result) return;
-  await gitAfterWrite("已切到 " + (result.branch || ""));
+  const note = "已切到 " + (result.branch || "");
+  await gitAfterWrite(note);
+  gitResultShow({ title: gitActionTitle("checkout"), ok: true, summary: note,
+    output: result.output, workspace });
 }
 
 // 新建 worktree：分支名 + 目标目录，默认目录来自后端的配置目录。
@@ -58019,7 +58434,10 @@ async function gitNewWorktree(group) {
     return gitCall("worktree_add", workspace, payload);
   });
   if (!result) return;
-  await gitAfterWrite("已新建 worktree " + result.path);
+  const note = "已新建 worktree " + result.path;
+  await gitAfterWrite(note);
+  gitResultShow({ title: gitActionTitle("worktree_add"), ok: true, summary: note,
+    output: result.output, workspace });
 }
 
 // ---- worktree 管理（右键菜单那一项） -----------------------------------
@@ -58089,6 +58507,16 @@ function wtSync() {
   wtDeleteEl.textContent = "删除所选" + (n ? " (" + n + ")" : "");
 }
 
+// worktree_purge 的结果展开成多行：每个被移除的写一行，被留下的写明原因。
+function wtPurgeDetail(data) {
+  const lines = [];
+  for (const path of data.removed || []) lines.push("已移除  " + path);
+  for (const row of data.kept || []) lines.push("未删除  " + row.path + (row.reason ? "：" + row.reason : ""));
+  if (data.removed_sessions) lines.push("已删除会话 " + data.removed_sessions + " 个");
+  if (data.leftover_sessions) lines.push("还有 " + data.leftover_sessions + " 个会话文件没删掉");
+  return lines.join("\n");
+}
+
 async function worktreeManageOpen(group) {
   hideWorkspaceMenu();
   const workspace = group && group.workspace;
@@ -58146,10 +58574,16 @@ if (wtModalEl) {
       }
       wtStatusEl.textContent = note;
       setSessionStatus(note);
+      // 每个被删/被留下的 worktree 的细节都在弹窗里，面板上只写了个总数。
+      gitResultShow({ title: gitActionTitle("worktree_purge"), ok: !kept.length, summary: note,
+        output: wtPurgeDetail(data), workspace: wtWorkspace });
       await wtReload();
       await loadSessions(true);
     } catch (err) {
-      wtStatusEl.textContent = wkErr(err);
+      const msg = wkErr(err);
+      wtStatusEl.textContent = msg;
+      gitResultShow({ title: gitActionTitle("worktree_purge"), ok: false,
+        summary: "清理 worktree 失败：" + msg, output: msg, workspace: wtWorkspace });
     }
   };
 }
@@ -58226,19 +58660,31 @@ async function wsgitLoad() {
 }
 
 // 写操作统一走这里：成功后重新读一遍状态并刷新侧栏。
-async function wsgitWrite(action, body, done) {
+// quiet=true 的（暂存/取消暂存这种点一下就看得出结果的）只更新面板里的提示，
+// 其余都弹结果框把 git 的输出摆出来。
+async function wsgitWrite(action, body, done, quiet) {
   const workspace = wsgitWorkspace;
   try {
     wsgitNote("处理中…");
     const result = await gitCall(action, workspace, body);
+    const note = typeof done === "function" ? done(result) : (done || "");
     if (workspace === wsgitWorkspace) {
       await wsgitLoad();
-      wsgitNote(typeof done === "function" ? done(result) : (done || ""));
+      wsgitNote(note);
+    }
+    if (!quiet) {
+      gitResultShow({ title: gitActionTitle(action), ok: true, summary: note,
+        output: result.output, workspace });
     }
     await loadSessions(true);
     return result;
   } catch (err) {
-    wsgitNote(wkErr(err));
+    const msg = wkErr(err);
+    wsgitNote(msg);
+    if (!quiet) {
+      gitResultShow({ title: gitActionTitle(action), ok: false,
+        summary: gitActionTitle(action) + "失败：" + msg, output: msg, workspace });
+    }
     return null;
   }
 }
@@ -58290,8 +58736,8 @@ function wsgitOverview(status) {
 
   const actions = tcNode(box, "div", "", "wk-row");
   if (status.files.length) {
-    tcButton(actions, "全部暂存", () => wsgitWrite("stage", {}, "已全部暂存"));
-    if (status.staged) tcButton(actions, "取消暂存", () => wsgitWrite("stage", { unstage: true }, "已取消暂存"));
+    tcButton(actions, "全部暂存", () => wsgitWrite("stage", {}, "已全部暂存", true));
+    if (status.staged) tcButton(actions, "取消暂存", () => wsgitWrite("stage", { unstage: true }, "已取消暂存", true));
     tcButton(actions, "丢弃改动…", async () => {
       const picked = await wkFormAsk({
         title: "丢弃改动",
@@ -58651,16 +59097,21 @@ async function wsgitDeleteBranchFlow(name, ask) {
 async function wsgitDeleteBranch(name, force) {
   const workspace = wsgitWorkspace;
   try {
-    await gitCall("branch_delete", workspace, { branch: name, force, confirm: force });
+    const data = await gitCall("branch_delete", workspace, { branch: name, force, confirm: force });
+    const note = "已删除分支 " + name;
     if (workspace === wsgitWorkspace) {
       await wsgitLoad();
-      wsgitNote("已删除分支 " + name);
+      wsgitNote(note);
     }
+    gitResultShow({ title: gitActionTitle("branch_delete"), ok: true, summary: note,
+      output: data && data.output, workspace });
     await loadSessions(true);
     return "";
   } catch (err) {
     const text = wkErr(err);
     wsgitNote(text);
+    gitResultShow({ title: gitActionTitle("branch_delete"), ok: false,
+      summary: "删除分支失败：" + text, output: text, workspace });
     return text;
   }
 }
@@ -58726,15 +59177,21 @@ function wsgitWorktrees(status, worktrees) {
 async function wsgitRemoveWorktree(path, force) {
   const workspace = wsgitWorkspace;
   try {
-    await gitCall("worktree_remove", workspace, { path, force, confirm: force });
+    const data = await gitCall("worktree_remove", workspace, { path, force, confirm: force });
+    const note = "已移除 " + path;
     if (workspace === wsgitWorkspace) {
       await wsgitLoad();
-      wsgitNote("已移除 " + path);
+      wsgitNote(note);
     }
+    gitResultShow({ title: gitActionTitle("worktree_remove"), ok: true, summary: note,
+      output: data && data.out, workspace });
     await loadSessions(true);
     return true;
   } catch (err) {
-    wsgitNote(wkErr(err));
+    const msg = wkErr(err);
+    wsgitNote(msg);
+    gitResultShow({ title: gitActionTitle("worktree_remove"), ok: false,
+      summary: "移除 worktree 失败：" + msg, output: msg, workspace });
     return false;
   }
 }
@@ -58783,6 +59240,10 @@ function wsgitRemoteBox(status) {
     });
     if (!result) return;
     await loadSessions(true);
+    // 克隆最花时间，结果框一定要弹：成功给了目录，git 的输出在最上面一行。
+    gitResultShow({ title: gitActionTitle("clone"), ok: true,
+      summary: "已拉取代码到 " + (result.path || workspace), output: result.output,
+      workspace: result.path || workspace });
     if (result.path) {
       wsgitNote("已拉取代码到 " + result.path);
       wsgitWorkspace = result.path;
@@ -58790,6 +59251,39 @@ function wsgitRemoteBox(status) {
       await wsgitLoad();
     }
   });
+}
+
+// git 结果弹窗：点遮罩/×/「知道了」都关；ESC 也关；「复制输出」把 git 原文
+// 拷到剪贴板（远端拉了什么、推送结果，用户常常要贴给别人看）。
+if (gitResultModalEl) {
+  gitResultModalEl.addEventListener("click", (event) => {
+    if (event.target === gitResultModalEl) gitResultClose();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !gitResultModalEl.hidden) {
+      event.preventDefault();
+      // 结果框可能压在「工作空间管理」上面：只关最上面这一层，
+      // 别把下面的面板也一起关掉（stopImmediatePropagation 让后面的
+      // ESC 监听收不到这次按键）。
+      event.stopImmediatePropagation();
+      gitResultClose();
+    }
+  });
+  document.getElementById("git-result-close").onclick = gitResultClose;
+  document.getElementById("git-result-ok").onclick = gitResultClose;
+  gitResultCopyEl.onclick = async () => {
+    const status = document.getElementById("git-result-status");
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(gitResultLastOutput);
+      } else {
+        throw Error("这个环境不支持剪贴板");
+      }
+      if (status) status.textContent = "已复制 " + gitResultLastOutput.length + " 个字符";
+    } catch (err) {
+      if (status) status.textContent = "复制失败：" + (err && err.message || err);
+    }
+  };
 }
 
 if (wsgitModalEl) {
@@ -59535,7 +60029,7 @@ function renderSessionRows() {
         dateHeading.textContent = dateLabel;
         details.appendChild(dateHeading);
       }
-      details.appendChild(sessionRowEl(s));
+      details.appendChild(sessionRowEl(s, (gitInfo && gitInfo.is_git && gitInfo.branch) || null));
     }
     // 空工作区：会话删光之后它还在，但得说清楚它是空的，
     // 否则用户以为侧栏坏了。点一下就能在这个工作区新建会话。
@@ -60117,7 +60611,7 @@ function updateSessionStats(key, stats) {
   paintSessionMeta(row);
 }
 
-function sessionRowEl(s) {
+function sessionRowEl(s, groupBranch) {
   const row = document.createElement("div");
   row.className = "session-row";
   const button = document.createElement("button");
@@ -60146,17 +60640,19 @@ function sessionRowEl(s) {
     chip.title = owner ? ("机器人：" + owner.name) : "机器人";
     title.appendChild(chip);
   }
-  // 分支标签：普通仓库工作区（主分支）写 `⎇ 分支`，在 worktree 里跑的
-  // 会话多挂一个 `worktree` 后缀（和组头 `⎇ main · worktree` 一个写法），
-  // 否则只写分支名的话，主分支会话和 worktree 会话长得一模一样，看不出
-  // 这条会话是同一个工作空间下另开的 worktree。
+  // 分支标签只在「组头没写这个分支」的时候才需要：组头已经挂了 `⎇ main`，
+  // 每条会话再重复一遍只是白占 44px（250px 侧栏下那条只够写 9 个字）。
+  // 规则：worktree 会话一定标（它跟组头不是同一个目录）；普通会话只在分支跟
+  // 组头不一致、或者不在任何组里（置顶区，groupBranch 为 null）时标。
+  // worktree 不再写「· worktree」，靠 worktree-chip 的胶囊底色区分。
   {
     const branch = s.worktree_branch || s.workspace_branch || "";
-    if (branch) {
-      const inWorktree = !!s.worktree_branch;
+    const inWorktree = !!s.worktree_branch;
+    const sameAsGroup = !inWorktree && !!groupBranch && branch === groupBranch;
+    if (branch && !sameAsGroup) {
       const chip = document.createElement("span");
       chip.className = "branch-chip" + (inWorktree ? " worktree-chip" : "");
-      chip.textContent = "⎇ " + branch + (inWorktree ? " · worktree" : "");
+      chip.textContent = "⎇ " + branch;
       chip.title = (inWorktree ? "worktree：" : "分支 · ")
         + (s.workspace || "") + (s.workspace_detached ? "（detached HEAD）" : "");
       title.appendChild(chip);
@@ -64790,13 +65286,36 @@ const wsFolderForm = document.getElementById('workspace-folder-form');
 const wsFolderName = document.getElementById('workspace-folder-name');
 let browsePath = '', browseParent = '', browseSerial = 0;
 let browseDrives = false, browseParentDrives = false;
+// 目录选择器是一个独立弹窗，两处都用它：
+//   'workspace-add'     → 回填「添加工作区」的路径
+//   'session-worktree'  → 回填「新建会话」里 worktree 的目录
+// owner 决定要不要把背后那个对话框的确认按钮跟着置灰（原行为），
+// pick 是选中后把目录回填到哪儿的回调。
+let browserOwner = '';
+let browserPick = null;
 
 function hideWorkspaceBrowser() {
   ++browseSerial;
+  const owner = browserOwner;
+  browserOwner = '';
+  browserPick = null;
   wsBrowserEl.hidden = true;
   wsFolderForm.hidden = true;
-  wsAddOkEl.disabled = false;
+  folderBrowserModalEl.hidden = true;
+  if (owner === 'workspace-add') wsAddOkEl.disabled = false;
   wsBrowserEl.inert = false;
+}
+
+// 打开目录选择器。startPath 为空就从用户目录开始（服务端决定）。
+async function openFolderBrowser(owner, startPath, title, onPick) {
+  browserOwner = owner;
+  browserPick = onPick || null;
+  folderBrowserTitleEl.textContent = title || '选择目录';
+  folderBrowserModalEl.hidden = false;
+  wsBrowserEl.hidden = false;
+  wsBrowserNoteEl.textContent = '';
+  renderBrowseRows({});
+  await loadBrowse(String(startPath || '').trim());
 }
 // 名称是否被用户手动改过。默认名跟着路径走，但一旦用户自己填了，
 // 再改路径就不该把他写的名字冲掉。
@@ -64891,7 +65410,10 @@ function renderBrowseRows(data) {
 
 async function loadBrowse(path, drives = false, folder = '') {
   const serial = ++browseSerial;
-  wsBrowserEl.inert = wsAddOkEl.disabled = true;
+  // 「添加工作区」用它的时候，选择器开着期间背后的「添加」按钮不可点（旧行为）。
+  const okBtn = browserOwner === 'workspace-add' ? wsAddOkEl : null;
+  wsBrowserEl.inert = true;
+  if (okBtn) okBtn.disabled = true;
   wsBrowserNoteEl.textContent = folder ? '创建中…' : '读取中…';
   if (!folder) wsFolderForm.hidden = true;
   let created = '';
@@ -64915,21 +65437,19 @@ async function loadBrowse(path, drives = false, folder = '') {
   } finally {
     if (serial === browseSerial) {
       wsBrowserEl.inert = false;
-      wsAddOkEl.disabled = browseDrives;
+      if (okBtn) okBtn.disabled = browseDrives;
       if (!wsFolderForm.hidden) wsFolderName.focus();
     }
   }
 }
 
-async function toggleWorkspaceBrowser() {
-  if (!wsBrowserEl.hidden) {
-    hideWorkspaceBrowser();
-    return;
-  }
-  renderBrowseRows({});
-  wsBrowserEl.hidden = false;
-  // 优先从输入框里已有的路径开始浏览，否则从用户目录开始。
-  await loadBrowse(wsAddPathEl.value.trim());
+// 「浏览…」：打开目录选择器，选中后回填「添加工作区」的路径输入框。
+function openWorkspaceBrowser() {
+  openFolderBrowser('workspace-add', wsAddPathEl.value, '选择工作区目录', (path) => {
+    wsAddPathEl.value = path;
+    syncWorkspaceDefaultName();
+    wsAddStatusEl.textContent = "";
+  }).catch(() => {});
 }
 
 async function submitWorkspaceAdd() {
@@ -64993,6 +65513,10 @@ const newSessionWtFieldsEl = document.getElementById("new-session-worktree-field
 const newSessionBranchEl = document.getElementById("new-session-branch");
 const newSessionBranchPickEl = document.getElementById("new-session-branch-pick");
 const newSessionBranchStartEl = document.getElementById("new-session-branch-start");
+const newSessionWtPickEl = document.getElementById("new-session-worktree-pick");
+const newSessionWtPathEl = document.getElementById("new-session-wt-path");
+const newSessionWtPathRowEl = document.getElementById("new-session-wt-path-row");
+const newSessionWtBrowseEl = document.getElementById("new-session-wt-browse");
 const newSessionWtNoteEl = document.getElementById("new-session-worktree-note");
 let newSessionGit = null;
 let newSessionGitFor = "";
@@ -65001,6 +65525,12 @@ let newSessionGitSeq = 0;
 // 选「新建分支…」才用输入框里的名字从当前 HEAD 新建。
 let newSessionBranches = [];   // [{name, taken}]
 let newSessionBranchesFor = "";
+// 已经存在的 worktree（不含主仓库和当前所在那个）：选中就直接拿它当会话的
+// 工作目录，不再新建。git 不允许同一条分支在两个 worktree 检出，那些分支
+// 在下拉里仍然是禁用的，要复用得从这里选。
+let newSessionWorktrees = [];   // [{path, branch, ...}]
+let newSessionWorktreesFor = "";
+let newSessionWorktreesDir = "";   // worktrees 根目录：下拉里省掉这段前缀，看着更清楚
 
 // <select> 的 options 在真浏览器里是数组，在离线测试的桩里不是。
 function pickOptions(sel) {
@@ -65045,6 +65575,33 @@ function newSessionBranchFill() {
   }
 }
 
+// 已有 worktree 的下拉：第一项「新建 worktree…」就是以前的流程，
+// 后面每一项选中就直接用那个目录开会话（不新建、不检出）。
+// 没候选时整个下拉藏起来，免得白占一行。
+function newSessionWorktreePickFill() {
+  if (!newSessionWtPickEl) return;
+  const keep = newSessionWtPickEl.value;
+  newSessionWtPickEl.textContent = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = "新建 worktree…";
+  newSessionWtPickEl.appendChild(blank);
+  for (const row of newSessionWorktrees) {
+    const option = document.createElement("option");
+    option.value = row.path;
+    // 管理目录下的 worktree 省掉根目录前缀，只留 <slot>/<目录名>；不在根目录下的
+    // 用完整路径（外部自己建的 worktree 可能同名叫 busy，得靠路径分清）。
+    const dir = String(newSessionWorktreesDir || "");
+    const shown = dir && row.path.startsWith(dir + "/") ? row.path.slice(dir.length + 1) : row.path;
+    option.textContent = "复用已有：⎇ " + (row.branch || "(detached)") + " · " + shown;
+    option.title = row.path;
+    newSessionWtPickEl.appendChild(option);
+  }
+  const stay = pickOptions(newSessionWtPickEl).some((o) => o.value === keep);
+  newSessionWtPickEl.value = stay ? keep : "";
+  newSessionWtPickEl.hidden = !newSessionWorktrees.length;
+}
+
 function newSessionWorktreeSync() {
   const workspace = newSessionWorkspaceEl.value.trim();
   const info = workspace && newSessionGitFor === workspace ? newSessionGit : null;
@@ -65056,12 +65613,35 @@ function newSessionWorktreeSync() {
   }
   const on = isGit && !!newSessionWtEl && newSessionWtEl.checked;
   if (newSessionWtFieldsEl) newSessionWtFieldsEl.hidden = !on;
+  if (newSessionWtPickEl) newSessionWtPickEl.hidden = !on || !newSessionWorktrees.length;
   if (!on) return;
   if (newSessionBranchesFor !== workspace) {
     newSessionBranches = [];
     newSessionBranchesFor = workspace;
     newSessionBranchFill();
   }
+  if (newSessionWorktreesFor !== workspace) {
+    newSessionWorktrees = [];
+    newSessionWorktreesFor = workspace;
+    newSessionWorktreePickFill();
+  }
+  // 选了一个已存在的 worktree：直接用它的目录，分支相关的那几项全部收起。
+  const reuse = newSessionWtPickEl ? newSessionWtPickEl.value : "";
+  if (reuse) {
+    if (newSessionBranchPickEl) newSessionBranchPickEl.hidden = true;
+    if (newSessionBranchEl) newSessionBranchEl.hidden = true;
+    if (newSessionBranchStartEl) newSessionBranchStartEl.hidden = true;
+    if (newSessionWtPathRowEl) newSessionWtPathRowEl.hidden = true;
+    if (newSessionWtNoteEl) {
+      const row = newSessionWorktrees.find((item) => item.path === reuse);
+      newSessionWtNoteEl.textContent = "将直接使用已有 worktree：" + reuse
+        + (row && row.branch ? "（分支 " + row.branch + "）" : "")
+        + "，不再新建目录，也不检出分支。";
+    }
+    return;
+  }
+  if (newSessionWtPathRowEl) newSessionWtPathRowEl.hidden = false;
+  if (newSessionBranchPickEl) newSessionBranchPickEl.hidden = false;
   const picked = newSessionBranchPickEl ? newSessionBranchPickEl.value : "";
   // 选了已有分支就不必填名字；选「新建分支…」才露出输入框。
   if (newSessionBranchEl) {
@@ -65076,12 +65656,16 @@ function newSessionWorktreeSync() {
   if (newSessionBranchStartEl) newSessionBranchStartEl.hidden = !!picked;
   if (!newSessionWtNoteEl) return;
   const slot = String(info.worktree_slot || "");
-  const where = slot ? slot + "/" + wkBranchSlug(branch) : "配置目录";
+  // 用户手填/浏览选了目录就用它；留空才是默认的 worktrees/<slot>/<分支>。
+  const custom = newSessionWtPathEl ? newSessionWtPathEl.value.trim() : "";
+  const where = custom || (slot ? slot + "/" + wkBranchSlug(branch) : "配置目录");
+  const tail = custom ? "（手选目录）" : "";
   newSessionWtNoteEl.textContent = !branch
     ? "填一个分支名，或从上面选一条已有分支。"
     : (picked
-      ? ("将在 " + picked + " 上建 worktree（目录 " + where + "），已有分支直接检出。")
-      : ("将建在 " + where + "；从 " + (start || "当前 HEAD") + " 新建分支，新目录会作为工作区出现在侧栏。"));
+      ? ("将在 " + picked + " 上建 worktree（目录 " + where + "）" + tail + "，已有分支直接检出。")
+      : ("将建在 " + where + tail + "；" + (start ? "从分支 " + start : "从当前 HEAD")
+        + " 新建分支，新目录会作为工作区出现在侧栏。"));
 }
 
 // 先用侧栏已有的 git 摘要（不发请求），没有才问一次后端。
@@ -65093,6 +65677,9 @@ async function newSessionWorktreeRefresh() {
     newSessionGit = null;
     newSessionBranches = [];
     newSessionBranchesFor = "";
+    newSessionWorktrees = [];
+    newSessionWorktreesFor = "";
+    newSessionWorktreePickFill();
     newSessionWorktreeSync();
     return;
   }
@@ -65120,22 +65707,38 @@ async function newSessionWorktreeRefresh() {
   }));
   newSessionBranchesFor = workspace;
   newSessionBranchFill();
+  // 已存在的 worktree：主仓库（选它等于不隔离）和当前所在那个（选它等于就在
+  // 当前目录）都不要；目录已经不在的也不行（服务端会回 400）。
+  newSessionWorktrees = ((trees && trees.worktrees) || []).filter((row) =>
+    row && row.path && !row.main && !row.current && row.exists !== false);
+  newSessionWorktreesDir = String((trees && trees.worktrees_dir) || "");
+  newSessionWorktreesFor = workspace;
+  newSessionWorktreePickFill();
   newSessionWorktreeSync();
 }
 
 function newSessionWorktreeChoice() {
   const visible = newSessionWtRowEl && !newSessionWtRowEl.hidden;
   if (!visible || !newSessionWtEl || !newSessionWtEl.checked) return null;
+  // 选了一个已存在的 worktree：不新建任何东西，让新会话直接开在那个目录里。
+  const reuse = newSessionWtPickEl ? newSessionWtPickEl.value : "";
+  if (reuse) {
+    const row = newSessionWorktrees.find((item) => item.path === reuse);
+    return { reuse, branch: row ? String(row.branch || "") : "" };
+  }
   const picked = newSessionBranchPickEl ? newSessionBranchPickEl.value : "";
   const branch = picked || (newSessionBranchEl ? newSessionBranchEl.value.trim() : "");
   if (!branch) return null;
+  // 手填/浏览选的目录：留空就是默认（由服务端算 worktrees/<slot>/<分支>）。
+  const path = newSessionWtPathEl ? newSessionWtPathEl.value.trim() : "";
+  const where = path ? { path } : {};
   // 选了已有分支 = 直接检出它（没有起点）；新建分支时才带上起点。
-  if (picked) return { branch: picked };
+  if (picked) return { branch: picked, ...where };
   const start = newSessionBranchStartEl ? newSessionBranchStartEl.value : "";
   // 手打的名字刚好是已有本地分支：按「检出已有分支」办，不带起点（后端会
   // 拒绝「已存在 + 起点」）。
   const known = newSessionBranches.some((row) => row.name === branch);
-  return start && !known ? { branch, start } : { branch };
+  return start && !known ? { branch, start, ...where } : { branch, ...where };
 }
 
 function newSessionWorktreeReset() {
@@ -65143,9 +65746,16 @@ function newSessionWorktreeReset() {
   if (newSessionBranchEl) newSessionBranchEl.value = "";
   if (newSessionBranchPickEl) newSessionBranchPickEl.value = "";
   if (newSessionBranchStartEl) newSessionBranchStartEl.value = "";
+  if (newSessionWtPickEl) newSessionWtPickEl.value = "";
+  if (newSessionWtPathEl) newSessionWtPathEl.value = "";
+  if (newSessionWtPathRowEl) newSessionWtPathRowEl.hidden = false;
   newSessionBranches = [];
   newSessionBranchesFor = "";
+  newSessionWorktrees = [];
+  newSessionWorktreesFor = "";
+  newSessionWorktreesDir = "";
   newSessionBranchFill();
+  newSessionWorktreePickFill();
   newSessionWtRowEl && (newSessionWtRowEl.hidden = true);
   newSessionWtFieldsEl && (newSessionWtFieldsEl.hidden = true);
 }
@@ -65192,17 +65802,24 @@ async function newSession(workspace, fromDialog = false, bot, worktree) {
   const seq = ++openSessionSeq;
   // workspace 可能是 undefined、null 或事件对象，都按空路径处理。
   const value = typeof workspace === "string" ? workspace.trim() : "";
-  const body = value ? { workspace: value } : {};
+  const wt = worktree && typeof worktree === "object" ? worktree : null;
+  // 复用已存在的 worktree：不建新目录、也不检出分支，直接把会话的工作目录
+  // 定在那个 worktree 上（服务端只认 workspace）。
+  const reuse = wt && typeof wt.reuse === "string" ? wt.reuse.trim() : "";
+  const target = reuse || value;
+  const body = target ? { workspace: target } : {};
   const botId = typeof bot === "string" ? bot.trim() : "";
   // 只在机器人确实存在时才指定：下拉里残留一个刚被删掉的 id 时，
   // 服务端会回 400 unknown bot，而用户只是想开个新会话。
   if (botId && (!botRows.length || botById(botId))) body.bot = botId;
   // 要新建 worktree：由服务端建好后把这条会话放到那个目录里。
-  const wt = worktree && typeof worktree === "object" ? worktree : null;
-  if (wt && String(wt.branch || "").trim()) {
+  if (wt && !reuse && String(wt.branch || "").trim()) {
     body.worktree = { branch: String(wt.branch).trim() };
     // 新建分支才带起点；选已有分支时没有这一项。
     if (String(wt.start || "").trim()) body.worktree.start = String(wt.start).trim();
+    // 手选/浏览指定的 worktree 目录；不给就由服务端用默认的
+    // worktrees/<slot>/<分支>。留空时不传这个键。
+    if (String(wt.path || "").trim()) body.worktree.path = String(wt.path).trim();
   }
   try {
     // 用户点名了一个工作区，就让它立刻成为一个独立存在的工作区，
@@ -65552,6 +66169,8 @@ function setupSideGrip() {
   const grip = document.getElementById('side-grip');
   const root = document.getElementById('app');
   if (!grip || !root.style.setProperty) return;
+  // 0 = 用户没拖过：不写 --user-side，宽度交给 CSS 的 clamp(200px, 20vw, 250px)
+  // 跟着窗口走；拖过一次才固化成像素。
   let width = 250;
   const resize = value => {
     width = Math.min(480, Math.max(190, value));
@@ -65559,7 +66178,11 @@ function setupSideGrip() {
     grip.setAttribute('aria-valuenow', String(width));
   };
   const persist = () => { try { localStorage.setItem('bb.side.width', String(width)); } catch (_) {} };
-  try { resize(Number(localStorage.getItem('bb.side.width')) || width); } catch (_) { resize(width); }
+  try {
+    const stored = Number(localStorage.getItem('bb.side.width'));
+    if (stored > 0) resize(stored);
+    else grip.setAttribute('aria-valuenow', String(Math.round(Math.min(250, Math.max(200, innerWidth * 0.2)))));
+  } catch (_) { /* 读不到存储就按 CSS 默认走 */ }
   grip.onpointerdown = event => {
     grip.setPointerCapture(event.pointerId);
     root.classList.add('resizing');
@@ -65962,6 +66585,75 @@ async function handleSessionCommand(argument) {
     addLine("tool", "usage: /session [list|new [workspace]|use <id>|rename <title>|delete <id>|trash [empty]|restore <id>|prune ...|info]");
   } catch (err) {
     statusEl.textContent = String(err);
+  }
+}
+
+// ---- /undo：把文件动回写之前（写前快照） --------------------------------
+// 以前这些快照只有模型的 undo 工具能用：人看不到有几份、也撤不了。现在给
+// 人一条路：/undo 撤最近一次、/undo batch 整批、/undo <stamp> 指定、/undo list 看清单。
+// 撤销会盖掉当前文件内容且不能重做（快照被消耗），所以每次都先弹确认。
+const CHECKPOINT_STATE_NOTE = {
+  conflict: "（文件后来被改过，撤了会把它盖回去）",
+  missing: "（文件已经不在了）",
+};
+
+function formatCheckpointList(data) {
+  const items = (data && data.checkpoints) || [];
+  if (!items.length) {
+    return "没有可撤销的快照：只有 write_file / edit_file / multi_edit 会记快照，"
+      + "run_command 改的文件不算。";
+  }
+  const lines = ["可撤销的快照（" + items.length + "/" + (data.max || 50) + "，新的在后面）："];
+  items.slice(-20).forEach((item, index) => {
+    lines.push("  " + (index + 1) + ". " + item.path + "  " + Math.round((item.bytes || 0) / 1024) + " KB"
+      + "  [" + item.stamp + "]" + (item.group ? " [批次 " + item.count + " 文件]" : "")
+      + (CHECKPOINT_STATE_NOTE[item.state] || ""));
+  });
+  return lines.join("\n");
+}
+
+async function handleUndoCommand(argument) {
+  if (!activeSessionId()) {
+    addLine("tool", "还没有会话；发出第一条消息之后才有快照可撤。");
+    return;
+  }
+  const parts = String(argument || "").trim().split(/\s+/).filter(Boolean);
+  const first = (parts[0] || "").toLowerCase();
+  try {
+    if (first === "list") {
+      addLine("tool", formatCheckpointList(await api("/api/checkpoints", {action: "list"})));
+      return;
+    }
+    const batch = first === "batch";
+    const stamp = first && !batch ? parts[0] : "";
+    const data = await api("/api/checkpoints", {action: "list"});
+    const items = (data && data.checkpoints) || [];
+    if (!items.length) {
+      addLine("tool", formatCheckpointList(data));
+      return;
+    }
+    const target = stamp ? items.find((item) => item.stamp === stamp) : items[items.length - 1];
+    if (!target) {
+      addLine("tool", "没有这个快照：" + stamp);
+      return;
+    }
+    const preview = String(target.preview || "");
+    const ok = await askConfirm({
+      title: batch ? "整批撤销文件改动？" : "撤销文件改动？",
+      body: (batch ? "这一批 " + target.count + " 个文件都会恢复成写入之前的内容。\n\n"
+                   : "\n\n")
+        + target.path
+        + "\n" + preview + (preview.length >= 200 ? "…" : "")
+        + "\n\n撤销后快照会被消耗，不能重做。",
+      okText: "撤销",
+    });
+    if (!ok) return;
+    const result = await api("/api/checkpoints", {
+      action: "undo", stamp: target.stamp, batch: batch, confirm: true,
+    });
+    addLine("tool", (result.message || "已撤销") + "\n\n" + formatCheckpointList(result));
+  } catch (err) {
+    addLine("warning", "撤销失败：" + (err && err.message || err));
   }
 }
 
@@ -67845,6 +68537,12 @@ async function send(explicitText, options) {
     openConnectModal();
     return;
   }
+  const undoMatch = auto ? null : text.match(/^\/undo(?:\s+(.*))?$/);
+  if (undoMatch) {
+    clearInput();
+    handleUndoCommand(undoMatch[1] || "");
+    return;
+  }
   const compactMatch = auto ? null : text.match(/^\/compact(?:\s+(\d+))?$/);
   if (compactMatch) {
     clearInput();
@@ -68105,7 +68803,7 @@ document.getElementById("workspace-new").onclick = () => openWorkspaceAddDialog(
 wsAddCloseEl.onclick = closeWorkspaceAddDialog;
 wsAddCancelEl.onclick = closeWorkspaceAddDialog;
 wsAddOkEl.onclick = submitWorkspaceAdd;
-wsAddBrowseEl.onclick = toggleWorkspaceBrowser;
+wsAddBrowseEl.onclick = openWorkspaceBrowser;
 wsBrowserHiddenEl.onchange = () => loadBrowse(browsePath, browseDrives);
 wsBrowserUpEl.onclick = () => loadBrowse(browseParent, browseParentDrives);
 wsFolderNew.onclick = () => {
@@ -68122,14 +68820,18 @@ wsFolderForm.onsubmit = event => {
   if (!wsBrowserEl.inert && browsePath && wsFolderName.value) loadBrowse(browsePath, false, wsFolderName.value);
 };
 wsBrowserPickEl.onclick = () => {
-  // 选中当前浏览到的目录，收起选择器，回到主弹窗。
-  wsAddPathEl.value = browsePath;
-  syncWorkspaceDefaultName();
+  // 选中当前浏览到的目录：先把回调取出来（hide 会把 browserPick 清掉），
+  // 收起选择器，再回填到打开它的那个输入框。
+  const path = browsePath;
+  const pick = browserPick;
   hideWorkspaceBrowser();
-  wsAddStatusEl.textContent = "";
+  if (pick) pick(path);
 };
+folderBrowserCloseEl.onclick = hideWorkspaceBrowser;
+folderBrowserCancelEl.onclick = hideWorkspaceBrowser;
 wsAddPathEl.addEventListener('input', () => {
-  if (!wsBrowserEl.hidden) hideWorkspaceBrowser();
+  // 只收自己打开的目录选择器；别把新建会话那边正在用的那个关掉。
+  if (browserOwner === 'workspace-add') hideWorkspaceBrowser();
   syncWorkspaceDefaultName();
 });
 // 用户自己改过名字（且改成非空）就标记下来，之后改路径不再覆盖。
@@ -68168,6 +68870,23 @@ newSessionWorkspaceEl.addEventListener("keydown", (event) => {
 if (newSessionWtEl) {
   newSessionWtEl.addEventListener("change", () => newSessionWorktreeSync());
 }
+if (newSessionWtPickEl) {
+  newSessionWtPickEl.addEventListener("change", () => newSessionWorktreeSync());
+}
+// worktree 目录：手填或从目录选择器选；留空就是默认目录。
+if (newSessionWtPathEl) {
+  newSessionWtPathEl.addEventListener("input", () => newSessionWorktreeSync());
+}
+if (newSessionWtBrowseEl) {
+  newSessionWtBrowseEl.onclick = () => {
+    openFolderBrowser('session-worktree', newSessionWtPathEl ? newSessionWtPathEl.value : '',
+      '选择 worktree 目录', (path) => {
+        if (!newSessionWtPathEl) return;
+        newSessionWtPathEl.value = path;
+        newSessionWorktreeSync();
+      }).catch(() => {});
+  };
+}
 if (newSessionBranchEl) {
   newSessionBranchEl.addEventListener("input", () => newSessionWorktreeSync());
 }
@@ -68192,6 +68911,11 @@ newSessionWorkspaceEl.addEventListener("input", () => {
   newSessionWorktreeRefresh().catch(() => {});
 });
 compactEl.onclick = () => openCompactModal();
+const undoLastEl = document.getElementById("undo-last");
+if (undoLastEl) undoLastEl.onclick = () => {
+  if (composerMoreEl) composerMoreEl.open = false;
+  handleUndoCommand("");
+};
 sendEl.onclick = send;
 stopEl.onclick = async () => {
   const key = activeSessionId();
@@ -76050,6 +76774,59 @@ def route_post_api_plan_edit(self, request):
     self._json(200, {"ok": True, "plan": record})
     return
 
+def route_post_api_checkpoints(self, request):
+    """看/撤销这次会话的文件写前快照（`undo` 工具原来是模型专用的）。
+
+    两条动作：``list`` 列出快照（只读，带 ready/conflict/missing 状态和预览），
+    ``undo`` 撤销一份。撤销会写盘且不可逆（盖回去），所以和 git 的破坏性动作
+    一样要客户端先确认再带 ``confirm: true``；确认已经在弹窗里做过，这里就不再
+    弹审批——用 ``_SessionScope(handler=...)`` 把这一步绑成「已知会」，
+    不会去動全局的 workspace.approval_handler。
+    """
+    app = self.app
+    registry = app.registry
+    workspace = app.workspace
+    payload = request.body
+    uuid = payload.get("session")
+    if not isinstance(uuid, str) or not uuid.strip():
+        self._error(400, "session is required")
+        return
+    session = registry.ensure(uuid.strip())
+    if session is None:
+        self._error(404, "session is not open")
+        return
+    action = payload.get("action") or "list"
+    if action not in ("list", "undo"):
+        self._error(400, "action must be list or undo")
+        return
+    if action == "list":
+        with _SessionScope(session):
+            items = workspace.checkpoints()
+        self._json(200, {"ok": True, "checkpoints": items, "max": CHECKPOINTS_MAX,
+                         "text": workspace.checkpoints_text()})
+        return
+    if payload.get("confirm") is not True:
+        self._error(400, "撤销会盖掉当前文件内容，需要二次确认：带上 confirm: true")
+        return
+    stamp = payload.get("stamp") or ""
+    if not isinstance(stamp, str):
+        self._error(400, "stamp must be a string")
+        return
+    batch = payload.get("batch") is True
+    if not self.require_idle(session, "undo a file change"):
+        return
+    try:
+        with _SessionScope(session, handler=lambda action, detail: True):
+            message = workspace.undo(stamp.strip(), batch)
+    except (ToolError, CheckpointError) as exc:
+        self._error(400, str(exc))
+        return
+    with _SessionScope(session):
+        items = workspace.checkpoints()
+    self._json(200, {"ok": True, "message": message, "checkpoints": items,
+                     "max": CHECKPOINTS_MAX, "text": workspace.checkpoints_text()})
+
+
 def route_post_api_plan_rollback(self, request):
     app = self.app
     refresh_web_system_message = app.refresh_web_system_message
@@ -80198,6 +80975,39 @@ def run_tui(
                 if line == "/stream":
                     add("system", "TUI always streams model output; use the CLI for /stream on|off")
                     continue
+                if line == "/undo" or line.startswith("/undo "):
+                    # 和 /rewind 一样：回合还在跑时不改文件（写盘正忙）。
+                    if turn["running"]:
+                        add("warning", "stop the running turn first")
+                        continue
+                    argument = line[len("/undo"):].strip()
+                    parts = argument.split()
+                    if parts and parts[0].lower() == "list":
+                        add("system", workspace.checkpoints_text())
+                        continue
+                    batch = bool(parts and parts[0].lower() == "batch")
+                    stamp = "" if (not parts or batch) else parts[0]
+                    items = workspace.checkpoints()
+                    if not items:
+                        add("warning", workspace.checkpoints_text())
+                        continue
+                    target = next((it for it in items if it["stamp"] == stamp), None) if stamp else items[-1]
+                    if target is None:
+                        add("warning", f"no such checkpoint: {stamp}")
+                        continue
+                    if not approval_modal("undo", f"{target['path']}\n{target['preview']}..."):
+                        add("system", "undo cancelled")
+                        continue
+                    try:
+                        # 上面刚问过；这里把审批绑成放行，免得同步等同一个线程画的 Modal。
+                        with _session_turn(session["value"], workspace,
+                                           lambda action, detail: True, turn.get("cancel")):
+                            text = workspace.undo(stamp, batch)
+                    except ToolError as exc:
+                        add("warning", f"undo failed: {exc}")
+                        continue
+                    add("system", text)
+                    continue
                 if line == "/rewind" or line.startswith("/rewind "):
                     if turn["running"]:
                         add("warning", "stop the running turn first")
@@ -80871,6 +81681,7 @@ def run_web(
     router.add("POST", "/api/plan/reject", route_post_api_plan_reject, auth="header", body=True)
     router.add("POST", "/api/plan/answer", route_post_api_plan_answer, auth="header", body=True)
     router.add("POST", "/api/plan/rollback", route_post_api_plan_rollback, auth="header", body=True)
+    router.add("POST", "/api/checkpoints", route_post_api_checkpoints, auth="header", body=True)
     router.add("POST", "/api/plan/edit", route_post_api_plan_edit, auth="header", body=True)
     router.add("POST", "/api/plan/archive", route_post_api_plan_archive, auth="header", body=True)
     router.add("POST", "/api/tasks", route_post_api_tasks, auth="header", body=True)
@@ -82593,6 +83404,19 @@ def main(argv: list[str] | None = None) -> int:
             if user_input in ("/commands", "/custom"):
                 store = workspace.command_store
                 print(store.list_text() if store is not None else "custom commands are disabled")
+                continue
+            if user_input == "/undo" or user_input.startswith("/undo "):
+                argument = user_input[len("/undo"):].strip()
+                parts = argument.split()
+                if parts and parts[0].lower() == "list":
+                    print(workspace.checkpoints_text())
+                    continue
+                batch = bool(parts and parts[0].lower() == "batch")
+                stamp = "" if (not parts or batch) else parts[0]
+                try:
+                    print(workspace.undo(stamp, batch))
+                except ToolError as exc:
+                    print(f"undo failed: {exc}")
                 continue
             if user_input == "/trace" or user_input.startswith("/trace "):
                 argument = user_input[len("/trace"):].strip().lower()

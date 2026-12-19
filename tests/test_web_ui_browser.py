@@ -1056,6 +1056,22 @@ CHECK = r'''
     tcLive();
     const row = tc('live').children[0].textContent;
     check(row.includes('◆') && row.includes('上下文 4.2k/8.2k'), '预算行缺徽标或上下文占用：'+row);
+    // 上下文占用排最前：面板默认 350px 时这行会省略末尾，最有用的一节不能被切掉。
+    check(row.indexOf('上下文') < row.indexOf('本轮耗时') && row.indexOf('本轮耗时') < row.indexOf('模型调用'),
+      '第一行顺序应为 上下文 → 本轮耗时 → 模型调用：'+row);
+    {
+      const savedBudget = tcData.run.budget, savedCtx2 = tcData.run.context;
+      tcData.run.budget = {elapsed: 312, max_seconds: 600, model_calls: 12, max_model_calls: 100,
+                           tool_calls: 10, max_tool_calls: 100};
+      tcData.run.context = {tokens: 12300, window: 128000, estimated: false};
+      tcLive();
+      const longRow = tc('live').children[0];
+      // 即使整行被省略，开头这段（上下文）也必须在可视区内。
+      check(longRow.textContent.startsWith('◆上下文 12.3k/128k'),
+        '长数字时上下文没排在最前：'+longRow.textContent);
+      tcData.run.budget = savedBudget; tcData.run.context = savedCtx2;
+      tcLive();
+    }
     tcData.run.context = {tokens: 1000, window: 128000, estimated: true};
     tcLive();
     check(tc('live').children[0].textContent.includes('上下文 约1k/128k'),
@@ -2072,6 +2088,95 @@ CHECK = r'''
       askConfirm=priorConfirm2; api=priorApi2;
       wsgitClose();
     }
+    // git 写操作的结果弹窗：以前拉取/推送只在底栏闪一句就没了，
+    // 现在必须把 git 自己的输出摆出来（而且失败也要弹）。
+    {
+      const priorApi3=api, priorConfirm3=askConfirm;
+      const modal=el('git-result-modal');
+      check(!!modal,'缺少 git 结果弹窗节点');
+      // 前面的 worktree_purge / 提交用例已经把它弹出来过，先关掉再测本段。
+      gitResultClose();
+      check(modal.hidden,'gitResultClose() 没关掉结果框');
+      const state=id=>{const b=el(id);return b?getComputedStyle(b).display!=='none':false;};
+      api=async(path,body)=>{
+        gitCalls.push([path,body]);
+        if(path==='/api/git/status')return statusFixture;
+        if(path==='/api/git/pull')return {ok:true,branch:'main',
+          output:'Updating 1a2b3c4..9f8e7d6\nFast-forward\n a.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)'};
+        if(path==='/api/git/push')throw Error('fatal: 远端拒绝了推送（non-fast-forward）');
+        if(path==='/api/git/stage')return {ok:true,paths:[],unstaged:false};
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+        throw Error(path);};
+      // 拉取成功：弹窗里要有「成功」+ git 原文（Fast-forward 那几行）
+      fireMenu('/tmp/repo');await tick();
+      el('workspace-git-pull').click();await tick();await tick();await tick();
+      check(!modal.hidden && state('git-result-modal'),'拉取后没弹结果框：hidden='+modal.hidden+' display='+getComputedStyle(modal).display);
+      check(el('git-result-title').textContent.includes('拉取') && el('git-result-title').textContent.includes('成功'),
+        '结果框标题不对：'+el('git-result-title').textContent);
+      check(el('git-result-summary').textContent.includes('拉取完成') && el('git-result-summary').textContent.includes('main'),
+        '结果框摘要没有分支名：'+el('git-result-summary').textContent);
+      check(el('git-result-output').textContent.includes('Fast-forward')
+        && el('git-result-output').textContent.includes('1 file changed'),
+        '结果框没显示 git 输出：'+el('git-result-output').textContent);
+      check(el('git-result-where').textContent==='/tmp/repo','结果框没写明是哪个工作区：'+el('git-result-where').textContent);
+      // 「知道了」关掉
+      el('git-result-ok').click();
+      check(modal.hidden,'「知道了」没关掉结果框');
+      // 推送失败：也要弹，而且标题写失败、输出是 git 的报错
+      fireMenu('/tmp/repo');await tick();
+      el('workspace-git-push').click();await tick();await tick();await tick();
+      check(!modal.hidden && state('git-result-modal'),'推送失败后没弹结果框');
+      check(el('git-result-title').textContent.includes('推送') && el('git-result-title').textContent.includes('失败'),
+        '失败时标题没写「失败」：'+el('git-result-title').textContent);
+      check(el('git-result-output').textContent.includes('non-fast-forward'),
+        '失败时没显示 git 的报错原文：'+el('git-result-output').textContent);
+      check(el('git-result-copy').disabled===false,'有输出时「复制输出」应可用');
+      // 动作名映射：写操作的标题不能漏成英文 action 名
+      {
+        const names=['pull','push','commit','checkout','discard','stage','init','clone',
+                     'remote','branch_delete','worktree_add','worktree_remove','worktree_purge'];
+        const missing=names.filter(n=>gitActionTitle(n)===n);
+        check(!missing.length,'这些 git 操作没有中文标题：'+missing.join(','));
+      }
+      // ESC 关掉
+      document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      check(modal.hidden,'ESC 没关掉结果框');
+      // 结果框压在「工作空间管理」上时，ESC 只关最上面那层，别把面板也关掉
+      {
+        const savedApi4=api;
+        api=async(path,body)=>{
+          if(path==='/api/git/status')return statusFixture;
+          if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+          if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+          if(path==='/api/git/stage')return {ok:true,paths:[],unstaged:false};
+          throw Error(path);};
+        await wsgitOpen('/tmp/repo');await tick();await tick();await tick();
+        check(!el('workspace-git-modal').hidden,'工作空间管理面板没打开');
+        gitResultShow({title:'暂存',ok:true,summary:'已全部暂存',output:'',workspace:'/tmp/repo'});
+        check(!modal.hidden,'结果框没弹出来');
+        document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        check(modal.hidden && !el('workspace-git-modal').hidden,
+          'ESC 应只关最上层结果框，不该连面板一起关：modal='+modal.hidden+' panel='+el('workspace-git-modal').hidden);
+        wsgitClose();
+        api=savedApi4;
+      }
+      // 暂存是「点一下就看得出结果」的，不该弹框打扰
+      el('git-result-modal').hidden=true;
+      api=async(path,body)=>{
+        if(path==='/api/git/status')return {...statusFixture,staged:0,files:[{path:'a.txt',index:' M',staged:false,unstaged:true,untracked:false,conflict:false}]};
+        if(path==='/api/git/stage')return {ok:true,paths:[],unstaged:false};
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[],remote:[]};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'',root:'/tmp/repo',worktrees:[]};
+        throw Error(path);};
+      await wsgitOpen('/tmp/repo');await tick();await tick();await tick();
+      const stageBtn=[...el('wsgit-overview').querySelectorAll('button')].find(b=>b.textContent.includes('全部暂存'));
+      check(!!stageBtn,'找不到「全部暂存」按钮：'+el('wsgit-overview').textContent.slice(0,120));
+      if(stageBtn){stageBtn.click();await tick();await tick();}
+      check(modal.hidden,'暂存这种小操作不该弹结果框');
+      wsgitClose();
+      askConfirm=priorConfirm3; api=priorApi3;
+    }
     // 任务中心 git 行 + 回合历史里的分支记录
     api=async(path,body)=>{gitCalls.push([path,body]);
       if(path==='/api/git/status')return {...statusFixture,workspace:'/tmp/repo'};
@@ -2114,11 +2219,53 @@ CHECK = r'''
     el('new-session-worktree').checked=true;
     newSessionWorktreeSync();
     check(!el('new-session-worktree-fields').hidden,'勾选后应显示分支输入');
+    // 这个仓库还没有任何 worktree：复用下拉整个藏起来，不白占一行。
+    check(el('new-session-worktree-pick').hidden,'没有已有 worktree 时不该露出复用下拉');
     const suggested=el('new-session-branch').value;
     check(/^wt-[0-9a-f]{8}$/.test(suggested),'默认分支名应为 wt-<8位>：'+suggested);
     check(el('new-session-worktree-note').textContent.includes('/home/u/.benben-agent/worktrees/repo-abc123/'),'worktree 预览路径不是配置目录 '+el('new-session-worktree-note').textContent);
     const wtChoice=newSessionWorktreeChoice();
     check(wtChoice && wtChoice.branch===suggested,'worktree 选择项不对 '+JSON.stringify(wtChoice));
+    // 目录可手选：留空＝默认（不传 path），填了/浏览选了就一定带上。
+    check(!wtChoice.path,'没选目录时不该带 path '+JSON.stringify(wtChoice));
+    check(!el('new-session-wt-path-row').hidden,'新建 worktree 时应露出目录输入');
+    el('new-session-wt-path').value='/tmp/wt/custom dir';
+    newSessionWorktreeSync();
+    check(newSessionWorktreeChoice().path==='/tmp/wt/custom dir',
+      '手填的 worktree 目录没进 choice '+JSON.stringify(newSessionWorktreeChoice()));
+    check(el('new-session-worktree-note').textContent.includes('/tmp/wt/custom dir'),
+      '预览没跟着手选目录走：'+el('new-session-worktree-note').textContent);
+    // 「浏览…」用的是添加工作区那套目录选择器（同一个弹窗、同一套接口）。
+    {
+      const savedApi0=api;
+      const browseCalls=[];
+      api=async(url,body)=>{
+        browseCalls.push([url,body]);
+        if(url!=='/api/workspace/browse')throw Error(url);
+        return {path:'/tmp/wt/custom dir',parent:'/tmp/wt',dirs:[]};
+      };
+      el('new-session-wt-browse').click();
+      await tick();await tick();
+      check(!el('folder-browser-modal').hidden && !el('workspace-browser').hidden
+        && browseCalls.length===1 && browseCalls[0][1].path==='/tmp/wt/custom dir',
+        'worktree 目录没有复用目录选择器：'+JSON.stringify(browseCalls));
+      check(el('folder-browser-title').textContent.includes('worktree'),
+        '选择器标题没说明在选什么：'+el('folder-browser-title').textContent);
+      el('workspace-browser-pick').click();
+      check(el('folder-browser-modal').hidden && el('new-session-wt-path').value==='/tmp/wt/custom dir',
+        '选择器回填 worktree 目录失败：'+el('new-session-wt-path').value);
+      // 取消/关闭：不回填，输入框保持原样。
+      el('new-session-wt-path').value='';
+      el('new-session-wt-browse').click();
+      await tick();await tick();
+      el('folder-browser-cancel').click();
+      check(el('folder-browser-modal').hidden && el('new-session-wt-path').value===''
+        && !newSessionWorktreeChoice().path,'取消选择器不该回填目录');
+      api=savedApi0;
+      newSessionWorktreeSync();
+      check(/worktrees\/repo-abc123\//.test(el('new-session-worktree-note').textContent)
+        && !newSessionWorktreeChoice().path,'清空目录后应回到默认预览');
+    }
     // 已有分支列表进下拉：当前分支/已被 worktree 占用的选项禁用；
     // 选一条就检出它（不带起点），选「新建分支…」才用输入框 + 起点下拉。
     {
@@ -2145,6 +2292,30 @@ CHECK = r'''
       check(opts.find(o=>o.value==='main').disabled && opts.find(o=>o.value==='busy').disabled
         && !opts.find(o=>o.value==='dev').disabled,
         '当前分支/已占用分支应禁用');
+      // 已存在的 worktree 单独一个下拉：选中直接复用它（不新建，也不检出）。
+      {
+        const pick=el('new-session-worktree-pick');
+        const wtOpts=[...pick.options].map(o=>o.value);
+        check(!pick.hidden && wtOpts.join(',')==='' + ',/home/u/.benben-agent/worktrees/repo-abc123/busy',
+          '已有 worktree 下拉项不对（主仓库不该出现）：'+wtOpts.join(','));
+        pick.value='/home/u/.benben-agent/worktrees/repo-abc123/busy';
+        pick.dispatchEvent(new Event('change'));
+        const reuseChoice=newSessionWorktreeChoice();
+        check(reuseChoice && reuseChoice.reuse==='/home/u/.benben-agent/worktrees/repo-abc123/busy'
+          && reuseChoice.branch==='busy' && !reuseChoice.start,
+          '复用 worktree 的 choice 不对 '+JSON.stringify(reuseChoice));
+        check(el('new-session-branch').hidden && el('new-session-branch-pick').hidden
+          && el('new-session-branch-start').hidden,
+          '选已有 worktree 时不该还显示分支相关的输入');
+        check(el('new-session-worktree-note').textContent.includes('已有 worktree')
+          && el('new-session-worktree-note').textContent.includes('repo-abc123/busy'),
+          '复用提示不对：'+el('new-session-worktree-note').textContent);
+        // 选回「新建 worktree…」：分支相关又回来
+        pick.value='';
+        pick.dispatchEvent(new Event('change'));
+        check(!el('new-session-branch-pick').hidden && !el('new-session-branch').hidden,
+          '选回新建 worktree 后分支输入没恢复');
+      }
       // 选已有分支：名字输入框和起点都收起来，choice 只带 branch
       el('new-session-branch-pick').value='dev';
       el('new-session-branch-pick').dispatchEvent(new Event('change'));
@@ -2207,7 +2378,57 @@ CHECK = r'''
     const newBody=newBodies.find(c=>c[0]==='/api/new');
     check(newBody && newBody[1].worktree && newBody[1].worktree.branch==='feat/x1','/api/new 未带上 worktree 参数 '+JSON.stringify(newBody));
     check(newBody[1].worktree.start==='dev','/api/new 未带上起点 start '+JSON.stringify(newBody[1].worktree));
+    check(!('path' in newBody[1].worktree),'没选目录时不该带 path：'+JSON.stringify(newBody[1].worktree));
     check(currentWorkspace.includes('/worktrees/repo-abc123/feat-x1'),'新会话工作目录没切到 worktree：'+currentWorkspace);
+    // 手选了目录：/api/new 的 worktree 里要带上 path（服务端按它建）。
+    {
+      newSessionWorkspaceEl.value='/tmp/repo';
+      await newSessionWorktreeRefresh();
+      el('new-session-worktree').checked=true;
+      el('new-session-branch-pick').value='';
+      el('new-session-branch-pick').dispatchEvent(new Event('change'));
+      el('new-session-branch').value='feat/x2';
+      el('new-session-wt-path').value='/tmp/mywts/x2';
+      newSessionWorktreeSync();
+      await newSession('/tmp/repo',true,'',newSessionWorktreeChoice());
+      const customBody=[...newBodies].reverse().find(c=>c[0]==='/api/new');
+      check(customBody && customBody[1].worktree && customBody[1].worktree.branch==='feat/x2'
+        && customBody[1].worktree.path==='/tmp/mywts/x2',
+        '手选的 worktree 目录没传给 /api/new：'+JSON.stringify(customBody));
+      el('new-session-wt-path').value='';
+    }
+    // 复用已存在的 worktree：/api/new 只带 workspace（那个 worktree 目录），
+    // 不带 worktree 字段（不是要新建），也不把 worktree 目录登记成独立工作区。
+    {
+      const reuseBodies=[];
+      const reusePath='/home/u/.benben-agent/worktrees/repo-abc123/busy';
+      api=async(path,body)=>{reuseBodies.push([path,body]);
+        if(path==='/api/git/status')return {...statusFixture,workspace:body.workspace};
+        if(path==='/api/git/branches')return {ok:true,branch:'main',detached:false,local:[
+          {name:'main',upstream:'',subject:'',current:true},
+          {name:'busy',upstream:'',subject:'',current:false}],remote:[]};
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[
+          {path:'/tmp/repo',branch:'main',main:true,current:true,managed:false,exists:true,sessions:[]},
+          {path:reusePath,branch:'busy',main:false,current:false,managed:true,exists:true,sessions:[]}]};
+        if(path==='/api/workspace/register')return {ok:true};
+        if(path==='/api/new')return {session:'abcd5678',workspace:body.workspace};
+        throw Error(path);};
+      newSessionWorkspaceEl.value='/tmp/repo';
+      await newSessionWorktreeRefresh();
+      el('new-session-worktree').checked=true;
+      el('new-session-worktree-pick').value=reusePath;
+      el('new-session-worktree-pick').dispatchEvent(new Event('change'));
+      // 复用已有 worktree 时不用再填目录（也不该出现）。
+      check(el('new-session-wt-path-row').hidden,'复用已有 worktree 时不该还要求填目录');
+      await newSession('/tmp/repo',true,'',newSessionWorktreeChoice());
+      const reuseBody=reuseBodies.find(c=>c[0]==='/api/new');
+      check(reuseBody && reuseBody[1].workspace===reusePath,
+        '复用已有 worktree 时 /api/new 的 workspace 应是那个目录：'+JSON.stringify(reuseBody));
+      check(!reuseBody[1].worktree,'复用已有 worktree 不该再要求新建：'+JSON.stringify(reuseBody[1]));
+      const registered=reuseBodies.filter(c=>c[0]==='/api/workspace/register').map(c=>c[1].workspace);
+      check(!registered.includes(reusePath),'worktree 目录不该被登记成独立工作区：'+JSON.stringify(registered));
+      check(currentWorkspace===reusePath,'新会话工作目录没落到复用的 worktree：'+currentWorkspace);
+    }
     api=priorApi;workspaceList=priorList;sessionRows=priorRows;loadSessions=priorLoad;renderSessionRows();
   }
   {
@@ -2235,13 +2456,38 @@ CHECK = r'''
     check(heads.length===2 && heads.map(h=>h.title).join(',')==='/tmp/plain,/tmp/repo',
       'worktree 会话没归到仓库组：'+heads.map(h=>h.title).join(','));
     const chips=[...document.querySelectorAll('.session .branch-chip')];
-    check(chips.length===2
-      && chips[0].textContent==='⎇ main' && chips[0].classList.contains('branch-chip')
-      && !chips[0].classList.contains('worktree-chip')
-      && chips[1].textContent==='⎇ feat/x1 · worktree' && chips[1].classList.contains('worktree-chip'),
-      '主分支/worktree 会话的分支 chip 不对：'+chips.map(c=>c.className+':'+c.textContent).join(' | '));
-    check(document.querySelectorAll('.session').length===3 && chips.length===2,
-      '不是 git 仓库的会话不该有分支 chip：'+document.querySelectorAll('.session').length+' 行 / '+chips.length+' 个 chip');
+    // 组头已经挂了 `⎇ main`，主分支会话行里不再重复这个标签（省 44px 给标题）；
+    // worktree 会话跟组头不是同一个目录，必须标，但只写分支名——「· worktree」
+    // 四个字靠 worktree-chip 的胶囊底色代替。
+    check(chips.length===1
+      && chips[0].textContent==='⎇ feat/x1' && chips[0].classList.contains('worktree-chip')
+      && (chips[0].title||'').includes('worktree'),
+      'worktree 会话的分支 chip 不对（主分支会话不该重复组头的分支）：'
+      +chips.map(c=>c.className+':'+c.textContent).join(' | '));
+    check(document.querySelectorAll('.session').length===3 && chips.length===1,
+      '不是 git 仓库的会话、以及和组头同分支的会话都不该有分支 chip：'
+      +document.querySelectorAll('.session').length+' 行 / '+chips.length+' 个 chip');
+    // 分支和组头不一致时必须标出来，否则看不出这条不在主分支上。
+    {
+      const savedRows=sessionRows;
+      sessionRows=[{uuid:'s4',title:'别的分支上的会话',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
+        workspace_name:'repo',workspace_group_name:'repo',worktree_branch:'',
+        workspace_branch:'feat/side',workspace_detached:false}];
+      renderSessionRows();
+      const other=[...document.querySelectorAll('.session .branch-chip')];
+      check(other.length===1 && other[0].textContent==='⎇ feat/side' && !other[0].classList.contains('worktree-chip'),
+        '分支跟组头不一致时没标出来：'+other.map(c=>c.textContent).join(' | '));
+      // 置顶区没有组头可参照，标出来才对。
+      sessionRows=[{uuid:'s5',title:'置顶的会话',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
+        workspace_name:'repo',workspace_group_name:'repo',worktree_branch:'',
+        workspace_branch:'main',workspace_detached:false,pinned:true}];
+      renderSessionRows();
+      const pinChip=[...document.querySelectorAll('.session .branch-chip')];
+      check(pinChip.length===1 && pinChip[0].textContent==='⎇ main',
+        '置顶区（没有组头）的会话该带分支 chip：'+pinChip.map(c=>c.textContent).join(' | '));
+      sessionRows=savedRows;
+      renderSessionRows();
+    }
     // 删除工作区：多选弹窗，默认全选 worktree
     workspaceSessionCounts={'/tmp/repo':1,'/tmp/wt':1};
     const calls=[]; let deleted=null;
@@ -2280,6 +2526,72 @@ CHECK = r'''
     workspaceSessionCounts=priorCounts;renderSessionRows();
   }
   {
+    // 侧栏几何：日期分组标题和「置顶」同级同规格；底部一行三个控件同高、
+    // 且不许折行（折行后第一行只剩一个按钮，看着像坏了）；底部只留一条分隔线。
+    const priorRows=sessionRows;
+    // 前面的用例可能把侧栏收起来了（宽度 0），量几何之前先展开。
+    const appEl=el('app');
+    const wasCollapsed=appEl.classList.contains('sidebar-collapsed') || appEl.classList.contains('sidebar-hidden');
+    if (wasCollapsed) {
+      setSidebarCollapsed(false, false);
+      await new Promise(r=>setTimeout(r,320));   // 侧栏宽度有 0.18s 过渡
+    }
+    loadSessions=async()=>{};
+    workspaceList=[{workspace:'/tmp/repo',name:'repo',dir:'repo',pinned:true,
+      git:{available:true,is_git:true,branch:'main',repo_root:'/tmp/repo',worktree:false}}];
+    sessionRows=[
+      {uuid:'g1',title:'置顶的会话',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
+       workspace_name:'repo',workspace_group_name:'repo',worktree_branch:'',
+       workspace_branch:'main',workspace_detached:false,pinned:true,mtime:1,date:'20261219',count:1,size:100},
+      {uuid:'g2',title:'十二个字的中文会话标题测试',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
+       workspace_name:'repo',workspace_group_name:'repo',worktree_branch:'',
+       workspace_branch:'main',workspace_detached:false,mtime:1,date:'20261219',count:1,size:100},
+    ];
+    renderSessionRows();
+    const pinHead=[...document.querySelectorAll('.session-group')].find(n=>n.textContent.trim()==='置顶');
+    const dateHead=document.querySelector('.session-date');
+    if (pinHead && dateHead) {
+      const a=getComputedStyle(pinHead), b=getComputedStyle(dateHead);
+      check(a.fontSize===b.fontSize && a.fontWeight===b.fontWeight,
+        '日期分组标题和「置顶」的规格不一致：'+a.fontSize+'/'+a.fontWeight+' vs '+b.fontSize+'/'+b.fontWeight);
+    }
+    const subbar=document.querySelector('.side-subbar');
+    const parts=[...subbar.querySelectorAll('button, label')];
+    const heights=parts.map(n=>Math.round(n.getBoundingClientRect().height));
+    check(heights.length===3 && heights.every(h=>h===26),
+      '底部第一行三个控件高度不一致：'+JSON.stringify(heights));
+    const rows=new Set(parts.map(n=>Math.round(n.getBoundingClientRect().top)));
+    check(rows.size===1,'底部第一行折行了（按钮不在同一水平线上）：'
+      +JSON.stringify(parts.map(n=>[n.textContent.trim(),Math.round(n.getBoundingClientRect().top),Math.round(n.getBoundingClientRect().width)]))
+      +' 行宽='+Math.round(subbar.clientWidth)+' 侧栏='+Math.round(document.querySelector('aside').getBoundingClientRect().width)
+      +' gap='+getComputedStyle(subbar).gap+' fs='+getComputedStyle(parts[0]).fontSize);
+    const subCS=getComputedStyle(subbar), barCS=getComputedStyle(document.querySelector('.side-toolbar'));
+    check(subCS.borderTopWidth==='0px' && barCS.borderTopWidth!=='0px',
+      '底部两条分隔线应只留工具条那条：subbar='+subCS.borderTopWidth+' toolbar='+barCS.borderTopWidth);
+    // 主分支会话行里不再带分支标签（组头已经写了）；置顶区没有组头，仍要标。
+    const mainRow=[...document.querySelectorAll('.session')].find(n=>n.textContent.includes('十二个字'));
+    check(mainRow && !mainRow.querySelector('.branch-chip'),
+      '和组头同分支的会话不该有分支标签：'+(mainRow?mainRow.textContent:'没找到该行'));
+    const title=mainRow && mainRow.querySelector('.title');
+    if (innerWidth>=1200) check(title.scrollWidth<=title.clientWidth+1,
+      '宽屏下 12 字标题（无分支标签）被截断了：'+title.scrollWidth+'/'+title.clientWidth);
+    // 分支标签宽度封顶：长分支名自己截断，不能把标题挤没。
+    sessionRows=[{uuid:'g3',title:'worktree 里的会话',workspace:'/tmp/wt',workspace_group:'/tmp/repo',
+      workspace_name:'wt',workspace_group_name:'repo',worktree_branch:'feat/a-very-long-branch-name-here',
+      workspace_branch:'feat/a-very-long-branch-name-here',workspace_detached:false,mtime:1,date:'20261219',count:1,size:100}];
+    renderSessionRows();
+    const chip=document.querySelector('.session .worktree-chip');
+    check(chip && chip.textContent==='⎇ feat/a-very-long-branch-name-here'
+      && getComputedStyle(chip).maxWidth.startsWith('38%')
+      && getComputedStyle(chip).display==='inline-block',
+      'worktree 分支标签没有宽度封顶/截断：'+(chip?chip.textContent+' maxWidth='+getComputedStyle(chip).maxWidth:'无 chip'));
+    sessionRows=priorRows;renderSessionRows();
+    if (wasCollapsed) {
+      setSidebarCollapsed(true, false);
+      await new Promise(r=>setTimeout(r,320));
+    }
+  }
+  {
     // 恢复回收站里某个"原工作区已经不在了"的会话：要给出提示，不能只说已恢复。
     const priorApi=api, priorLoad=loadSessions;
     loadSessions=async()=>{};
@@ -2313,6 +2625,135 @@ CHECK = r'''
     check(added.includes('已恢复会话 aaaa0003') && added.includes('原工作区已不存在'),
       '/session restore 缺少缺失工作区提示：'+added.slice(0,200));
     api=priorApi;loadSessions=priorLoad;
+  }
+  {
+    // /undo 把「写前快照」开放给人（以前只有模型的 undo 工具能用）。
+    visit('undo-cmd');
+    logEl.textContent = '';
+    const priorApi6=api, priorConfirm6=askConfirm;
+    const cpItems=[
+      {stamp:'111-aa',path:'a.txt',bytes:2048,group:'',count:1,state:'ready',preview:'ORIG'},
+      {stamp:'222-bb',path:'b.txt',bytes:1024,group:'g1',count:2,state:'conflict',preview:'B-OLD'},
+    ];
+    const cpCalls=[];
+    api=async(path,body)=>{
+      cpCalls.push([path,body]);
+      if(path!=='/api/checkpoints')throw Error(path);
+      if((body.action||'list')==='list')return {ok:true,checkpoints:cpItems,max:50,text:'(text)'};
+      if(body.action==='undo'){
+        if(body.confirm!==true)throw Error('需要确认');
+        return {ok:true,message:'undid the last change to b.txt (5 characters restored); 1 checkpoint(s) left',
+                checkpoints:[cpItems[0]],max:50,text:'(text)'};
+      }
+      throw Error(path);
+    };
+    const linesOf=(from)=>[...logEl.children].slice(from).map(n=>n.textContent).join('\n');
+    // /undo list：把清单打进消息区（含 stamp、大小、conflict 标注）
+    let mark=logEl.children.length;
+    await handleUndoCommand('list');
+    const listed=linesOf(mark);
+    check(listed.includes('a.txt') && listed.includes('111-aa') && listed.includes('b.txt'),
+      '/undo list 没列出快照：'+listed.slice(0,200));
+    check(listed.includes('后来被改过'), '/undo list 没标出 conflict 状态：'+listed.slice(0,200));
+    check(cpCalls.every(c=>c[0]==='/api/checkpoints' && c[1].action!=='undo'),
+      '/undo list 不该发撤销请求：'+JSON.stringify(cpCalls));
+    // 空清单也要说清楚
+    api=async(path,body)=>{cpCalls.push([path,body]);
+      if(path==='/api/checkpoints')return {ok:true,checkpoints:[],max:50,text:'(text)'};
+      throw Error(path);};
+    mark=logEl.children.length;
+    await handleUndoCommand('list');
+    check(linesOf(mark).includes('没有可撤销的快照'), '空清单没给说明：'+linesOf(mark).slice(0,120));
+    mark=logEl.children.length;
+    await handleUndoCommand('');
+    check(linesOf(mark).includes('没有可撤销的快照') && !cpCalls.some(c=>c[1]&&c[1].action==='undo'),
+      '空清单时 /undo 不该发撤销请求：'+linesOf(mark).slice(0,120));
+    // 回到有快照的状态
+    api=async(path,body)=>{
+      cpCalls.push([path,body]);
+      if(path!=='/api/checkpoints')throw Error(path);
+      if((body.action||'list')==='list')return {ok:true,checkpoints:cpItems,max:50,text:'(text)'};
+      if(body.action==='undo')return {ok:true,
+        message:'undid the last change to b.txt (5 characters restored); 1 checkpoint(s) left',
+        checkpoints:[cpItems[0]],max:50,text:'(text)'};
+      throw Error(path);
+    };
+    // 取消确认：不发 undo 请求
+    askConfirm=async()=>false;
+    cpCalls.length=0;
+    await handleUndoCommand('');
+    check(!cpCalls.some(c=>c[1]&&c[1].action==='undo'),
+      '取消确认后仍然发了 undo 请求：'+JSON.stringify(cpCalls));
+    // 确认之后：撤「最新那份」（清单最后一条），带 confirm:true
+    let asked=null;
+    askConfirm=async(o)=>{asked=o;return true;};
+    cpCalls.length=0;
+    mark=logEl.children.length;
+    await handleUndoCommand('');
+    const undoCall=cpCalls.find(c=>c[1]&&c[1].action==='undo');
+    check(undoCall && undoCall[1].stamp==='222-bb' && undoCall[1].confirm===true && !undoCall[1].batch,
+      '/undo 的撤销请求不对：'+JSON.stringify(undoCall));
+    check(asked && asked.body.includes('b.txt') && asked.body.includes('B-OLD')
+      && asked.body.includes('不能重做'),
+      '确认框没写明恢复哪个文件/内容/不可重做：'+JSON.stringify(asked&&asked.body));
+    check(linesOf(mark).includes('undid the last change to b.txt'),
+      '/undo 没把结果写进消息区：'+linesOf(mark).slice(0,160));
+    // /undo batch 与 /undo <stamp>
+    cpCalls.length=0;
+    await handleUndoCommand('batch');
+    const batchCall=cpCalls.find(c=>c[1]&&c[1].action==='undo');
+    check(batchCall && batchCall[1].batch===true && batchCall[1].confirm===true,
+      '/undo batch 没带 batch:true '+JSON.stringify(batchCall));
+    cpCalls.length=0;
+    await handleUndoCommand('111-aa');
+    const stampCall=cpCalls.find(c=>c[1]&&c[1].action==='undo');
+    check(stampCall && stampCall[1].stamp==='111-aa' && !stampCall[1].batch,
+      '/undo <stamp> 没指定快照 '+JSON.stringify(stampCall));
+    cpCalls.length=0;
+    await handleUndoCommand('nope-zz');
+    check(!cpCalls.some(c=>c[1]&&c[1].action==='undo')
+      && linesOf(mark).includes('没有这个快照'),
+      '指定不存在的快照要说清楚：'+linesOf(mark).slice(0,200));
+    // 接口报错要当成警告写进消息区，不能静默
+    api=async(path,body)=>{cpCalls.push([path,body]);
+      if(path==='/api/checkpoints'&&(body.action||'list')==='list')
+        return {ok:true,checkpoints:cpItems,max:50,text:'(text)'};
+      throw Error('undo conflict: current file differs');};
+    mark=logEl.children.length;
+    await handleUndoCommand('');
+    check(linesOf(mark).includes('撤销失败') && linesOf(mark).includes('conflict'),
+      '撤销失败没写进消息区：'+linesOf(mark).slice(0,200));
+    // 输入框里敲 /undo 也要走到同一个处理函数（不是只测 handleUndoCommand）
+    cpCalls.length=0;
+    api=async(path,body)=>{cpCalls.push([path,body]);
+      if(path==='/api/checkpoints'&&(body.action||'list')==='list')
+        return {ok:true,checkpoints:cpItems,max:50,text:'(text)'};
+      throw Error(path);};
+    // 用户是从输入框敲的（auto=false 的那条路），所以要走一遍 inputEl + send()。
+    inputEl.value='/undo list';
+    await send();
+    check(cpCalls.length===1 && cpCalls[0][0]==='/api/checkpoints' && cpCalls[0][1].action==='list',
+      '输入 /undo list 没走到 /api/checkpoints：'+JSON.stringify(cpCalls)
+      +' (sendEl.disabled='+sendEl.disabled+' reading='+reading+')');
+    // 「高级」菜单里的按钮走同一条路
+    const undoBtn=el('undo-last');
+    check(!!undoBtn,'「高级」菜单里没有撤销按钮');
+    if (undoBtn) {
+      cpCalls.length=0;
+      api=async(path,body)=>{cpCalls.push([path,body]);
+        if(path==='/api/checkpoints'&&(body.action||'list')==='list')
+          return {ok:true,checkpoints:cpItems,max:50,text:'(text)'};
+        if(path==='/api/checkpoints'&&body.action==='undo')
+          return {ok:true,message:'undid the last change to b.txt',checkpoints:[],max:50,text:'(text)'};
+        throw Error(path);};
+      undoBtn.click();
+      await tick();await tick();await tick();
+      check(cpCalls.length>0 && cpCalls[0][0]==='/api/checkpoints',
+        '撤销按钮没打 /api/checkpoints：'+JSON.stringify(cpCalls));
+      check(cpCalls.some(c=>c[1]&&c[1].action==='undo'&&c[1].confirm===true),
+        '撤销按钮没真发撤销请求：'+JSON.stringify(cpCalls));
+    }
+    api=priorApi6;askConfirm=priorConfirm6;
   }
   // 消息显示区的布局规范：一串不同类型的块铺在一起，检查三条线。
   // 放在最后，因为它会切到一格新会话，改动 logEl 指向。
@@ -2371,6 +2812,23 @@ CHECK = r'''
         '思考块的菱形图标没保留紫色标识：'+icon);
       check(getComputedStyle(block).borderLeftColor!==getComputedStyle(sum).color,
         '思考块的虚线竖线没保留紫色标识');
+    }
+    // 助手气泡宽度下限：卡片外形，宽度只被 max-width 封上限，短回复（「好。」）
+    // 会缩成 90px 的小标签。min-width 给个下限，短回答也是卡片的体量。
+    {
+      const short = track.querySelector('.msg.assistant');
+      const minWidth = getComputedStyle(short).minWidth;
+      check(minWidth.startsWith('min(') || parseFloat(minWidth) > 0, '助手气泡缺宽度下限：'+minWidth);
+      addMarkdown('好。', [], '2026-12-19T01:02:03.000Z');
+      const tiny = [...track.querySelectorAll('.msg.assistant')].find(n => n.textContent.startsWith('好。'));
+      const w = tiny.getBoundingClientRect().width;
+      // 百分比是相对容器的 content box 算的（clientWidth 含 padding）。
+      const trackCS = getComputedStyle(track);
+      const content = track.clientWidth - parseFloat(trackCS.paddingLeft) - parseFloat(trackCS.paddingRight);
+      const floor = Math.min(content * 0.45, 320);
+      check(w >= floor - 2, '短回复气泡宽度低于下限：'+Math.round(w)+' < '+Math.round(floor));
+      check(w < content * 0.5 + 1, '短回复气泡不该撑满：'+Math.round(w));
+      tiny.remove();
     }
     // 表单控件兜底：没被组件规则写到的 button/select/input/textarea 必须跟着
     // 主题走，不能掉回浏览器默认的浅色（白底/浅灰底 + 黑字）。

@@ -532,9 +532,50 @@ status_code, payload = api_new(workspace=str(new_repo), worktree="not-an-object"
 check("worktree must be an object", status_code == 400, payload)
 status_code, payload = api_new(workspace=str(new_repo))
 check("plain /api/new still works", status_code == 200, payload)
+# worktree 目录可以自己指定（新建会话弹窗里手填/浏览选的）；不给就是默认槽位。
+custom_wt = str(base / "mywts" / "feat-x2")
+status_code, payload = api_new(
+    workspace=str(new_repo), worktree={"branch": "wt/custompath", "path": custom_wt})
+check("custom worktree path honoured through /api/new",
+      status_code == 200 and payload.get("workspace") == custom_wt, payload)
+check("custom worktree path really created",
+      os.path.isdir(custom_wt) and os.path.exists(os.path.join(custom_wt, "a.txt")))
+check("default worktree path still under WORKTREES_DIR",
+      agent._git_worktree_add(str(new_repo), "wt/defaultpath")["path"].startswith(
+          agent.WORKTREES_DIR + os.sep))
+raises("custom worktree path inside the repo is refused",
+       lambda: agent._git_worktree_add(str(new_repo), "wt/inside", str(new_repo / "sub")),
+       "仓库目录里面")
+busy_dir = base / "busy-dir"
+busy_dir.mkdir()
+(busy_dir / "x.txt").write_text("x")
+raises("custom worktree path in a non-empty dir is refused",
+       lambda: agent._git_worktree_add(str(new_repo), "wt/busy", str(busy_dir)), "不是空的")
+status_code, payload = api_new(
+    workspace=str(new_repo), worktree={"branch": "wt/badpath", "path": str(busy_dir)})
+check("bad custom path through /api/new is 400", status_code == 400, payload)
 existing = agent._git_worktree_add(str(new_repo), "wt/existing")["path"]
 status_code, payload = api_new(workspace=str(new_repo), worktree={"branch": "wt/existing", "path": existing})
 check("already existing branch refused through /api/new", status_code == 400, payload)
+# 复用已经存在的 worktree：新建会话时把 workspace 直接指到那个目录（前端选的
+# 「复用已有」走这条路），服务端不建新目录、不检出分支。
+agent._register_workspace(str(new_repo))
+trees_before = [t["path"] for t in agent._git_worktree_list(str(new_repo))["worktrees"]]
+status_code, payload = api_new(workspace=existing)
+check("new session can reuse an existing worktree",
+      status_code == 200 and payload.get("workspace") == existing, payload)
+check("reusing a worktree creates no new directory",
+      [t["path"] for t in agent._git_worktree_list(str(new_repo))["worktrees"]] == trees_before)
+check("reusing a worktree registers no separate workspace",
+      agent._workspace_key(existing) not in {item["workspace"] for item in agent.workspace_listings()},
+      agent._workspace_key(existing))
+reuse_row = {"workspace": existing}
+agent._annotate_workspace_group(reuse_row, agent._workspace_names_snapshot())
+check("session reusing a worktree groups under the repo workspace",
+      agent._workspace_key(reuse_row["workspace_group"]) == agent._workspace_key(str(new_repo))
+      and reuse_row["worktree_branch"] == "wt/existing", reuse_row)
+status_code, payload = api_new(workspace=str(base / "no-such-worktree"))
+check("reusing a missing worktree is 400", status_code == 400, payload)
 
 # ---- 9. 工作区列表的 git 摘要 -----------------------------------------
 print("== 工作区列表 git 摘要 ==")
