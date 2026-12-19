@@ -47382,6 +47382,15 @@ try {
   --sp-2: 8px;
   --sp-3: 12px;
   --sp-4: 16px;
+  /* 消息显示区的三条几何线（尺寸量，跟着上面一组放，不往 16 个主题里复制）：
+     --msg-gap 相邻消息块之间唯一的间距，靠 .session-log 的 flex gap 给，
+     块自己一律 margin:0，不再出现 -2px/-4px 那种互相压叠的负间距；
+     --msg-pad 所有块的内容左缘离容器左缘的距离，统一规则是
+       border-left + padding-left = --msg-pad，粗细不同的左边条自动换算；
+     --msg-max 左对齐块的宽度上限，窄屏那档在 @media(max-width:760px) 里放宽。 */
+  --msg-gap: 10px;
+  --msg-pad: 12px;
+  --msg-max: 95%;
   /* 字号拉开层级：11 说明文字、12 次要标签、13 正文、15 标题。
      侧栏原来标题 12、工作区 11、会话 12 全都挤在 1px 内，读不出结构。 */
   --fs-xs: 11px;
@@ -47441,6 +47450,26 @@ try {
 
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
+/* 表单控件不继承主题色：浏览器的 UA 样式给 button / select / input /
+   textarea 自己一套颜色（buttontext / Field），在深色主题下就是黑字 + 白底。
+   凡是没被组件规则明确写过 color / background 的控件（工作空间管理里的按钮
+   和提交说明框、输入框上方的模型与机器人下拉、队列条里的按钮…）都会掉回
+   那套浅色。这里给一个最低优先级、跟着主题走的兜底外观；具体组件自己的
+   规则（类/ID 选择器）依旧能把它盖掉。 */
+button, select, input, textarea {
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  font: inherit;
+}
+/* 勾选框/单选框/滑块/文件框用原生描绘（accent-color 上主题色），
+   不要上面的底色和边框。 */
+input:is([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]) {
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
 #app { display: flex; height: 100vh; }
 aside { width: 250px; flex: none; background: var(--surface); border-right: 1px solid var(--border); padding: var(--sp-3) 10px 3px; display: flex; flex-direction: column; height: 100vh; overflow: hidden; transition: width 0.18s ease, padding 0.18s ease, border-color 0.18s ease; }
 /* 收起：宽度、内边距、边框一起收到 0，里面内容不再占位。
@@ -47891,7 +47920,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 0 4px; display: flex; flex-direction: column; }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px var(--sp-3) 4px; display: flex; flex-direction: column; gap: var(--msg-gap); }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -47925,27 +47954,35 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
     contain-intrinsic-size: auto 96px;
   }
 }
-.msg { max-width: 92%; margin-bottom: 8px; padding: 8px 10px; border-radius: var(--r-sm); white-space: pre-wrap; word-break: break-word; }
-.msg.user { align-self: flex-end; background: var(--user-bubble); padding: 6px 10px; margin-bottom: 8px; }
+/* 消息区的三级层级（写完这一节的唯一规矩）：
+     L0 对话   .msg.user 右气泡 / .msg.assistant 白底卡片 + 1px 边框
+     L1 过程   .tool-detail / .thinking-block / .tool-group：无底色无边框，
+               只一根 2px 左边条 + 缩进，线型区分种类（思考用虚线）
+     L2 卡片   .tool / .compact / .plan：1px 边框 + 底色，是独立内容块
+     Note      .warning / .error：2px 色条 + 淡底色提示条
+   四类都遵守同一条内容线：border-left + padding-left = --msg-pad，
+   所以左边条粗细不同（1px/2px/3px）但文字左缘落在同一列。 */
+.msg { max-width: 92%; margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border-radius: var(--r-md); white-space: pre-wrap; word-break: break-word; }
+/* 用户气泡靠右：不参与 12px 内容线（它自成一列），但上方多让 4px，配合 gap 把
+   新一轮提问和上一轮回答拉开成 14px，一屏里一眼看出回合边界。 */
+.msg.user { align-self: flex-end; background: var(--user-bubble); padding: 7px 11px; margin: var(--sp-1) 0 0; }
 .msg.user > div:first-child { display: inline; }
-@media (min-width: 761px) {
-  .msg.assistant { max-width: 95%; }
-}
-.msg.assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); white-space: normal; }
-.msg-time { display: inline-block; margin-left: 8px; white-space: nowrap; font-weight: normal; align-self: flex-end; color: var(--text-dim); font-size: 10px; line-height: 1.1; font-variant-numeric: tabular-nums; user-select: none; }
+/* 助手消息是 L0：白底卡片 + 1px 边框。 */
+.msg.assistant { align-self: flex-start; max-width: var(--msg-max); background: var(--surface); border: 1px solid var(--border); white-space: normal; }
+.msg-time { display: inline-block; margin-left: 6px; white-space: nowrap; font-weight: normal; align-self: flex-end; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.1; font-variant-numeric: tabular-nums; user-select: none; }
 /* 斜杠指令的输出。以前是 12px 淡灰无边框的一行，还带负的上边距，和上下
    对话糊在一起、分不出是「命令结果」还是「模型正文」。现在做成一张独立卡片：
    浅底 + 边框 + 圆角，和模型回答（白底卡片）分开；等宽字体是因为很多指令
    输出本身是按列对齐的表格（/session、/model），非等宽会错行。 */
 .tool {
   align-self: flex-start;
-  max-width: 92%;
-  margin: 0 0 8px;
-  padding: 7px 10px;
+  max-width: var(--msg-max);
+  margin: 0;
+  padding: 9px 11px 9px calc(var(--msg-pad) - 3px);
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-left: 3px solid var(--border-strong);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   color: var(--text-body);
   font-size: var(--fs-sm);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -47958,8 +47995,10 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
      折行（上面已有 pre-wrap + break-word），高度让它自然撑开。 */
   overflow: visible;
 }
-/* 工具块：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。 */
-.tool-detail { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 6px; color: var(--text-muted); font-size: var(--fs-sm); border-left: 2px solid var(--divider-soft); padding-left: 8px; }
+/* 工具块（L1）：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。
+   竖线从 --divider-soft 提到 --border-strong：之前涂得和白底差不多，
+   展开的工具有几条完全看不出来。 */
+.tool-detail { align-self: flex-start; width: 100%; max-width: var(--msg-max); margin: 0; color: var(--text-muted); font-size: var(--fs-sm); border-left: 2px solid var(--border-strong); padding-left: calc(var(--msg-pad) - 2px); }
 .tool-detail[data-state="error"] { border-left-color: var(--danger); }
 .tool-detail > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; }
 .tool-detail > summary::-webkit-details-marker { display: none; }
@@ -47971,30 +48010,35 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .tool-detail[data-state="ok"] .tool-status { color: var(--ok); }
 .tool-detail[data-state="error"] .tool-status { color: var(--danger); }
 .tool-detail pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 6px; margin: 4px 0 0; max-height: 300px; overflow: auto; font-size: var(--fs-sm); }
-/* 思考块：和工具块共用一个折叠形状，但用虚线竖线 + 紫色 + ◇ 区分，
-   一眼能看出这是模型的推理过程而不是它做了什么。 */
-.thinking-block { align-self: flex-start; width: 100%; max-width: 92%; margin: -2px 0 6px; font-size: var(--fs-sm); border-left: 2px dashed var(--thinking-line); padding-left: 8px; }
-.thinking-block > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; color: var(--thinking); }
+/* 思考块：和工具块共用一个折叠形状，但用虚线竖线 + 紫图标 + ◇ 区分，
+   一眼能看出这是模型的推理过程而不是它做了什么。
+   标题文字本身用和工具行一样的次级灰（--text-muted），只有 ◇ 图标和
+   虚线竖线用紫色：整行刷紫色会亮过正文，把注意力从回答上抢走。 */
+.thinking-block { align-self: flex-start; width: 100%; max-width: var(--msg-max); margin: 0; font-size: var(--fs-sm); border-left: 2px dashed var(--thinking-line); padding-left: calc(var(--msg-pad) - 2px); }
+.thinking-block > summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; color: var(--text-muted); }
 .thinking-block > summary::-webkit-details-marker { display: none; }
-.thinking-block > summary::before { content: "◇"; flex: none; font-size: 10px; }
+.thinking-block > summary::before { content: "◇"; flex: none; font-size: 10px; color: var(--thinking); }
 .thinking-block[open] > summary::before { content: "◆"; }
 .thinking-body { margin-top: 4px; padding: 6px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; font-style: italic; }
 .tool-detail pre.tool-result { background: var(--surface); }
 .tool-detail pre.tool-live { background: var(--surface-4); color: var(--text-muted); border-style: dashed; max-height: 200px; }
-.warning { align-self: flex-start; max-width: 92%; color: var(--warn-text); font-size: var(--fs-sm); white-space: pre-wrap; margin: -4px 0 8px; }
+/* 提醒条（Note 层）：以前只有黄字/红字，裸排在彩色卡片中间最不显眼，
+   左缘还直接贴在容器边上（缩进 0，和上下块差 12px）。现在复刻 L1 的几何：
+   2px 色条 + 同缩进 + 淡底色，颜色语义不变（黄=提醒，红=报错）。 */
+.warning { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--warn-text); background: color-mix(in srgb, var(--warn) 8%, transparent); border-left: 2px solid var(--warn); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
 /* 待办收尾提示后面的直达按钮：提示是黄字，动作在任务面板里 */
 .warning button { margin-left: 8px; padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--warn-text); cursor: pointer; font: inherit; font-size: var(--fs-xs); }
 /* 真正的报错走独立类：.warning 已改成黄色提醒，两者不能共用一个类，
    否则 error 事件（SSE type=error）会跟着变黄，看日志分不出轻重。 */
-.error { align-self: flex-start; max-width: 92%; color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; margin: -4px 0 8px; }
-.compact { align-self: stretch; max-width: 92%; margin: -2px 0 8px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-sm); white-space: normal; }
+.error { align-self: flex-start; max-width: var(--msg-max); margin: 0; padding: 6px calc(var(--msg-pad) - 2px); color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border-left: 2px solid var(--danger); border-radius: var(--r-sm); font-size: var(--fs-sm); white-space: pre-wrap; }
+.compact { align-self: stretch; max-width: var(--msg-max); margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border: 1px dashed var(--border-strong); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-sm); white-space: normal; }
 .compact summary { cursor: pointer; }
 .compact-body { margin-top: 6px; color: var(--text-strong); font-size: var(--fs-md); }
 .compact-body p { margin: 6px 0; }
 .compact-body h1, .compact-body h2, .compact-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .compact-body ul, .compact-body ol { margin: 6px 0; padding-left: 22px; }
 .compact-body code { background: var(--hover-2); padding: 1px 4px; border-radius: var(--r-sm); }
-.plan { align-self: stretch; margin: -2px 0 8px; padding: 8px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-md); white-space: normal; }
+.plan { align-self: stretch; max-width: var(--msg-max); margin: 0; padding: 9px calc(var(--msg-pad) - 1px); border: 1px solid var(--accent-border); border-radius: var(--r-md); background: var(--accent-bg-3); color: var(--text-strong); font-size: var(--fs-md); white-space: normal; }
 .plan-title { font-weight: 600; color: var(--accent-strong); margin-bottom: 4px; }
 .plan-body h1, .plan-body h2, .plan-body h3 { margin: 8px 0 4px; font-size: 14px; }
 .plan-body ul, .plan-body ol { margin: 6px 0; padding-left: 22px; }
@@ -48013,18 +48057,22 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-sec > summary { cursor: pointer; padding: 3px 0; color: var(--text-body); font-size: var(--fs-sm); }
 .plan-sec[open] > summary { margin-bottom: 4px; }
 .plan-progress { margin-left: 6px; font-size: var(--fs-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
-/* 单个步骤：勾选框在外、折叠体在内，收起时只显示标题与状态。 */
+/* 单步骤不再自己画框：上面「步骤 · N/M」那个区段已经有框了，再给每行套一层
+   就是框里套框（里面的 details 还会被 #tc-body details 那条通用规则再套一圈）。
+   现在只留勾选框 + 字号层次 + 行间留白，已批准的那条用左侧一根强调色竖线
+   标出来（不占额外高度）。 */
 .plan-step-body { flex: 1; min-width: 0; }
+#tc-body .plan-step-body { margin: 0; padding: 0; border: 0; background: none; white-space: normal; }
 .plan-step-body > summary { cursor: pointer; list-style-position: inside; }
 .plan-step-head { display: inline; }
-.plan-steps { margin: 8px 0 0; display: flex; flex-direction: column; gap: 6px; }
-.plan-step { display: flex; gap: 8px; align-items: flex-start; padding: 7px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.plan-steps { margin: 8px 0 0; display: flex; flex-direction: column; gap: 4px; }
+.plan-step { display: flex; gap: 8px; align-items: flex-start; padding: 2px 0; border: 0; background: none; }
 .plan-step input { margin-top: 2px; }
 .plan-step-main { min-width: 0; flex: 1; }
 .plan-step-title { font-weight: 600; color: var(--text-strong); }
 .plan-step-id { margin-left: 8px; font-size: 10px; color: var(--text-faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 .plan-step-meta { margin-top: 3px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
-.plan-step[data-approved="true"] { border-color: var(--accent-border); background: var(--accent-bg-3); }
+.plan-step[data-approved="true"] { border-left: 2px solid var(--accent-border); padding-left: 6px; }
 .plan-questions { margin-top: 8px; font-size: var(--fs-sm); color: var(--text-body); display: flex; flex-direction: column; gap: 6px; }
 .plan-question { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
 .plan-question-text { color: var(--text-strong); }
@@ -48098,6 +48146,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   aside { width: 200px; padding: 10px 10px 3px; }
   #log { padding: 12px 12px 12px 0; }
   .msg { max-width: 98%; }
+  :root { --msg-max: 98%; }
   .empty-hints { gap: 6px; }
   .empty-hints button { padding: 6px 10px; font-size: var(--fs-xs); }
 }
@@ -48841,6 +48890,9 @@ option { background: var(--surface); color: var(--text); }
     --ok-2: #2dd4bf;
     --thinking: #6e77d3;
     --thinking-line: #2c2f4d;
+    /* 跟着系统变深时也要声明，否则下拉箭头、滚动条这些 UA 绘制的东西
+       还是浅色的（手动切到 data-theme="dark" 那份里有这一行）。 */
+    color-scheme: dark;
   }
 }
 
@@ -50203,7 +50255,7 @@ option { background: var(--surface); color: var(--text); }
 #queue-note button, #turn-notice button, .previews button { padding:4px 8px; }
 #send[hidden], #compact[hidden] { display:none; }
 .running-dot[data-state="unread"] { background:var(--ok); box-shadow:0 0 0 3px var(--accent-bg); }
-.tool-group { margin:8px 0; border-left:2px solid var(--accent-border); padding-left:10px; }
+.tool-group { margin: 0; max-width: var(--msg-max); border-left: 2px solid var(--accent-border); padding-left: calc(var(--msg-pad) - 2px); }
 .tool-group > summary { cursor:pointer; font-size:13px; padding:6px; color:var(--text-muted); overflow-wrap:anywhere; }
 .tool-group:not([open]) { content-visibility:auto; contain-intrinsic-size:auto 32px; }
 .tool-group > summary:hover { color:var(--accent); }
@@ -50215,15 +50267,17 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #queue-index { max-width:28%; min-width:0; }
 #queue-note { flex-wrap:wrap; }
 #queue-note button[hidden], #retry-now[hidden] { display:none; }
-.history-page { display:flex; flex-direction:column; flex:none; }
+.history-page { display:flex; flex-direction:column; flex:none; gap: var(--msg-gap); }
 /* 历史按整页卸载。页内再用估算高度，回填后的下一帧还会改变上方页高。 */
 .history-page .msg, .history-page .tool-detail, .history-page .tool-group { content-visibility:visible; }
 .history-more { display:block; margin:8px auto; }
 .history-more[hidden] { display:none; }
 .patch-view pre { max-height:55vh; overflow:auto; white-space:pre; }
+/* 和差异弹窗里的 .diff-line 同一套着色：用主题的 ok/danger 调淡，不再写死
+   两个十六进制，深色主题下跟着主题走。 */
 .patch-head { color:var(--accent); }
-.patch-add { background:#20b15a30; }
-.patch-del { background:#e5484830; }
+.patch-add { color:var(--ok); background:color-mix(in srgb, var(--ok) 12%, transparent); }
+.patch-del { color:var(--danger); background:color-mix(in srgb, var(--danger) 12%, transparent); }
 #side-grip { display:none; }
 @media(min-width:901px) {
   #app:not(.sidebar-collapsed) aside { width:min(var(--user-side,250px),40vw); }
@@ -50316,11 +50370,24 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
  #settings-modal .settings-footer-actions{display:flex;gap:4px;width:100%;flex-direction:row}
  #settings-modal .settings-footer-actions button{width:auto;flex:1;padding:8px 3px;font-size:12px;white-space:normal}
 }
-#task-center { position:relative; flex:none; box-sizing:border-box; width:clamp(300px,var(--tc-width,350px),42vw); display:flex; flex-direction:column; background:var(--surface); color:var(--text-body); border-left:1px solid var(--border); padding:12px; font-size:var(--fs-sm); overflow-wrap:anywhere; }
+/* 面板宽度：夹在 300px 与 70vw 之间，默认 350px。以前上限是 42vw，在 1280 宽
+   的窗口上只能拖到 537px，父/子代理的用量与工具输出挤得没法看；45vw 的余量
+   留给对话区，再窄的对话也还能读。 */
+#task-center { position:relative; flex:none; box-sizing:border-box; width:clamp(300px,var(--tc-width,350px),70vw); display:flex; flex-direction:column; background:var(--surface); color:var(--text-body); border-left:1px solid var(--border); padding:12px; font-size:var(--fs-sm); overflow-wrap:anywhere; }
 #task-center [hidden], #task-center[hidden] { display:none!important }
 #tc-grip { position:absolute; left:-4px; top:0; height:100%; width:8px; cursor:ew-resize; touch-action:none }
 #tc-open,#task-center button,#task-center select { padding:4px 7px; font:inherit; color:var(--text-body); border:1px solid var(--border); background:var(--surface-2); border-radius:var(--r-sm); cursor:pointer; margin:2px }
 #tc-open { display:block; flex:0 1 auto; min-width:6em; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:var(--fs-xs); margin:0; color:var(--accent) }
+/* 面板收起时按钮旁边那段实时简报：它现在是「在跑什么」唯一看得见的地方
+   （阶段 + 当前活动 + 待发引导 + 本轮预算，不含上下文占用）。
+   以前这些字直接拼在按钮里，阶段名每秒都变，按钮宽度一抖，右边的用量条
+   就被挤得重新折行，整条底栏跟着上下跳。现在它是独立的一格：单行、自己
+   省略、flex-shrink 拉到最大（地方不够时先压它），所以内容怎么变都不挪
+   动旁边的用量条，也不改底栏高度。宽屏下让它尽量写全（max-width 放宽到
+   46em），窄屏下塌到 5.5em 就只剩开头一小截。 */
+#tc-mini { flex:0 100 auto; min-width:5.5em; max-width:46em; font-size:var(--fs-xs);
+  color:var(--text-dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#tc-mini[hidden] { display:none }
 #tc-open[aria-expanded=true] { background:var(--accent-bg); border-color:var(--accent-border) }
 .tc-head,#tc-tabs { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px }
 #tc-tabs button { flex:1; margin:8px 1px; padding:6px 2px }
@@ -50362,11 +50429,18 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 /* 行与行之间留一点气：之前三行贴在一起，挤得看不清哪行是哪行。行高是固定的，
    所以加间距不会让面板随时间跳动。 */
 .tc-live-row + .tc-live-row { margin-top:6px }
-/* 第一行与第三行的小徽标：就是一个实心菱形字符，只上主题色，没有底色块
-   也没有边框。用 light-dark 让深色主题下换成浅紫，否则彩色字看不清。 */
+/* 第一行与第三行的小徽标：纯字符，只上主题色，没有底色块也没有边框。
+   第一行是菱形 ◆、第三行是三角 ▲，形状不同好分；用 light-dark 让深色主题下
+   换成浅紫，否则彩色字看不清。 */
 #tc-live .tc-live-icon { display:inline-block; margin-right:4px; padding:0; border:0;
   background:none; font-size:calc(var(--fs-xs) + 1px); line-height:1.4; white-space:nowrap;
   color:light-dark(#5b54e8,#a5a0ff) }
+/* 第三行那枚徽标按那一行的性质上色：提示/待批准黄、异常红、正常绿，
+   只染徽标不染文字，不然整行一起变色更像报错。 */
+#tc-live .tc-live-icon[data-tone="warn"] { color:var(--warn) }
+#tc-live .tc-live-icon[data-tone="fail"] { color:var(--danger) }
+#tc-live .tc-live-icon[data-tone="ok"] { color:var(--ok) }
+#tc-live .tc-live-icon[data-tone="active"] { color:var(--accent) }
 /* 全局摘要：一行标题 + 可展开明细，跟看哪个标签页无关。和上面那三行实时状态
    之间留一点空（之前紧贴着，看着像长在一起）。 */
 #tc-summary { font-size:var(--fs-xs); color:var(--text-dim); margin-top:8px }
@@ -50432,6 +50506,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div id="composer">
       <div id="tc-bar">
         <button type="button" id="tc-open" aria-controls="task-center" aria-expanded="false" title="展开或收起任务中心 (Alt+T)">任务中心</button>
+        <span id="tc-mini" class="tc-mini" hidden></span>
         <span id="ctx-meter" class="ctx-meter" hidden></span>
       </div>
       <div class="composer-box">
@@ -50492,7 +50567,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
           <button id="compact" type="button" title="把较早的对话总结成摘要，减少上下文">压缩</button>
           <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停">排队发送</button>
           <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束">立即引导</button>
-          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改">立即中断并引导</button>
+          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改">中断引导</button>
           <button id="send">发送</button>
           <button id="stop" type="button" hidden>停止</button>
         </div>
@@ -53263,10 +53338,20 @@ const tcLabels = {starting:'准备中',request:'等待模型响应',thinking:'�
   cancelled:'已取消',ended:'回合结束',stopped:'已停止',interrupted:'中断',running:'运行中',queued:'排队中',
   completed:'已完成',failed:'失败',pending:'待处理',in_progress:'进行中',blocked:'阻塞',limit_reached:'已达上限',
   waiting_approval:'等待审批',agent_start:'启动代理',agent_end:'代理结束',response:'收到响应',agent_ready:'代理就绪',tool_result:'工具返回',time_reminder:'时间提醒'};
+// 任务中心的实时事件分三档：活动 = 「现在正在做什么」，占第二行；收尾 = 回合已经停下，
+// 第二行只摆它的状态，不再拿着旧活动不放；剩下的都是行政性提示（引导待发送、
+// 时间提醒、提示/异常、文件修改、验证记录…），只进第三行。
+// 之前不分档，取时间线最后一条当活动，于是「引导待发送」「时间提醒」一发生就把
+// 正在跑的工具调用顶掉了，第二行看起来像停了。
+const tcActiveKinds = new Set(['starting','request','thinking','output','tool','tool_result',
+  'response','agents','compacting','approval','retry','fallback','pause','paused','resume']);
+const tcEndKinds = new Set(['ended','cancelled','stopped','interrupted','failed','completed']);
+// 引导有 r.inputs 这个「确实还没发出去」的状态可看，事件本身不再当提示重复一行。
+const tcQuietKinds = new Set(['instruction','interrupt_instruction']);
 function tcTone(status) {
   if (['completed','done','syntax_ok','passed'].includes(status)) return 'ok';
   if (['failed','error','issues','denied','rejected'].includes(status)) return 'fail';
-  if (['blocked','paused','pause','approval','waiting_approval','submitted','reviewing','limit_reached','retry','warning','fallback','stale','interrupted'].includes(status)) return 'warn';
+  if (['blocked','paused','pause','approval','waiting_approval','submitted','reviewing','limit_reached','retry','warning','fallback','stale','interrupted','time_reminder'].includes(status)) return 'warn';
   if (['in_progress','active','running','request','thinking','output','tool','compacting','agents','resume','starting'].includes(status)) return 'active';
   if (['cancelled','skipped','stopped'].includes(status)) return 'off';
   return 'neutral';
@@ -53360,8 +53445,11 @@ function tcShow(tab=tcTab,refresh=true) {
 }
 function tcHide() {
   tc('open').setAttribute('aria-expanded','false');
-  tcPanel.hidden=true; tcPref='closed'; clearInterval(tcTimer); tcTimer=null;
+  tcPanel.hidden=true; tcPref='closed';
   try {localStorage.setItem('tc-pref','closed');}catch(e){}
+  // 不在这里停秒表：面板收起后按钮旁边的简报还在数秒，什么时候停由 tcLive 定
+  // （这一轮还活着就转，结束了就停）。
+  tcLive();
 }
 // 计划归档：和待办历史一个套路 —— 默认只报条数，展开才拉详情，
 // 按批次勾选后批量删除，清空要确认。计划跑完不自动删，只有用户点了才删。
@@ -53630,16 +53718,17 @@ function tcLiveRows() {
     // 会把同一行里的徽章冲掉、阶段一变又补回来，看着就是一秒一跳。
     // 第一行最前面是它自己的小徽标（本轮耗时/预算），第二行才是阶段徽章。
     // 图标用纯字符（不是 emoji）：emoji 自带彩色字形，跟主题色边框打架。
-    // 两行都是实心徽标，菱形也用同一个（空心/实心混排看着不一致）。
+    // 第一行用菱形、第三行用三角：两个徽标形状不同，扫一眼就知道哪行是预算、
+    // 哪行是提示与待办（以前两行都是 ◆，看起来像同一组东西）。
     rows.icon=tcNode(rows.budget,'span','◆','tc-live-icon');
     rows.icon.title='本轮耗时与预算';
     rows.budgetText=tcNode(rows.budget,'span','','tc-live-text');
     rows.badge=tcNode(rows.activity,'span','','tc-badge');
     rows.badge.hidden=true;
     rows.actText=tcNode(rows.activity,'span','','tc-live-text');
-    // 第三行（其他临时信息）也带一个徽标：有内容才显示，没有就整行留白。
-    rows.infoIcon=tcNode(rows.todo,'span','◆','tc-live-icon');
-    rows.infoIcon.title='其他临时信息';
+    // 第三行（提示与待办）也带一个徽标：有内容才显示，没有就整行留白。
+    rows.infoIcon=tcNode(rows.todo,'span','▲','tc-live-icon');
+    rows.infoIcon.title='提示与待办';
     rows.infoIcon.hidden=true;
     rows.infoText=tcNode(rows.todo,'span','','tc-live-text');
   }
@@ -53663,32 +53752,75 @@ function tcGit() {
   box.title='点击打开这个工作区的 git 管理';
   box.onclick=()=>wsgitOpen(g.workspace||'', '');
 }
+// 面板收起时，入口按钮旁边这一段就是「此刻在跑什么」唯一看得到的地方（面板开着
+// 的时候三行状态就在右边，这里不重复）。内容和面板里同一套判断：阶段名只取
+// 活动类与收尾类，提示类事件不抢这一行；待发引导、本轮预算（耗时/上限、模型
+// 调用、工具调用——即面板第一行去掉上下文占用那一截）接在后面。
+// 空间不够时靠 CSS 的 flex-shrink + 省略号自己截，内容怎么变都不挪动右边的用量条。
+function tcMini(r,tone,phaseText,detail,secs,budgetText){
+  const box=tc('mini');
+  if(!box) return;
+  const marks={ok:'✓',active:'●',warn:'!',fail:'✕',off:'–',neutral:'○'};
+  const pending=(r.inputs||[]).length?'引导待发送 '+r.inputs.length+' 条':'';
+  const bits=[];
+  if(r.turn&&phaseText){
+    bits.push((marks[tone]||'')+' '+phaseText);
+    if(detail) bits.push(detail);
+    if(secs!==null) bits.push(secs+'s');
+  }
+  if(pending) bits.push(pending);
+  if(budgetText) bits.push(budgetText);
+  const text=bits.join(' · ');
+  const show=!!text&&tcPanel.hidden;
+  box.hidden=!show;
+  if(box.textContent!==text) box.textContent=text;
+  box.title=text;
+}
 function tcLive() {
   const r=tcData.run||{}, rows=tcProgress((tcData.todo?.items||[]).filter(x=>!x.source));
   const cur=rows.find(x=>x.status==='in_progress');
   const progress=rows.length?' '+rows.filter(x=>x.status==='completed').length+'/'+rows.length:'';
-  const phase=tcLabels[r.phase]||r.phase||'';
   const issue=tcData.plan?.status==='submitted'?'待批准':rows.some(x=>x.status==='blocked')||tcData.goal?.status==='blocked'?'阻塞':'';
   const n=(r.agents||[]).filter(a=>!a.end&&r.live).length;
-  // 入口按钮不带阶段名：思考中/执行工具 这些每秒都变，按钮宽度一抖，
-  // 旁边的用量条就被挤得重新折行，整条底栏跟着上下跳。
+  // 入口按钮只说「这一轮的任务是什么」，不说阶段名：阶段每秒都变，按钮宽度一抖，
+  // 右边的用量条就被挤得重新折行。在跑什么交给按钮旁边的 #tc-mini。
   tc('open').textContent='任务中心'+progress+(issue?' · '+issue:'')+(n?' · 代理 '+n:'')+(cur?' · '+cur.title:'');
-  if (tcPanel.hidden) return;
-  const budget=r.budget||{};
-  const elapsedText=tcElapsedText(r);
   // 只认主任务自己的事件：时间线里也混着子代理的工具调用，取最后一条就会
   // 在「等待模型响应」和子代理的「执行工具」之间来回跳。子代理的去「代理」页看。
   const own=(r.timeline||[]).filter(e=>!e.agent);
-  const latest=own[own.length-1];
+  const acts=own.filter(e=>tcActiveKinds.has(e.kind));
+  const latest=acts[acts.length-1];
+  const nowSec=Date.now()/1000;
+  // 阶段名只取「活动类」与「收尾类」：r.phase 停在引导/时间提醒这种提示上时，
+  // 继续显示上一次真正在干的事，而不是把工具调用改成提示名。
+  const marks={ok:'✓',active:'●',warn:'!',fail:'✕',off:'–',neutral:'○'};
+  const badgeKind=r.turn?(tcActiveKinds.has(r.phase)||tcEndKinds.has(r.phase)?r.phase:(latest?latest.kind:'')):'';
+  const tone=tcTone(badgeKind), phaseText=badgeKind?(tcLabels[badgeKind]||badgeKind):'';
+  // 工具的 detail 就是工具名，单看只有 "search" 不知道是什么，所以带上名字；
+  // 时间只写秒数：`执行工具 · search · 3s`。秒数从这件活动开始算，中间的
+  // 引导/提醒不影响它，看得出这个调用已经跑了多久。
+  const actDetail=r.live&&latest&&latest.detail&&latest.detail!==(tcLabels[latest.kind]||latest.kind||'')
+    ?String(latest.detail):'';
+  const actSecs=r.live&&latest?Math.max(0,Math.round(nowSec-latest.at)):null;
+  // 预算那一截（不含上下文占用）：面板第一行和收起时的简报共用，两边不会不一致。
+  const budget=r.budget||{};
+  const elapsedText=tcElapsedText(r);
+  const budgetText=r.turn
+    ?`${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`:'';
+  tcMini(r,tone,phaseText,actDetail,actSecs,budgetText);
+  // 秒数每秒都得走，面板收起时也要（按钮旁边那段简报在数秒），所以定时器在
+  // 上面那一堆之前就管：面板开着时跟以前一样，收起后不再白停表。
+  if (r.live && !tcTimer) tcTimer=setInterval(tcLive,1000);
+  if (!r.live && tcTimer) { clearInterval(tcTimer); tcTimer=null; }
+  if (tcPanel.hidden) return;
   const live=tcLiveRows();
   // 第一行：耗时/预算 · 模型调用 · 工具调用 · 上下文占用（带图标，它本来
-  // 只在下面那个折叠的摘要里，点开才看得到）。数字进常驻子节点，图标不会被冲掉。
-  const short= n=>{const v=Number(n)||0;return v>=1000?String(Math.round(v/100)/10).replace(/\.0$/,'')+'k':String(v);};
+  // 只在上面那个折叠的摘要里，现在标题换成估算 token 构成了，这里就是唯一的常驻位置）。
+  // 数字进常驻子节点，图标不会被冲掉。
+  const short= tcShortNum;
   const ctx=r.context?.window?` · 上下文 ${r.context.estimated?'约':''}${short(r.context.tokens)}/${short(r.context.window)}`:'';
-  live.budgetText.textContent=r.turn?`${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`+ctx:'尚无执行记录';
+  live.budgetText.textContent=r.turn?budgetText+ctx:'尚无执行记录';
   // 第二行最前面的阶段徽章（常驻子节点，按状态上色）：圆点 + 阶段名。
-  const marks={ok:'✓',active:'●',warn:'!',fail:'✕',off:'–',neutral:'○'};
-  const tone=tcTone(r.phase), phaseText=r.turn&&phase?phase:'';
   if(live.badgePhase!==phaseText||live.badgeTone!==tone){
     live.badgePhase=phaseText; live.badgeTone=tone;
     live.badge.hidden=!phaseText;
@@ -53697,25 +53829,39 @@ function tcLive() {
       live.badge.textContent=(marks[tone]||'')+' '+phaseText;
     } else live.badge.textContent='';
   }
-  if(r.turn&&r.live&&latest){
-    // 工具的 detail 就是工具名，单看只有 "search" 不知道是什么，所以带上名字；
-    // 时间只写秒数：`执行工具 · search · 3s`。
-    const label=tcLabels[latest.kind]||latest.kind||'';
-    const detail=latest.detail||'';
-    const secs=Math.max(0,Math.round(Date.now()/1000-latest.at));
-    live.actText.textContent=(detail&&detail!==label?' · '+detail:'')+' · '+secs+'s';
-  } else live.actText.textContent='';
-  // 第三行专门放"其他临时信息"：进行中的待办、待批准/阻塞、还在跑的子代理。
-  // 固定三行（预算 / 最新活动 / 其他），内容再变也不增减行数，面板不跳。
-  const info=[cur?cur.title:'',issue,n?'代理 '+n:''].filter(Boolean).join(' · ');
+  live.actText.textContent=r.turn&&r.live&&latest
+    ?(actDetail?' · '+actDetail:'')+' · '+actSecs+'s':'';
+  // 第三行分两段，最多也就两段，所以一行总能写完：
+  //   左段 = 要用户动手的（待批准/阻塞、还没发出去的引导）
+  //   右段 = 最近一条提示（引导、时间提醒、提示/异常、文件修改、验证记录…）；
+  //          没有提示时才退回「进行中的待办 · 在跑的子代理」
+  // 以前那些提示全挤到第二行去顶工具调用，而第三行只放待办/阻塞/代理，平时一直是空的。
+  // 固定三行（预算 / 最新活动 / 待办与提示），行数不随内容变。
+  // 这里不带「过了多久」的秒数：它只说明这条提示是什么时候发生的，跟提示本身
+  // 没关系（「时间提醒 · 已运行 300s」后面再跟个 1s 没人看得出是什么）；真正要计时
+  // 的已经写在第二行（当前活动跑了多久）和第一行（本轮耗时）了。
+  const pending=(r.inputs||[]).length?'引导待发送 '+r.inputs.length+' 条':'';
+  const notes=r.live?own.filter(e=>!tcActiveKinds.has(e.kind)&&!tcEndKinds.has(e.kind)&&!tcQuietKinds.has(e.kind)):[];
+  const note=notes.length?notes[notes.length-1]:null;
+  const clip=(s,n)=>s.length>n?s.slice(0,n)+'…':s;
+  const alert=[issue,pending].filter(Boolean).join(' · ');
+  const glance=note
+    ? (tcLabels[note.kind]||note.kind||'')
+      + (note.detail&&note.detail!==tcLabels[note.kind]?' · '+clip(String(note.detail),40):'')
+    : [cur?cur.title:'',n?'代理 '+n:''].filter(Boolean).join(' · ');
+  const info=[alert,glance].filter(Boolean).join(' · ');
   live.infoText.textContent=info;
   live.infoIcon.hidden=!info;   // 没内容时整行留白，不摆一个孤零零的徽标
+  // 徽标跟着这一行的性质上色：提示/待批准黄、异常红、正常绿；neutral 不上色，
+  // 保持原来的主题色（否则会和普通的「进行中待办」长得一样）。
+  const rawTone=note?tcTone(note.kind):(issue||pending?'warn':'');
+  const infoTone=['warn','fail','ok','active'].includes(rawTone)?rawTone:'';
+  if((live.infoIcon.dataset.tone||'')!==infoTone)
+    infoTone?live.infoIcon.dataset.tone=infoTone:delete live.infoIcon.dataset.tone;
   live.budget.title=live.budget.textContent;
   live.activity.title=live.activity.textContent;
   live.todo.title=live.todo.textContent;
   tcSummary(r, tcData.session);
-  if (r.live && !tcTimer) tcTimer=setInterval(tcLive,1000);
-  if (!r.live && tcTimer) { clearInterval(tcTimer); tcTimer=null; }
 }
 function tcRender() {
   if (!tcReady) return;
@@ -54080,25 +54226,41 @@ function tcAgents(r,sid) {
 }
 // 任务中心的全局摘要：原来是「运行」页顶部那几段，跟看哪个标签页无关，
 // 所以挪到面板头部常驻。默认收起，开合完全由用户决定（只在用户点过之后
-// 保持他的选择）。标题行只放上下文占用和耗时——异常不进标题，否则那行
+// 保持他的选择）。标题行放本轮发出去的 token 估算构成（见 tcPartsText），
+// 不再重复上面第一行已经有的上下文占用与耗时；异常也不进标题，否则那行
 // 一秒一变红，真正的细节在下面的「近期异常及重试」里。
+//
+// 大数用 k 缩写，和实时状态第一行的上下文占用写法一致。
+function tcShortNum(n){const v=Number(n)||0;return v>=1000?String(Math.round(v/100)/10).replace(/\.0$/,'')+'k':String(v);}
+// 折叠标题的文字：合计 + 各段构成，按大小排，值为 0 的不占地方
+// （「任务 0」这种只是噪声）；精确数字放在 title 里，鼠标悬停能看到。
+function tcPartsText(r){
+  if(!r.parts) return {text:'',exact:''};
+  const rows=[['系统',r.parts.system],['用户',r.parts.user],['回复',r.parts.assistant],
+    ['工具结果',r.parts.tool],['工具定义',r.schema_tokens],['任务',r.task_tokens]]
+    .map(row=>[row[0],Math.max(0,Math.round(Number(row[1])||0)),row[1]]);
+  const total=rows.reduce((sum,row)=>sum+row[1],0);
+  const shown=rows.filter(row=>row[1]>0).sort((a,b)=>b[1]-a[1]);
+  const exact='估算 tokens · '+rows.map(row=>row[0]+' '+(row[2]==null?'—':row[1])).join(' / ')
+    +(total?'\n合计 '+total:'');
+  const text=shown.length
+    ? '估算 tokens '+tcShortNum(total)+' · '+shown.map(row=>row[0]+' '+tcShortNum(row[1])).join(' · ')
+    : '估算 tokens 0';
+  return {text,exact};
+}
 function tcSummary(r, sid) {
   const box = tc('summary');
   if (!box) return;
   const alerts = (r.timeline || []).filter(e => ['error','denied','warning','retry','fallback'].includes(e.kind));
   const usage = u => `${u?.prompt_tokens??'—'} 入 / ${u?.completion_tokens??'—'} 出`;
-  const ctxText = r.context?.window
-    ? `上下文 ${r.context.estimated?'约':''}${r.context.tokens}/${r.context.window}`
-    : (r.usage ? usage(r.usage) : '');
-  // 没有轮次、没有用量、也没有异常时整块不占位。
-  if (!ctxText && !r.turn && !alerts.length && !r.parts && !r.compression) {
-    if (tcSummaryKey !== '') { box.textContent = ''; tcSummaryKey = ''; box.__head = box.__clock = null; }
+  const partsText = tcPartsText(r);
+  // 没有轮次、没有估算、也没有异常时整块不占位。
+  if (!partsText.text && !r.turn && !alerts.length && !r.compression) {
+    if (tcSummaryKey !== '') { box.textContent = ''; tcSummaryKey = ''; box.__head = null; }
     return;
   }
-  // 耗时每秒都在变，不能进签名：进了就会每秒重建一次 DOM，用户刚点开的折叠
-  // 块被换掉、点击落空。它单独在标题里原地改文字。
-  const key = JSON.stringify([ctxText, alerts.length, r.parts, r.compression, r.children_usage,
-                              r.partial_usage, r.inputs, r.unfinished,
+  const key = JSON.stringify([alerts.length, r.parts, r.schema_tokens, r.task_tokens, r.compression,
+                              r.children_usage, r.partial_usage, r.inputs, r.unfinished,
                               r.git_start && [r.git_start.branch, r.git_start.changes],
                               r.git_end && [r.git_end.branch, r.git_end.changes], sid]);
   if (key !== tcSummaryKey) {
@@ -54108,21 +54270,18 @@ function tcSummary(r, sid) {
     const fold = tcFold(box, '');
     fold.dataset.id = 'tc-summary';   // 和计划卡里的「总结」区段（data-id=summary）分开
     const summary = fold.firstElementChild;
-    box.__head = tcNode(summary, 'span', ctxText || '本轮');
-    box.__clock = tcNode(summary, 'span', '');
+    box.__head = tcNode(summary, 'span', partsText.text || '本轮');
+    // 精确数字挂在整行上：标题里是 k 缩写，鼠标停在哪儿都能看到原值。
+    if (partsText.exact) summary.title = partsText.exact;
     const body = tcNode(fold, 'div', '', 'tc-summary-body');
     tcSummaryBody(body, r, sid, usage, alerts);
     tcApplyFoldState(box);
   }
-  if (box.__clock && box.__clock.isConnected) {
-    box.__clock.textContent = r.turn ? ' · 耗时 ' + tcElapsedText(r) : '';
-  }
 }
 function tcSummaryBody(body, r, sid, usage, alerts) {
   tcButton(body, '上下文详情', () => openContextModal(sid, 'summary'));
+  // 上下文占用与估算构成分别在实时状态第一行和折叠标题里，这里不再重复。
   if (r.usage) tcNode(body, 'div', '主模型 ' + usage(r.usage) + '\n' + (r.agents || []).map(a => a.id + ' ' + usage(a.usage)).join('\n'), 'tc-row');
-  if (r.context?.window) tcNode(body, 'div', `上下文 ${r.context.estimated?'约':''}${r.context.tokens}/${r.context.window}`);
-  if (r.parts) tcNode(body, 'div', `估算 tokens · 系统 ${r.parts.system||0} / 用户 ${r.parts.user||0} / 回复 ${r.parts.assistant||0} / 工具结果 ${r.parts.tool||0} / 工具定义 ${r.schema_tokens??'—'} / 任务 ${r.task_tokens??'—'}`);
   const c = r.compression;
   if (c) tcNode(body, 'div', `最近压缩 ${c.at} · ${c.before} → ${c.after} tokens\n空摘要重试 ${c.empty_retries} · 超限重试 ${c.overflow_retries}`, 'tc-row');
   if (r.children_usage) tcNode(body, 'div', `子代理合计 ${usage(r.children_usage)}${r.partial_usage?'（部分用量未知）':''}`);

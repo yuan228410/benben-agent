@@ -28,8 +28,11 @@ text = AGENT.read_text(encoding="utf-8")
 
 # ---------- 静态检查：接线是否正确 ----------
 check("ctx-meter element exists", 'id="ctx-meter"' in text)
+# 任务中心按钮与用量条之间还有一格 #tc-mini（面板收起时的实时简报），
+# 顺序仍是 按钮 → 简报 → 用量条，用量条依旧贴右。
 check('ctx-meter shares the task bar', bool(re.search(
-    r'<div id="tc-bar">\s*<button [^>]*id="tc-open"[^>]*>[^<]*</button>\s*<span id="ctx-meter"',text)))
+    r'<div id="tc-bar">\s*<button [^>]*id="tc-open"[^>]*>[^<]*</button>\s*'
+    r'(?:<span id="tc-mini"[^>]*></span>\s*)?<span id="ctx-meter"',text)))
 check(
     "status bar keeps its plain text usage",
     '<div id="status" role="status" aria-live="polite"></div>' in text,

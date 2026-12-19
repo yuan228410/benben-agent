@@ -733,6 +733,20 @@ CHECK = r'''
   toggle.click();await tick();check(!tcPanel.hidden && toggle.getAttribute('aria-expanded')==='true','按钮未展开');
   toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
   toggle.click();await tick();
+  // 面板能拖多宽：上限放宽到 70vw（以前 42vw 在 1280 上只到 537px，代理用量挤爆），
+  // 下限仍是 300px，且拖宽后不许把整页撑出横向滚动条。
+  {
+    const saved=innerWidth>1020?tcPanel.style.getPropertyValue('--tc-width'):'';
+    if(innerWidth>1020){
+      tcPanel.style.setProperty('--tc-width','5000px');
+      const wide=tcPanel.getBoundingClientRect().width;
+      check(Math.abs(wide-innerWidth*0.7)<2,'面板最大宽度应是 70vw：'+wide+' / '+innerWidth);
+      check(document.documentElement.scrollWidth<=innerWidth+1,'面板拖到最宽把页面撑出了横向滚动条');
+      tcPanel.style.setProperty('--tc-width','100px');
+      check(Math.abs(tcPanel.getBoundingClientRect().width-300)<2,'面板最小宽度应仍是 300px');
+      tcPanel.style.setProperty('--tc-width',saved);
+    }
+  }
   }
   // 任务中心有三个标签页（待办/计划/代理），待批准的计划会把面板自动
   // 切到「计划」（索引 1），所以这里先回「待办」（索引 0）再校对清单。
@@ -778,6 +792,20 @@ CHECK = r'''
     const stepFolds = [...planBox.querySelectorAll('details.plan-step-body')];
     check(stepFolds.length === 3 && stepFolds.every(d => !d.open), '确认后步骤应折叠成标题行');
     check(stepFolds[1].querySelector('summary').textContent.includes('2. 第二步'), '步骤标题缺失');
+    // 步骤行里里外外都不该再有框：外面的「步骤 · N/M」区段已经是那层框，
+    // 每行再套一层（.plan-step 的边框，或 #tc-body details 给内层 details 加的
+    // 边框 + 内边距）就是框里套框，白占空间。
+    {
+      const row = stepFolds[0].closest('.plan-step');
+      const outer = getComputedStyle(row), inner = getComputedStyle(stepFolds[0]);
+      check(parseFloat(outer.borderTopWidth) === 0 && parseFloat(outer.paddingTop) <= 3,
+        '步骤行又套了一层框：border=' + outer.borderTopWidth + ' pad=' + outer.paddingTop);
+      check(outer.backgroundColor === 'rgba(0, 0, 0, 0)', '步骤行又带上了底色块：' + outer.backgroundColor);
+      check(parseFloat(inner.borderTopWidth) === 0 && parseFloat(inner.paddingTop) === 0
+        && parseFloat(inner.marginTop) === 0,
+        '步骤里又套了一层框：border=' + inner.borderTopWidth + ' pad=' + inner.paddingTop
+        + ' margin=' + inner.marginTop);
+    }
     // 待批准：整份摊开 —— 折叠着看不到步骤，也点不到批准按钮
     const pendingRecord = {...planRecord, status:'submitted', approval:null, execution:null};
     tcPlan(pendingRecord);
@@ -1114,10 +1142,12 @@ CHECK = r'''
     tcLive();
     check(rows3()[2].includes('待批准') && rows3()[2].includes('代理 1'),
       '第三行没显示临时信息：' + rows3()[2]);
-    check(infoRow().querySelector('.tc-live-icon')?.textContent === '◆'
+    check(infoRow().querySelector('.tc-live-icon')?.textContent === '▲'
       && !infoRow().querySelector('.tc-live-icon').hidden
       && infoRow().firstElementChild.classList.contains('tc-live-icon'),
-      '第三行缺少徽标或徽标不在最前面 ' + infoRow().innerHTML.slice(0, 120));
+      '第三行缺少三角徽标或它不在最前面 ' + infoRow().innerHTML.slice(0, 120));
+    check(tc('live').children[0].querySelector('.tc-live-icon').textContent === '◆',
+      '第一行徽标应与第三行的三角区分');
     tcData.plan = {...tcData.plan, status:'approved'};
     tcData.run.agents = [];
     tcLive();
@@ -1126,9 +1156,132 @@ CHECK = r'''
     check(infoRow().querySelector('.tc-live-icon').hidden,
       '第三行没有内容时不该摆一个孤零零的徽标');
     check(tc('live').children.length === 3, '徽标隐藏后行数仍应是 3（不能塌行）');
+    // 提示类事件（引导待发送 / 时间提醒 / 提示 / 异常 / 文件修改）只进第三行，
+    // 不许把第二行正在跑的工具调用顶掉；第三行平时就有内容，不再一直空着。
+    {
+      const saved2 = {phase: tcData.run.phase, timeline: tcData.run.timeline,
+                      inputs: tcData.run.inputs, live: tcData.run.live, todo: tcData.todo};
+      tcData.run.live = true;
+      tcData.run.phase = 'tool';
+      tcData.run.timeline = [{kind:'tool', detail:'edit_file', at: Date.now()/1000 - 4}];
+      tcData.run.inputs = [];
+      tcLive();
+      const toolRow = rows3()[1];
+      const notes = [
+        ['instruction', '', 'user'],
+        ['time_reminder', '已运行 300s，已提醒模型检查是否卡住', null],
+        ['warning', '上下文估算约 6800 / 8192 tokens', null],
+        ['error', 'run_command: exit code 1', null],
+        ['changed', 'edit_file', null],
+        ['checked', 'diagnostics', null],
+      ];
+      for (const [kind, detail] of notes) {
+        tcData.run.phase = kind;
+        tcData.run.timeline = [...saved2.timeline.slice(0, 1),
+          {kind:'tool', detail:'edit_file', at: Date.now()/1000 - 4},
+          {kind, detail, at: Date.now()/1000}];
+        tcLive();
+        check(rows3()[1].includes('执行工具 · edit_file') && rows3()[1].includes(tcLabels[kind])
+          === false, kind + ' 顶掉了第二行的工具调用：' + rows3()[1]);
+        const third = rows3()[2];
+        check(third.includes(kind === 'instruction' ? '' : tcLabels[kind]),
+          kind + ' 没进第三行：' + JSON.stringify(rows3()));
+        if (kind === 'error') check(infoRow().querySelector('.tc-live-icon').dataset.tone === 'fail',
+          '异常提示的徽标没变红：' + infoRow().innerHTML.slice(0, 120));
+        if (kind === 'time_reminder')
+          check(infoRow().querySelector('.tc-live-icon').dataset.tone === 'warn',
+            '时间提醒的配色不对：' + third);
+        // 第三行不带「过了多久」的秒数：它只说这条提示是什么，不报时。
+        check(!/· \d+s$/.test(third), kind + ' 在第三行带了无意义的秒数：' + third);
+      }
+      // 引导是「还没发出去」的状态：按 r.inputs 显示条数，事件本身不重复占一行。
+      tcData.run.phase = 'instruction';
+      tcData.run.timeline = [...saved2.timeline.slice(0, 1),
+        {kind:'tool', detail:'edit_file', at: Date.now()/1000 - 4},
+        {kind:'instruction', detail:'', at: Date.now()/1000}];
+      tcData.run.inputs = ['改成中文'];
+      tcLive();
+      check(rows3()[2].includes('引导待发送 1 条'), '待发引导没显示：' + rows3()[2]);
+      check(rows3()[1].includes('执行工具 · edit_file'), '待发引导顶掉了工具调用：' + rows3()[1]);
+      tcData.run.inputs = [];
+      // 回合结束后不留着「文件修改 · 900s」这种陈旧提示。
+      tcData.run.timeline = [...saved2.timeline.slice(0, 1),
+        {kind:'changed', detail:'edit_file', at: Date.now()/1000 - 900}];
+      tcData.run.live = false;
+      tcData.run.phase = 'ended';
+      tcLive();
+      check(!rows3()[2].includes('文件修改'), '回合结束后第三行还挂着旧提示：' + rows3()[2]);
+      tcData.run.phase = saved2.phase; tcData.run.timeline = saved2.timeline;
+      tcData.run.inputs = saved2.inputs; tcData.run.live = saved2.live; tcData.todo = saved2.todo;
+      tcLive();
+    }
     tcRender();
     tcData.run.phase = savedPhase; tcData.run.live = savedLive; tcData.run.timeline = savedTimeline;
     tcData.todo = savedTodo;
+    tcLive();
+  }
+  // 面板收起时，按钮旁边的 #tc-mini 是「在跑什么」唯一看得见的地方：阶段名与秒数
+  // 在这里，按钮文字里仍然不带（不然按钮宽度一抖，右边的用量条就要重排）。
+  {
+    const savedMini = {phase: tcData.run.phase, timeline: tcData.run.timeline,
+                       inputs: tcData.run.inputs, live: tcData.run.live};
+    const mini = () => document.getElementById('tc-mini');
+    check(!!mini(), '缺少折叠态简报节点 #tc-mini');
+    const meterBefore = ctxMeterEl.getBoundingClientRect().width;
+    const barH = tc('bar').getBoundingClientRect().height;
+    if (!tcPanel.hidden) tc('hide').click();
+    check(tcPanel.hidden, '任务中心未收起');
+    tcData.run.live = true;
+    tcData.run.phase = 'tool';
+    tcData.run.timeline = [{kind:'tool', detail:'edit_file', at: Date.now()/1000 - 4}];
+    tcData.run.inputs = [];
+    tcLive();
+    check(!mini().hidden && mini().textContent.includes('● 执行工具 · edit_file ·')
+      && /· \d+s ·/.test(mini().textContent),
+      '折叠态简报没显示在跑的工具：' + JSON.stringify(mini().textContent));
+    // 空间够时把本轮预算也写上（就是面板第一行去掉上下文占用那一截）。
+    {
+      const text=mini().textContent;
+      check(text.includes('模型调用') && text.includes('工具 '),
+        '折叠态简报缺本轮预算：'+text);
+      check(!text.includes('上下文'), '折叠态简报不该重复上下文占用：'+text);
+    }
+    check(!tc('open').textContent.includes('执行工具'),
+      '阶段名又回到按钮文字里了：' + tc('open').textContent);
+    // 提示类事件不抢这一行，跟面板里同一套判断
+    tcData.run.phase = 'time_reminder';
+    tcData.run.timeline.push({kind:'time_reminder', detail:'已运行 300s', at: Date.now()/1000});
+    tcLive();
+    check(mini().textContent.includes('执行工具') && !mini().textContent.includes('时间提醒'),
+      '提示类事件抢了折叠态简报：' + mini().textContent);
+    // 还没发出去的引导接在后面
+    tcData.run.inputs = ['改成中文'];
+    tcLive();
+    check(mini().textContent.includes('引导待发送 1 条'),
+      '折叠态简报没报待发引导：' + mini().textContent);
+    // 秒表在收起状态下也走，不然秒数会冻住
+    check(tcTimer !== null, '收起后秒表被停了，折叠态简报的秒数不会走');
+    // 简报内容变长变短都不许挪动用量条，也不许改变底栏高度（这就是当初把阶段名
+    // 从按钮里拿掉的原因，现在要在这里守住）。
+    tcData.run.inputs = [];
+    tcLive();
+    const meterAfter = ctxMeterEl.getBoundingClientRect().width;
+    check(Math.abs(meterAfter - meterBefore) < 1,
+      '简报把用量条挤窄了：' + meterBefore + ' -> ' + meterAfter);
+    check(tc('bar').getBoundingClientRect().height === barH,
+      '简报改变了底栏高度：' + barH + ' -> ' + tc('bar').getBoundingClientRect().height);
+    check(mini().getBoundingClientRect().height <= 20, '折叠态简报折行了');
+    // 回合结束后简报只说状态（再加预算），秒表停掉
+    tcData.run.live = false;
+    tcData.run.phase = 'ended';
+    tcLive();
+    check(mini().textContent.startsWith('○ 回合结束') && tcTimer === null,
+      '回合结束后简报或秒表没停：' + JSON.stringify(mini().textContent) + ' timer=' + tcTimer);
+    // 展开后不重复显示（面板里已经有那三行）
+    tcShow(0, false);
+    check(mini().hidden, '面板展开时还在显示折叠态简报');
+    tcData.run.phase = savedMini.phase; tcData.run.timeline = savedMini.timeline;
+    tcData.run.inputs = savedMini.inputs; tcData.run.live = savedMini.live;
     tcLive();
   }
   tcData.run.budget={...tcData.run.budget,max_seconds:1000};
@@ -1136,8 +1289,31 @@ CHECK = r'''
   check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('200s/1000s ·'),
     '有上限的耗时显示 '+tc('live').textContent);
   tcSummary(tcData.run,'abcd5678');
-  check(tc('summary').textContent.includes('耗时 200s/1000s'),'全局摘要耗时应带上限 '+tc('summary').textContent.slice(0,200));
   check(tc('summary').querySelector('details')?.open===false,'全局摘要默认收起');
+  // 摘要折叠标题换成「估算 token 构成」，不再和实时状态第一行重复上下文/耗时。
+  {
+    const run = tcData.run;
+    const savedParts = {parts: run.parts, schema: run.schema_tokens, task: run.task_tokens};
+    run.parts = {system: 963, user: 4257, assistant: 73448, tool: 169693};
+    run.schema_tokens = 6437;
+    run.task_tokens = 0;
+    tcSummary(run, 'abcd5678');
+    const fold = tc('summary').querySelector('details');
+    const head = fold.firstElementChild;
+    check(head.textContent.startsWith('估算 tokens '), '摘要标题不是估算 token 构成：' + head.textContent);
+    check(!head.textContent.includes('上下文') && !head.textContent.includes('耗时'),
+      '摘要标题又和第一行重复了：' + head.textContent);
+    check(head.textContent.includes('工具结果 169.7k') && head.textContent.includes('回复 73.4k'),
+      '摘要标题缺分段构成或没按大小排：' + head.textContent);
+    check(!head.textContent.includes('任务 '), '值为 0 的分段不该占地方：' + head.textContent);
+    check(head.title.includes('系统 963') && head.title.includes('工具结果 169693'),
+      '摘要标题缺精确数字的悬停提示：' + head.title);
+    check(!fold.textContent.includes('估算 tokens · 系统'),
+      '展开区里还留着一份估算构成：' + fold.textContent.slice(0, 200));
+    check(fold.textContent.includes('上下文详情'), '展开区缺上下文详情入口');
+    run.parts = savedParts.parts; run.schema_tokens = savedParts.schema; run.task_tokens = savedParts.task;
+    tcSummary(run, 'abcd5678');
+  }
   // 折叠的摘要那行和上面三行实时状态之间要留出空隙，不能贴着。
   {
     const gap=parseFloat(getComputedStyle(tc('summary')).marginTop)||0;
@@ -1154,7 +1330,7 @@ CHECK = r'''
     check(!!sumFold().querySelector('.tc-badge')===false, '摘要标题行仍有徽章');
     check(sumFold().textContent.includes('近期异常及重试 · 1'),
       '异常未列进明细：'+sumFold().textContent.slice(0,200));
-    // 用户点开后，耗时每秒刷新不得把折叠块重建/收回
+    // 用户点开后，耗时刷新不得把折叠块重建/收回，也不得改标题（标题只记估算构成）。
     sumFold().open = true;
     const nodeBefore = sumFold();
     const headBefore = nodeBefore.firstElementChild.textContent;
@@ -1163,8 +1339,8 @@ CHECK = r'''
     const nodeAfter = sumFold();
     check(nodeAfter === nodeBefore && nodeAfter.open,
       '耗时刷新重建或收起了用户展开的摘要');
-    check(nodeAfter.firstElementChild.textContent !== headBefore,
-      '耗时未原地刷新：'+headBefore+' -> '+nodeAfter.firstElementChild.textContent);
+    check(nodeAfter.firstElementChild.textContent === headBefore,
+      '耗时又进了摘要标题：'+headBefore+' -> '+nodeAfter.firstElementChild.textContent);
     nodeAfter.open = false;
     tcData.run.timeline = saved;
     tcSummary(tcData.run,'abcd5678');
@@ -1959,6 +2135,93 @@ CHECK = r'''
     check(added.includes('已恢复会话 aaaa0003') && added.includes('原工作区已不存在'),
       '/session restore 缺少缺失工作区提示：'+added.slice(0,200));
     api=priorApi;loadSessions=priorLoad;
+  }
+  // 消息显示区的布局规范：一串不同类型的块铺在一起，检查三条线。
+  // 放在最后，因为它会切到一格新会话，改动 logEl 指向。
+  {
+    visit('layout');
+    logEl.textContent='';
+    const ts='2026-12-19T01:02:03.000Z';
+    addUserMessage('问题',[],false,ts);
+    addThinkingBlock('先看现状',1200);
+    addToolDetail('[read_file] {"path":"a.py"}','lay-1','read_file',{path:'a.py'});
+    addToolResult('ok','lay-1',120,ts,null,{ok:true});
+    addMarkdown('回答正文',[],ts);
+    addLine('tool','/session list');
+    addLine('warning','⚠ 提醒');
+    addLine('error','⚠ 报错');
+    appendCompactBlock({text:'上下文已压缩',summary:'摘要'},logEl);
+    addUserMessage('下一轮',[],false,ts);
+    const track=logEl, box=track.getBoundingClientRect();
+    const lineLeft=box.left+parseFloat(getComputedStyle(track).paddingLeft);
+    check(getComputedStyle(track).rowGap==='10px','消息区未用统一的 10px 间距：'+getComputedStyle(track).rowGap);
+    const leftAligned=[...track.children].filter(n=>!n.matches('.msg.user'));
+    check(leftAligned.length>=7,
+      '消息区块类型不全：'+leftAligned.length+' '+[...track.children].map(n=>n.className).join('|'));
+    for(const node of leftAligned){
+      const cs=getComputedStyle(node), rect=node.getBoundingClientRect();
+      const start=rect.left+parseFloat(cs.borderLeftWidth)+parseFloat(cs.paddingLeft);
+      check(Math.abs(start-lineLeft-12)<1,
+        '内容左缘不在 12px 这条线上：'+node.className+' '+(start-lineLeft));
+      check(cs.marginTop==='0px'&&cs.marginBottom==='0px',
+        '块自带上下 margin，间距不受 gap 控制：'+node.className+' '+cs.marginTop+'/'+cs.marginBottom);
+      check(cs.maxWidth===(innerWidth<=760?'98%':'95%'),
+        '左对齐块宽度上限不统一：'+node.className+' '+cs.maxWidth);
+    }
+    const kids=[...track.children];
+    for(let i=1;i<kids.length;i++){
+      const gap=kids[i].getBoundingClientRect().top-kids[i-1].getBoundingClientRect().bottom;
+      // 用户消息上方多 4px，把新一轮提问和上一轮回答分开。
+      const want=kids[i].matches('.msg.user')?14:10;
+      check(Math.abs(gap-want)<1,'块间距不是 '+want+'px：'+(kids[i-1].className||'?')+' -> '+(kids[i].className||'?')+' '+gap);
+    }
+    for(const cls of ['.warning','.error']){
+      const note=track.querySelector(cls), style=getComputedStyle(note);
+      check(style.borderLeftWidth==='2px','提醒条缺左侧色条：'+cls+' '+style.borderLeftWidth);
+      check(style.backgroundColor!=='rgba(0, 0, 0, 0)','提醒条没有底色，混在卡片里看不出来：'+cls);
+    }
+    // 思考块是过程信息，不能比正文更抢眼：标题文字跟工具行一样是次级灰
+    // （--text-muted），紫色只留给 ◇ 图标和虚线竖线。
+    {
+      const block=track.querySelector('.thinking-block');
+      const sum=block.querySelector('summary');
+      const muted=getComputedStyle(track.querySelector('.tool-detail')).color;
+      check(getComputedStyle(sum).color===muted,
+        '思考块标题颜色比正文还亮，抢焦点：'+getComputedStyle(sum).color+' vs '+muted);
+      const icon=getComputedStyle(sum,'::before').color;
+      check(icon!=='rgb(0, 0, 0)'&&icon!==getComputedStyle(sum).color,
+        '思考块的菱形图标没保留紫色标识：'+icon);
+      check(getComputedStyle(block).borderLeftColor!==getComputedStyle(sum).color,
+        '思考块的虚线竖线没保留紫色标识');
+    }
+    // 表单控件兜底：没被组件规则写到的 button/select/input/textarea 必须跟着
+    // 主题走，不能掉回浏览器默认的浅色（白底/浅灰底 + 黑字）。
+    {
+      const probe=document.createElement('div');
+      probe.innerHTML='<button type="button">b</button><select><option>o</option></select>'
+        +'<textarea></textarea><input type="text"><input type="checkbox">';
+      document.body.appendChild(probe);
+      const [btn,sel,ta,ti,cb]=[...probe.children];
+      // 用页面上一个写着 var(--surface-2) 的元素当参照，不写死具体色值，
+      // 浅色/深色主题都能比。
+      const ref=document.createElement('div');
+      ref.style.background='var(--surface-2)';
+      document.body.appendChild(ref);
+      const surface2=getComputedStyle(ref).backgroundColor;
+      const darkPage=getComputedStyle(document.body).backgroundColor!=='rgb(255, 255, 255)';
+      for(const [node,name] of [[btn,'button'],[sel,'select'],[ta,'textarea'],[ti,'input']]){
+        const cs=getComputedStyle(node);
+        check(cs.color!=='rgb(0, 0, 0)',
+          '裸 '+name+' 的文字还是浏览器默认黑色，没跟主题：'+cs.color);
+        check(cs.backgroundColor===surface2,
+          '裸 '+name+' 的底色没跟主题：'+cs.backgroundColor+' 应为 '+surface2);
+        if(darkPage) check(cs.backgroundColor!=='rgb(255, 255, 255)'&&cs.backgroundColor!=='rgb(239, 239, 239)',
+          '深色主题下裸 '+name+' 还是浅底：'+cs.backgroundColor);
+      }
+      check(parseFloat(getComputedStyle(cb).borderTopWidth)===0,
+        '勾选框被套上了输入框的边框：'+getComputedStyle(cb).borderTopWidth);
+      ref.remove(); probe.remove();
+    }
   }
   console.log('BENBEN_UI_OK');
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
