@@ -14756,11 +14756,17 @@ def _annotate_workspace_group(
     一个仓库只有一个组（工作区 = 用户指的那个目录），"这条会话是在哪个
     分支的 worktree 里跑的"另用 worktree_branch 标在会话行上。以前每个
     worktree 都登记成独立工作区，侧栏会冒出好几个同名的组。
+
+    同一条会话行还要知道「它所在目录当前在哪个分支上」：正常仓库工作区
+    （主分支）也标一个 `⎇ 分支` 小标签，字段是 workspace_branch；worktree
+    里跑的接着用 worktree_branch（前端只画一个标签，优先 worktree 那个）。
     """
     root = str(row.get("workspace") or "")
     row["workspace_group"] = root
     row["workspace_group_name"] = ""
     row["worktree_branch"] = ""
+    row["workspace_branch"] = ""
+    row["workspace_detached"] = False
     if not root:
         return
     if cache is not None and root in cache:
@@ -14769,7 +14775,13 @@ def _annotate_workspace_group(
         info = _git_repo_info(root)
         if cache is not None:
             cache[root] = info
-    if not info.get("is_git") or not info.get("worktree"):
+    if not info.get("is_git"):
+        return
+    # 只要目录是 git 仓库（git 管理可用）就带上当前分支，主分支的会话
+    # 和 worktree 的会话一视同仁；detached HEAD 时 branch 是短 sha。
+    row["workspace_branch"] = info.get("branch") or ""
+    row["workspace_detached"] = bool(info.get("detached"))
+    if not info.get("worktree"):
         return
     group = info.get("repo_root") or root
     # 仓库那个工作区还在表里才归过去。仓库工作区被删掉（或从来没登记）时
@@ -24648,6 +24660,13 @@ def _git_branches(root: str) -> dict[str, Any]:
         check=False,
     )
     local: list[dict[str, Any]] = []
+    # 被 worktree 检出的分支单独标出来：git 既不让切过去也不让删（-D 也不行），
+    # 界面上要先把那个 worktree 移除。
+    try:
+        trees = _git_worktree_list(root).get("worktrees") or []
+    except GitError:
+        trees = []
+    in_worktree = {row["branch"]: row["path"] for row in trees if row.get("branch")}
     for line in out.splitlines():
         parts = line.split("\x00")
         if not parts or not parts[0]:
@@ -24657,6 +24676,7 @@ def _git_branches(root: str) -> dict[str, Any]:
             "upstream": parts[1] if len(parts) > 1 else "",
             "subject": parts[2] if len(parts) > 2 else "",
             "current": parts[0] == info["branch"],
+            "worktree": in_worktree.get(parts[0], ""),
         })
     _code, out, _err = _git_run(
         root,
@@ -24733,6 +24753,12 @@ def _git_checkout(
     """Switch branches, or create one (optionally from *start*, e.g. origin/x)."""
     _git_require_repo(root)
     clean = _git_validate_branch(root, branch)
+    if not create:
+        # git 不让切到一个正被别的 worktree 检出的分支，报错还是英文的；
+        # 这里换成能照着做的中文提示（前端也会提前把「切换」按钮拿掉）。
+        used = _git_branch_worktree(root, clean)
+        if used:
+            raise GitError(f"分支 {clean} 正在 worktree 里被检出（{used}），要先移除那个 worktree")
     args = ["checkout", "-b", clean]
     if create:
         if start is not None and str(start).strip():
@@ -24904,14 +24930,45 @@ def _git_push(
     }
 
 
+def _git_branch_worktree(root: str, branch: str) -> str:
+    """这个分支在哪个 worktree 里被检出（没有就空串）。
+
+    git 不让删除一个「已被某个 worktree 检出」的分支（`-D` 也不行），也不让
+    切到它。以前不查这个，点「删除」→ git 报错→ 问「强制删除」→ 同样是这个
+    错，用户只能干瞪眼。现在分支列表里带上 worktree 字段，前端直接给出
+    「先移除 worktree」的路。
+    """
+    try:
+        rows = _git_worktree_list(root).get("worktrees") or []
+    except GitError:
+        return ""
+    for row in rows:
+        if row.get("branch") == branch:
+            return row.get("path") or ""
+    return ""
+
+
 def _git_branch_delete(root: str, branch: Any, force: bool = False, confirm: bool = False) -> dict[str, Any]:
     info = _git_require_repo(root)
     clean = _git_validate_branch(root, branch)
     if clean == info["branch"]:
         raise GitError("不能删除当前所在的分支")
+    used = _git_branch_worktree(root, clean)
+    if used:
+        raise GitError(f"分支 {clean} 正在 worktree 里被检出（{used}），先移除那个 worktree 再删分支")
     if force and confirm is not True:
         raise GitError("强制删除分支需要二次确认")
-    _git_run(root, ["branch", "-D" if force else "-d", clean], timeout=GIT_TIMEOUT_WRITE)
+    code, out, err = _git_run(
+        root, ["branch", "-D" if force else "-d", clean],
+        timeout=GIT_TIMEOUT_WRITE, check=False,
+    )
+    if code != 0:
+        detail = _git_clip((err or out).strip())
+        # -d 最常见的拒绝是「还有没合并的提交」，换成中文，前端弹窗里
+        # 靠这条提示决定要不要再问一次强制删除。
+        if "not fully merged" in detail:
+            raise GitError(f"分支 {clean} 还有没合并的提交")
+        raise GitError(detail or f"退出码 {code}")
     _git_cache_clear(root)
     return {"branch": clean, "force": bool(force)}
 
@@ -49679,7 +49736,9 @@ option { background: var(--surface); color: var(--text); }
 .bot-row:hover .bot-gear { opacity: 1; }
 .bot-row .bot-gear:hover { color: var(--text-strong); }
 .bot-chip { font-size: var(--fs-sm); opacity: .75; margin-right: 2px; }
-.worktree-chip { font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap; }
+/* 会话行上的分支标签：worktree 与普通仓库工作区（主分支）共用，worktree
+   那条额外带 worktree-chip 类，便于区分与测试。 */
+.branch-chip, .worktree-chip { font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap; }
 
 .bot-layout { display: grid; grid-template-columns: 210px 1fr; gap: var(--sp-4); align-items: start; }
 .bot-side { display: flex; flex-direction: column; gap: var(--sp-2); border-right: 1px solid var(--divider-soft); padding-right: var(--sp-3); max-height: 64vh; }
@@ -53805,8 +53864,9 @@ function tcLive() {
   // 预算那一截（不含上下文占用）：面板第一行和收起时的简报共用，两边不会不一致。
   const budget=r.budget||{};
   const elapsedText=tcElapsedText(r);
+  // 开头写「本轮耗时」：光一个 `31s/∞` 看不出是什么，用户要猜是模型耗时还是预算。
   const budgetText=r.turn
-    ?`${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`:'';
+    ?`本轮耗时 ${elapsedText} · 模型调用 ${budget.model_calls||0}/${budget.max_model_calls||'∞'} · 工具 ${budget.tool_calls||0}/${budget.max_tool_calls||'∞'}`:'';
   tcMini(r,tone,phaseText,actDetail,actSecs,budgetText);
   // 秒数每秒都得走，面板收起时也要（按钮旁边那段简报在数秒），所以定时器在
   // 上面那一堆之前就管：面板开着时跟以前一样，收起后不再白停表。
@@ -58246,24 +58306,30 @@ function wsgitBranches(status, branches) {
       tcNode(line, "span", "当前", "wk-tag");
       continue;
     }
+    if (branch.worktree) {
+      // 这个分支正被某个 worktree 检出：git 既不让切过去也不让删（-D 也不行）。
+      // 以前照样给「切换」「删除」，点了只会收到一句 git 的英文报错，再点
+      // 「强制删除」还是同一个错。现在只给一条可行的路：先移除 worktree。
+      const tag = tcNode(line, "span", "worktree", "wk-tag");
+      tag.title = branch.worktree;
+      tcButton(line, "删除", async () => {
+        if (!await askConfirm({
+          title: "移除 worktree 并删除分支 " + branch.name + "？",
+          body: "这个分支正被 worktree 检出：\n" + branch.worktree
+            + "\n\ngit 不允许删除（或切到）正被 worktree 检出的分支，得先把那个 worktree 移除。"
+            + "worktree 里有未提交改动时 git 会拒绝移除。",
+          okText: "移除 worktree 并删除",
+        })) return;
+        if (!await wsgitRemoveWorktree(branch.worktree, false)) return;
+        await wsgitDeleteBranchFlow(branch.name, false);
+      });
+      continue;
+    }
     tcButton(line, "切换", async () => {
       const data = await wsgitWrite("checkout", { branch: branch.name }, "已切到 " + branch.name);
       if (data) await wsgitLoad();
     });
-    tcButton(line, "删除", async () => {
-      if (!await askConfirm({
-        title: "删除分支 " + branch.name + "？",
-        body: "只会删除本地分支。已合并的分支可以直接删；没合并的需要再确认一次。",
-      })) return;
-      const err = await wsgitDeleteBranch(branch.name, false);
-      if (!err) return;
-      // -d 拒绝未合并的分支：问清楚再用 -D。
-      if (await askConfirm({
-        title: "强制删除 " + branch.name + "？",
-        body: "git 拒绝删除它：\n" + err + "\n\n强制删除会丢掉这条分支上还没合并的提交。",
-        okText: "强制删除",
-      })) await wsgitDeleteBranch(branch.name, true);
-    });
+    tcButton(line, "删除", () => wsgitDeleteBranchFlow(branch.name, true));
   }
   if (branches.remote && branches.remote.length) {
     tcNode(box, "div", "远端分支", "modal-note");
@@ -58284,6 +58350,24 @@ function wsgitBranches(status, branches) {
       });
     }
   }
+}
+
+// 删除本地分支的两步确认：先普通删（-d），git 拒绝（多半是还有没合并的提交）
+// 再问一次强制删除（-D）。ask=false 用于「已经确认过一次」的场景（移除 worktree
+// 并删分支那次弹窗已经说清楚要做什么）。
+async function wsgitDeleteBranchFlow(name, ask) {
+  if (ask && !await askConfirm({
+    title: "删除分支 " + name + "？",
+    body: "只会删除本地分支。已合并的分支可以直接删；没合并的需要再确认一次。",
+  })) return;
+  const err = await wsgitDeleteBranch(name, false);
+  if (!err) return;
+  // -d 拒绝未合并的分支：问清楚再用 -D。
+  if (await askConfirm({
+    title: "强制删除 " + name + "？",
+    body: "git 拒绝删除它：\n" + err + "\n\n强制删除会丢掉这条分支上还没合并的提交。",
+    okText: "强制删除",
+  })) await wsgitDeleteBranch(name, true);
 }
 
 async function wsgitDeleteBranch(name, force) {
@@ -59784,13 +59868,21 @@ function sessionRowEl(s) {
     chip.title = owner ? ("机器人：" + owner.name) : "机器人";
     title.appendChild(chip);
   }
-  // 在 worktree 里跑的会话：标上分支名（组还是仓库那一组，不单独成组）。
-  if (s.worktree_branch) {
-    const chip = document.createElement("span");
-    chip.className = "worktree-chip";
-    chip.textContent = "⎇ " + s.worktree_branch;
-    chip.title = "worktree：" + (s.workspace || "");
-    title.appendChild(chip);
+  // 分支标签：普通仓库工作区（主分支）写 `⎇ 分支`，在 worktree 里跑的
+  // 会话多挂一个 `worktree` 后缀（和组头 `⎇ main · worktree` 一个写法），
+  // 否则只写分支名的话，主分支会话和 worktree 会话长得一模一样，看不出
+  // 这条会话是同一个工作空间下另开的 worktree。
+  {
+    const branch = s.worktree_branch || s.workspace_branch || "";
+    if (branch) {
+      const inWorktree = !!s.worktree_branch;
+      const chip = document.createElement("span");
+      chip.className = "branch-chip" + (inWorktree ? " worktree-chip" : "");
+      chip.textContent = "⎇ " + branch + (inWorktree ? " · worktree" : "");
+      chip.title = (inWorktree ? "worktree：" : "分支 · ")
+        + (s.workspace || "") + (s.workspace_detached ? "（detached HEAD）" : "");
+      title.appendChild(chip);
+    }
   }
   title.appendChild(document.createTextNode(s.title));
   const meta = document.createElement("span");

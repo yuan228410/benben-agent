@@ -217,6 +217,20 @@ agent._annotate_workspace_group(row, agent._workspace_names_snapshot())
 check("worktree session groups under the repo workspace",
       agent._workspace_key(row["workspace_group"]) == agent._workspace_key(str(repo)), row)
 check("worktree session carries its branch", row["worktree_branch"] == "wt/one", row)
+# 主分支（普通仓库工作区）的会话也要带当前分支：侧栏行上同样有 ⎇ 标记。
+main_row = {"workspace": str(repo)}
+agent._annotate_workspace_group(main_row, agent._workspace_names_snapshot())
+check("main-branch session carries its branch",
+      main_row["workspace_branch"] == main_branch and not main_row["worktree_branch"], main_row)
+check("main-branch session is not flagged detached",
+      main_row["workspace_detached"] is False, main_row)
+# 不是 git 仓库的工作区不带分支标记（没开 git 管理就不画标签）。
+plain = base / "plain"
+plain.mkdir(parents=True, exist_ok=True)
+plain_row = {"workspace": str(plain)}
+agent._annotate_workspace_group(plain_row, agent._workspace_names_snapshot())
+check("non-git workspace carries no branch",
+      plain_row["workspace_branch"] == "" and plain_row["worktree_branch"] == "", plain_row)
 
 trees = agent._git_worktree_list(str(repo))["worktrees"]
 row = next((t for t in trees if os.path.realpath(t["path"]) == os.path.realpath(wt["path"])), None)
@@ -273,6 +287,29 @@ raises("unknown start is refused",
        lambda: agent._git_worktree_add(str(repo), "wt/nope", start="no-such-branch"), "找不到")
 raises("option-looking start is refused",
        lambda: agent._git_worktree_add(str(repo), "wt/nope2", start="--orphan"), "起点不合法")
+
+# 分支正被某个 worktree 检出时：git 既不让删（-D 也不行）也不让切过去。
+# 分支列表带上 worktree 字段，界面才能提前给出「先移除 worktree」这条路，
+# 而不是让人点「强制删除」再吃同一个错。
+listing = agent._git_branches(str(repo))
+wt_row = next(row for row in listing["local"] if row["name"] == from_base["branch"])
+check("branch list flags the worktree holding it",
+      wt_row["worktree"] == from_base["path"], wt_row)
+check("free branch carries no worktree",
+      next(row for row in listing["local"] if row["name"] == "base-line")["worktree"] == "",
+      listing["local"])
+raises("deleting a worktree branch explains why",
+       lambda: agent._git_branch_delete(str(repo), from_base["branch"], force=True, confirm=True),
+       "正在 worktree 里被检出")
+raises("checking out a worktree branch explains why",
+       lambda: agent._git_checkout(str(repo), from_base["branch"]), "正在 worktree 里被检出")
+agent._git_worktree_remove(str(repo), from_base["path"], force=True, confirm=True)
+check("branch deletes once its worktree is gone",
+      agent._git_branch_delete(str(repo), from_base["branch"], force=True, confirm=True)["branch"]
+      == from_base["branch"], from_base)
+check("branch list clears the worktree flag afterwards",
+      next(row for row in agent._git_branches(str(repo))["local"]
+           if row["name"] == "base-line")["worktree"] == "", agent._git_branches(str(repo))["local"])
 
 # ---- 4. stage / discard -------------------------------------------------
 print("== stage 与丢弃 ==")

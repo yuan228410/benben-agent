@@ -1047,7 +1047,7 @@ CHECK = r'''
   tcData.run.live=false;
   tcData.run.budget={elapsed:200,max_seconds:0,tool_calls:3,max_tool_calls:1000,model_calls:2,max_model_calls:0};
   tcRender();
-  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('200s/∞ · 模型调用 '),
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 200s/∞ · 模型调用 '),
     '预算行应标注模型调用 '+tc('live').textContent);
   // 第一行自带小徽标（耗时/预算）+ 上下文占用（原来只在折叠摘要里）
   {
@@ -1242,7 +1242,7 @@ CHECK = r'''
     // 空间够时把本轮预算也写上（就是面板第一行去掉上下文占用那一截）。
     {
       const text=mini().textContent;
-      check(text.includes('模型调用') && text.includes('工具 '),
+      check(text.includes('本轮耗时 ') && text.includes('模型调用') && text.includes('工具 '),
         '折叠态简报缺本轮预算：'+text);
       check(!text.includes('上下文'), '折叠态简报不该重复上下文占用：'+text);
     }
@@ -1286,7 +1286,7 @@ CHECK = r'''
   }
   tcData.run.budget={...tcData.run.budget,max_seconds:1000};
   tcRender();
-  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('200s/1000s ·'),
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 200s/1000s ·'),
     '有上限的耗时显示 '+tc('live').textContent);
   tcSummary(tcData.run,'abcd5678');
   check(tc('summary').querySelector('details')?.open===false,'全局摘要默认收起');
@@ -1905,6 +1905,48 @@ CHECK = r'''
     wsgitClose();await wsgitOpen('/tmp/plain');
     check(!el('wsgit-uninit').hidden && !el('wsgit-init').hidden && el('wsgit-body').hidden,'未初始化面板显示不对');
     wsgitClose();
+    // 分支正被某个 worktree 检出：git 不让删也不让切（-D 同样不行）。
+    // 界面要标出 worktree、不给「切换」，并把「删除」改成先移除 worktree。
+    {
+      const priorApi2=api, priorConfirm2=askConfirm;
+      const calls2=[];
+      const branchList={ok:true,branch:'main',detached:false,remote:[],
+        local:[{name:'main',upstream:'origin/main',subject:'',current:true,worktree:'/tmp/repo'},
+               {name:'wt-e5e91b4d',upstream:'',subject:'',current:false,
+                worktree:'/home/u/.benben-agent/worktrees/repo-abc123/wt-e5e91b4d'},
+               {name:'feature/clean',upstream:'',subject:'',current:false,worktree:''}]};
+      api=async(path,body)=>{
+        calls2.push([path,body]);
+        if(path==='/api/git/status')return statusFixture;
+        if(path==='/api/git/branches')return branchList;
+        if(path==='/api/git/worktrees')return {ok:true,worktrees_dir:'/home/u/.benben-agent/worktrees',root:'/tmp/repo',worktrees:[]};
+        if(path==='/api/git/worktree_remove')return {ok:true,path:body.path,out:''};
+        if(path==='/api/git/branch_delete')return {ok:true,branch:body.branch,force:!!body.force};
+        throw Error(path);};
+      askConfirm=async()=>true;
+      await wsgitOpen('/tmp/repo');await tick();await tick();
+      const rows=[...el('wsgit-branches').querySelectorAll('.wk-row')];
+      const wtRow=rows.find(r=>r.textContent.includes('wt-e5e91b4d'));
+      const freeRow=rows.find(r=>r.textContent.includes('feature/clean'));
+      check(!!wtRow && wtRow.textContent.includes('worktree'),
+        'worktree 里的分支没标出来：'+(wtRow&&wtRow.textContent));
+      check(![...wtRow.querySelectorAll('button')].some(b=>b.textContent.includes('切换')),
+        '被 worktree 占用的分支不该给「切换」（git 会拒绝）：'+wtRow.textContent);
+      check([...freeRow.querySelectorAll('button')].some(b=>b.textContent.includes('切换')),
+        '普通分支应有「切换」按钮：'+freeRow.textContent);
+      // 点删除：先弹确认（说明要先移除 worktree），再走 worktree_remove + branch_delete
+      [...wtRow.querySelectorAll('button')].find(b=>b.textContent.includes('删除')).click();
+      await tick();await tick();await tick();
+      const order=calls2.filter(c=>c[0]==='/api/git/worktree_remove'||c[0]==='/api/git/branch_delete')
+        .map(c=>c[0]);
+      check(order[0]==='/api/git/worktree_remove' && order[1]==='/api/git/branch_delete',
+        '删除被 worktree 占用的分支应先移除 worktree 再删分支：'+JSON.stringify(order));
+      const removed=calls2.find(c=>c[0]==='/api/git/worktree_remove');
+      check(removed && removed[1].path.includes('wt-e5e91b4d') && removed[1].confirm!==true,
+        '移除 worktree 的请求不对：'+JSON.stringify(removed&&removed[1]));
+      askConfirm=priorConfirm2; api=priorApi2;
+      wsgitClose();
+    }
     // 任务中心 git 行 + 回合历史里的分支记录
     api=async(path,body)=>{gitCalls.push([path,body]);
       if(path==='/api/git/status')return {...statusFixture,workspace:'/tmp/repo'};
@@ -2053,17 +2095,28 @@ CHECK = r'''
       git:{available:true,is_git:true,branch:'main',repo_root:'/tmp/repo',worktree:false}}];
     sessionRows=[
       {uuid:'s1',title:'主分支会话',workspace:'/tmp/repo',workspace_group:'/tmp/repo',
-       workspace_name:'repo',workspace_group_name:'repo',worktree_branch:''},
+       workspace_name:'repo',workspace_group_name:'repo',worktree_branch:'',
+       workspace_branch:'main',workspace_detached:false},
       {uuid:'s2',title:'worktree 会话',workspace:'/tmp/wt',workspace_group:'/tmp/repo',
-       workspace_name:'wt',workspace_group_name:'repo',worktree_branch:'feat/x1'},
+       workspace_name:'wt',workspace_group_name:'repo',worktree_branch:'feat/x1',
+       workspace_branch:'feat/x1',workspace_detached:false},
+      {uuid:'s3',title:'不在仓库的会话',workspace:'/tmp/plain',workspace_group:'/tmp/plain',
+       workspace_name:'plain',workspace_group_name:'plain',worktree_branch:'',
+       workspace_branch:'',workspace_detached:false},
     ];
     renderSessionRows();
     const heads=[...document.querySelectorAll('.session-workspace-head')];
-    check(heads.length===1 && heads[0].title==='/tmp/repo',
+    // 组按名字排序：「/tmp/plain」在「/tmp/repo」前；两个 worktree 会话都在 repo 组里。
+    check(heads.length===2 && heads.map(h=>h.title).join(',')==='/tmp/plain,/tmp/repo',
       'worktree 会话没归到仓库组：'+heads.map(h=>h.title).join(','));
-    const chips=[...document.querySelectorAll('.session .worktree-chip')];
-    check(chips.length===1 && chips[0].textContent==='⎇ feat/x1',
-      'worktree 会话缺分支 chip：'+chips.map(c=>c.textContent).join(','));
+    const chips=[...document.querySelectorAll('.session .branch-chip')];
+    check(chips.length===2
+      && chips[0].textContent==='⎇ main' && chips[0].classList.contains('branch-chip')
+      && !chips[0].classList.contains('worktree-chip')
+      && chips[1].textContent==='⎇ feat/x1 · worktree' && chips[1].classList.contains('worktree-chip'),
+      '主分支/worktree 会话的分支 chip 不对：'+chips.map(c=>c.className+':'+c.textContent).join(' | '));
+    check(document.querySelectorAll('.session').length===3 && chips.length===2,
+      '不是 git 仓库的会话不该有分支 chip：'+document.querySelectorAll('.session').length+' 行 / '+chips.length+' 个 chip');
     // 删除工作区：多选弹窗，默认全选 worktree
     workspaceSessionCounts={'/tmp/repo':1,'/tmp/wt':1};
     const calls=[]; let deleted=null;
@@ -2075,7 +2128,7 @@ CHECK = r'''
       if(path==='/api/workspace/delete'){deleted=body;return {ok:true,removed_sessions:2,worktrees_removed:['/tmp/wt'],worktrees_kept:[]};}
       throw Error(path);
     };
-    const head=()=>document.querySelector('.session-workspace-head');
+    const head=()=>document.querySelector('.session-workspace-head[title="/tmp/repo"]');
     const openMenu=async()=>{head().dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:20,clientY:20}));await tick();};
     await openMenu();el('workspace-delete').click();await tick();
     const boxes=[...el('prompt-choices').querySelectorAll('input[type=checkbox]')];
