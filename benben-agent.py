@@ -54843,7 +54843,7 @@ function tcElapsedSeconds(r) {
 function tcElapsedText(r) {
   const used=Math.round(tcElapsedSeconds(r));
   const limit=Number(r?.budget?.max_seconds)||0;
-  return `${used}s/${limit>0?Math.round(limit)+'s':'∞'}`;
+  return `${fmtSpan(used)}/${limit>0?fmtSpan(limit):'∞'}`;
 }
 // #tc-live 固定三行（预算 / 当前活动 / 正在做的待办）。行节点常驻、各自单行
 // 省略：以前是每秒钟用 textContent 整段重拼（带 \n），行数随"有没有最新活动"、
@@ -54910,7 +54910,7 @@ function tcMini(r,tone,phaseText,detail,secs,budgetText){
   if(r.turn&&phaseText){
     bits.push((marks[tone]||'')+' '+phaseText);
     if(detail) bits.push(detail);
-    if(secs!==null) bits.push(secs+'s');
+    if(secs!==null) bits.push(fmtSpan(secs));
   }
   if(pending) bits.push(pending);
   if(budgetText) bits.push(budgetText);
@@ -54945,8 +54945,8 @@ function tcLive() {
   const badgeKind=r.turn?(tcActiveKinds.has(r.phase)||tcEndKinds.has(r.phase)?r.phase:(latest?latest.kind:'')):'';
   const tone=tcTone(badgeKind), phaseText=badgeKind?(tcLabels[badgeKind]||badgeKind):'';
   // 工具的 detail 就是工具名，单看只有 "search" 不知道是什么，所以带上名字；
-  // 时间只写秒数：`执行工具 · search · 3s`。秒数从这件活动开始算，中间的
-  // 引导/提醒不影响它，看得出这个调用已经跑了多久。
+  // 时间走 fmtSpan：`执行工具 · search · 3s`，跑久了成了 `2 分 10 秒`。秒数从这件
+  // 活动开始算，中间的引导/提醒不影响它，看得出这个调用已经跑了多久。
   const actDetail=r.live&&latest&&latest.detail&&latest.detail!==(tcLabels[latest.kind]||latest.kind||'')
     ?String(latest.detail):'';
   const actSecs=r.live&&latest?Math.max(0,Math.round(nowSec-latest.at)):null;
@@ -54982,7 +54982,7 @@ function tcLive() {
     } else live.badge.textContent='';
   }
   live.actText.textContent=r.turn&&r.live&&latest
-    ?(actDetail?' · '+actDetail:'')+' · '+actSecs+'s':'';
+    ?(actDetail?' · '+actDetail:'')+' · '+fmtSpan(actSecs):'';
   // 第三行分两段，最多也就两段，所以一行总能写完：
   //   左段 = 要用户动手的（待批准/阻塞、还没发出去的引导）
   //   右段 = 最近一条提示（引导、时间提醒、提示/异常、文件修改、验证记录…）；
@@ -55043,13 +55043,19 @@ function todoClock(seconds) {
   if(!isFinite(ms)||ms<=0) return '';
   return formatMessageTime(new Date(ms).toISOString());
 }
-// 起止都有的耗时：秒 →「45s」「3 分钟」「1 小时 5 分」。
-function todoDuration(seconds) {
+// 任务中心里所有耗时都走这一个口径：`45s`、`1 分 30 秒`、`3 分钟`、`1 小时 5 分`。
+// 以前本轮耗时/上限/活动耗时/子代理耗时全是纯秒数（`本轮耗时 1204s/∞`），
+// 四位数读不出是多久。一分钟以内仍写秒：那几个数每秒都在跳，加单位只会更长。
+function fmtSpan(seconds) {
   const s=Math.max(0,Math.round(Number(seconds)||0));
   if(s<60) return s+'s';
-  const m=Math.round(s/60);
-  if(m<60) return m+' 分钟';
-  return Math.floor(m/60)+' 小时 '+(m%60)+' 分';
+  if(s<3600) {
+    const m=Math.floor(s/60), r=s%60;
+    return r ? m+' 分 '+r+' 秒' : m+' 分钟';
+  }
+  let h=Math.floor(s/3600), m=Math.round((s%3600)/60);
+  if(m===60) { h+=1; m=0; }
+  return m ? h+' 小时 '+m+' 分' : h+' 小时';
 }
 // 待办表单：标题 + 可选的「细节要求」（多行）。新增与修改共用同一套。
 async function todoFormAsk({heading, title, details, okText}, submit) {
@@ -55165,7 +55171,7 @@ function tcWork(t,sid) {
       if(startedAt) when.push('开始 '+startedAt);
       if(doneAt) when.push((row.status==='cancelled'?'取消 ':'完成 ')+doneAt);
       if(startedAt && doneAt && row.done_at>row.started_at)
-        when.push('用时 '+todoDuration(row.done_at-row.started_at));
+        when.push('用时 '+fmtSpan(row.done_at-row.started_at));
       if(when.length) tcNode(d,'div', when.join(' · '), 'todo-time');
     }
     if(row.batch || row.user_cancelled) tcButton(d,'恢复',()=>change({id,restore:true}));
@@ -55391,7 +55397,7 @@ function tcAgentsSig(r,sid) {
 function tcAgentsClock(r) {
   for (const el of tc('agents').querySelectorAll('span[data-clock]')) {
     const a = (r.agents||[]).find(x => x.id === el.dataset.clock);
-    if (a) el.textContent = tcAgentSpent(a, r) + 's';
+    if (a) el.textContent = fmtSpan(tcAgentSpent(a, r));
   }
 }
 function tcAgentCard(parent, a, sid, r, opts={}) {
@@ -55402,7 +55408,7 @@ function tcAgentCard(parent, a, sid, r, opts={}) {
   d.dataset.tone = tcTone(a.status);
   tcBadge(d.firstElementChild, a.status);
   const meta=tcNode(d,'div',`${a.id} · ${a.todo||'独立'} · ${a.profile||'自定义'} · ${a.model||'—'} · ${a.read_only==null?'待定':a.read_only?'只读':'可写（受审批限制）'}\n${a.steps}/${a.limit||'?'} 步 · ${a.usage?.total_tokens??'未知'} tokens · `);
-  const clock=tcNode(meta,'span',tcAgentSpent(a,r)+'s');
+  const clock=tcNode(meta,'span',fmtSpan(tcAgentSpent(a,r)));
   clock.dataset.clock=a.id;
   if (!archived && r.live && !a.end) tcButton(d,'停止',()=>tcAction('stop_agent',a.id,sid,r.turn));
   tcAgentTrace(d, a, archived ? 'h:' : '');

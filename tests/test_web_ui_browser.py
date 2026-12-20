@@ -1086,8 +1086,19 @@ CHECK = r'''
   tcData.run.live=false;
   tcData.run.budget={elapsed:200,max_seconds:0,tool_calls:3,max_tool_calls:1000,model_calls:2,max_model_calls:0};
   tcRender();
-  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 200s/∞ · 模型调用 '),
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 3 分 20 秒/∞ · 模型调用 '),
     '预算行应标注模型调用 '+tc('live').textContent);
+  // 耗时口径：不到一分钟写秒，往上转成分/秒、小时/分（以前本轮耗时一直是纯秒数）
+  {
+    const cases=[[0,'0s'],[45,'45s'],[59,'59s'],[60,'1 分钟'],[90,'1 分 30 秒'],
+                 [200,'3 分 20 秒'],[3599,'59 分 59 秒'],[3600,'1 小时'],
+                 [3900,'1 小时 5 分'],[7199,'2 小时'],[7180,'2 小时'],[36000,'10 小时']];
+    for (const [sec,want] of cases)
+      check(fmtSpan(sec)===want, `fmtSpan(${sec}) 应为 ${want}，实际 ${fmtSpan(sec)}`);
+    // 上限也走同一口径：1000s 不该写成 1000s
+    check(fmtSpan(1000)==='16 分 40 秒' && fmtSpan(900)==='15 分钟',
+      '上限换算不对 '+fmtSpan(1000)+' / '+fmtSpan(900));
+  }
   // 第一行自带小徽标（耗时/预算）+ 上下文占用（原来只在折叠摘要里）
   {
     const savedCtx = tcData.run.context;
@@ -1341,7 +1352,7 @@ CHECK = r'''
   }
   tcData.run.budget={...tcData.run.budget,max_seconds:1000};
   tcRender();
-  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 200s/1000s ·'),
+  check(tc('live').children[0].querySelector('.tc-live-text').textContent.startsWith('本轮耗时 3 分 20 秒/16 分 40 秒 ·'),
     '有上限的耗时显示 '+tc('live').textContent);
   tcSummary(tcData.run,'abcd5678');
   check(tc('summary').querySelector('details')?.open===false,'全局摘要默认收起');
@@ -1765,6 +1776,12 @@ CHECK = r'''
     const after=tc('agents').querySelector('span[data-clock="a1"]');
     check(after===clock && after.textContent!==before,
       '耗时未原地刷新 '+before+' -> '+(after&&after.textContent));
+    // 跑久了也转成「3 分 20 秒」，不再一直是纯秒数
+    a1.start=Date.now()/1000-200; tcData.run.last=Date.now()/1000;
+    tcRender();
+    const longClock=tc('agents').querySelector('span[data-clock="a1"]');
+    check(/^3 分 2\d 秒$/.test(longClock.textContent),
+      '长耗时的子代理仍显示纯秒数 '+longClock.textContent);
     a1.start=savedStart; tcData.run.last=savedLast; tcRender();
   }
   // api() 把服务端的 {"error": "..."} 拆成一句人话，别把整段 JSON 丢给用户
