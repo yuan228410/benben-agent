@@ -202,7 +202,7 @@ python3 benben-agent.py --shell "C:\Program Files\PowerShell\7\pwsh.exe"
 
 模型也能回答“有哪些 shell”“当前用哪个”。默认 shell 在启动时自动检测；模型按命令语法自己选 `run_command` 的 `shell` 参数，没有交互式切换命令。
 
-系统提示词只在启动时生成一次。模型通过 `list_shells` 和 `run_command` 返回的 `shell:` 行获取当前 shell。注意 `run_command` 工具描述里嵌入的可用 shell 列表是启动时的快照，需要最新列表时调用 `list_shells`。
+系统提示词只在启动时生成一次。模型通过 `run_command` 返回的 `shell:` 行获取当前 shell；`run_command` 的 `shell` 参数描述里写着默认 shell 和可用列表。`list_shells` 只在存在不止一种 shell 语法时（Windows 的 pwsh/cmd/git-bash）才暴露，需要最新列表时调它。
 
 ### 提示词按开关分段注入
 
@@ -294,6 +294,7 @@ Windows 乱码处理：
 | `-i, --image` | 无 | 给任务附加图片，可重复，最多 4 张、单张 10 MB |
 | `--confirm` / `--no-confirm` | 关 | 是否在写文件和会修改状态的命令前询问；只读命令从不询问，`--yes` 是 `--no-confirm` 的别名 |
 | `--no-shell` | 关 | 禁用 `run_command` |
+| `--no-http` | 关 | 禁用 `http_request`（也可用配置文件 `defaults.http_enabled=false`；提示词里的联网段一起去掉） |
 | `--shell` | `auto` | shell：`auto`、`pwsh`、`powershell`、`git-bash`、`cmd`、`bash`、`zsh`、`sh` 或绝对路径 |
 | `--no-shell-fallback` | 关 | 当前 shell 不认识命令时，不自动尝试其他 shell |
 | `--gui-use` / `--no-gui-use` | 关 | 启用屏幕工具（截图、窗口、点击、滚动、拖拽、输入、剪贴板、OCR）；需要图形会话和平台辅助工具，定时任务里始终不提供 |
@@ -778,14 +779,14 @@ notes
 - 派发步数可调低但不能超过预设上限。多步任务最后一次请求用于整理已有结果；子代理会检测重复探查，较长历史中优先缩短早期大段工具输出。
 - 设置 → 任务子代理 → **工具权限**：逐项勾选，自动保存。Markdown 的 frontmatter 也可写 `tools: ["search", "read_file"]`，`tools: []` 表示不给任何工具。未指定时同名覆盖继承内置清单，自定义预设默认仅 5 个本地读取工具（已有未指定清单的自定义预设也适用，需要执行命令或编辑文件请明确勾选）。复制预设保留所选工具。禁用后仍可在设置中重新启用。
 - 内置 `summarize` 仅有 `list_dir`、`glob`、`search`、`read_file`、`read_files`；`explore` 再加 `read_file_outline`、`read_symbol`；`review` 在探索基础上增加 `get_changes` 和 `diagnostics`。默认均不含命令和网络请求。审查外部 diff 时请传入差异或提供可读文件。
-- `spawn_task` 和 `spawn_tasks` 都取预设清单、父会话可用工具、子代理权限的交集。请求和执行共用这份清单，传 `read_only=false` 不能放宽只读预设。未选预设的临时任务仍按会话权限与只读规则过滤，不套用上述角色清单。工具选择不是操作系统沙箱，开放命令工具不等于限制了命令内部可做的事。
+- `spawn_task` 取预设清单、父会话可用工具、子代理权限的交集。请求和执行共用这份清单，传 `read_only=false` 不能放宽只读预设。未选预设的临时任务仍按会话权限与只读规则过滤，不套用上述角色清单。工具选择不是操作系统沙箱，开放命令工具不等于限制了命令内部可做的事。批量（旧的 `spawn_tasks`）已并入同一个工具：给 `tasks` 列表即可（最多 8 个并行，`max_parallel` 默认 4）；旧名 `spawn_tasks` 仍可 dispatch，只是不再单独暴露给模型。
 - 文件名必须全小写：`AA.md` 和 `aa.md` 会归一到同一个名字，后读到的那个随机覆盖另一个、而磁盘上留两份。不规范的文件名在读取时跳过并打警告，改个名就能用。
 - 覆盖是**按字段**的：只写 `enabled: false` 不会抹掉 `description` 和 `instructions`。
 - `spawn_task` 的 `profile` 参数描述里会列出可用预设的名字和用途。只列这一句，`instructions` 不进主模型上下文——那是子代理自己的提示词。超过约 1200 字符时折成「… and N more」而不是丢掉，模型得知道还有别的才会去问。
 - 传了不存在的 `profile` 会**报错并列出可用名字**，不再静默忽略。以前模型以为自己要了 `audit`（只读、80 步），实际拿到的是默认值，而且无从察觉。
 - 子代理的系统提示词 = 固定基础规则（不要问用户、要给证据、失败要说进展）+ 运行时信息（工作目录、步数预算、只读限制）+ 预设的 `## 工作方式`。后两段都是运行时拼的：以前只给基础规则，只读子代理会先去试 `write_file` 白花一轮，也不知道自己还剩几步。
 - 预设名只能用 `a-z0-9_-`，且必须以字母或数字开头；读写两边同一条规则，手写的怪文件名在读的时候就被拒掉，而不是等第一次写回才失败。
-- 模型可以通过 `manage_task_profile` 工具（`list`/`save`/`delete`）在对话里建预设，适合“以后就按这套流程审代码”这种要求。三道限制：十个内置角色均**不能通过该工具修改或删除**；工具**只在非只读的普通会话里**提供，定时任务和子代理都拿不到（子代理尤其不能改自己跑在什么定义下）；工具描述里写明只在用户明确要求时调用。
+- 模型可以通过 `manage_task_profile` 工具（`list`/`save`/`delete`）在对话里建预设，适合“以后就按这套流程审代码”这种要求。**默认关闭**（和 `create_bot` 一样属于配置类工具）：在设置 → 子代理页勾选「允许模型管理子代理预设」（或配置里 `defaults.manage_task_profile=true`）后才出现。三道限制：十个内置角色均**不能通过该工具修改或删除**；工具**只在非只读的普通会话里**提供，定时任务和子代理都拿不到（子代理尤其不能改自己跑在什么定义下）；工具描述里写明只在用户明确要求时调用。
 
 ## 图片识别与生成：用另一个模型实现的工具
 
@@ -1913,7 +1914,7 @@ Web 在输入框上方提供「任务中心」入口（Alt+T）。桌面端可�
 /agents stop <实例或批次 ID>       请求停止（执行中可从 Web 或 TUI 操作）
 ```
 
-待办每项必填 `title`，可选 `details`（具体内容，换行原样保留，只在展开时显示）。每次带 `changes` / `rules` 的 `todo` 调用都要带当前 `version`（乐观锁，面板上点一下也会 +1）；对不上就整批拒收并说明差在哪：漏传是 `todo needs version=7: call todo with no changes to read the list…`，传旧值是 `todo version conflict: you sent 6, current is 7 — …`，比存储还新（文件被换或清过）是 `todo version 99 is newer than the stored one (7); …`，类型不对是 `todo version must be an integer…`；提示里都给出版本号和下一步（先不带 `changes` 读一次再重发同样的改动），不做自动重试。`id` 找不到时也分成三种情况说明：计划/目标镜像出来的行（`plan:<plan>:<step>` / `goal:<goal>:<ms>`）提示改用 `update_plan_step` / `update_goal_progress`；已归档的行（`already archived (batch N)`，只读，用户在面板里恢复）；以及真的不存在（`unknown todo id 't99': current ids are …`，并列出当前 id）。`evidence` 与顶层 `summary` 一直可用，但**默认不强制**：打开设置页的「待办完成需证据、清单结束需总结」（对应 `defaults.todo.strict`，默认 `false`）后，标 `completed` 必须带 `evidence`、清单全部结束时必须带顶层 `summary`，否则拒收并提示还差什么；关着时少了也不会多一轮模型调用。总结跟批次一起归档，历史批次里仍能看到；用户手动操作不受这两条限制。Web 面板里 details / 证据 放在折叠块里（默认只显示标题一行）；当前清单的**总结**直接接在待办列表末尾的一段（带「总结」小标题和分隔线，不用点开就能看到结论），归档后的批次总结仍是折叠块。
+待办每项必填 `title`，可选 `details`（具体内容，换行原样保留，只在展开时显示）。每次带 `changes` / `rules` 的 `todo` 调用都要带当前 `version`（乐观锁，面板上点一下也会 +1）；对不上就整批拒收并说明差在哪：漏传是 `todo needs version=7: call todo with no changes to read the list…`，传旧值是 `todo version conflict: you sent 6, current is 7 — …`，比存储还新（文件被换或清过）是 `todo version 99 is newer than the stored one (7); …`，而正好多 1（把「成功后 +1」误当成要自己加 1，历史上真实发生过）单独说 `todo version 8 is one ahead of the stored one (7); send the version from your last todo result (7) as-is, do not add 1 yourself…`，类型不对是 `todo version must be an integer…`；提示里都给出版本号和下一步（先不带 `changes` 读一次再重发同样的改动），不做自动重试。`version` 参数描述里也写明「用上一次 todo 返回的值，别自己加 1」。`id` 找不到时也分成三种情况说明：计划/目标镜像出来的行（`plan:<plan>:<step>` / `goal:<goal>:<ms>`）提示改用 `update_plan_step` / `update_goal_progress`；已归档的行（`already archived (batch N)`，只读，用户在面板里恢复）；以及真的不存在（`unknown todo id 't99': current ids are …`，并列出当前 id）。`evidence` 与顶层 `summary` 一直可用，但**默认不强制**：打开设置页的「待办完成需证据、清单结束需总结」（对应 `defaults.todo.strict`，默认 `false`）后，标 `completed` 必须带 `evidence`、清单全部结束时必须带顶层 `summary`，否则拒收并提示还差什么；关着时少了也不会多一轮模型调用。总结跟批次一起归档，历史批次里仍能看到；用户手动操作不受这两条限制。Web 面板里 details / 证据 放在折叠块里（默认只显示标题一行）；当前清单的**总结**直接接在待办列表末尾的一段（带「总结」小标题和分隔线，不用点开就能看到结论），归档后的批次总结仍是折叠块。
 
 普通待办全部结束后，下次新增时自动归档上一批；仍有待办、进行中或阻塞项时继续追加。手动归档只移走结束项，不影响 Plan/Goal。历史按批次保留原 ID 和证据，恢复后重新计入进度；取消项不计入进度。Web 任务中心默认折叠结束项，展开历史才加载历史详情，可逐条恢复，或在批次标题行勾选整批后批量删除；清空历史需要确认，且不会重用 ID。清空或删除会移除已归档待办及其证据，不删除聊天、文件或独立运行记录；用户取消标题的摘要值仍阻止模型重建同名项，用户可以主动重新添加。
 
@@ -2515,7 +2516,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 - 单轮中相同查询及结果、相同失败以 1–3 轮为周期重复，3 个周期提醒改变方法，6 个周期停止本轮。成功写入、成功命令、后台任务查询等打断计数，不自动重试副作用。
 - Web 上下文 → **任务与变化**：最近请求与约束摘录、近期执行、文件检查状态、当前会话后台任务和进程内变化。摘要最多保留 12 个近期文件，单次写入记录前 20 项；压缩提示最多带 4 项。记录不是授权或实时磁盘扫描。检查结果按文件版本关联，后续编辑重置检查状态；`run_command(observe_paths=[...])` 仅关联观察文件与退出码，不代表测试覆盖。版本关联限 10 MiB 以内普通文件。
 - `/context` 汇总显示工具定义字节数、部分参数错误的字段类型及启动/磁盘源码摘要。`restart required` 表示启动时与当前磁盘源码不同，应手动重启；不会自动重载。Web `/status` 也显示该信息。
-- `job_output` 的 `wait_for=exit` 忽略未读输出，`output` 有未读数据就返回，`either` 无游标时等新输出、有游标时等未读数据。任务退出、取消或等待超时均结束等待。默认 `auto` 无游标等退出、有游标等未读数据。
+- `job_output` 的 `wait_for=exit` 忽略未读输出，`output` 有未读数据就返回，`either` 无游标时等新输出、有游标时等未读数据。任务退出、取消或等待超时均结束等待。默认 `auto` 无游标等退出、有游标等未读数据。省略 `id` 列出当前会话的后台任务（`job_list` 已并入，旧名字 dispatch 仍可用）。
 - 同一用户回合内重复读取仍执行磁盘读取；仅在本次请求内存在相同参数、相同完整结果（至少 512 字符）时缩短出站副本。会话仍保存原结果，压缩边界后不沿用旧引用。
 - `/context` 和 Web 上下文汇总按模型、协议、工具展示当前上下文最近 1000 条带统计的工具结果。首次成功按工具是否正常返回统计，不代表命令退出码为零或任务完成；重试识别限显式批次重试及同轮近期相同失败参数。结果 Token 是保留文本的估算，不是接口计费。统计不跨已压缩丢弃的历史。
 - `read_symbol`、`read_file_outline` 可指定 `language`。Python 使用 AST；Node.js、JS/TS、C#、Java、Go、C/C++、Rust、Bash、PowerShell、Batch、Lua、Ruby、PHP 等返回词法候选，需核对边界。Node.js 支持 `.js/.mjs/.cjs`、Node Shebang、常见 CommonJS 导出及 ESM 声明。
@@ -2542,12 +2543,10 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `multi_edit` | 按顺序跨文件原子替换。每项使用自己的 `path` 或工具级默认路径。匹配失败时列出各文件首个失败序号和依赖项；若返回 `batch_id`，可用该 ID 和 `edits: [{"index":3,"old_string":"修正后的原文"}]` 一次修正所有失败项，不重发其他编辑。重试重新校验所有文件和审批。批次限当前工作区及会话，内存最多 16 批，10 分钟失效，仅可领取一次；超过 256 项或序列化超过 512 KiB 时不缓存 | `--confirm` 时询问 |
 | `undo` | 把文件恢复到上一次 write_file / edit_file / multi_edit 之前的内容。这三个工具覆盖已有文件后尽力保存原文快照，所以改错了不必靠 git 回滚。`run_command` 改的文件没有快照，撤不了；快照被撤销消耗，同一个 id 不能要两次 | `--confirm` 时询问 |
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
-| `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询） | 无 |
+| `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询）。**省略 `id` 就是列出当前会话的后台任务**（原 `job_list` 已并入） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
-| `job_list` | 列出后台任务的状态、已运行时间和命令 | 无 |
 | `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字） | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
-| `list_shells` | 列出检测到的 shell 和当前 shell | 无 |
-| `list_shells` | 列出可用 shell 与当前值 | 无 |
+| `list_shells` | 列出可用 shell 与当前值（只在存在不止一种 shell 语法时才提供，如 Windows 的 pwsh/cmd/git-bash；POSIX 下可用列表已写在 `run_command` 的 `shell` 参数描述里） | 无 |
 | `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
 | `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |
 | `click` | 移动鼠标并点击，支持左中右键、双击、窗口相对坐标（需 `--gui-use`） | `--confirm` 时询问 |
@@ -2598,12 +2597,13 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `list_episodes` | 列出情景记忆文件（仅启用记忆时提供） | 无 |
 | `read_episode` | 读取情景记忆文件（仅启用记忆时提供） | 无 |
 | `generate_daily_episode` | 生成自动日总结（仅启用记忆时提供） | 计划模式严格只读 |
-| `spawn_task` | 派生独立上下文的子任务执行探索/审查/总结，主会话只收最终结论 | 无（只读子代理不询问） |
-| `spawn_tasks` | 并行派生 2-8 个独立子任务，统一收集结果；单个失败不影响其余，父回合取消会级联取消 | 无（只读子代理不询问） |
-| `search_tools` | 按名称/描述搜索当前工具列表，可选返回完整 JSON schema；工具很多时用于定位正确的工具 | 无 |
-| `manage_task_profile` | 在对话里创建/列出/删除 `spawn_task` 的预设（内置预设不可改不可删；只读会话与定时任务不提供） | 无 |
+| `spawn_task` | 派生独立上下文的子任务执行探索/审查/总结，主会话只收最终结论。单个用 `task`；批量用 `tasks`（最多 8 个并行，`max_parallel` 默认 4），单个失败不影响其余，父回合取消会级联取消 | 无（只读子代理不询问） |
+| `search_tools` | 按名称/描述搜索当前工具列表，可选返回完整 JSON schema。只在工具列表撑大（≥30 个，如接了 MCP）时才提供 | 无 |
+| `manage_task_profile` | 在对话里创建/列出/删除 `spawn_task` 的预设（内置预设不可改不可删；只读会话与定时任务不提供；需在设置 → 子代理页勾选「允许模型管理子代理预设」或 `defaults.manage_task_profile=true`，默认关） | 无 |
 
-全部功能开启时共 76 个工具（按执行、计划、长期目标等状态的工具名并集统计，不含 MCP 动态注入的工具）。单次请求只提供当前模式、配置与权限允许的子集。
+全部功能开启时共 74 个工具（按执行、计划、长期目标等状态的工具名并集统计，不含 MCP 动态注入的工具）。单次请求只提供当前模式、配置与权限允许的子集。
+
+工具按需暴露（省 schema token）：`search_tools` 只在工具总数达到 30 以上（例如接了 MCP）时才给；`list_shells` 只在存在不止一种 shell 语法时（Windows 的 pwsh/cmd/git-bash）才给，POSIX 下的可用列表已经写在 `run_command` 的 `shell` 参数描述里；`manage_task_profile` 默认关，和 `create_bot` 一样在设置 → 子代理页（勾选「允许模型管理子代理预设」，与机器人页的 create_bot 开关同构）或配置 `defaults.manage_task_profile=true` 后才出现；`http_request` 可用 `--no-http` 或 `defaults.http_enabled=false` 整体关掉，关掉后不给 schema、dispatch 拒绝、提示词里的联网段也一起去掉。`spawn_tasks` 已并入 `spawn_task` 的 `tasks` 批量参数，旧名字仍可 dispatch。
 
 审批列的含义：
 
@@ -2809,7 +2809,7 @@ python3 tests/run_all.py
 - 交互模式下网络/API 错误只打印原因并保留历史，不会退出；可以直接重试，或 `/exit` 后用 `-c` 恢复。
 - 网页使用 SSE 传输，流式关闭时会在完整响应后一次性返回；只适合本机单用户使用，不做多用户隔离。
 - 网页里 assistant 输出的远程 `https` 图片会直接加载，会向图片服务器暴露本机 IP；上传的图片以 base64 写入会话文件，带图会话会明显变大。
-- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成；需要实时列表时调用 `list_shells`。
+- `run_command` 工具描述里嵌入的可用 shell 列表在启动时生成；存在多种语法时（Windows）才会额外暴露 `list_shells`，POSIX 下可用列表已经写在 `shell` 参数描述里。
 - 计划模式永远严格只读：写工具不暴露，非只读命令在 dispatch 层拒绝；需要一次性副作用时用 `request_side_effect` 明确申请。
 - 切换计划模式会重建系统提示词和工具列表，击穿一次 prompt 缓存。
 - 机器人的人设和行为准则是**纯文本注入**，Markdown 语法不会渲染成结构化指令给模型——模型看到的是原文，这一点是刻意的（渲染反而丢信息）。

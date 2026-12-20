@@ -668,16 +668,24 @@ check("delete 后不在 all_merged",
 check("delete 不存在的返回 not_found",
       _mtp(action="delete", name="never-existed").get("status") == "not_found")
 
-# 工具暴露范围：普通会话有，只读/定时/子代理没有
-check("普通会话有 manage_task_profile",
+# 工具暴露范围：默认关（配置类工具，和 create_bot 一致），开了开关后普通会话有，
+# 只读/定时/子代理没有
+check("默认会话不暴露 manage_task_profile（配置类工具默认关）",
+      "manage_task_profile" not in [t["function"]["name"]
+                                    for t in ba._build_tool_schemas(make_workspace())])
+_plain_ws = make_workspace()
+_plain_ws.manage_task_profile_enabled = True
+check("打开开关后普通会话有 manage_task_profile",
       "manage_task_profile" in [t["function"]["name"]
-                                for t in ba._build_tool_schemas(make_workspace())])
+                                for t in ba._build_tool_schemas(_plain_ws)])
 _ro_ws = make_workspace()
+_ro_ws.manage_task_profile_enabled = True
 _ro_ws.read_only = True
 check("只读会话没有 manage_task_profile",
       "manage_task_profile" not in [t["function"]["name"]
                                     for t in ba._build_tool_schemas(_ro_ws)])
 _sched_ws = make_workspace()
+_sched_ws.manage_task_profile_enabled = True
 _sched_ws.scheduled_run = True
 check("定时任务没有 manage_task_profile",
       "manage_task_profile" not in [t["function"]["name"]
@@ -783,6 +791,17 @@ ws_sched.scheduled_run = True
 tools_sched = ba._build_tool_schemas(ws_sched)
 names_sched = [t["function"]["name"] for t in tools_sched]
 check("定时任务无 spawn_task", "spawn_task" not in names_sched)
+
+print("\n== 11. spawn_tasks 并入 spawn_task（tasks 批量） ==")
+ws_merged = make_workspace()
+merged_names = [t["function"]["name"] for t in ba._build_tool_schemas(ws_merged)]
+check("spawn_tasks 不再单独暴露", "spawn_tasks" not in merged_names)
+_merged_schema = next(t for t in ba._build_tool_schemas(ws_merged)
+                      if t["function"]["name"] == "spawn_task")
+_merged_props = _merged_schema["function"]["parameters"]["properties"]
+check("spawn_task 带 tasks 批量参数",
+      "tasks" in _merged_props and "max_parallel" in _merged_props)
+check("spawn_task 不再强制 task", _merged_schema["function"]["parameters"]["required"] == [])
 
 # ---------------------------------------------------------------------------
 print()

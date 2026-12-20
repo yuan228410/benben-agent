@@ -1270,6 +1270,22 @@ def clone_shell_state(state: "ShellState") -> "ShellState":
     return ShellState(state.current, list(state.available))
 
 
+def shell_choice_available(state: "ShellState | None") -> bool:
+    """Whether there is a real choice of shell syntax to pick from.
+
+    bash and sh are both POSIX: the model writes the same command either way, so
+    list_shells adds nothing beyond the "available: ..." line already inside
+    run_command's shell parameter description. Only when two *kinds* exist
+    (Windows: pwsh / cmd / git-bash) does a separate listing help.
+    """
+    if state is None:
+        return False
+    kinds = {getattr(item, "kind", "") or item.name for item in state.available}
+    if not kinds and state.current is not None:
+        kinds = {state.current.kind or state.current.name}
+    return len(kinds) > 1
+
+
 def shell_choice_hint(state: "ShellState | None") -> str:
     """One-line summary of the shells a command may be run with."""
     if state is None:
@@ -4760,6 +4776,8 @@ def default_settings() -> dict[str, Any]:
         "shell": "auto",
         "shell_enabled": True,
         "shell_fallback": True,
+        # http_request 的全局开关：关掉后不给模型这个工具，提示词里的联网段也一起去掉。
+        "http_enabled": True,
         "gui": False,
         "confirm": False,
         "confirm_skip_paths": list(CONFIRM_SKIP_PATH_DEFAULTS),
@@ -4776,6 +4794,9 @@ def default_settings() -> dict[str, Any]:
         "skill_scripts": True,
         # 默认关闭，用户明确开启后才向模型提供 create_bot。
         "create_bot": False,
+        # 让模型自己增删改子代理预设（写 md 文件，属于配置改动）的开关。
+        # 和 create_bot 一样默认关：要改预设先去设置页，打开这个开关才交给模型。
+        "manage_task_profile": False,
         "schedule": False,
         "memory": False,
         "memory_daily": False,
@@ -4870,8 +4891,10 @@ LIVE_DEFAULT_KEYS = frozenset({
     "live_tick_seconds",
     "shell_enabled",
     "shell_fallback",
+    "http_enabled",
     "gui",
     "create_bot",
+    "manage_task_profile",
     "stream_idle_timeout",
     "stream_connect_timeout",
     "ssh",
@@ -5480,6 +5503,8 @@ def _normalize_defaults(
         "mcp",
         "ssh",
         "create_bot",
+        "manage_task_profile",
+        "http_enabled",
         "ssh_allow_insecure",
         "ssh_multiplex",
         "gui_allow_sensitive",
@@ -8122,6 +8147,8 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.skill_scripts = bool(pick("skill_scripts", True))
     # 模型创建机器人需要在设置里明确开启。
     args.create_bot = bool(pick("create_bot", False))
+    args.manage_task_profile = bool(pick("manage_task_profile", False))
+    args.http_enabled = bool(pick("http_enabled", True))
     args.schedule = bool(pick("schedule", False))
     args.memory = bool(pick("memory", False))
     args.memory_daily = bool(pick("memory_daily", False))
@@ -8229,6 +8256,8 @@ def settings_from_runtime(
         "shell": workspace.shell_state.current.path,
         "shell_enabled": bool(workspace.allow_shell),
         "shell_fallback": bool(workspace.shell_fallback),
+        "http_enabled": bool(workspace.allow_http),
+        "manage_task_profile": bool(workspace.manage_task_profile_enabled),
         "gui": bool(workspace.allow_gui),
         "confirm": bool(workspace.confirm),
         "confirm_skip_paths": list(workspace.confirm_skip_paths),
@@ -20880,6 +20909,12 @@ MEMORY_SCHEMAS: list[dict[str, Any]] = [
 
 
 
+# search_tools 只在工具列表被 MCP / 技能等撑大之后才值得暴露：默认那二十几个
+# 本来就在 schema 里，常驻它只是多一份描述（约 120 tokens/请求）。这个阈值
+# 是"明显多出东西了"的分界，够低于它说明全都在眼前，直接用名字挑就行。
+SEARCH_TOOLS_MIN_TOOLS = 30
+
+
 def tool_schemas(workspace: "Workspace") -> list[dict[str, Any]]:
     """Tool list for the workspace as the *current* session sees it.
 
@@ -20995,6 +21030,11 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
                 continue
             if skip_spawn and name in ("spawn_task", "spawn_tasks"):
                 continue
+            # spawn_tasks 已并入 spawn_task（tasks 参数），不再单独暴露；
+            # job_list 已并入 job_output（id 省略 = 列任务）。
+            # 两个旧名字 dispatch 仍可用。search_tools 在末尾帧按数量决定。
+            if name in ("spawn_tasks", "job_list", "search_tools"):
+                continue
             if name == "spawn_task":
                 tool = _with_profile_hint(tool, workspace)
             tools.append(tool)
@@ -21038,7 +21078,7 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
                 )
                 tools.append(tool)
                 break
-            if workspace.allow_shell:
+            if workspace.allow_shell and shell_choice_available(workspace.shell_state):
                 tools.append(copy.deepcopy(LIST_SHELLS_SCHEMA))
     else:
         tools = []
@@ -21047,6 +21087,12 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
             if name == 'todo' and (workspace.scheduled_run or workspace.plan_mode):
                 continue
             if name in ("spawn_task", "spawn_tasks") and workspace.scheduled_run:
+                continue
+            if name in ("spawn_tasks", "job_list", "search_tools"):
+                # spawn_tasks 并入 spawn_task（tasks 参数）；job_list 并入
+                # job_output（id 省略）；search_tools 末尾按需追加。
+                continue
+            if name == "http_request" and not workspace.allow_http:
                 continue
             if name == "spawn_task":
                 # 预设清单是运行时才知道的，写死在 TOOL_SCHEMAS 里就只能看到
@@ -21088,8 +21134,12 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
                     "starts there, so do not prefix it with cd <workspace>). "
                     + approval
                     + " Always estimate duration and set timeout_seconds. "
-                    "Do not run servers, daemons, tail -f, watch, or interactive programs "
-                    "in the foreground. Write the command in the syntax of the shell you "
+                    "Run commands that finish within timeout_seconds (tests, builds, "
+                    "greps, scripts) in the foreground: one call returns the final "
+                    "output. Use background=true only for servers, daemons, tail -f, "
+                    "watch, or interactive programs that outlive the call; then read "
+                    "them with job_output and stop them with job_cancel. "
+                    "Write the command in the syntax of the shell you "
                     f"select (default: {default_shell}). See the shell parameter for "
                     "available shells and selection rules."
                 )
@@ -21116,7 +21166,11 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
             "Use this to pick the right shell for a command when run_command's "
             "shell parameter lists several options."
         )
-        tools.append(list_shells)
+        # 只有在存在多种语法（Windows 的 pwsh/cmd/git-bash）时才给；
+        # POSIX 下 bash 和 sh 语法一样，shell 可选列表已经写在 run_command
+        # 的 shell 参数描述里了。
+        if shell_choice_available(workspace.shell_state):
+            tools.append(list_shells)
         if gui_enabled:
             for schema in GUI_SCHEMAS:
                 name = schema["function"]["name"]
@@ -21170,8 +21224,14 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
         tools.append(copy.deepcopy(CREATE_BOT_SCHEMA))
     # 管理预设是配置变更：写文件、改子代理行为。这段与 CREATE_BOT 一样在
     # if/else 之外，两个分支都会执行到这里，所以只读会话必须自己排除——
-    # 它不能被一个只读会话里的模型拿去改预设。
-    if not read_only and not workspace.scheduled_run and not plan_strict:
+    # 它不能被一个只读会话里的模型拿去改预设。默认也不给（和 create_bot
+    # 一致）：预设改不改由用户在设置页决定，declared 了才交给模型。
+    if (
+        not read_only
+        and not workspace.scheduled_run
+        and not plan_strict
+        and workspace.manage_task_profile_enabled
+    ):
         tools.append(copy.deepcopy(MANAGE_TASK_PROFILE_SCHEMA))
     if workspace.scheduler is not None and not workspace.scheduled_run and not plan_strict:
         tools.extend(SCHEDULE_SCHEMAS)
@@ -21213,6 +21273,13 @@ def _build_tool_schemas(workspace: "Workspace", *, preview_read_only: bool = Fal
         )
         if workspace.mcp.has_resources():
             tools.extend(copy.deepcopy(MCP_RESOURCE_SCHEMAS))
+    # search_tools 的用处是「在很长的工具列表里找工具」。默认那二十几个
+    # 本来就在 schema 里，常驻它只是多一份描述；只有 MCP / 技能等把列表
+    # 撑大（>= SEARCH_TOOLS_MIN_TOOLS）后才值得给。
+    if len(tools) >= SEARCH_TOOLS_MIN_TOOLS:
+        search_tools = _tool_schema_function("search_tools")
+        if search_tools is not None:
+            tools.append({"type": "function", "function": copy.deepcopy(search_tools)})
     return tools
 
 
@@ -21602,9 +21669,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "run_command",
             "description": (
                 "Run a shell command in the workspace root. Requires user approval. "
-                "Always estimate duration and set timeout_seconds. For long-running "
-                "servers, daemons, tail -f, watch, or interactive programs use "
-                "background=true instead of the foreground."
+                "Always estimate duration and set timeout_seconds. Commands that "
+                "finish within timeout_seconds (tests, builds, greps, scripts) run "
+                "in the foreground: one call returns the final output. Use "
+                "background=true only for servers, daemons, tail -f, watch or "
+                "interactive programs that outlive the call."
             ),
             "parameters": {
                 "type": "object",
@@ -21632,10 +21701,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "boolean",
                         "description": (
                             "Start the command as a background job and return "
-                            "immediately with a job id. Use this for servers and "
-                            "daemons instead of running them in the foreground. "
-                            "Read output with job_output, stop with job_cancel. "
-                            "Jobs are killed automatically after "
+                            "immediately with a job id. Only for servers, daemons, "
+                            "tail -f, watch or interactive programs that outlive a "
+                            "normal call. Do NOT background a test suite or build "
+                            "that finishes within timeout_seconds: run it in the "
+                            "foreground so one call returns the final output (a "
+                            "backgrounded suite costs extra job_output polling "
+                            "turns). Read output with job_output, stop with "
+                            "job_cancel. Jobs are killed automatically after "
                             f"{int(BACKGROUND_JOB_TIMEOUT)}s and never survive a restart."
                         ),
                     },
@@ -21650,17 +21723,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "job_output",
             "description": (
                 "Return the status and recent output of a background job started "
-                "with run_command(background=true). Pass wait_seconds to block until "
-                "the job exits (up to 120s) instead of polling; one call with "
-                "wait_seconds=60 usually replaces several turns. A server needs a "
-                "moment to bind its port: if the output is still empty, wait briefly "
+                "with run_command(background=true). Omit id to list this session's "
+                "background jobs with status and elapsed time. Pass wait_seconds to "
+                "block until the job exits (up to 120s) instead of polling; one call "
+                "with wait_seconds=60 usually replaces several turns. A server needs "
+                "a moment to bind its port: if the output is still empty, wait briefly "
                 "and read again instead of assuming the start failed. Stop the job "
                 "with job_cancel when done."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "Job id from run_command."},
+                    "id": {
+                        "type": "string",
+                        "description": (
+                            "Job id from run_command. Omit (or empty) to list the "
+                            "background jobs instead of reading one."
+                        ),
+                    },
                     "tail_chars": {
                         "type": "integer",
                         "description": "How many trailing characters to return. Default 4000.",
@@ -21673,7 +21753,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         ),
                     },
                 },
-                "required": ["id"],
+                "required": [],
             },
         },
     },
@@ -21891,17 +21971,17 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes (or send []) to read current rows; history/proof opt in to archives/evidence. Atomic patches: omit id to add a new row (the server assigns the next id, never invent one or continue numbering from an archived batch); pass an id you just read to update that row. Send current version on every call that changes anything. One in_progress. Give reasons for blocked/cancelled. Pass batch_title (top-level, not a row title inside changes) to name the batch — what this checklist is for; it becomes the panel heading and stays with the archived batch. A row with user_title or user_details was edited by the user: keep that text as-is and update only status; ask them if it needs changing. Rows with source=plan/goal are mirrors: change them with update_plan_step/update_goal_progress, not todo. Plan/Goal rows are read-only; archive/clear/restore/delete are user-only, not model patches.',
-         dict(version=dict(integer, description='Checklist version; REQUIRED whenever changes/rules are sent. 0 only before this session file was ever written; it NEVER resets — finishing and archiving a batch does not restart it. Each successful call bumps it by 1, so read again before a second call.'),
+        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (the one your last todo result returned; do not add 1). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
+         dict(version=dict(integer, description='Checklist version; required when changes/rules are sent. Send the version from your last todo result (a read, or a successful change response) as-is — do not add 1 yourself; a successful call returns the next version to send. 0 only before the first write; never resets (archiving does not).'),
               history=dict({'type':'boolean'}, description='Include archived batches (read-only).'),
               proof=dict({'type':'boolean'}, description='Include recorded file/command evidence per row.'),
-              batch_title=dict(string, description='Batch title shown on the checklist heading (and in history): what this batch is for. Separate from a row title inside changes.'),
+              batch_title=dict(string, description='Names the batch: becomes its heading and stays with the archive. Top-level, not per row.'),
               summary=dict(string, description='Final summary once every item is finished.'),
               changes=dict(type='array', items=dict(type='object', additionalProperties=False,
-              properties=dict(id=dict(string, description='Omit to ADD a new row (server assigns the id). Give an id only for a row that exists in the list you just read; ids from archived batches cannot be reused.'),
+              properties=dict(id=dict(string, description='Omit to add a row (server assigns the id). Otherwise give an id from the list you just read; archived ids cannot be reused.'),
                               title=string, status=dict(type='string', enum=list(TODO_STATES)), reason=string,
                               details=dict(string, description='Optional specifics shown when the row is expanded.'),
-                              evidence=dict(string, description='How you verified it; required when todo strict mode is on.'))))), []),
+                              evidence=dict(string, description='How you verified it; required in strict mode.'))))), []),
         ('read_symbol', 'Read Python definitions by name or Class.method, including decorators.',
          dict(path=string, symbols=strings, signatures_only={'type':'boolean'}, limit=integer), ['path','symbols']),
         ('diagnostics', 'Static Python/JSON/XML syntax and trailing whitespace checks; never runs code.',
@@ -21933,7 +22013,7 @@ def _register_code_tools():
         return value
 
     functions['read_files']['description'] = 'Read up to 20 files together, sharing 3000 lines. Errors inline.'
-    functions['read_file']['description'] = 'Choose lines (offset/limit), ranges (limit caps total lines), or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines. For multiple files use read_files.'
+    functions['read_file']['description'] = 'Pick ONE mode, never mix: line paging (offset/limit), line ranges, or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines per call; for several files use read_files.'
     props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix a version for edit_file line replacement. Hashes the whole file; default false.'}
     functions['edit_file']['parameters']['required'] = ['path', 'new_string']
     props('edit_file').update(version=string, start_line=integer, end_line=integer,
@@ -21954,14 +22034,34 @@ def _register_code_tools():
     props('undo')['batch'] = {'type':'boolean','description':'Restore entire multi-file batch; default false (one file).'}
     functions['undo']['description'] = 'Restore and consume one pre-edit checkpoint. Only file tools, not shell edits.'
     props('undo')['stamp']['description'] = 'Checkpoint id; omit for latest.'
-    functions['job_output']['description'] = 'Read recent background output and status. Use wait_seconds for completion instead of polling.'
+    functions['job_output']['description'] = 'Read recent background output and status. Omit id to list this session\'s background jobs with status and elapsed time. Use wait_seconds for completion instead of polling.'
     functions['http_request']['description'] = 'HTTP request with status, selected headers and body. Non-2xx returned normally. Redirect cookies last one call.'
-    for spec in (props('spawn_task'), props('spawn_tasks')['tasks']['items']['properties']):
+    # spawn_tasks 并入 spawn_task：单任务用 task，批量用 tasks（最多 8 个并行）。
+    # 模型只看到一个入口；旧的 spawn_tasks 名字 dispatch 仍可用。
+    merged_tasks = copy.deepcopy(props('spawn_tasks')['tasks'])
+    merged_tasks['description'] = (
+        'Batch: up to 8 independent subtask specs run in parallel. '
+        'Give either task or tasks, not both.'
+    )
+    props('spawn_task')['tasks'] = merged_tasks
+    props('spawn_task')['max_parallel'] = dict(
+        integer, description='Workers for a tasks batch (default 4, max 8).'
+    )
+    functions['spawn_task']['parameters']['required'] = []
+    functions['spawn_task']['description'] = (
+        'Run one subtask (task) or several (tasks, up to 8 in parallel), each '
+        'in its own isolated context; only the final text comes back. Use for '
+        'exploration, review or summarization that would otherwise consume the '
+        'main context window. Subtasks cannot spawn further subtasks.'
+    )
+    for spec in (props('spawn_task'), props('spawn_tasks')['tasks']['items']['properties'],
+                 props('spawn_task')['tasks']['items']['properties']):
         spec['allowed_paths'] = dict(strings, description='Exact workspace files for implement/docs. Omit for no scoped writes.')
         spec['allowed_symbols'] = dict(strings, description='Optional: further restrict edits to named Python symbols.')
         spec['allowed_commands'] = dict(strings, description='Exact foreground test/benchmark commands for verify/performance only.')
     props('spawn_task')['read_only']['description'] = 'Default true for ad hoc tasks. Cannot relax a read-only preset or parent.'
     props('spawn_tasks')['tasks']['items']['properties']['profile']['description'] = 'Same presets and restrictions as spawn_task.profile.'
+    props('spawn_task')['tasks']['items']['properties']['profile']['description'] = 'Same presets and restrictions as spawn_task.profile.'
     functions['spawn_tasks']['description'] = 'Run up to 8 independent isolated subtasks concurrently. Parent cancellation stops them.'
     props('search')['output']['description'] = 'content (default) or lines for file:line only.'
     props('search')['context']['description'] = 'Surrounding lines per match, 0-20.'
@@ -22007,7 +22107,7 @@ def _register_code_tools():
                           limit='Maximum number of lines, 1-3000. Omit or 0 = 3000.'),
         'read_files': dict(paths='Absolute, ~ or workspace-relative paths.'),
         'edit_file': dict(replace_all='All matches (default false).', symbol='Unique Python name or Class.method; read_symbol(with_version=true). Include decorators and indentation.'),
-        'run_command': dict(background='Servers/daemons: start and return job id; job_output/job_cancel. Killed after 600s or restart.'),
+        'run_command': dict(background='Servers/daemons/tail -f/watch/interactive only: start, return job id; read with job_output, stop with job_cancel. Killed after 600s or restart. Do NOT background a test suite or build that finishes within timeout_seconds — run it in the foreground.'),
         'job_output': dict(wait_seconds='Wait up to 120s; default 0.'),
         'spawn_task': dict(task='Isolated: include paths, goals and constraints.', model='Override profile/main model.', max_steps='Model calls: 1-500, default 50.'),
     }.items():
@@ -25394,6 +25494,15 @@ def _tool_display(status):
     if not status:
         return None
     state = status.get('state')
+    name = str(status.get('name') or '')
+    if name in ('job_cancel', 'job_output'):
+        # 这两个工具的 state 是「后台任务本身」的状态：killed / timed out 是
+        # job_cancel 的**正常成功结果**（取消掉了），也是 job_output 读到的
+        # 任务状态，不是工具调用失败。成败只看工具自己的 ok。
+        ok = status.get('ok')
+        if ok is None and not state:
+            return None
+        return dict(ok=ok, state=state, stats=status.get('edit_stats'))
     failed = state in ('failed','issues','error','timed out','killed') or bool(status.get('exit_code'))
     ok = False if failed else status.get('ok')
     if ok is None and not state:
@@ -32659,6 +32768,14 @@ def _todo_version_error(state, version) -> ToolError:
             "call todo with no changes to read it"
         )
     if version > current:
+        if version == current + 1:
+            # 最常见的一种：把「成功后版本会 +1」理解成要自己加 1。上一次
+            # todo 返回的 version 就是现在要发的值，不需要加。
+            return ToolError(
+                f"todo version {version} is one ahead of the stored one ({current}); "
+                f"send the version from your last todo result ({current}) as-is, "
+                "do not add 1 yourself — call todo with no changes to read it"
+            )
         # 比磁盘上的还新：多半是文件被清空/换了一个会话（version 重新从 0 起）。
         return ToolError(
             f"todo version {version} is newer than the stored one ({current}); "
@@ -35962,7 +36079,10 @@ class ShellToolsMixin:
         if mode not in ('exit','output','either'):
             raise ToolError('wait_for must be auto, exit, output or either')
         if not isinstance(id, str) or not id.strip():
-            raise ToolError("id must be a non-empty job id")
+            # job_list 已并入这个工具：不给 id 就是列出当前会话的后台任务
+            # （历史上 job_list 在 14 份会话里只被用过 1 次，模型总是知道自己
+            # 刚起了哪个 job；省掉一个工具名和一份 schema）。
+            return self.background_jobs.summary(self._job_owner())
         limit = max(200, min(int(tail_chars or 4000), BACKGROUND_JOB_OUTPUT_CHARS))
         job = self.background_jobs.get(id.strip(), self._job_owner())
         # 历史会话里 24 次 job_output 有 14 次拿到 running，每次都是一整轮
@@ -36124,6 +36244,8 @@ class HttpToolsMixin:
         curl plus a python one-liner can do this, but POSTing JSON, following
         redirects and reading response headers turns into a quoting mess fast.
         """
+        if not self.allow_http:
+            raise ToolError("the http_request tool is disabled")
         if not isinstance(url, str) or not url.strip():
             raise ToolError("url must be a non-empty string")
         url = url.strip()
@@ -36449,15 +36571,22 @@ class SubagentToolsMixin:
         read_only: bool | None = None,
         max_steps: int | None = None,
         allowed_paths=None, allowed_symbols=None, allowed_commands=None,
+        tasks: list[dict[str, Any]] | None = None,
+        max_parallel: int = 4,
     ) -> str:
-        """Spawn a subtask in an isolated context and return its final result.
+        """Spawn a subtask (or a batch of them) in isolated context(s).
 
-        The subtask runs with its own message history and tool set; the main
-        conversation sees only the final text. This keeps exploration, review,
-        and summarization work from consuming the main context window.
+        Single: ``task``. Batch: ``tasks`` (up to 8 specs, run in parallel,
+        delegated to spawn_tasks). The subtask runs with its own message
+        history and tool set; the main conversation sees only the final text.
         """
+        if tasks is not None:
+            # spawn_tasks 已并入这个工具：同一个入口，单任务 / 批量二选一。
+            if task:
+                raise ToolError("give either task or tasks, not both")
+            return self.spawn_tasks(tasks=tasks, max_parallel=max_parallel)
         if not isinstance(task, str) or not task.strip():
-            raise ToolError("task must be a non-empty string")
+            raise ToolError("task must be a non-empty string (or pass tasks=[...])")
         if self.config_loader is None:
             raise ToolError("spawn_task requires a config loader (not available in this context)")
         # Build a runner bound to this workspace. TaskSubagentRunner is
@@ -37602,6 +37731,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         live_max_lines: int = LIVE_MAX_LINES,
         live_tick_seconds: float = LIVE_TICK_SECONDS,
         allow_gui: bool = False,
+        allow_http: bool = True,
     ) -> None:
         self._root_default = os.path.realpath(root)
         self._edit_batches = OrderedDict()
@@ -37612,6 +37742,9 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         # expresses.
         self.confirm_skip_paths: tuple[str, ...] = CONFIRM_SKIP_PATH_DEFAULTS
         self.allow_shell = allow_shell
+        # http_request 的全局开关（--no-http / defaults.http_enabled）。
+        # 和 allow_shell 一样：关掉就既不给 schema，dispatch 也拒绝。
+        self.allow_http = allow_http
         # Screen tools stay off until asked for: they read the user's desktop
         # and, once input tools are in play, can drive it.
         self.allow_gui = allow_gui
@@ -37633,6 +37766,8 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         self.checkpoint_store: "CheckpointStore" = CheckpointStore()
         # 入口按 defaults.create_bot 设置，未配置时不暴露该工具。
         self.create_bot_enabled = False
+        # 入口按 defaults.manage_task_profile 设置，默认不暴露 manage_task_profile。
+        self.manage_task_profile_enabled = False
         self.allow_skill_scripts = allow_skill_scripts
         self.shell_state = shell_state or detect_shell_state()
         self.shell_fallback = shell_fallback
@@ -37875,6 +38010,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
             self.scheduled_run,
             self.allow_gui,
             self.allow_shell,
+            self.allow_http,
             self.allow_skill_scripts,
             self.skills_enabled,
             self.plan_mode,
@@ -37888,6 +38024,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
             self.skill_manager is not None,
             self.bot_store is not None,
             self.create_bot_enabled,
+            self.manage_task_profile_enabled,
             self.max_command_timeout,
             tuple(sorted(skills)),
             tuple(
@@ -38678,14 +38815,42 @@ TOOL_NAME_ALIASES: dict[str, str] = {
     "read_command": "run_command",  # 模型用它表示"只读地跑一条命令"，审批流程不变
 }
 TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
-    "run_command": {"cmd": "command", "timeout": "timeout_seconds", "timeout_ms": "timeout_seconds"},
+    "run_command": {
+        "cmd": "command", "commandline": "command", "command_line": "command",
+        "timeout": "timeout_seconds", "timeout_ms": "timeout_seconds",
+    },
     "read_file": {"file": "path", "file_path": "path"},
     "edit_file": {"file": "path", "file_path": "path"},
     "write_file": {"file": "path", "file_path": "path", "text": "content"},
-    "search": {"query": "pattern", "regex": "pattern", "dir": "path", "directory": "path"},
+    "search": {
+        "query": "pattern", "regex": "pattern", "dir": "path", "directory": "path",
+        "max_output": "max_results",
+    },
     "glob": {"dir": "path", "directory": "path"},
     "list_dir": {"dir": "path", "directory": "path"},
 }
+# 别名和 schema 属性名都按大小写不敏感比对：模型常把 command 写成 Command /
+# CommandLine（最近 8 份会话里有 102 次）。这只在模型还没给出正确拼写时才改名，
+# 不会覆盖它已经写对的参数。
+def _fold_argument_key(
+    key: str, props: "dict[str, Any]", aliases: "dict[str, str] | None"
+) -> "str | None":
+    folded = key.replace("-", "_").strip().lower()
+    if not folded:
+        return None
+    for wrong, right in (aliases or {}).items():
+        if wrong.lower() == folded:
+            return right
+    for prop in props:
+        if prop.lower() == folded:
+            return prop
+    return None
+
+
+# 只影响「回传多少内容」、不影响副作用的花样参数：工具自己没有这个参数、
+# 模型却带上了空占位或已知取值时直接丢掉，不为此浪费一轮。
+_COSMETIC_PLACEHOLDER_KEYS = frozenset({"output", "summary"})
+_KNOWN_OUTPUT_MODES = frozenset({"full", "tail", "summary", "auto", "compact", "content", "lines"})
 
 
 # Only omit placeholders where the handler has an unambiguous default.
@@ -38755,11 +38920,48 @@ def _normalize_tool_call(
                     fixed["timeout_seconds"] = max(1, int(float(value)) // 1000)
                 except (TypeError, ValueError):
                     pass
+    tool = canonical or name
+    props = _tool_schema_props(tool)
+    if props:
+        # 大小写/连字符写错的参数名（Command、CommandLine、Max-Results）折回 schema
+        # 里的正确拼写。只在目标名尚未出现时改名，模型已经写对的绝不覆盖。
+        renames: dict[str, str] = {}
+        for key in list(fixed):
+            if key in props:
+                continue
+            right = _fold_argument_key(key, props, aliases)
+            if right and right not in fixed:
+                renames[key] = right
+        for wrong, right in renames.items():
+            fixed[right] = fixed.pop(wrong)
+    # run_command 的 output 模式被写成了 summary 这个字段名（"summary": ""）：
+    # 空值直接丢弃；写了已知取值就当作 output。
+    if tool == 'run_command' and 'summary' in fixed:
+        value = fixed.pop('summary')
+        mode = str(value or '').strip().lower()
+        if mode in _KNOWN_OUTPUT_MODES and not fixed.get('output'):
+            fixed['output'] = mode
+    if tool == 'run_command' and 'output' in fixed:
+        # output 只决定回传多少内容、不改变副作用：值不认识时退回默认，
+        # 不值得为它多花一轮模型调用。
+        mode = str(fixed.get('output') or '').strip().lower()
+        if mode in _KNOWN_OUTPUT_MODES:
+            fixed['output'] = mode
+        else:
+            fixed.pop('output', None)
+    if props:
+        # 其它工具才有的回传参数（output/summary）被顺手带过来了：没有这个参数
+        # 的工具上，只要值是空占位或已知取值就丢掉，不让整次调用失败。
+        for key in list(fixed):
+            if key in props or key not in _COSMETIC_PLACEHOLDER_KEYS:
+                continue
+            value = fixed[key]
+            if value in (None, '') or str(value).strip().lower() in _KNOWN_OUTPUT_MODES:
+                fixed.pop(key, None)
     if defaults:
         for key in defaults.split():
             if key in fixed and (fixed[key] is None or (fixed[key] == '' and key in _EMPTY_DEFAULT_FIELDS)):
                 del fixed[key]
-    tool = canonical or name
     # 标量先按 schema 归一：后面这些按类型判断的规则要看到真正的类型。
     fixed = _coerce_scalar_arguments(tool, fixed)
     for key in _ZERO_CAPS.get(tool, ()):
@@ -49526,10 +49728,11 @@ option { background: var(--surface); color: var(--text); }
 .bot-intro-copy { min-width: 0; flex: 1; }
 .bot-intro-copy strong { color: var(--text-strong); font-size: var(--fs-md); }
 .bot-intro-copy .modal-note { margin: 4px 0 0; }
-.bot-intro-option { flex: 0 1 430px; min-width: 0; }
-.bot-intro-option .toggle { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font-size: var(--fs-sm); cursor: pointer; }
-.bot-intro-option .toggle:hover { border-color: var(--accent-border); }
-.bot-intro-option .field-hint { margin-top: 6px; }
+.bot-intro-option, .task-intro-option { flex: 0 1 430px; min-width: 0; }
+.bot-intro-option .toggle, .task-intro-option .toggle { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font-size: var(--fs-sm); cursor: pointer; }
+.bot-intro-option .toggle:hover, .task-intro-option .toggle:hover { border-color: var(--accent-border); }
+.bot-intro-option .field-hint, .task-intro-option .field-hint { margin-top: 6px; }
+.task-intro-option { margin: 0 0 10px; }
 .bots-page .bot-layout { grid-template-columns: 168px minmax(0, 1fr); gap: 14px; align-items: start; }
 .bots-page .bot-side { max-height: 72vh; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); gap: 8px; }
 .bots-page .bot-side #bot-list { padding-right: 2px; }
@@ -49593,6 +49796,7 @@ option { background: var(--surface); color: var(--text); }
   .bots-page .bot-side { max-height: 240px; }
   .bot-intro-card { flex-direction: column; }
   .bot-intro-option { flex: none; width: 100%; }
+  .task-intro-option { flex: none; width: 100%; }
   .settings-page .image-tool-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 600px) {
@@ -52528,8 +52732,11 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 
     <details class="settings-section" open>
       <summary>网络与 MCP</summary>
-      <div class="settings-hint">保存后下次启动生效；MCP 也可以在「MCP → 管理 MCP」里立即开关。</div>
+      <div class="settings-hint">「启用 http_request」保存后立即生效；MCP、Web host/port 下次启动生效；MCP 也可以在「MCP → 管理 MCP」里立即开关。</div>
       <div class="settings-grid">
+        <div class="form-row">
+          <label class="toggle"><input id="set-http-enabled" type="checkbox"> 启用 http_request（模型可发 HTTP 请求）</label>
+        </div>
         <div class="form-row">
           <label class="toggle"><input id="set-mcp" type="checkbox"> 启用 MCP</label>
         </div>
@@ -52681,6 +52888,12 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
               <div class="modal-note">
                 新增时可从角色模板开始，选择工具集并调整权限，点击「创建预设」后写入。已有预设自动保存至
                 <code>~/.benben-agent/task_profiles/</code>。删除内置角色的覆盖文件可恢复默认值。
+              </div>
+              <div class="task-intro-option">
+                <label class="toggle" title="关闭后模型不再看到 manage_task_profile 工具，只能在这里手动管理预设">
+                  <input id="set-manage-task-profile" type="checkbox" disabled> 允许模型管理子代理预设（manage_task_profile）
+                </label>
+                <div class="field-hint" id="manage-task-profile-status" role="status">全局开关，修改后自动保存。</div>
               </div>
               <div class="task-layout">
                 <div class="task-sidebar">
@@ -62602,6 +62815,7 @@ function settingsFields(defaults) {
   settingsSet("reasoning", d.reasoning);
   settingsSet("shell", d.shell);
   settingsSet("shell-enabled", d.shell_enabled);
+  settingsSet("http-enabled", d.http_enabled);
   settingsSet("gui", d.gui);
   settingsSet("gui-max-edge", d.gui_max_edge);
   settingsSet("gui-image-format", d.gui_image_format || "png");
@@ -62686,6 +62900,7 @@ function collectSettings() {
     reasoning: settingsText("reasoning") || null,
     shell: settingsText("shell") || "auto",
     shell_enabled: settingsBool("shell-enabled"),
+    http_enabled: settingsBool("http-enabled"),
     gui: settingsBool("gui"),
     gui_max_edge: settingsNumber("gui-max-edge"),
     gui_image_format: settingsText("gui-image-format") || "png",
@@ -63547,7 +63762,7 @@ function prefsPatch(page) {
   return patch;
 }
 function prefsRefresh() {
-  const busy=prefsSaving || !!botPermissionSaving;
+  const busy=prefsSaving || !!botPermissionSaving || !!manageTaskPermissionSaving;
   for(const tab of prefsTabs) {
     const count=prefsCount(tab.dataset.tab);
     if(count) tab.dataset.count=count; else delete tab.dataset.count;
@@ -63561,6 +63776,7 @@ function prefsRefresh() {
   settingsResetEl.disabled=busy||!prefsReady;
   settingsStatusEl.textContent=prefsMessages[prefsPage] || (count?'已修改 '+count+' 项':'');
   botPermission.disabled=busy||!prefsReady;
+  manageTaskPermission.disabled=busy||!prefsReady;
   taskSaveEl.disabled=taskProfileAddEl.disabled=!!taskWriting || !!taskDrafts.size;
   prefsById('bot-save').disabled=busy||!prefsCount('bots');
   compactConfigSaveEl.disabled=busy||!compactReady||!prefsCount('compact');
@@ -63687,6 +63903,32 @@ botPermission.onchange = async () => {
     prefsRefresh();
   }
 };
+// 子代理预设的管理开关放在「子代理」页，跟机器人页的 create_bot 开关同构：
+// 全局开关，改完自动保存。
+const manageTaskPermission = settingsInput('manage-task-profile');
+const manageTaskPermissionStatus = document.getElementById('manage-task-profile-status');
+let manageTaskPermissionSaving = null;
+manageTaskPermission.onchange = async () => {
+  if (manageTaskPermissionSaving || manageTaskPermission.disabled) return;
+  const enabled = manageTaskPermission.checked;
+  const previous = settingsData?.defaults?.manage_task_profile === true;
+  manageTaskPermission.disabled = settingsSaveEl.disabled = true;
+  manageTaskPermissionStatus.textContent = '正在保存…';
+  try {
+    manageTaskPermissionSaving = api('/api/settings', {defaults:{manage_task_profile:enabled}});
+    const data = await manageTaskPermissionSaving;
+    if (data.defaults?.manage_task_profile !== enabled) throw new Error('服务器未确认修改');
+    settingsData = data;
+    manageTaskPermission.checked = enabled;
+    manageTaskPermissionStatus.textContent = enabled ? '已保存：允许模型管理子代理预设' : '已保存：禁止模型管理子代理预设';
+  } catch (err) {
+    manageTaskPermission.checked = previous;
+    manageTaskPermissionStatus.textContent = '保存失败：' + String(err);
+  } finally {
+    manageTaskPermissionSaving = null;
+    prefsRefresh();
+  }
+};
 
 async function loadSettings() {
   const id=++settingsLoadId;
@@ -63695,6 +63937,7 @@ async function loadSettings() {
   prefsRefresh();
   try {
     if(botPermissionSaving) await botPermissionSaving.catch(()=>{});
+    if(manageTaskPermissionSaving) await manageTaskPermissionSaving.catch(()=>{});
     const data=await api('/api/settings');
     if(id!==settingsLoadId)return;
     if(!data.defaults)throw Error('未返回默认设置');
@@ -63702,6 +63945,8 @@ async function loadSettings() {
     for(const page of prefsPages)populateSettings(data.defaults,page);
     botPermission.checked=data.defaults.create_bot===true;
     botPermissionStatus.textContent='全局开关，修改后自动保存。';
+    manageTaskPermission.checked=data.defaults.manage_task_profile===true;
+    manageTaskPermissionStatus.textContent='全局开关，修改后自动保存。';
     populateTaskProfiles(data);
     prefsReady=true; prefsAlert.hidden=true;
     for(const page of [...prefsPages,'tasks'])prefsPanel(page).inert=false;
@@ -72495,6 +72740,17 @@ class WebApp:
                 applied.append("create_bot")
                 # 工具列表按 signature 缓存，改了开关必须让缓存失效，否则
                 # 模型还会看到（或看不到）这个工具，直到下一次刷新提示词。
+                prompt_inputs_changed = True
+            if "manage_task_profile" in values:
+                workspace.manage_task_profile_enabled = bool(
+                    values["manage_task_profile"]
+                )
+                applied.append("manage_task_profile")
+                prompt_inputs_changed = True
+            if "http_enabled" in values:
+                workspace.allow_http = bool(values["http_enabled"])
+                applied.append("http_enabled")
+                # 联网段在系统提示里按工具是否在列表里决定，改完要重建。
                 prompt_inputs_changed = True
             if "ssh" in values:
                 workspace.ssh_enabled = bool(values["ssh"])
@@ -82563,6 +82819,13 @@ def main(argv: list[str] | None = None) -> int:
         help="disable the run_command tool",
     )
     parser.add_argument(
+        "--no-http",
+        dest="http_enabled",
+        action="store_false",
+        default=None,
+        help="disable the http_request tool",
+    )
+    parser.add_argument(
         "--shell",
         default=None,
         metavar="NAME|PATH",
@@ -83138,6 +83401,7 @@ def main(argv: list[str] | None = None) -> int:
         args.cwd,
         confirm=bool(args.confirm),
         allow_shell=args.shell_enabled,
+        allow_http=bool(getattr(args, "http_enabled", True)),
         shell_state=shell_state,
         shell_fallback=args.shell_fallback,
         command_timeout=args.command_timeout,
@@ -83240,6 +83504,9 @@ def main(argv: list[str] | None = None) -> int:
     workspace.bot_store = bot_store
     # 建机器人工具按 defaults.create_bot 开关，默认关闭。
     workspace.create_bot_enabled = bool(getattr(args, "create_bot", False))
+    workspace.manage_task_profile_enabled = bool(
+        getattr(args, "manage_task_profile", False)
+    )
     current_bot_id = DEFAULT_BOT_ID
     if args.bot:
         found_bot = bot_store.find(args.bot)

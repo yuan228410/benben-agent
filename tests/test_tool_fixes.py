@@ -132,6 +132,34 @@ try:
         ("run_command", "notadict", ("run_command", "notadict")),
         # 正确拼写的参数不动
         ("read_file", {"path": "a.txt", "limit": 5}, ("read_file", {"path": "a.txt", "limit": 5})),
+        # 大小写/连字符写错（最近 8 份会话里 Command 49 次、CommandLine 53 次）
+        ("run_command", {"Command": "ls", "timeout_seconds": 30},
+         ("run_command", {"command": "ls", "timeout_seconds": 30})),
+        ("run_command", {"CommandLine": "ls", "timeout_seconds": 30},
+         ("run_command", {"command": "ls", "timeout_seconds": 30})),
+        ("run_command", {"command_line": "ls", "timeout_seconds": 30},
+         ("run_command", {"command": "ls", "timeout_seconds": 30})),
+        ("read_file", {"Path": "a.txt"}, ("read_file", {"path": "a.txt"})),
+        # run_command 把 output 模式写成 summary 字段名（"summary": ""）
+        ("run_command", {"command": "ls", "timeout_seconds": 30, "summary": ""},
+         ("run_command", {"command": "ls", "timeout_seconds": 30})),
+        ("run_command", {"command": "ls", "timeout_seconds": 30, "summary": "tail"},
+         ("run_command", {"command": "ls", "timeout_seconds": 30, "output": "tail"})),
+        # output 值不认识时退回默认（只影响回传多少，不改变副作用）
+        ("run_command", {"command": "ls", "timeout_seconds": 30, "output": "[]"},
+         ("run_command", {"command": "ls", "timeout_seconds": 30})),
+        ("run_command", {"command": "ls", "timeout_seconds": 30, "output": "FULL"},
+         ("run_command", {"command": "ls", "timeout_seconds": 30, "output": "full"})),
+        # search 的 max_output 误名 → max_results
+        ("search", {"pattern": "x", "max_output": 5},
+         ("search", {"pattern": "x", "max_results": 5})),
+        ("search", {"pattern": "x", "max_output": 0, "max_results": 30},
+         ("search", {"pattern": "x", "max_results": 30})),
+        # 别家工具的回传占位带给不收 output 的工具：丢掉而不是整次失败
+        ("write_file", {"path": "x", "content": "T", "output": "summary"},
+         ("write_file", {"path": "x", "content": "T"})),
+        # 不认识的参数值仍然原样传给校验，由那个工具自己报错
+        ("get_changes", {"output": "verbose"}, ("get_changes", {"output": "verbose"})),
     ]
     for name, args, expected in normalize_cases:
         got = mod._normalize_tool_call(name, args)

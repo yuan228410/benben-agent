@@ -165,6 +165,7 @@ try:
         "set-trace-enabled", "set-notifications-enabled",
         "set-trace-days", "set-checkpoint-days",
         "set-notification-days", "set-audit-days",
+        "set-http-enabled", "set-manage-task-profile",
     ):
         check("settings html has " + element_id, f'id="{element_id}"' in html)
 

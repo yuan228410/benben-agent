@@ -43,7 +43,11 @@ for name in schema_names:
 no_shell_ws = agent.Workspace(base, allow_shell=False)
 no_shell_tools = {t["function"]["name"] for t in agent.tool_schemas(no_shell_ws)}
 check("run_command hidden when no shell", "run_command" not in no_shell_tools, no_shell_tools)
-check("list_shells kept when no shell", "list_shells" in no_shell_tools, no_shell_tools)
+# list_shells 只在真的有多套 shell 语法（Windows 的 pwsh/cmd/git-bash）时才给；
+# POSIX 下 bash/sh 语法一样，可用列表写在 run_command 的 shell 参数里。
+check("list_shells follows shell kinds",
+      ("list_shells" in no_shell_tools) == agent.shell_choice_available(no_shell_ws.shell_state),
+      no_shell_tools)
 
 # ---------- edit_file ----------
 write("edit/a.txt", "alpha\nbeta\ngamma\n")

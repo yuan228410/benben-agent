@@ -70,6 +70,11 @@ mod.gui_capabilities = lambda: {
 }
 ws.bot_store = object()
 ws.create_bot_enabled = True
+ws.manage_task_profile_enabled = True
+# list_shells 只在有不止一种 shell 语法时暴露（Windows 的 pwsh/cmd/git-bash）。
+# 全功能场景下固定成两种 kind，跟宿主平台无关，这样总数是确定的。
+_posix_shell = mod.ShellInfo('/bin/sh', 'sh', 'posix')
+ws.shell_state = mod.ShellState(_posix_shell, [_posix_shell, mod.ShellInfo('pwsh', 'pwsh', 'powershell')])
 ws.image_tools = dict(mod.IMAGE_TOOL_SCHEMAS)
 all_tools = set()
 for planning, plan, goal in (

@@ -79,6 +79,22 @@ try:
     slow_id = constrained.split()[1]
     cancelled = ws.job_cancel(id=slow_id)
     check("job_cancel kills it", "killed" in cancelled, cancelled)
+    # 显示判定：killed 是 job_cancel 的成功结果，不能因为任务的 state 是
+    # killed 就把它标成「工具失败」（Web 上那会显示红色 ✗，看着像调用失败）。
+    _ev = getattr(ws, "_last_evidence", None)
+    _job = ws.background_jobs.get(slow_id, ws._job_owner())
+    if _job is not None:
+        _status = {"name": "job_cancel", "ok": True, "state": _job.status(),
+                   "exit_code": _job.returncode}
+        check("job_cancel display is not a failure",
+              (mod._tool_display(_status) or {}).get("ok") is True, mod._tool_display(_status))
+        _out_status = {"name": "job_output", "ok": True, "state": "killed", "exit_code": -9}
+        check("job_output display is not a failure",
+              (mod._tool_display(_out_status) or {}).get("ok") is True,
+              mod._tool_display(_out_status))
+    # 对照：run_command 非零退出码仍然算失败（那才是真的看红 X）
+    _fail = mod._tool_display({"name": "run_command", "ok": True, "state": "failed", "exit_code": 2})
+    check("run_command non-zero exit still failed-looking", (_fail or {}).get("ok") is False, _fail)
 
     print("\n== tail 截断 ==")
     tail_job = ws.run_command(
@@ -147,6 +163,41 @@ try:
         check("unknown job id is rejected", False)
     except mod.ToolError as exc:
         check("unknown job id is rejected", "unknown job" in str(exc), str(exc)[:80])
+
+    print("\n== job_list 并入 job_output ==")
+    exposed = [t["function"]["name"] for t in mod.tool_schemas(ws)]
+    check("job_list no longer exposed", "job_list" not in exposed, exposed)
+    check("job_output still exposed", "job_output" in exposed)
+    jo_schema = next(t for t in mod.tool_schemas(ws)
+                     if t["function"]["name"] == "job_output")
+    check("job_output id is optional",
+          jo_schema["function"]["parameters"].get("required") == [],
+          jo_schema["function"]["parameters"].get("required"))
+    check("job_output description says omit id lists jobs",
+          "Omit id to list" in jo_schema["function"]["description"],
+          jo_schema["function"]["description"][:120])
+    # 旧名字 job_list 仍可 dispatch（兼容），并返回与 job_output(id 省略) 同样的列表。
+    listed = ws.dispatch("job_output", {})
+    listed_empty = ws.dispatch("job_output", {"id": ""})
+    check("dispatch job_output without id lists jobs",
+          isinstance(listed, str) and listed, listed[:120])
+    check("empty id behaves like omitted id", listed_empty == listed, (listed[:80], listed_empty[:80]))
+    check("legacy job_list dispatch still works", ws.dispatch("job_list", {}) == listed)
+    # 起一个任务，确认列表里能看到它
+    probe_id = ws.run_command("sleep 5", timeout_seconds=5, background=True).split()[1]
+    listed = ws.dispatch("job_output", {})
+    check("listed jobs include the running one", probe_id in listed, listed[:200])
+    ws.background_jobs.stop(probe_id, ws._job_owner())
+
+    print("\n== run_command 描述：前台优先 ==")
+    rc_schema = next(t for t in mod.tool_schemas(ws)
+                     if t["function"]["name"] == "run_command")
+    rc_desc = rc_schema["function"]["description"]
+    check("run_command description prefers foreground for short commands",
+          "in the foreground" in rc_desc and "background=true only" in rc_desc, rc_desc[:200])
+    bg_desc = rc_schema["function"]["parameters"]["properties"]["background"]["description"]
+    check("background description excludes tests/builds",
+          "Do NOT background a test suite or build" in bg_desc, bg_desc[:200])
 
     print("\n== HTTP 请求 ==")
     requests_seen = {}

@@ -130,7 +130,7 @@ check(
     "read-only scheduled tools",
     scheduled_names == [
         "list_dir", "read_file", "read_files", "read_file_outline", "search", "glob",
-        "job_output", "job_list", "search_tools", "read_symbol", "diagnostics", "get_changes",
+        "job_output", "read_symbol", "diagnostics", "get_changes",
     ],
     scheduled_names,
 )

@@ -88,11 +88,20 @@ check(
     "switch_shell" not in tools,
     sorted(tools),
 )
-check(
-    "list_shell description mentions the run_command parameter",
-    "run_command" in tools["list_shells"]["function"]["description"],
-    tools["list_shells"]["function"]["description"],
-)
+if agent.shell_choice_available(ws.shell_state):
+    check(
+        "list_shell description mentions the run_command parameter",
+        "run_command" in tools["list_shells"]["function"]["description"],
+        tools["list_shells"]["function"]["description"],
+    )
+else:
+    # 只有一种语法时不给 list_shells：可用 shell 列表已经在 run_command.shell
+    # 参数描述里。
+    check(
+        "single-kind shell hides list_shells",
+        "list_shells" not in tools,
+        sorted(tools),
+    )
 
 # the schema is rebuilt per workspace, so a different shell shows up
 if other is not None:

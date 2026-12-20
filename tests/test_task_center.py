@@ -444,6 +444,23 @@ class Tasks(unittest.TestCase):
         with self.assertRaises(a.ToolError) as ctx:
             a._todos(w,rules={'notes':'x'},version=0,user=True)
         self.assertIn('current is '+str(after['version']),str(ctx.exception))
+        # 正好 current+1：最常见的一种「把成功后 +1 理解成要自己加 1」，
+        # 提示要说清「用上一次结果里的版本，别自己加」，不能再误诊成列表被重置。
+        cur2 = after['version']
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='自己加了1')],cur2+1)
+        msg = str(ctx.exception)
+        self.assertIn('one ahead of the stored one', msg)
+        self.assertIn('do not add 1 yourself', msg)
+        self.assertNotIn('reset or replaced', msg)
+        # 上一次成功返回的 version 就是下一次直接要发的值（不用读、不用加）
+        after_ok = json.loads(w.todo([dict(title='原样版本')], cur2))
+        self.assertEqual(after_ok['version'], cur2 + 1)
+        # 参数描述本身要写明「别自己加 1」
+        todo_schema = next(t for t in a.tool_schemas(w) if t['function']['name']=='todo')
+        ver_desc = todo_schema['function']['parameters']['properties']['version']['description']
+        self.assertIn('do not add 1', ver_desc)
+        self.assertIn('your last todo result', ver_desc)
 
     def test_todo_unknown_id_messages(self):
         """id 找不到的三种原因分开说：计划/目标行、已归档、根本没有。"""

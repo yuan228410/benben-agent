@@ -342,9 +342,10 @@ check("workspace list_shells", ws.list_shells().startswith(f"current: {real_sh_n
 switched = ws.switch_shell(real_sh_name)
 check("workspace switch", f"switched shell to: {real_sh_name}" in switched, switched)
 tool_names = {tool["function"]["name"] for tool in agent.tool_schemas(ws)}
-# 只暴露 list_shells：switch_shell 改的是进程级默认，模型不该有这个权力
-# （另一个会话会跟着变）。按需切换用 run_command 的 shell 参数。
-check("list_shells advertised", "list_shells" in tool_names, tool_names)
+# 只给 list_shells（不给 switch_shell）：switch_shell 改的是进程级默认，模型
+# 不该有这个权力（另一个会话会跟着变）。但本用例的 shell_state 只有一种语法
+# （单 kind），此时连 list_shells 也不胜：可用列表已在 run_command.shell 描述里。
+check("single-kind shell hides list_shells", "list_shells" not in tool_names, tool_names)
 check("switch_shell not advertised", "switch_shell" not in tool_names, tool_names)
 check("dispatch list_shells", ws.dispatch("list_shells", {}).startswith(f"current: {real_sh_name}"))
 try:
