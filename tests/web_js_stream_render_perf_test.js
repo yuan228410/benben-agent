@@ -13,13 +13,23 @@ const vm = require("vm");
 const jsPath = process.argv[2];
 const js = fs.readFileSync(jsPath, "utf8");
 
+// innerHTML 赋值产生的片段节点：保存那段 HTML，挂到哪个父节点就跟着谁。
+function makeHtmlLeaf(html, parent) {
+  return {
+    _html: String(html),
+    parentNode: parent || null,
+    textContent: String(html).replace(/<[^>]*>/g, ""),
+    matches() { return false; },
+    remove() { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); },
+  };
+}
+
 function fakeEl(id) {
   const target = {
     id: id || "",
     open: false,
     value: "",
     textContent: "",
-    innerHTML: "",
     innerText: "",
     hidden: false,
     checked: false,
@@ -46,7 +56,27 @@ function fakeEl(id) {
     addEventListener() {},
     removeEventListener() {},
     dispatchEvent() { return true; },
+    // innerHTML 赋值 = 一整段 HTML 变成一个片段节点（真实浏览器里是解析出的元素节点）。
+    // 流式渲染只移动/摘除节点，不再整块重设气泡 HTML，所以假 DOM 也要能跟。
+    get innerHTML() {
+      return this.children.map((c) => (c && c._html !== undefined ? c._html : "")).join("");
+    },
+    set innerHTML(v) {
+      this.children.length = 0;
+      this.childNodes.length = 0;
+      const leaf = makeHtmlLeaf(v, this);
+      this.children.push(leaf);
+      this.childNodes.push(leaf);
+    },
+    get firstChild() { return this.children.length ? this.children[0] : null; },
     appendChild(child) {
+      if (child && child.parentNode && child.parentNode.children) {
+        const old = child.parentNode;
+        const i = old.children.indexOf(child);
+        if (i >= 0) old.children.splice(i, 1);
+        const j = old.childNodes.indexOf(child);
+        if (j >= 0) old.childNodes.splice(j, 1);
+      }
       this.childNodes.push(child);
       this.children.push(child);
       if (child) child.parentNode = this;
@@ -55,7 +85,14 @@ function fakeEl(id) {
     append() {},
     prepend() {},
     insertBefore(child) { return child; },
-    removeChild(child) { return child; },
+    removeChild(child) {
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+      const j = this.childNodes.indexOf(child);
+      if (j >= 0) this.childNodes.splice(j, 1);
+      if (child) child.parentNode = null;
+      return child;
+    },
     remove() {},
     replaceChildren() {},
     setAttribute() {},

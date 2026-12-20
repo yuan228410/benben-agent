@@ -354,6 +354,18 @@ CHECK = r'''
   };
   beginStreamBubble();appendStreamDelta('第一段\n\n回复完成');flushStreamRender();finishStreamBubble();
   checkInlineTime(logEl.lastElementChild,'流式回复');
+  {
+    // 回合结局显示：状态文案来自服务端 outcome，而不是 ok/stopped 两个布尔拼出来的。
+    const lastStatus = () => (document.getElementById('status').textContent || '');
+    setSessionStatus('背景'); applyDoneStatus({ok:false, stopped:false, outcome:'budget'});
+    check(lastStatus().includes('预算'), '预算耗尽应显示预算，而不是最大步数：' + lastStatus());
+    applyDoneStatus({ok:false, stopped:false, outcome:'blocked'});
+    check(lastStatus().includes('未给出最终回答'), '模型拒答应有独立文案：' + lastStatus());
+    applyDoneStatus({ok:false, stopped:true, outcome:'stopped'});
+    check(lastStatus() === '已停止', '用户停止应显示已停止：' + lastStatus());
+    applyDoneStatus({ok:true, outcome:'completed'});
+    check(lastStatus() === '', '正常完成应清空状态：' + lastStatus());
+  }
   addMarkdown('- 第一项\n- 第二项');checkInlineTime(logEl.lastElementChild,'列表');
   addUserMessage('问题\n第二行',[]);checkInlineTime(logEl.lastElementChild,'用户多行');
   {

@@ -1148,6 +1148,22 @@ CLI 命令：
 
 CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感字段脱敏。新增事件必须同时加入 `AGENT_EVENT_KINDS` 和测试。
 
+### 回合结局（outcome）
+
+一个回合为什么结束，由核心在收尾时算一次，写进 `turn_end` 事件的 `outcome`/`ok`，Web 的 `done` 事件再原样带上。适配层只做显示映射，不再拿 `ok`/`stopped` 两个布尔自己拼结论（以前 Web 把 `ok=false` 一律写成「达到最大步数」，预算耗尽、循环停手、模型拒答看起来都一样）。
+
+| outcome | 含义 | 任务中心 phase | ACP stopReason |
+| --- | --- | --- | --- |
+| `completed` | 模型自然收尾：给出最终回答，或把回合交接给计划审批 / Goal | `ended` | `end_turn` |
+| `stopped` | 用户请求停止并已生效 | `cancelled` | `cancelled` |
+| `budget` | 预算耗尽（模型调用次数 / 工具调用 / 时间） | `stopped` | `max_turn_requests` |
+| `limit` | 被安全限制停手（循环检测、输出被截断） | `stopped` | `max_turn_requests` |
+| `blocked` | 模型没给出可用结果：拒答、内容过滤、流不完整，或任务状态不可读 | `stopped` | `refusal` |
+| `interrupted` | 回合里抛出异常 | `interrupted` | — |
+| `error` | 模型请求失败（`ChatError`） | `interrupted` | — |
+
+`ok` 现在就是 `outcome == "completed"`；`stopped` 就是 `outcome == "stopped"`。Web 的 `/api/runtime` 与 `/api/open` 另外返回 `stopping` 布尔（`active` 且取消标记已置位），表示「停止已请求、本轮还没收尾」。
+
 首字/思考耗时是附加 data 字段，不新增事件类型：首个 `thinking_delta` 带 `thinking_ttft_ms` / `thinking_active`，`thinking_end` 带 `thinking_duration_ms` / `thinking_complete`，`content_start`、`usage_live`、`usage`、`turn_end` 带 `thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`。
 
 消息时间与工具耗时使用本地私有字段：消息 `_ts`、工具消息 `_duration_ms`。它们以 `_` 开头，构造模型请求时会被过滤，不会发给模型。

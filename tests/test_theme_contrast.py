@@ -97,15 +97,62 @@ check("auto dark matches manual dark", auto_dark == manual_dark,
        for key in manual_dark if auto_dark.get(key) != manual_dark[key]})
 
 catalog = re.search(r"const THEME_CATALOG = \[(.*?)\n\];", text, re.S)
-catalog_rows = {}
-if catalog:
-    for row in re.findall(r"\{ id: \"([^\"]+)\".*?dim: \"([^\"]+)\"", catalog.group(1)):
-        catalog_rows[row[0]] = row[1]
-for name in ("light", "sand", "ocean", "rose", "forest", "slate", "paper", "lilac",
-             "dark", "midnight", "everglade", "plum", "ember", "graphite", "tokyo", "wine"):
-    check(f"catalog dim matches {name}",
-          name in catalog_rows and catalog_rows[name] == blocks.get(name, {}).get("text-muted"),
-          (catalog_rows.get(name), blocks.get(name, {}).get("text-muted")))
+catalog_body = catalog.group(1) if catalog else ""
+catalog_ids = set(re.findall(r'id: "([^"]+)"', catalog_body))
+theme_names = ("light", "sand", "ocean", "rose", "forest", "slate", "paper", "lilac",
+               "dark", "midnight", "everglade", "plum", "ember", "graphite", "tokyo", "wine")
+for name in theme_names:
+    check(f"catalog lists {name}", name in catalog_ids, sorted(catalog_ids))
+# 色卡不再手写 hex：以前手写的 dim/ok/warn/danger 和 CSS 实际值已经对不上。
+# 预览改成从 stylesheet 读真实变量（themePreviewColors）。
+check("catalog has no hardcoded hex", not re.search(r"#[0-9a-fA-F]{6}", catalog_body), catalog_body[:300])
+check("theme preview reads CSS variables", "function themePreviewColors" in text
+      and 'getPropertyValue' in text, "themePreviewColors")
+check("themeCard uses CSS-derived colors", "themePreviewColors(item.id)" in text)
+check("accent-bg text rules use accent-on-bg",
+      not re.search(r'background:\s*var\(--accent-bg\)[^{}]*?(?<![-a-z])color:\s*var\(--accent(-strong)?\)', text),
+      "found rule with accent text on accent-bg background")
+check("scrollbar follows theme", "scrollbar-color: var(" in text)
+
+# 新令牌 --accent-on-bg：压在 --accent-bg / --accent-bg-3 底色上的文字色。
+# 以前这些规则直接用 --accent / --accent-strong，深色主题只有 2.5–4.3:1。
+for name, values in blocks.items():
+    if rgb(values.get("bg", "")) is None:
+        continue
+    color = rgb(values.get("accent-on-bg", ""))
+    check(f"{name}: accent-on-bg exists", color is not None, values.get("accent-on-bg"))
+    if color is None:
+        continue
+    for key in ("accent-bg", "accent-bg-3"):
+        backdrop = rgb(values.get(key, ""))
+        if backdrop is None:
+            continue
+        check(f"{name}: accent-on-bg on {key}", contrast(color, backdrop) >= 4.5,
+              f"{values.get('accent-on-bg')} {contrast(color, backdrop):.2f}")
+    # accent-strong 还会压到计划卡/Goal 停靠的 accent-bg-3。
+    strong = rgb(values.get("accent-strong", ""))
+    backdrop = rgb(values.get("accent-bg-3", ""))
+    if strong is not None and backdrop is not None:
+        check(f"{name}: accent-strong on accent-bg-3", contrast(strong, backdrop) >= 4.5,
+              f"{values.get('accent-strong')} {contrast(strong, backdrop):.2f}")
+    # 思考块文字（--thinking）是 11-12px，要能在三层面板上读。
+    thinking = rgb(values.get("thinking", ""))
+    if thinking is not None:
+        for bg_name in ("bg", "surface", "surface-2"):
+            backdrop = rgb(values.get(bg_name, ""))
+            if backdrop is None:
+                continue
+            check(f"{name}: thinking on {bg_name}", contrast(thinking, backdrop) >= 4.5,
+                  f"{values.get('thinking')} {contrast(thinking, backdrop):.2f}")
+    # 占位符/提示（--text-hint）也是实际要读的小字，要求 4.5（以前是「故意淡，不查」）。
+    hint = rgb(values.get("text-hint", ""))
+    if hint is not None:
+        for bg_name in ("bg", "surface"):
+            backdrop = rgb(values.get(bg_name, ""))
+            if backdrop is None:
+                continue
+            check(f"{name}: text-hint on {bg_name}", contrast(hint, backdrop) >= 4.5,
+                  f"{values.get('text-hint')} {contrast(hint, backdrop):.2f}")
 
 print()
 if failures:

@@ -47,6 +47,7 @@ wanted_funcs = [
     "updateScrollButton", "scheduleAutoScroll",
     "atLogBottom",
     "beginStreamBubble",
+    "appendMarkdownNodes",
     "paintStreamBubble",
     "flushStreamRender",
     "cancelStreamRender",
@@ -111,15 +112,40 @@ let autoScroll = true;
 const logResize = null; // Node has no layout engine. Real observation is tested in Chrome.
 function requestAnimationFrame(callback) { return setImmediate(callback); }
 const bubbles = [];
+// 假 DOM 的节点模型：innerHTML 赋值把一整段 HTML 变成一个“片段节点”，
+// 节点的移动/摘除就是数组里的增删（真实浏览器里是解析出来的元素节点）。
+function makeHtmlNode(html) {
+  return {
+    _html: String(html), parentNode: null,
+    matches() { return false; },
+    remove() { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); },
+  };
+}
 function makeBubble(tag) {
-  const b = { className: "", _html: "", children: [], dataset: {},
+  const b = { className: "", children: [], dataset: {}, parentNode: null, _text: "",
     classList: { contains: name => b.className.split(/\s+/).includes(name) },
-    set innerHTML(v) { this._html = v; },
-    get innerHTML() { return this._html; },
-    set textContent(v) { this._html = "TEXT:" + v; },
-    get textContent() { return this._html; },
-    appendChild(c) { this.children.push(c); return c; },
-    get lastElementChild() { return this.children.length ? this.children[this.children.length - 1] : null; },
+    set innerHTML(v) {
+      b.children.length = 0;
+      const node = makeHtmlNode(v);
+      node.parentNode = b;
+      b.children.push(node);
+    },
+    get innerHTML() {
+      return b.children.map((c) => (c && c._html !== undefined ? c._html : "")).join("");
+    },
+    set textContent(v) { b._text = "TEXT:" + v; b.children.length = 0; },
+    get textContent() { return b._text || b.innerHTML; },
+    get firstChild() { return b.children.length ? b.children[0] : null; },
+    appendChild(c) {
+      if (c && c.parentNode && c.parentNode.removeChild) c.parentNode.removeChild(c);
+      b.children.push(c); c.parentNode = b; return c;
+    },
+    removeChild(c) {
+      const i = b.children.indexOf(c);
+      if (i >= 0) b.children.splice(i, 1);
+      c.parentNode = null; return c;
+    },
+    get lastElementChild() { return b.children.length ? b.children[b.children.length - 1] : null; },
     querySelector(selector) {
       // appendMessageTime 只在真实 DOM 里找末段（比较 class/属性）；
       // 这个假 bubble 没有结构化子节点，找不到就当没有。
@@ -167,70 +193,72 @@ out.midStreamLeakedStars = /\*\*/.test(out.midStreamHtml || "");
 // --- 场景2：渲染次数受节流限制，不是每个 chunk 都渲染 ---
 fakeNow = 0;
 beginStreamBubble();
-let renders = 0;
-const origPaint = paintStreamBubble;
-let paintCount = 0;
-const realInner = streamBubble;
-// 用增量次数对比渲染次数（renderMarkdown 调用次数通过 innerHTML 赋值次数近似）
-let assignCount = 0;
-Object.defineProperty(streamBubble, "innerHTML", {
-  set(v) { assignCount++; streamBubble._html = v; },
-  get() { return streamBubble._html; },
-  configurable: true,
-});
+let paints = 0;
+const realPaint = paintStreamBubble;
+paintStreamBubble = function () { paints += 1; return realPaint(); };
 for (let k = 0; k < 100; k++) { appendStreamDelta("x"); advance(2); }
+paintStreamBubble = realPaint;
 out.chunksSent = 100;
-out.rendersDuringStream = assignCount;
-out.throttled = assignCount < 100;
+out.rendersDuringStream = paints;
+out.throttled = paints > 0 && paints < 100;
 
 // --- 场景3：结束时内容完整（不丢字） ---
 fakeNow = 0;
 beginStreamBubble();
+const b3 = streamBubble;
 const full = "## 结束\n\n最终**内容**完整。\n";
 for (const ch of full) { appendStreamDelta(ch); advance(1); }
 finishStreamBubble();
-out.finalHtml = bubbles[bubbles.length - 1]._html;
+out.finalHtml = b3.innerHTML;
 out.finalHasStrong = /<strong>内容<\/strong>/.test(out.finalHtml || "");
 out.finalHasHeading = /<h2>/.test(out.finalHtml || "");
 
 // --- 场景4：finish 时传了完整文本，应以完整文本为准 ---
 fakeNow = 0;
 beginStreamBubble();
+const b4 = streamBubble;
 appendStreamDelta("残缺");
 finishStreamBubble("完整**版本**");
-out.overrideHtml = bubbles[bubbles.length - 1]._html;
+out.overrideHtml = b4.innerHTML;
 out.overrideUsesFull = /<strong>版本<\/strong>/.test(out.overrideHtml || "");
 
 // --- 场景5：cancelStreamRender 后旧定时器不再写入 ---
 fakeNow = 0;
 beginStreamBubble();
-const before = bubbles.length;
+const b5 = streamBubble;
 appendStreamDelta("首帧");
-const firstHtml = streamBubble._html;
+const firstHtml = b5.innerHTML;
 appendStreamDelta("**未完");
 cancelStreamRender();
 advance(1000);
-out.afterCancelHtml = bubbles[bubbles.length - 1]._html;
+out.afterCancelHtml = b5.innerHTML;
 out.afterCancelIsText = firstHtml === renderMarkdown('首帧') && out.afterCancelHtml === firstHtml;
 
-// --- 场景6：长回复分片，记录实际 HTML 写入次数 ---
+// --- 场景6：长回复分片，记录实际渲染次数，并确认冻结块不重建 ---
 fakeNow = 10000;
 beginStreamBubble();
 const longBubble = streamBubble;
-let writes = 0;
-Object.defineProperty(longBubble, 'innerHTML', {
-  set(html) { writes++; this._html = html; }, get() { return this._html; },
-});
+let paints6 = 0;
+paintStreamBubble = function () { paints6 += 1; return realPaint(); };
 const chunk = '**正文** ' + '测试'.repeat(75) + '\n\n';
-for (let k = 0; k < 240; k++) { appendStreamDelta(chunk); advance(20); }
+let firstFrozen = null;
+for (let k = 0; k < 240; k++) {
+  appendStreamDelta(chunk);
+  advance(20);
+  if (!firstFrozen && longBubble.children.length) firstFrozen = longBubble.children[0];
+}
 advance(500);
-out.longWrites = writes;
+out.longWrites = paints6;
+const paintsBeforeFinish = paints6;
 finishStreamBubble();
-out.finishWrites = writes - out.longWrites;
-out.longMatches = longBubble._html === renderMarkdown(chunk.repeat(240));
+out.finishWrites = paints6 - paintsBeforeFinish;
+paintStreamBubble = realPaint;
+out.frozenNodeKept = !!firstFrozen && longBubble.children[0] === firstFrozen;
+out.frozenNodes = longBubble.children.length;
+out.longMatches = longBubble.innerHTML === renderMarkdown(chunk.repeat(240));
 beginStreamBubble();
 appendStreamDelta('新回复');
-out.immediate = streamBubble._html === renderMarkdown('新回复');
+out.immediate = streamBubble.innerHTML === renderMarkdown('新回复');
 
 console.log(JSON.stringify(out));
 """
@@ -256,6 +284,9 @@ else:
     print('长回复 HTML 写入次数:', out['longWrites'], '收尾额外写入:', out['finishWrites'])
     check('长回复最终内容与一次渲染相同', out['longMatches'])
     check('长回复合并更多分片', 1 < out['longWrites'] < 60, out['longWrites'])
+    check('冻结块节点不重建', out.get('frozenNodeKept') is True, out.get('frozenNodes'))
+    check('冻结块按渲染批次累积，不是每片段一个节点',
+          1 < out.get('frozenNodes', 0) < 240, out.get('frozenNodes'))
     check('相同正文收尾不重复写入', out['finishWrites'] == 0)
     check('新气泡首帧立即显示', out['immediate'])
     check("stream render interval is sane",

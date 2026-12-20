@@ -210,7 +210,7 @@ python3 tests/test_bots.py
 | `test_web_compress.py` | Web 工具输出压缩设置、GET/POST、范围校验、持久化 |
 | `test_web_markdown.py` | Web Markdown 渲染：基础语法、行内代码跨边界的强调/链接、引用块内列表、HTML 转义 |
 | `test_web_stream_render.py` | 流式增量渲染：中途出现标题/加粗/列表/表格/代码块、节流、结束时内容完整、取消清理 |
-| `test_theme_contrast.py` | 主题 token 对比度：所有主题的 muted/dim/faint-2/accent-strong 和状态色对背景达到 4.5:1；自动深色与手动深色 token 完全一致；主题预览 dim 与实际 text-muted 对齐 |
+| `test_theme_contrast.py` | 主题 token 对比度：所有主题的 muted/dim/faint-2/accent-strong 和状态色对背景达到 4.5:1；`--accent-on-bg`（压在 accent-bg / accent-bg-3 底色上的文字色）对两种强调底色达到 4.5:1，CSS 里不再出现 accent 文字压 accent-bg 的组合；思考块 `--thinking`、占位符 `--text-hint` 也达到 4.5:1；滚动条跟随主题；自动深色与手动深色 token 完全一致；主题色卡不写死 hex、从 `:root[data-theme]` 规则读实际变量 |
 | `test_web_token.py` | Web token 开关：默认不需要 token（且忽略传来的 X-Token）、`--web-token` 后页面/API 均拦截错误或缺失的 token、`healthz` 始终免 token、配置 `defaults.web.token` 生效、`--no-web-token` 能覆盖配置 |
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
 | `test_context_inspect.py` | 上下文查看器：只读快照、summary/system/tools/body/raw/all、图片 base64 脱敏、本地私有字段不进原始请求、CLI/TUI/Web 接线、`/context` 子命令与右键弹窗 |
@@ -245,6 +245,7 @@ python3 tests/test_bots.py
 | `test_ssh.py` | SSH/SFTP：多主机与默认主机、密钥/sshpass 密码、密码不进 argv、host key 策略、连接复用、只读/审批、SFTP 上传下载与原子替换、路径注入、工具暴露 |
 | `test_terminal.py` | Web 终端：本地 PTY 生命周期、输出/输入/resize/关闭，WebSSH 交互参数、伪 ssh 输入输出、只读/未知主机拒绝；SFTP 列表解析、上传/下载/建目录/删除路由 |
 | `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响 |
+| `test_turn_outcome.py` | 回合结局（outcome）由核心统一产出：正常回答是 `completed`、用户取消是 `stopped`、预算耗尽是 `budget`（不是「达到最大步数」）、模型拒答是 `blocked`、抛异常是 `interrupted`、`ChatError` 是 `error`；`turn_end` 事件带 `outcome`/`ok`；任务中心 phase / ACP stopReason / 定时任务报错表都覆盖全部 outcome |
 | `test_stream_timeout_settings.py` | 流式超时：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值而不是回到默认 |
 | `test_confirm_skip_paths.py` | 免确认目录：默认包含 /tmp 与 /var/tmp、`write_file`/`edit_file`/`multi_edit` 命中时不再询问、`..` 与符号链接不能逃出白名单、同前缀目录不误匹配、空列表等于全部询问、`multi_edit` 有一个文件在外就询问、只读运行仍然拒绝写入、不影响 shell 重定向的只读判定 |
 | `test_parallel_tools.py` | 性能改动的等价性：`tool_schemas` 按签名缓存及失效（含 MCP 同数量换 schema）、同回合工具按「连续读取段」调度（段内只读工具并发且结果顺序/内容与串行一致、写操作是切断点且段间严格串行、写完之后的读取重新执行不被去重、段内取消不产生 tool_call 缺项）、重复 `(tool, args)` 去重返回指向而非副本且不跨越写操作、每个 `tool_call` 都有对应 tool 消息（`submit_plan` 后跳过但占位、中途取消占位、拒绝计划后下一回合不受影响、`submit_plan` 失败不算提交）、并发路径单个工具意外异常不丢整批结果、`search` 字面量预过滤与无预过滤参照逐 pattern 输出一致（含内联 `(?i)`、非 ASCII、VERBOSE、可选量词）、`IncrementalTokenCounter` 与全量 `estimate_tokens` 等价、`compact_history` 原地改写及各类原地修改均被检测、append 保持增量、HTTP 端到端 tool 消息序列 |

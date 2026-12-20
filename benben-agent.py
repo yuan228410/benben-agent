@@ -1792,6 +1792,8 @@ class BaseChatClient:
         self.last_finish_reason: str | None = None
         self.last_turn_usage: dict[str, int] = {}
         self.last_turn_truncated = False
+        # 最近一个回合的规范结局（TURN_OUTCOMES 之一），由 run_turn 收尾时写入。
+        self.last_turn_outcome = ""
         self.last_reasoning_ignored = False
         # 上一次流式回复没收到 [DONE] 就结束了：内容可能被网关截断。
         # 不当作错误（有些网关本来就不发 [DONE]），但要让上层提示用户。
@@ -39989,12 +39991,18 @@ class SchedulerService:
                     break
             if not output:
                 output = "\n\n".join(collected)
+            # 运行记录的 error 也从核心的规范结局派生，不再把一切失败
+            # 都说成「达到最大步数」。
+            schedule_outcome = getattr(client, "last_turn_outcome", "")
             record.update({
                 "status": "ok" if ok else "error",
                 "output": output[:SCHEDULE_MAX_OUTPUT],
                 "session": session.uuid,
                 "usage": client.last_turn_usage or {},
-                "error": "" if ok else "reached the maximum number of steps",
+                "outcome": schedule_outcome,
+                "error": "" if ok else SCHEDULE_OUTCOME_ERRORS.get(
+                    schedule_outcome, "reached the maximum number of steps"
+                ),
             })
         except (ChatError, SessionError, ToolError, OSError, ValueError) as exc:
             record["error"] = str(exc)
@@ -40959,6 +40967,76 @@ class TurnLoopDetector:
         return "warn", message
 
 
+# --------------------------------------------------------------------------- #
+# 回合结束的规范状态
+# --------------------------------------------------------------------------- #
+# 一个回合为什么结束，以前每个适配层各拿一份证据自己拼：
+#   - Web 拿到 ok=False 且没取消，就一律写「达到最大步数，任务未完成」，
+#     预算耗尽、循环停手、模型拒答也一样；
+#   - TUI 只要 cancel 标记在就不提示，哪怕是被循环检测停下的；
+#   - 计划待批准、Goal 交接这种「正常收尾」和「被停手」都表现为 ok=True。
+# 现在由核心在收尾时算一次 outcome，写进 turn_end 事件和 Web 的 done 事件；
+# 适配层只做显示映射，不再从 ok / stopped / 文本各自推断。
+#
+# 取值含义（一个回合只属于一类）：
+#   completed   模型自然收尾：给出最终回答，或把回合交接给计划审批 / Goal
+#   stopped     用户请求停止（cancel_event 已置位）并已生效
+#   budget      预算耗尽：模型调用次数 / 工具调用次数 / 时间 / 费用
+#   limit       达到安全限制被核心主动停手：循环检测
+#   blocked     模型没有给出可用结果：拒答、内容过滤、流不完整，或任务状态不可读
+#   interrupted 异常中断（异常从回合里抛出）
+#   error       模型请求失败（ChatError 一类，由适配层捕获时归类）
+TURN_OUTCOME_COMPLETED = "completed"
+TURN_OUTCOME_STOPPED = "stopped"
+TURN_OUTCOME_BUDGET = "budget"
+TURN_OUTCOME_LIMIT = "limit"
+TURN_OUTCOME_BLOCKED = "blocked"
+TURN_OUTCOME_INTERRUPTED = "interrupted"
+TURN_OUTCOME_ERROR = "error"
+
+TURN_OUTCOMES = frozenset({
+    TURN_OUTCOME_COMPLETED,
+    TURN_OUTCOME_STOPPED,
+    TURN_OUTCOME_BUDGET,
+    TURN_OUTCOME_LIMIT,
+    TURN_OUTCOME_BLOCKED,
+    TURN_OUTCOME_INTERRUPTED,
+    TURN_OUTCOME_ERROR,
+})
+
+# 任务中心的 phase 是事件协议的一部分，跟 outcome 不是同一套词。
+# 两边由同一份 outcome 映射，保证不会互相矛盾。
+TASK_PHASE_BY_OUTCOME = {
+    TURN_OUTCOME_COMPLETED: "ended",
+    TURN_OUTCOME_STOPPED: "cancelled",
+    TURN_OUTCOME_BUDGET: "stopped",
+    TURN_OUTCOME_LIMIT: "stopped",
+    TURN_OUTCOME_BLOCKED: "stopped",
+    TURN_OUTCOME_INTERRUPTED: "interrupted",
+    TURN_OUTCOME_ERROR: "interrupted",
+}
+
+# ACP（Agent Client Protocol）的 stopReason 词表，同样从 outcome 映射，
+# 不再用「ok=False 就是 max_turn_requests」去猜。
+ACP_STOP_REASON_BY_OUTCOME = {
+    TURN_OUTCOME_COMPLETED: "end_turn",
+    TURN_OUTCOME_STOPPED: "cancelled",
+    TURN_OUTCOME_BUDGET: "max_turn_requests",
+    TURN_OUTCOME_LIMIT: "max_turn_requests",
+    TURN_OUTCOME_BLOCKED: "refusal",
+}
+
+# 定时任务运行记录里的 error 文案，按 outcome 取。
+SCHEDULE_OUTCOME_ERRORS = {
+    TURN_OUTCOME_STOPPED: "turn was stopped",
+    TURN_OUTCOME_BUDGET: "turn budget exhausted",
+    TURN_OUTCOME_LIMIT: "turn stopped by safety limit",
+    TURN_OUTCOME_BLOCKED: "model returned no usable answer",
+    TURN_OUTCOME_INTERRUPTED: "turn was interrupted",
+    TURN_OUTCOME_ERROR: "model request failed",
+}
+
+
 def run_turn(
     client: BaseChatClient,
     workspace: Workspace,
@@ -41271,6 +41349,18 @@ def _run_turn_impl(
     goal_stalls = 0
     goal_handoff = False
     goal_created_this_turn = False
+    # 由各个提前返回点写入（TURN_OUTCOMES 之一），finally 里写进 end_payload。
+    turn_outcome = ""
+
+    def finish(outcome: str) -> bool:
+        """记下这个回合的规范结局，并返回 run_turn 的布尔结果。
+
+        只有 completed 才算 True —— 计划待批准、Goal 交接也算 completed，
+        因为它们同样是回合自然结束；被停手 / 预算 / 限额都不是。
+        """
+        nonlocal turn_outcome
+        turn_outcome = outcome
+        return outcome == TURN_OUTCOME_COMPLETED
 
     def stop_goal_for_limit(reason: str) -> None:
         record = workspace.goal_result
@@ -41601,7 +41691,7 @@ def _run_turn_impl(
             center.event('compact','最近一次历史压缩',compression=conversation[1].extra['_compression'])
         if center.todos.get('error'):
             report('warning','任务状态损坏，未覆盖原记录。请检查任务文件。')
-            return False
+            return finish(TURN_OUTCOME_BLOCKED)
         # 没有人工步数上限：模型调用次数只由 budget.max_model_calls 控制
         # （0 = 不限），到点由下面的 boundary 拦下并说明原因。旧实现另有一
         # 个 max_steps 硬上限，和预算里那个上限并存，两个先到的说了算，
@@ -41609,20 +41699,20 @@ def _run_turn_impl(
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 report("warning", "已停止")
-                return False
+                return finish(TURN_OUTCOME_STOPPED)
             exhausted = center.boundary(cancel_event, model=True)
             if exhausted == 'cancelled':
-                return False
+                return finish(TURN_OUTCOME_STOPPED)
             if exhausted:
                 stop_plan_for_limit(f"budget exhausted: {exhausted}")
                 report("warning", f"[budget] {exhausted}; stopping this turn")
-                return False
+                return finish(TURN_OUTCOME_BUDGET)
             center.message(conversation)
             operation = center.operation
             workspace.cancel_event = operation
             if center.todos.get('error'):
                 report('warning','任务状态读取失败，本轮停止')
-                return False
+                return finish(TURN_OUTCOME_BLOCKED)
             center.event('request',usage=dict(usage_total))
             reply_index += 1
             stream_state["content"] = False
@@ -41761,7 +41851,7 @@ def _run_turn_impl(
                 if operation.local.is_set() and not (cancel_event and cancel_event.is_set()):
                     continue
                 report("warning", "已停止")
-                return False
+                return finish(TURN_OUTCOME_STOPPED)
             except BaseException:
                 call_latency["request_ms"] = (
                     time.monotonic() - call_started
@@ -41784,7 +41874,7 @@ def _run_turn_impl(
             }
             if cancel_event is not None and cancel_event.is_set():
                 report("warning", "已停止")
-                return False
+                return finish(TURN_OUTCOME_STOPPED)
             if operation.local.is_set():
                 # 不支持及时取消的客户端可能仍返回旧结果；不能执行其工具调用。
                 add_usage(getattr(client,'last_usage',{}) or {})
@@ -41899,7 +41989,8 @@ def _run_turn_impl(
                         continue
                     center.accepting = False
                 if client.last_finish_reason in ('pause', 'refusal', 'content_filter') or getattr(client, 'last_stream_incomplete', False):
-                    return False
+                    # 模型没有给出可用的最终回答：拒答、被过滤、流不完整。
+                    return finish(TURN_OUTCOME_BLOCKED)
                 goal_record = workspace.goal_result
                 if goal_is_active(goal_record):
                     goal_stalls += 1
@@ -41930,7 +42021,7 @@ def _run_turn_impl(
                         "可在 Goal 面板或 /goal resume 继续。",
                         {"goal": copy.deepcopy(goal_record)},
                     )
-                    return True
+                    return finish(TURN_OUTCOME_COMPLETED)
                 plan_record = workspace.plan_result
                 if plan_execution_pending(plan_record):
                     if plan_reminders < 2:
@@ -41969,7 +42060,7 @@ def _run_turn_impl(
                            f'本轮结束时{active_labels[0]}仍是进行中，状态原样保留。'
                            '做完了就说一声，我据此标 completed 并记证据；不做了在任务面板点「取消」。')
                 center.finished = True
-                return True
+                return finish(TURN_OUTCOME_COMPLETED)
 
             goal_stalls = 0
             # 先把 tool_calls 规范化，保持模型给出的顺序（OpenAI 要求 tool
@@ -42455,7 +42546,7 @@ def _run_turn_impl(
             if repetition == 6:
                 stop_plan_for_limit('no progress: six identical cycles')
                 report('warning', '[循环检测] 连续六个周期没有进展，本轮停止。')
-                return False
+                return finish(TURN_OUTCOME_LIMIT)
 
             if goal_created_this_turn:
                 goal_created_this_turn = False
@@ -42476,12 +42567,12 @@ def _run_turn_impl(
                     ))
 
             if goal_handoff:
-                return True
+                return finish(TURN_OUTCOME_COMPLETED)
 
             if budget_exceeded["reason"]:
                 stop_plan_for_limit(f"budget exhausted: {budget_exceeded['reason']}")
                 report("warning", f"[budget] {budget_exceeded['reason']}; stopping this turn")
-                return False
+                return finish(TURN_OUTCOME_BUDGET)
 
             plan_record = workspace.plan_result
             if plan_submitted_this_turn and plan_is_pending(plan_record):
@@ -42492,7 +42583,7 @@ def _run_turn_impl(
                     format_plan_record(plan_record),
                     {"plan": copy.deepcopy(plan_record)},
                 )
-                return True
+                return finish(TURN_OUTCOME_COMPLETED)
 
             outcome = loop_detector.observe(calls, results)
             if outcome is not None:
@@ -42504,10 +42595,33 @@ def _run_turn_impl(
                         "stopping the turn",
                         file=sys.stderr,
                     )
-                    return False
+                    return finish(TURN_OUTCOME_LIMIT)
     finally:
+        cancelled = bool(cancel_event is not None and cancel_event.is_set())
+        # outcome 是核心对「这个回合怎么结束的」的唯一说法。提前返回点已经
+        # 写过 turn_outcome 的以它为准；从异常里逃出来的算 interrupted，
+        # 剩下的按取消标记 / 已达成的结束条件归类。
+        if turn_outcome:
+            outcome = turn_outcome
+        elif sys.exc_info()[0] is not None:
+            # 模型请求失败（ChatError）跟在回合里抛出的其他异常分开归类。
+            outcome = (
+                TURN_OUTCOME_ERROR
+                if isinstance(sys.exc_info()[1], ChatError)
+                else TURN_OUTCOME_INTERRUPTED
+            )
+        elif cancelled:
+            outcome = TURN_OUTCOME_STOPPED
+        elif center.finished or goal_handoff or plan_is_pending(workspace.plan_result):
+            outcome = TURN_OUTCOME_COMPLETED
+        elif truncated:
+            outcome = TURN_OUTCOME_LIMIT
+        else:
+            outcome = TURN_OUTCOME_BLOCKED
         end_payload = {
-            "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
+            "outcome": outcome,
+            "ok": outcome == TURN_OUTCOME_COMPLETED,
+            "cancelled": cancelled,
             "budget": turn_budget.snapshot(),
             "usage": dict(usage_total),
             "latency": dict(last_call_latency),
@@ -42526,8 +42640,8 @@ def _run_turn_impl(
                        '要我继续就说一声，不需要的在任务面板点「取消」。')
             if center.pending:
                 report('warning','追加指令尚未执行，请查看任务中心。')
-            phase = ('cancelled' if end_payload['cancelled'] else 'interrupted' if sys.exc_info()[0] else
-                     'ended' if center.finished or goal_handoff or plan_is_pending(workspace.plan_result) else 'stopped')
+            # 任务中心的 phase 从同一份 outcome 映射，两边不会互相矛盾。
+            phase = TASK_PHASE_BY_OUTCOME.get(outcome, "stopped")
             children_usage = {}
             for agent,_ in center.children.values():
                 merge_usage(children_usage,agent['usage'])
@@ -42572,6 +42686,7 @@ def _run_turn_impl(
         workspace.command_tick = None
         client.last_turn_usage = dict(usage_total)
         client.last_turn_truncated = truncated
+        client.last_turn_outcome = outcome
         if usage_total or last_call_usage or context_window or last_call_latency:
             report("usage", format_usage(include_total=True), usage_snapshot())
         if hit_output_limit:
@@ -47927,13 +48042,14 @@ try {
   --text-muted: #68686d;
   --text-dim: #68686d;
   --text-faint: #68686d;
-  --text-hint: #7d7f88;
+  --text-hint: #676970;
   --accent: #2c3e9e;
   --accent-strong: #23307e;
   --accent-soft-2: #a8b6dd;
   --accent-bg: #e2e8f7;
   --accent-bg-3: #eef2fa;
   --accent-border: #bac6e4;
+  --accent-on-bg: #2c3e9e;
   --user-bubble: #f2f5f9;
   --danger: #d52525;
   --danger-strong: #b91c1c;
@@ -48001,7 +48117,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 /* 这一行里三个控件以前三种样子（虚线按钮 26px / checkbox 18px / 实框按钮
    27px + 12px 字）。统一成 26px 高、11px 字，一行看着才不乱。 */
 .subbar-button { display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-dim); border-radius: var(--r-sm); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
-.subbar-button:hover { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
+.subbar-button:hover { color: var(--accent-on-bg); border-color: var(--accent-border); background: var(--accent-bg); }
 /* 复选框那项没有边框：加框会多占 18px，这一行在 250px 侧栏下就塞不下了。
    高度对齐到 26px（和两个按钮一样），靠 align-items: center 居中。 */
 .side-subbar .archived-toggle { height: 26px; }
@@ -48175,7 +48291,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 /* 侧栏底部工具条：一行横排，替代原来的五个折叠组。 */
 .side-toolbar { flex: none; display: flex; gap: 4px; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
 .toolbar-button { flex: 1 1 0; min-width: 0; padding: 6px 4px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.toolbar-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.toolbar-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 .toolbar-button[hidden] { display: none; }
 /* 设置面板里的行内按钮（比如 SSH 的「管理主机」）：和旁边的复选框、
    输入框一样高，不用工具栏那套等宽伸展的规则。 */
@@ -48189,7 +48305,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
   font: inherit;
   font-size: var(--fs-sm);
 }
-.settings-inline-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.settings-inline-button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 .head-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .archived-toggle { display: inline-flex; align-items: center; gap: 3px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; cursor: pointer; white-space: nowrap; }
 .archived-toggle:hover { color: var(--text-body); }
@@ -48225,7 +48341,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .ws-browser-actions .modal-note:not(:empty) { flex-basis: 100%; }
 .ws-browser-actions[hidden] { display: none; }
 #workspace-folder-name { flex: 1; width: 0; min-width: 80px; padding: 5px; background: var(--surface); color: var(--text-body); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
-.ws-browser-actions button { flex: none; padding: 4px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; }
+.ws-browser-actions button { flex: none; padding: 4px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent-on-bg); cursor: pointer; font: inherit; }
 .ws-browser-actions button:hover { background: var(--accent-bg); }
 /* 设置弹窗：左侧 Tab，右侧面板。用 .modal-card.settings-card 提高优先级，
    否则会被后面定义的 .modal-card 宽度和 max-height 覆盖掉。 */
@@ -48248,7 +48364,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .settings-tab-group:not(:first-child) { padding-top: 10px; border-top: 1px solid var(--border); }
 .settings-tab { text-align: left; padding: 8px 10px 8px 16px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-md); }
 .settings-tab:hover { background: var(--hover); color: var(--text-body); }
-.settings-tab.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.settings-tab.active { background: var(--accent-bg); color: var(--accent-on-bg); font-weight: 600; }
 .settings-panels { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; }
 .settings-panel[hidden] { display: none; }
 /* 主题色卡：每个格子用它自己的配色渲染，点一下切换。 */
@@ -48264,17 +48380,17 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .theme-card:hover { border-color: var(--accent-border); transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,.10); }
 .theme-card[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg), 0 4px 12px rgba(0,0,0,.10); }
 /* 预览区用色卡自己的变量着色：内联 style 里带 --pv-*，不改全局主题。 */
-.theme-card .preview { padding: 10px 10px 8px; background: var(--pv-bg); border-bottom: 1px solid var(--pv-border); }
+.theme-card .preview { padding: 10px 10px 8px; background: var(--pv-bg, var(--surface-2)); border-bottom: 1px solid var(--pv-border, var(--border)); }
 .theme-card .pv-line { height: 6px; border-radius: var(--r-sm); margin-bottom: 5px; }
-.theme-card .pv-line:nth-child(1) { width: 55%; background: var(--pv-text); opacity: .85; }
-.theme-card .pv-line:nth-child(2) { width: 90%; background: var(--pv-dim); }
-.theme-card .pv-line:nth-child(3) { width: 72%; background: var(--pv-dim); }
+.theme-card .pv-line:nth-child(1) { width: 55%; background: var(--pv-text, var(--text)); opacity: .85; }
+.theme-card .pv-line:nth-child(2) { width: 90%; background: var(--pv-dim, var(--text-muted)); }
+.theme-card .pv-line:nth-child(3) { width: 72%; background: var(--pv-dim, var(--text-muted)); }
 .theme-card .pv-dots { display: flex; gap: 4px; margin-top: 7px; }
 .theme-card .pv-dot { width: 10px; height: 10px; border-radius: 50%; }
-.theme-card .pv-dot.a { background: var(--pv-accent); }
-.theme-card .pv-dot.b { background: var(--pv-ok); }
-.theme-card .pv-dot.c { background: var(--pv-warn); }
-.theme-card .pv-dot.d { background: var(--pv-danger); }
+.theme-card .pv-dot.a { background: var(--pv-accent, var(--accent)); }
+.theme-card .pv-dot.b { background: var(--pv-ok, var(--ok)); }
+.theme-card .pv-dot.c { background: var(--pv-warn, var(--warn)); }
+.theme-card .pv-dot.d { background: var(--pv-danger, var(--danger)); }
 .theme-card .caption {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   padding: 7px 10px; background: var(--surface-2); font-size: var(--fs-sm); color: var(--text-body);
@@ -48406,7 +48522,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-conn { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.35; word-break: break-word; }
 .model-cap-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .model-cap-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-2xs); line-height: 1.5; white-space: nowrap; }
-.model-cap-badge.dirty { background: var(--accent-bg); color: var(--accent); }
+.model-cap-badge.dirty { background: var(--accent-bg); color: var(--accent-on-bg); }
 .model-cap-badge.locked { background: var(--warn-bg); color: var(--warn-text); }
 .cap-mod-cell { display: flex; align-items: center; min-height: 34px; padding: 5px 7px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
 .model-cap-table tbody tr:hover .cap-mod-cell, .model-cap-table tbody tr.dirty .cap-mod-cell { background: var(--surface); }
@@ -48414,12 +48530,12 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .cap-pill { position: relative; display: inline-flex; cursor: pointer; }
 .cap-pill input { position: absolute; width: 0; height: 0; opacity: 0; }
 .cap-pill span { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.35; }
-.cap-pill input:checked + span { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.cap-pill input:checked + span { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent-on-bg); font-weight: 600; }
 .cap-pill input:disabled + span { opacity: .58; cursor: not-allowed; }
 .cap-pill input:focus-visible + span { outline: 2px solid var(--accent-border); outline-offset: 1px; }
 .model-cap-ops { display: flex; justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
 .model-cap-ops button { padding: 3px 7px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-dim); cursor: pointer; font: inherit; font-size: var(--fs-xs); white-space: nowrap; }
-.model-cap-ops button:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent); background: var(--accent-bg); }
+.model-cap-ops button:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent-on-bg); background: var(--accent-bg); }
 .model-cap-ops button:disabled { opacity: .45; cursor: default; }
 .model-cap-table.unconfigured th, .model-cap-table.unconfigured td { border-bottom: 1px solid var(--border); }
 .model-cap-unconfigured-list { display: flex; flex-direction: column; gap: 4px; }
@@ -48432,7 +48548,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-bulk-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .model-cap-bulk-head strong { margin-right: auto; color: var(--text-strong); font-size: var(--fs-sm); }
 .model-cap-bulk-head button.link-button { border-color: transparent; background: transparent; color: var(--text-dim); }
-.model-cap-bulk-head button.model-cap-bulk-toggle { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent); }
+.model-cap-bulk-head button.model-cap-bulk-toggle { border-color: var(--accent-border); background: var(--accent-bg); color: var(--accent-on-bg); }
 .model-cap-bulk-fields { display: flex; align-items: flex-end; gap: 7px; flex-wrap: wrap; margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--border); }
 .model-cap-bulk-fields[hidden] { display: none; }
 .model-cap-bulk-fields label { display: flex; flex-direction: column; gap: 3px; color: var(--text-dim); font-size: var(--fs-xs); }
@@ -48455,8 +48571,8 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 #new:hover, #trash-open:hover { background: var(--hover); color: var(--text-strong); }
 #trash-open { font-weight: 400; }
 /* 新建是主动作，用强调色把它和旁边的工具按钮分开。 */
-#new.primary-action { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
-#new.primary-action:hover { background: var(--accent-bg); color: var(--accent-strong); }
+#new.primary-action { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); font-weight: 600; }
+#new.primary-action:hover { background: var(--accent-bg); color: var(--accent-on-bg); }
 /* 会话项：缩进进工作区里，并用一条左侧引导线把它和组头分开。
    border-left 画在 margin 内侧、padding 外侧，所以这里用 padding-left
    给虚线到文字的距离，margin-left 控制整块相对组头的缩进。 */
@@ -48558,7 +48674,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #log-wrap > #log { min-height: 0; }
 .scroll-bottom { position: absolute; right: 18px; bottom: 14px; z-index: 5; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--text-body); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
-.scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.scroll-bottom:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 .scroll-bottom[hidden] { display: none; }
 /* 会话级模型：只影响当前对话，和设置里的默认值分开；单个下拉同时展示
    提供者、模型名和能力配置状态，禁止 flex 压缩，空间一紧时允许横向滚动。 */
@@ -48581,7 +48697,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .empty-sub { font-size: var(--fs-md); color: var(--text-dim); max-width: 34em; }
 .empty-hints { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 8px; max-width: 40em; }
 .empty-hints button { padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
-.empty-hints button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.empty-hints button:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 .empty-tip { margin-top: 12px; font-size: var(--fs-xs); color: var(--text-hint); }
 @supports (content-visibility: auto) {
   .msg:nth-last-child(n+25), .tool-detail:nth-last-child(n+25) {
@@ -48688,7 +48804,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-actions button:hover { filter: brightness(0.97); }
 .plan-actions button[disabled] { opacity: 0.6; cursor: default; }
 .plan-status { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-xs); background: var(--surface-3); color: var(--text-muted); }
-.plan-status.approved { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-status.approved { background: var(--accent-bg); color: var(--accent-on-bg); }
 .plan-status.rejected { background: var(--danger-bg); color: var(--danger); }
 .plan-objective { margin: 4px 0 8px; color: var(--text-body); }
 /* 计划卡片里的每个区段都可折叠：确认前全部摊开，确认后默认只留一行摘要。 */
@@ -48748,11 +48864,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-answer-row button, .plan-history-row button { padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
 .plan-step-status { margin-left: 7px; padding: 0 6px; border-radius: 999px; font-size: var(--fs-xs); background: var(--surface-3); color: var(--text-muted); }
 .plan-step-status.running { background: var(--warn-bg); color: var(--warn-text); }
-.plan-step-status.done { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-step-status.done { background: var(--accent-bg); color: var(--accent-on-bg); }
 .plan-step-status.failed { background: var(--danger-bg); color: var(--danger); }
 .plan-step-status.skipped { opacity: .7; }
 .plan-status.execution.running { background: var(--warn-bg); color: var(--warn-text); }
-.plan-status.execution.completed { background: var(--accent-bg); color: var(--accent-strong); }
+.plan-status.execution.completed { background: var(--accent-bg); color: var(--accent-on-bg); }
 .plan-status.execution.failed { background: var(--danger-bg); color: var(--danger); }
 .plan-checks { font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
 .plan-check { padding: 4px 7px; margin-top: 4px; border-radius: var(--r-sm); background: var(--surface-3); }
@@ -49023,7 +49139,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 「高级」菜单里的动作项（撤销上一次改动）：占满一行，和上面的设置行区分开 ——
    它是个点击动作，不是选项。 */
 .composer-more-action { width: 100%; margin-top: 2px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.composer-more-action:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.composer-more-action:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 #reasoning:disabled { color: var(--text-hint); background: var(--surface-3); }
 #files-label { color: var(--text-dim); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
 #send {
@@ -49060,7 +49176,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
-#queue-send:hover:not(:disabled) { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-strong); }
+#queue-send:hover:not(:disabled) { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 #queue-send:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
 #queue-send:disabled { color: var(--text-hint); border-color: var(--border); cursor: default; }
 #pause[hidden], #queue-send[hidden], #guide-send[hidden], #guide-interrupt[hidden] { display: none; }
@@ -49077,6 +49193,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 原生表单控件默认走浏览器自己的配色，不显式指定就会在深色主题下留一块白底；
    color-scheme 让下拉箭头、滚动条这类 UA 绘制的东西也跟着变深。 */
 :root { color-scheme: light; }
+/* 滚动条滑块跟着主题走（border-muted 在背景上有 2.7–4.2:1，看得见但不抢戏）。
+   不指定的话深色主题里浏览器默认的浅灰滑块会变成全屏最亮的块。 */
+* { scrollbar-color: var(--border-muted) transparent; }
 
 input::placeholder, textarea::placeholder { color: var(--text-hint); }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
@@ -49232,7 +49351,7 @@ option { background: var(--surface); color: var(--text); }
 .context-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: 6px; }
 .context-tabs button { border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); padding: 5px 9px; cursor: pointer; font: inherit; }
 .context-tabs button:hover { background: var(--hover); color: var(--text-strong); }
-.context-tabs button.active { background: var(--accent-bg); color: var(--accent-strong); }
+.context-tabs button.active { background: var(--accent-bg); color: var(--accent-on-bg); }
 .context-view { flex: 1; min-height: 220px; max-height: 58vh; overflow: auto; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .help-note { margin: 8px 0; padding: 7px 9px; border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-muted); font-size: var(--fs-sm); }
 .skill-item { border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px; margin-bottom: 8px; background: var(--surface-2); }
@@ -49309,7 +49428,7 @@ option { background: var(--surface); color: var(--text); }
   white-space: nowrap;
 }
 .skill-entry:hover { background: var(--hover-2); }
-.skill-entry.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+.skill-entry.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); font-weight: 600; }
 .skill-entry .flag { margin-left: 6px; font-size: var(--fs-xs); color: var(--text-faint); }
 .skill-entry.active .flag { color: var(--accent); }
 /* 上传 zip 的控件：原生 file input 样式不可控，藏在 label 后面。 */
@@ -49324,7 +49443,7 @@ option { background: var(--surface); color: var(--text); }
   font-size: var(--fs-sm);
   white-space: nowrap;
 }
-.skill-upload-pick:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+.skill-upload-pick:hover { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); }
 .skill-upload-name { color: var(--text-dim); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .skill-detail-files { color: var(--text-muted); font-size: var(--fs-sm); max-height: 140px; overflow: auto; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
 @media (max-width: 820px) {
@@ -49341,7 +49460,7 @@ option { background: var(--surface); color: var(--text); }
 .task-sidebar { flex: 0 0 140px; border-right: 1px solid var(--border); padding-right: 12px; display: flex; flex-direction: column; }
 .task-sidebar-item { padding: 6px 8px; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-sm); color: var(--text-body); margin-bottom: 2px; display: flex; align-items: center; gap: 6px; }
 .task-sidebar-item:hover { background: var(--hover); }
-.task-sidebar-item.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.task-sidebar-item.active { background: var(--accent-bg); color: var(--accent-on-bg); font-weight: 600; }
 .task-sidebar-item .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
 .task-sidebar-item .dot.on { background: var(--accent); }
 .task-sidebar-item .dot.off { background: var(--text-dim); }
@@ -49417,8 +49536,8 @@ option { background: var(--surface); color: var(--text); }
 .bots-page .bot-side input[type="search"] { width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
 .bots-page .bot-side input[type="search"]:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
 .bots-page .bot-side .bot-row { padding: 6px 8px; border-radius: var(--r-sm); }
-.bots-page #bot-create { width: 100%; padding: 7px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent); cursor: pointer; font: inherit; font-size: var(--fs-sm); font-weight: 600; }
-.bots-page #bot-create:hover { background: var(--accent-bg); color: var(--accent-strong); }
+.bots-page #bot-create { width: 100%; padding: 7px 10px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent-on-bg); cursor: pointer; font: inherit; font-size: var(--fs-sm); font-weight: 600; }
+.bots-page #bot-create:hover { background: var(--accent-bg); color: var(--accent-on-bg); }
 .bots-page .bot-main { padding: 16px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); gap: 0; }
 .bot-section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
 .bot-section:last-of-type { padding-bottom: 0; margin-bottom: 10px; border-bottom: 0; }
@@ -49512,15 +49631,16 @@ option { background: var(--surface); color: var(--text); }
     --text-muted: #8c8c8f;
     --text-dim: #8c8c97;
     --text-faint: #8c8c97;
-    --text-hint: #7f7f8c;
+    --text-hint: #848491;
     --accent: #9db0f2;
     --accent-strong: #a9b7f5;
     --accent-soft-2: #3b4670;
     --accent-bg: #2b3457;
     --accent-bg-3: #222a44;
     --accent-border: #3b4670;
+    --accent-on-bg: #9db0f2;
     --user-bubble: #23242b;
-    --danger: #f87171;
+    --danger: #ed7980;
     --danger-strong: #fca5a5;
     --danger-border: #7f1d1d;
     --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -49528,13 +49648,13 @@ option { background: var(--surface); color: var(--text); }
     --danger-border-2: #6c1a1c;
     --danger-border-3: #6c1a1c;
     --danger-text: #fca5a5;
-    --warn: #facc15;
+    --warn: #efc930;
     --warn-text: #fde047;
     --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-    --ok: #4ade80;
-    --ok-2: #2dd4bf;
-    --thinking: #6e77d3;
-    --thinking-line: #2c2f4d;
+    --ok: #54d88e;
+    --ok-2: #3ad0c5;
+    --thinking: #828ad9;
+    --thinking-line: #32354f;
     color-scheme: dark;
   }
 }
@@ -49560,13 +49680,14 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #6e6e6f;
   --text-dim: #6e6e73;
   --text-faint: #6e6e73;
-  --text-hint: #78787f;
+  --text-hint: #73737a;
   --accent: #2c3e9e;
   --accent-strong: #23307e;
   --accent-soft-2: #a8b6dd;
   --accent-bg: #e6ecfa;
   --accent-bg-3: #f0f4fc;
   --accent-border: #bcc8e6;
+  --accent-on-bg: #2c3e9e;
   --user-bubble: #f4f4f5;
   --danger: #d52525;
   --danger-strong: #b91c1c;
@@ -49581,8 +49702,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #157f3c;
   --ok-2: #0b7c73;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #963fcf;
+  --thinking-line: #ecdcf6;
 }
 :root[data-theme="sand"] {
   --bg: #faf4e8;
@@ -49604,13 +49725,14 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #6e6860;
   --text-dim: #766751;
   --text-faint: #766751;
-  --text-hint: #7d6e56;
+  --text-hint: #7a6b54;
   --accent: #b45309;
   --accent-strong: #8b562d;
   --accent-soft-2: #daac84;
   --accent-bg: #f8eee6;
   --accent-bg-3: #f9f0e7;
   --accent-border: #eed9c9;
+  --accent-on-bg: #aa4f09;
   --user-bubble: #f8eee6;
   --danger: #cb2323;
   --danger-strong: #b91c1c;
@@ -49625,8 +49747,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137839;
   --ok-2: #0b766c;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #8d43b1;
+  --thinking-line: #e6d4de;
 }
 :root[data-theme="ocean"] {
   --bg: #eaf3fb;
@@ -49648,13 +49770,14 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #5d6871;
   --text-dim: #506a7f;
   --text-faint: #506a7f;
-  --text-hint: #5b7a91;
+  --text-hint: #536f84;
   --accent: #0369a1;
   --accent-strong: #2b6687;
   --accent-soft-2: #82b5d2;
   --accent-bg: #e6f0f6;
   --accent-bg-3: #e8f1f8;
   --accent-border: #c8deea;
+  --accent-on-bg: #0369a1;
   --user-bubble: #e6f0f6;
   --danger: #c92222;
   --danger-strong: #b91c1c;
@@ -49669,8 +49792,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137638;
   --ok-2: #0a746b;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #634fc4;
+  --thinking-line: #d2d5f1;
 }
 :root[data-theme="rose"] {
   --bg: #fdf0f3;
@@ -49699,6 +49822,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg: #f8e7ec;
   --accent-bg-3: #faebef;
   --accent-border: #f1cbd4;
+  --accent-on-bg: #be123c;
   --user-bubble: #f8e7ec;
   --danger: #c92323;
   --danger-strong: #b91c1c;
@@ -49713,8 +49837,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137739;
   --ok-2: #0b746b;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #983bb0;
+  --thinking-line: #ebcfe7;
 }
 :root[data-theme="forest"] {
   --bg: #eef6ee;
@@ -49736,13 +49860,14 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #626b63;
   --text-dim: #566f5b;
   --text-faint: #566f5b;
-  --text-hint: #5f7a64;
+  --text-hint: #5b745f;
   --accent: #15803d;
   --accent-strong: #326d49;
   --accent-soft-2: #8cc19e;
   --accent-bg: #e8f2ec;
   --accent-bg-3: #eaf4ed;
   --accent-border: #cce3d4;
+  --accent-on-bg: #147739;
   --user-bubble: #e8f2ec;
   --danger: #cb2323;
   --danger-strong: #b91c1c;
@@ -49757,8 +49882,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137739;
   --ok-2: #0b766c;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #226d77;
+  --thinking-line: #c9ddd9;
 }
 :root[data-theme="slate"] {
   --bg: #eceef4;
@@ -49787,6 +49912,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg: #ecebfa;
   --accent-bg-3: #ececf8;
   --accent-border: #d6d3f3;
+  --accent-on-bg: #4338ca;
   --user-bubble: #ecebfa;
   --danger: #c02222;
   --danger-strong: #b91c1c;
@@ -49801,8 +49927,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137237;
   --ok-2: #0a6f66;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #9631aa;
+  --thinking-line: #ddcce7;
 }
 :root[data-theme="paper"] {
   --bg: #f7f5ee;
@@ -49824,13 +49950,14 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #6a6965;
   --text-dim: #6b6960;
   --text-faint: #6b6960;
-  --text-hint: #78766b;
+  --text-hint: #706e64;
   --accent: #3f3f46;
   --accent-strong: #626267;
   --accent-soft-2: #a4a3a2;
   --accent-bg: #ececec;
   --accent-bg-3: #f0f0ed;
   --accent-border: #d5d5d6;
+  --accent-on-bg: #3f3f46;
   --user-bubble: #ececec;
   --danger: #cb2323;
   --danger-strong: #b91c1c;
@@ -49845,8 +49972,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137839;
   --ok-2: #0b756d;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #7a50b4;
+  --thinking-line: #e1d7e4;
 }
 :root[data-theme="lilac"] {
   --bg: #f4f1fb;
@@ -49875,6 +50002,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg: #f2ebfd;
   --accent-bg-3: #f3edfc;
   --accent-border: #e2d4fb;
+  --accent-on-bg: #7c3aed;
   --user-bubble: #f2ebfd;
   --danger: #c72222;
   --danger-strong: #b91c1c;
@@ -49889,8 +50017,8 @@ option { background: var(--surface); color: var(--text); }
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
   --ok: #137639;
   --ok-2: #0b736a;
-  --thinking: #7c3aed;
-  --thinking-line: #e5d8fb;
+  --thinking: #266a82;
+  --thinking-line: #cfd9e5;
 }
 
 /* 深色：蓝黑 / 绿黑 / 紫黑 / 褐黑 / 纯黑 / 靛蓝，色相区分明显。 */
@@ -49915,15 +50043,16 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #8c8c8f;
   --text-dim: #8c8c97;
   --text-faint: #8c8c97;
-  --text-hint: #7f7f8c;
+  --text-hint: #848491;
   --accent: #9db0f2;
   --accent-strong: #a9b7f5;
   --accent-soft-2: #3b4670;
   --accent-bg: #2b3457;
   --accent-bg-3: #222a44;
   --accent-border: #3b4670;
+  --accent-on-bg: #9db0f2;
   --user-bubble: #23242b;
-  --danger: #f87171;
+  --danger: #ed7980;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -49931,13 +50060,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #6c1a1c;
   --danger-border-3: #6c1a1c;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #efc930;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #6e77d3;
-  --thinking-line: #2c2f4d;
+  --ok: #54d88e;
+  --ok-2: #3ad0c5;
+  --thinking: #828ad9;
+  --thinking-line: #32354f;
 }
 :root[data-theme="midnight"] {
   color-scheme: dark;
@@ -49962,13 +50091,14 @@ option { background: var(--surface); color: var(--text); }
   --text-faint: #7690af;
   --text-hint: #6a86a8;
   --accent: #3b82f6;
-  --accent-strong: #6d93d3;
+  --accent-strong: #8caadc;
   --accent-soft-2: #204380;
   --accent-bg: #1b3a6f;
   --accent-bg-3: #14294f;
   --accent-border: #1b3a6f;
+  --accent-on-bg: #7aaaf9;
   --user-bubble: #1b3a6f;
-  --danger: #f87171;
+  --danger: #e17381;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -49976,13 +50106,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #681a23;
   --danger-border-3: #681a23;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #e3c330;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #326ed1;
-  --thinking-line: #162c56;
+  --ok: #48d38e;
+  --ok-2: #2fcac6;
+  --thinking: #6592dc;
+  --thinking-line: #253758;
 }
 :root[data-theme="everglade"] {
   color-scheme: dark;
@@ -50005,15 +50135,16 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #86928c;
   --text-dim: #729885;
   --text-faint: #729885;
-  --text-hint: #5f8a74;
+  --text-hint: #639079;
   --accent: #10b981;
-  --accent-strong: #38a481;
+  --accent-strong: #6bcdad;
   --accent-soft-2: #0c5d41;
   --accent-bg: #07533a;
   --accent-bg-3: #073928;
   --accent-border: #07533a;
+  --accent-on-bg: #12d595;
   --user-bubble: #07533a;
-  --danger: #f87171;
+  --danger: #dc7a73;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50021,13 +50152,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #671b18;
   --danger-border-3: #671b18;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #deca22;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #0e9d6e;
-  --thinking-line: #0a3c2a;
+  --ok: #43da80;
+  --ok-2: #2ad1b8;
+  --thinking: #0fa976;
+  --thinking-line: #0a3f2c;
 }
 :root[data-theme="plum"] {
   color-scheme: dark;
@@ -50050,15 +50181,16 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #8d8695;
   --text-dim: #9a7fb4;
   --text-faint: #9a7fb4;
-  --text-hint: #8a6ba8;
+  --text-hint: #9478b0;
   --accent: #a855f7;
-  --accent-strong: #a97dd4;
+  --accent-strong: #bb98dd;
   --accent-soft-2: #572d7f;
   --accent-bg: #4c266f;
   --accent-bg-3: #361c4e;
   --accent-border: #4c266f;
+  --accent-on-bg: #c68ffa;
   --user-bubble: #4c266f;
-  --danger: #f87171;
+  --danger: #ee6e81;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50066,13 +50198,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #6e1820;
   --danger-border-3: #6e1820;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #f0be30;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #8f48d2;
-  --thinking-line: #391e53;
+  --ok: #55ce8e;
+  --ok-2: #3cc5c6;
+  --thinking: #aa74dd;
+  --thinking-line: #412b56;
 }
 :root[data-theme="ember"] {
   color-scheme: dark;
@@ -50097,13 +50229,14 @@ option { background: var(--surface); color: var(--text); }
   --text-faint: #a48566;
   --text-hint: #a08060;
   --accent: #f97316;
-  --accent-strong: #cf7d43;
+  --accent-strong: #e1ad88;
   --accent-soft-2: #7c3c0e;
   --accent-bg: #70340a;
   --accent-bg-3: #4c2509;
   --accent-border: #70340a;
+  --accent-on-bg: #fba061;
   --user-bubble: #70340a;
-  --danger: #f87171;
+  --danger: #f87166;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50111,13 +50244,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #6f1916;
   --danger-border-3: #6f1916;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #fac115;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #d46213;
-  --thinking-line: #4f280c;
+  --ok: #5fd173;
+  --ok-2: #45c8ab;
+  --thinking: #e56a15;
+  --thinking-line: #542a0c;
 }
 :root[data-theme="graphite"] {
   color-scheme: dark;
@@ -50140,15 +50273,16 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #848484;
   --text-dim: #838389;
   --text-faint: #838389;
-  --text-hint: #7a7a80;
+  --text-hint: #7f7f85;
   --accent: #d4d4d8;
-  --accent-strong: #a5a5a8;
+  --accent-strong: #dededf;
   --accent-soft-2: #626264;
   --accent-bg: #5f5f61;
   --accent-bg-3: #3b3b3d;
   --accent-border: #5f5f61;
+  --accent-on-bg: #dfdfe2;
   --user-bubble: #5f5f61;
-  --danger: #f87171;
+  --danger: #f47d7d;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50156,11 +50290,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #661414;
   --danger-border-3: #661414;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #f5cd2c;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
+  --ok: #5bdd8b;
+  --ok-2: #41d4c2;
   --thinking: #b4b4b8;
   --thinking-line: #39393a;
 }
@@ -50185,15 +50319,16 @@ option { background: var(--surface); color: var(--text); }
   --text-muted: #8e95a1;
   --text-dim: #7e96b3;
   --text-faint: #7e96b3;
-  --text-hint: #6b87a8;
+  --text-hint: #718cac;
   --accent: #7dd3fc;
-  --accent-strong: #62a5c5;
+  --accent-strong: #bfdae7;
   --accent-soft-2: #406a86;
   --accent-bg: #385f71;
   --accent-bg-3: #284153;
   --accent-border: #385f71;
+  --accent-on-bg: #a0dffd;
   --user-bubble: #385f71;
-  --danger: #f87171;
+  --danger: #e97d82;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50201,11 +50336,11 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #6b1d26;
   --danger-border-3: #6b1d26;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #ebcd31;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
+  --ok: #50dd8f;
+  --ok-2: #37d4c6;
   --thinking: #6ab3d6;
   --thinking-line: #2a445c;
 }
@@ -50232,13 +50367,14 @@ option { background: var(--surface); color: var(--text); }
   --text-faint: #a67d8b;
   --text-hint: #a67d8b;
   --accent: #fb7185;
-  --accent-strong: #cd7380;
+  --accent-strong: #e1abb3;
   --accent-soft-2: #7c3844;
   --accent-bg: #71333c;
   --accent-bg-3: #4c232a;
   --accent-border: #71333c;
+  --accent-on-bg: #fc9eab;
   --user-bubble: #71333c;
-  --danger: #f87171;
+  --danger: #f87173;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
   --danger-bg: color-mix(in srgb, var(--danger) 12%, transparent);
@@ -50246,13 +50382,13 @@ option { background: var(--surface); color: var(--text); }
   --danger-border-2: #6f1719;
   --danger-border-3: #6f1719;
   --danger-text: #fca5a5;
-  --warn: #facc15;
+  --warn: #fac122;
   --warn-text: #fde047;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #4ade80;
-  --ok-2: #2dd4bf;
-  --thinking: #d56071;
-  --thinking-line: #4e242c;
+  --ok: #5fd181;
+  --ok-2: #46c8b8;
+  --thinking: #d76676;
+  --thinking-line: #4f262d;
 }
 /* ---- 机器人 ---- */
 /* 机器人列表现在只出现在「设置 → 机器人」里，侧栏不再列一份。
@@ -50263,7 +50399,7 @@ option { background: var(--surface); color: var(--text); }
   border-radius: var(--r-sm); cursor: pointer; color: var(--text-body);
 }
 .bot-row:hover { background: var(--hover); }
-.bot-row.active { background: var(--accent-bg); color: var(--accent-strong); }
+.bot-row.active { background: var(--accent-bg); color: var(--accent-on-bg); }
 .bot-row .bot-avatar { font-size: var(--fs-lg); line-height: 1; width: 18px; text-align: center; }
 .bot-row .bot-name { flex: 1; font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bot-row .bot-tag { font-size: var(--fs-xs); color: var(--text-dim); }
@@ -50283,7 +50419,7 @@ option { background: var(--surface); color: var(--text); }
       颜色已经把两者分开了，文字不必再占位。
    inline-block 才能让 max-width 生效，vertical-align 对齐文字基线。 */
 .branch-chip, .worktree-chip { display: inline-block; max-width: 38%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; font-size: var(--fs-xs); color: var(--text-muted); margin-right: 4px; white-space: nowrap;  font-family: var(--font-mono);}
-.worktree-chip { padding: 0 4px; border-radius: 999px; background: var(--accent-bg); color: var(--accent); font-size: var(--fs-2xs); }
+.worktree-chip { padding: 0 4px; border-radius: 999px; background: var(--accent-bg); color: var(--accent-on-bg); font-size: var(--fs-2xs); }
 
 .bot-layout { display: grid; grid-template-columns: 210px 1fr; gap: var(--sp-4); align-items: start; }
 .bot-side { display: flex; flex-direction: column; gap: var(--sp-2); border-right: 1px solid var(--divider-soft); padding-right: var(--sp-3); max-height: 64vh; }
@@ -50928,7 +51064,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 .prefs-help{border-top:1px solid var(--border)}
 #prefs-results button{display:flex;gap:12px;align-items:center;width:100%;white-space:normal;text-align:left;background:transparent;border:0;padding:10px 12px;color:inherit;overflow-wrap:anywhere}
 #prefs-results small{margin-left:auto;color:var(--text-muted);text-align:right}
-#prefs-results mark{color:var(--accent);background:var(--accent-bg)}
+#prefs-results mark{color:var(--accent-on-bg);background:var(--accent-bg)}
 @media(max-width:760px){
  #settings-modal .modal-head>strong{width:auto;margin-right:auto}
  #prefs-title,#prefs-launch span,#prefs-launch kbd,.prefs-help{display:none}
@@ -50960,7 +51096,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #task-create [role=alert]{flex:1;color:var(--danger);font-size: var(--fs-sm);overflow-wrap:anywhere}
 .task-sets{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .task-sets button{font-size: var(--fs-sm);padding:5px 9px;border-radius:var(--r-md)}
-.task-sets button[aria-pressed=true],.task-choice:has(:checked){background:var(--accent-bg);color:var(--accent);border-color:var(--accent)}
+.task-sets button[aria-pressed=true],.task-choice:has(:checked){background:var(--accent-bg);color:var(--accent-on-bg);border-color:var(--accent)}
 .task-choice{padding:6px;border:1px solid var(--border);border-radius:var(--r-sm);cursor:pointer;min-width:0}
 .task-choice small{display:block;color:var(--text-muted);font-size: var(--fs-xs)}
 #task-profile-list{overflow:auto;min-height:0}
@@ -51000,7 +51136,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-open[aria-expanded=true] { background:var(--accent-bg); border-color:var(--accent-border) }
 .tc-head,#tc-tabs { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px }
 #tc-tabs button { flex:1; margin:8px 1px; padding:6px 2px }
-#tc-tabs button[aria-pressed=true],#task-center button:hover,#tc-open:hover { color:var(--accent); border-color:var(--accent-border); background:var(--accent-bg) }
+#tc-tabs button[aria-pressed=true],#task-center button:hover,#tc-open:hover { color:var(--accent-on-bg); border-color:var(--accent-border); background:var(--accent-bg) }
 #tc-body { overflow:auto; flex:1; min-height:0; overscroll-behavior:contain }
 #tc-body details,.tc-row { margin:6px 0; padding:8px; border:1px solid var(--border); border-radius:var(--r-sm); white-space:pre-wrap }
 #tc-body summary { cursor:pointer; font-weight:600 }
@@ -53188,6 +53324,38 @@ function clearSessionStatus(key) {
   setSessionStatus('', key || curPaneKey);
 }
 
+// 回合的规范结局由服务端给出（done.outcome），界面只做显示映射。
+// 以前这里拿 ok / stopped 两个布尔拼结论：ok=false 且没取消就一律写成
+// 「达到最大步数」，预算耗尽、循环停手、模型拒答看起来都一样。
+const OUTCOME_STATUS_TEXT = {
+  stopped: '已停止',
+  budget: '已达预算上限，本轮结束',
+  limit: '达到安全限制，本轮结束',
+  blocked: '模型未给出最终回答，本轮结束',
+  interrupted: '本轮被中断',
+  error: '请求失败',
+};
+function applyDoneStatus(done, key) {
+  const text = OUTCOME_STATUS_TEXT[done && done.outcome] || '';
+  if (text) {
+    setSessionStatus(text, key);
+  } else if (done && done.ok) {
+    clearSessionStatus(key);
+  } else if (done && done.stopped) {
+    setSessionStatus('已停止', key);
+  } else {
+    setSessionStatus('请求失败', key);
+  }
+}
+
+// 「还在跑」的三个事实都来自服务端：running/waiting/stopping。
+// stopping 是「停止已请求、还没停完」——只存在客户端的话，刷新页面就丢了。
+function applyBusyState(pane, running, stopping) {
+  pane.busy = running === 'running' || running === 'waiting';
+  pane.waiting = running === 'waiting';
+  pane.stopping = !!stopping;
+}
+
 function syncSessionControls() {
   // 看哪一格的 pane：优先用当前会话 id，而不是 curPaneKey。
   // 刷新/重启浏览器之后，那一格是老回合留下的，curPaneKey 可能还是
@@ -53309,32 +53477,64 @@ function applyTheme(mode) {
   else delete root.dataset.theme;
   try { window.dispatchEvent(new Event("benben-theme")); } catch (err) {}
 }
-// 主题目录：色卡用它自己的配色渲染预览，所以这里带上一小撮关键色。
+// 主题目录：只留 id 和名字。色卡预览的配色不再手写 hex —— 以前手写的值和 CSS
+// 里实际生效的值已经对不上（浅色主题的 ok/warn/danger 全部偏了），所以改成运行时
+// 从 `:root[data-theme="…"]` 规则里读真实变量。
 const THEME_CATALOG = [
   { group: "自动", items: [
     { id: "auto", label: "跟随系统", auto: true },
   ]},
   { group: "浅色", items: [
-    { id: "light", label: "纯白", bg: "#ffffff", border: "#d2d2d4", text: "#18181b", dim: "#6e6e6f", accent: "#2c3e9e", ok: "#15803d", warn: "#a16207", danger: "#dc2626" },
-    { id: "sand", label: "沙丘", bg: "#faf4e8", border: "#d1c6b0", text: "#221a10", dim: "#6e6860", accent: "#b45309", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
-    { id: "ocean", label: "海雾", bg: "#eaf3fb", border: "#b3c7d8", text: "#0a1f2e", dim: "#5d6871", accent: "#0369a1", ok: "#147a3a", warn: "#975c07", danger: "#cd2323" },
-    { id: "rose", label: "玫瑰", bg: "#fdf0f3", border: "#dcb8c1", text: "#2b0f16", dim: "#736367", accent: "#be123c", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
-    { id: "forest", label: "林间", bg: "#eef6ee", border: "#b7ccb7", text: "#0d1f12", dim: "#626b63", accent: "#15803d", ok: "#147b3b", warn: "#995d07", danger: "#cf2424" },
-    { id: "slate", label: "石板", bg: "#eceef4", border: "#b7bbc8", text: "#0f1424", dim: "#61636b", accent: "#4338ca", ok: "#147739", warn: "#945a06", danger: "#c82323" },
-    { id: "paper", label: "米黄", bg: "#f7f5ee", border: "#cac5b7", text: "#1a1a17", dim: "#6a6965", accent: "#3f3f46", ok: "#147c3b", warn: "#9b5e07", danger: "#d12424" },
-    { id: "lilac", label: "薰衣草", bg: "#f4f1fb", border: "#c8bfd8", text: "#1c1330", dim: "#696573", accent: "#7c3aed", ok: "#147b3b", warn: "#975c07", danger: "#cd2323" },
+    { id: "light", label: "纯白" },
+    { id: "sand", label: "沙丘" },
+    { id: "ocean", label: "海雾" },
+    { id: "rose", label: "玫瑰" },
+    { id: "forest", label: "林间" },
+    { id: "slate", label: "石板" },
+    { id: "paper", label: "米黄" },
+    { id: "lilac", label: "薰衣草" },
   ]},
   { group: "深色", items: [
-    { id: "dark", label: "中性", bg: "#101014", border: "#43444c", text: "#f4f4f6", dim: "#8c8c8f", accent: "#9db0f2", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "midnight", label: "午夜", bg: "#0a1020", border: "#384661", text: "#e3ecfa", dim: "#868d9a", accent: "#3b82f6", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "everglade", label: "深林", bg: "#08120d", border: "#344e40", text: "#dff2e8", dim: "#86928c", accent: "#10b981", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "plum", label: "梅紫", bg: "#140c1c", border: "#4b395d", text: "#f0e6fa", dim: "#8d8695", accent: "#a855f7", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "ember", label: "炭火", bg: "#160f08", border: "#54402f", text: "#faeee1", dim: "#928a81", accent: "#f97316", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "graphite", label: "石墨", bg: "#050506", border: "#3a3a3d", text: "#fafafa", dim: "#848484", accent: "#d4d4d8", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "tokyo", label: "东京", bg: "#0f1526", border: "#3e4e73", text: "#dbe7f5", dim: "#8e95a1", accent: "#7dd3fc", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
-    { id: "wine", label: "酒红", bg: "#150a0e", border: "#503541", text: "#f7e9ee", dim: "#8f8489", accent: "#fb7185", ok: "#4ade80", warn: "#facc15", danger: "#f87171" },
+    { id: "dark", label: "中性" },
+    { id: "midnight", label: "午夜" },
+    { id: "everglade", label: "深林" },
+    { id: "plum", label: "梅紫" },
+    { id: "ember", label: "炭火" },
+    { id: "graphite", label: "石墨" },
+    { id: "tokyo", label: "东京" },
+    { id: "wine", label: "酒红" },
   ]},
 ];
+
+// 读某个主题在样式表里实际声明的变量值，给色卡预览用。CSSOM 取不到时返回 null，
+// 卡片就没有配色块（宁可空着，也不显示一个跟真实主题不符的颜色）。
+function themePreviewColors(id) {
+  const wanted = {
+    bg: "--bg", border: "--border", text: "--text", dim: "--text-muted",
+    accent: "--accent", ok: "--ok", warn: "--warn", danger: "--danger",
+  };
+  const selector = ':root[data-theme="' + id + '"]';
+  try {
+    for (const sheet of Array.from(document.styleSheets || [])) {
+      let rules = null;
+      try { rules = sheet.cssRules; } catch (err) { rules = null; }
+      if (!rules) continue;
+      for (const rule of Array.from(rules)) {
+        // 选择器里引号可能被浏览器归一化，比之前把引号去掉。
+        const text = String(rule.selectorText || "").replace(/["']/g, "");
+        if (text !== selector.replace(/["']/g, "")) continue;
+        if (!rule.style || typeof rule.style.getPropertyValue !== "function") continue;
+        const colors = {};
+        for (const key of Object.keys(wanted)) {
+          const value = String(rule.style.getPropertyValue(wanted[key]) || "").trim();
+          if (value) colors[key] = value;
+        }
+        if (colors.bg) return colors;
+      }
+    }
+  } catch (err) { /* 取不到就走无配色兜底 */ }
+  return null;
+}
 
 const themeGridEl = document.getElementById("theme-grid");
 let currentTheme = "auto";
@@ -53363,14 +53563,10 @@ function themeCard(item) {
       preview.appendChild(line);
     }
   } else {
-    preview.style.setProperty("--pv-bg", item.bg);
-    preview.style.setProperty("--pv-border", item.border);
-    preview.style.setProperty("--pv-text", item.text);
-    preview.style.setProperty("--pv-dim", item.dim);
-    preview.style.setProperty("--pv-accent", item.accent);
-    preview.style.setProperty("--pv-ok", item.ok);
-    preview.style.setProperty("--pv-warn", item.warn);
-    preview.style.setProperty("--pv-danger", item.danger);
+    const colors = themePreviewColors(item.id) || {};
+    for (const key of Object.keys(colors)) {
+      preview.style.setProperty("--pv-" + key, colors[key]);
+    }
     for (let i = 0; i < 3; i += 1) {
       const line = document.createElement("div");
       line.className = "pv-line";
@@ -56399,14 +56595,32 @@ function beginStreamBubble() {
   scrollLog();
 }
 
+// 把一段 Markdown HTML 挂到 parent 末尾，返回挂上去的节点。
+// 用临时容器解析一次再移动节点：调用方拿到的是真实 DOM 节点，
+// 之后可以只摘掉/替换它们，不必把整条气泡的 HTML 重新解析一遍。
+function appendMarkdownNodes(parent, html) {
+  const nodes = [];
+  if (!html) return nodes;
+  const holder = document.createElement("div");
+  holder.innerHTML = html;
+  while (holder.firstChild) {
+    const node = holder.firstChild;
+    parent.appendChild(node);
+    nodes.push(node);
+  }
+  return nodes;
+}
+
 // 把当前累积的 streamText 渲染成 Markdown 写进气泡。
 // 注意：未闭合的语法会先原样显示，等闭合后自动修正（例如流式中途的 ** 星号）。
+// 已冻结的完整块只在冻结那一刻解析并挂成节点，之后每次刷新只重画尾块；
+// 以前每帧都重设整个气泡的 innerHTML，长回复的每一帧都要重新解析全部内容。
 function paintStreamBubble() {
   if (!streamBubble) return;
   if (streamRenderedText === streamText) return;
   // 只冻结完整空行之前的块。围栏代码内部的空行不作为边界。
   const cursor = Object.hasOwnProperty.call(streamBubble, '_md') ? streamBubble._md :
-    (streamBubble._md = {start:0, scan:0, code:false, html:''});
+    (streamBubble._md = {start:0, scan:0, code:false, tail:[]});
   let end;
   let cut = cursor.start;
   while ((end = streamText.indexOf('\n', cursor.scan)) !== -1) {
@@ -56417,13 +56631,18 @@ function paintStreamBubble() {
     else if (!line.trim()) cut = end + 1;
     cursor.scan = end + 1;
   }
+  // 先摘掉上一帧的尾块节点（它们只是未闭合的最后一段）。
+  for (const node of cursor.tail) {
+    const parent = node.parentNode;
+    if (parent && parent.removeChild) parent.removeChild(node);
+  }
+  cursor.tail = [];
   if (cut > cursor.start) {
-    cursor.html += renderMarkdown(streamText.slice(cursor.start, cut));
+    appendMarkdownNodes(streamBubble, renderMarkdown(streamText.slice(cursor.start, cut)));
     cursor.start = cut;
   }
-  streamBubble.innerHTML = cursor.html + renderMarkdown(streamText.slice(cursor.start));
+  cursor.tail = appendMarkdownNodes(streamBubble, renderMarkdown(streamText.slice(cursor.start)));
   streamRenderedText = streamText;
-  streamRenderedHtml = streamBubble.innerHTML;
   streamLastRender = Date.now();
   scrollLog();
 }
@@ -65254,8 +65473,7 @@ async function openSession(uuid) {
     if (!pane.controller && !pane.attached && !pane.compacting && (pane.turnVersion || 0) === observedTurn) {
       pane.stateRequest = null;
       pane.retry?.clear();
-      pane.busy = data.running === 'running' || data.running === 'waiting';
-      pane.waiting = data.running === 'waiting';
+      applyBusyState(pane, data.running, data.stopping);
       if (!pane.waiting) closeApprovalModal(currentSession);
       renderHistory(data.messages, true, data.plan, data.page);
       pane.renderedCount = (data.messages || []).length;
@@ -68369,8 +68587,7 @@ async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
       // 主流或订阅断开都只重读历史，绝不重复提交用户消息。
       opened = await api('/api/open', {session:sessionId, include_turn:true});
       if (!owns()) return;
-      pane.waiting = opened.running === 'waiting';
-      pane.busy = opened.running === 'running' || pane.waiting;
+      applyBusyState(pane, opened.running, opened.stopping);
       if (!pane.waiting) closeApprovalModal(sessionId);
       withPane(() => renderHistory(opened.messages, true, opened.plan, opened.page));
       if (opened.goal !== undefined) applyGoalState(opened.goal, sessionId);
@@ -68380,7 +68597,7 @@ async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
         finishQueuedTurn(pane, false);
         return;
       }
-      setSessionStatus('处理中…', sessionId);
+      setSessionStatus(pane.stopping ? '正在停止…' : '处理中…', sessionId);
     }
     // F5 时先画 /open 带回的快照，无须等待订阅连接或下一个 token。
     const cursor = opened?.turn_snapshot?.cursor;
@@ -68446,9 +68663,8 @@ async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
           });
           pane.busy = false;
           pane.waiting = false;
-          if (event.stopped) setSessionStatus('已停止', sessionId);
-          else if (event.ok) clearSessionStatus(sessionId);
-          else if (event.ok === false) setSessionStatus('请求失败', sessionId);
+          pane.stopping = false;
+          applyDoneStatus(event, sessionId);
           syncSessionControls();
           // done 不会再带完整历史：重新拉一次，确保与服务端一致。
           // 也适用于服务端在 subscribe 时发现回合已经结束的情况
@@ -68960,16 +69176,11 @@ async function send(explicitText, options) {
         // 占位行换成真行：loadSessions 是异步的，先重绘一次免得中间空一下。
         renderSessionRows();
         if (!failed) {
-          // 用 clearSessionStatus 而不是直接赋空串：状态也要从 pane 上清掉，
-          // 否则切走再切回来，switchToPane 会把"处理中…"从 statusNote 恢复
-          // 出来，看起来像一轮永远没结束。
-          if (doneEvent.stopped) {
-            setSessionStatus("已停止");
-          } else if (doneEvent.ok) {
-            clearSessionStatus(runKey);
-          } else {
-            setSessionStatus("达到最大步数，任务未完成");
-          }
+          // 状态文案按服务端给的规范结局（outcome）显示；曾经这里对
+          // ok=false 一律写「达到最大步数」，预算/循环/拒答都混在一起。
+          // applyDoneStatus 内部走 setSessionStatus，状态也记在 pane 上，
+          // 切走再切回来不会把"处理中…"恢复出来。
+          applyDoneStatus(doneEvent, runKey);
         }
       }
       if (doneEvent.session !== previousSession) loadSessions();
@@ -69003,6 +69214,7 @@ async function send(explicitText, options) {
       return;
     }
     runPane.busy = false;
+    runPane.stopping = false;
     if (runKey === curPaneKey) {
       syncSessionControls();
       if (aborted) setSessionStatus("已停止");
@@ -69264,8 +69476,8 @@ inputEl.addEventListener("keydown", (event) => {
       const pane = sessionPanes.get(currentSession);
       if (pane) {
         // 和 /api/sessions 一样是状态字符串，不是布尔。
-        pane.busy = opened.running === "running" || opened.running === "waiting";
-        pane.waiting = opened.running === "waiting";
+        applyBusyState(pane, opened.running, opened.stopping);
+        if (pane.stopping) setSessionStatus("正在停止…", currentSession);
         // 光设 pane 不够：发送/停止按钮是从 pane.busy 推导的，不刷一次
         // 就出现“侧栏在转、发送按钮却可点”的不一致。
         syncSessionControls();
@@ -70763,6 +70975,10 @@ class WebSession:
                 # 卡在审批上时 active 仍然为真，但用户看不出它在等自己，
                 # 侧栏用另一个颜色标出来。
                 "waiting": self._approval is not None,
+                # 用户已经点了停止、但这一轮还没收尾。「停止已请求」是核心
+                # 掌握的事实（_cancel 已置位），不再只存在于点击停止那一瞬的
+                # 客户端状态里——刷新页面后仍然能看出来。
+                "stopping": bool(self._active and self._cancel.is_set()),
                 "plan_mode": self._plan_mode,
                 "plan_guard": self._plan_guard,
                 "plan_pending": plan_is_pending(self._plan_result),
@@ -71167,7 +71383,14 @@ class WebSession:
         if pending is not None:
             pending.responded = True
             pending.event.set()
-        terminal = done or {"type": "done", "ok": False, "stopped": turn.is_set()}
+        terminal = done or {
+            "type": "done",
+            "ok": False,
+            "outcome": (
+                TURN_OUTCOME_STOPPED if turn.is_set() else TURN_OUTCOME_BLOCKED
+            ),
+            "stopped": turn.is_set(),
+        }
         for subscriber in targets:
             self._offer(subscriber, terminal)
 
@@ -72841,6 +73064,9 @@ class Handler(BaseHTTPRequestHandler):
         context = _turn_context()
         previous_approval = context.approval
         context.approval = scoped_handler
+        # 先清掉上一个回合留在 client 上的结局，避免 ChatCancelled 之类的
+        # 提前退出读到上一轮的旧值。
+        active_client.last_turn_outcome = ""
         try:
             try:
                 ok = run_turn(
@@ -72862,10 +73088,12 @@ class Handler(BaseHTTPRequestHandler):
             except ChatCancelled:
                 emit("warning", "已停止")
                 ok = False
+                active_client.last_turn_outcome = TURN_OUTCOME_STOPPED
             except ChatError as exc:
                 detail = f"model request failed: {exc}"
                 failure = {
                     "type": "done", "session": turn_session.uuid, "ok": False,
+                    "outcome": TURN_OUTCOME_ERROR, "stopped": False,
                     "usage": active_client.last_turn_usage,
                     "truncated": active_client.last_turn_truncated,
                 }
@@ -72880,10 +73108,18 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             context.approval = previous_approval
 
+        # outcome 由核心在 run_turn 收尾时算出（completed / stopped / budget /
+        # limit / blocked / interrupted / error）；ok 与 stopped 都从它派生，
+        # 不再各自去拼。Web 端只按 outcome 显示，不再把 ok=False 一律当成
+        # 「达到最大步数」。
+        outcome = active_client.last_turn_outcome or (
+            TURN_OUTCOME_COMPLETED if ok else TURN_OUTCOME_BLOCKED
+        )
         result = {
             "session": turn_session.uuid,
-            "ok": ok,
-            "stopped": session.cancel.is_set(),
+            "ok": outcome == TURN_OUTCOME_COMPLETED,
+            "outcome": outcome,
+            "stopped": outcome == TURN_OUTCOME_STOPPED,
             "usage": active_client.last_turn_usage,
             "truncated": active_client.last_turn_truncated,
         }
@@ -74587,6 +74823,7 @@ def route_get_api_runtime(self, request):
         )
         self._json(200, {
             "busy": False,
+            "stopping": False,
             "api_format": runtime_connection.api_format,
             "show_thinking": bool(defaults["show_thinking"]),
             "stream": bool(defaults["stream_enabled"]),
@@ -74622,6 +74859,7 @@ def route_get_api_runtime(self, request):
         self._json(200, {
             "busy": snapshot["active"],
             "waiting": snapshot["waiting"],
+            "stopping": snapshot["stopping"],
             "api_format": active_connection.api_format,
             "show_thinking": snapshot["show_thinking"],
             "stream": snapshot["stream"],
@@ -76339,7 +76577,9 @@ def route_post_api_open(self, request):
         "goal_status": snapshot.get("goal_status", ""),
         "goal": copy.deepcopy(snapshot.get("goal")),
         # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
-        # 前端两处写法就得分叉，容易一处漏改。
+        # 前端两处写法就得分叉，容易一处漏改。stopping 单独一个布尔：
+        # 「停止已请求」不是第四种 running 状态，它和 running/waiting 正交。
+        "stopping": bool(snapshot.get("stopping")),
         "running": (
             "waiting" if snapshot["waiting"]
             else ("running" if snapshot["active"] else "idle")
@@ -79229,11 +79469,22 @@ def run_tui(
     usage_text = ""
     scroll_offset = 0
     session = {"value": None}
+    # TUI 的页脚提示：核心给 outcome，这里只负责措辞。
+    TUI_OUTCOME_NOTES = {
+        TURN_OUTCOME_STOPPED: "turn stopped",
+        TURN_OUTCOME_BUDGET: "turn ended: budget limit reached",
+        TURN_OUTCOME_LIMIT: "turn ended: safety limit reached",
+        TURN_OUTCOME_BLOCKED: "turn ended: model returned no usable answer",
+        TURN_OUTCOME_INTERRUPTED: "turn interrupted",
+        TURN_OUTCOME_ERROR: "turn failed: model request error",
+    }
     turn = {
         "thread": None,
         "running": False,
         "done": False,
         "result": None,
+        # 核心给的规范结局（TURN_OUTCOMES 之一）；界面只做显示映射。
+        "outcome": "",
         "error": "",
         "cancel": None,
         "latency": {},
@@ -79634,10 +79885,12 @@ def run_tui(
                 )
                 with state_lock:
                     turn["result"] = bool(ok)
+                    turn["outcome"] = getattr(client, "last_turn_outcome", "")
             except BaseException as exc:  # noqa: BLE001 - report inside the TUI
                 with state_lock:
                     turn["error"] = f"{type(exc).__name__}: {exc}"
                     turn["result"] = False
+                    turn["outcome"] = getattr(client, "last_turn_outcome", "")
             finally:
                 with state_lock:
                     turn["running"] = False
@@ -79940,10 +80193,13 @@ def run_tui(
                     pending = workspace.plan_result
                     if plan_is_pending(pending):
                         status_note = "plan ready: /plan approve [all|steps] | /plan reject [note]"
-                    elif not turn["result"] and not (
-                        turn["cancel"] and turn["cancel"].is_set()
-                    ):
-                        status_note = "turn stopped"
+                    else:
+                        # 显示文案按核心给的规范结局来；以前这里只看
+                        # result/cancel 两个布尔，被预算或循环检测停下的回合
+                        # 和有 cancel 标记的回合显示不出区别。
+                        outcome = turn.get("outcome") or ""
+                        if outcome and outcome != TURN_OUTCOME_COMPLETED:
+                            status_note = TUI_OUTCOME_NOTES.get(outcome, "turn stopped")
 
             height, width = screen.getmaxyx()
             external_size = _tui_terminal_size()
@@ -81751,7 +82007,9 @@ def run_acp(runtime: "AgentRuntime", *, show_thinking: bool = False) -> int:
                     )
                 ),
             )
-            stop_reason = "cancelled" if cancel.is_set() else ("end_turn" if ok else "max_turn_requests")
+            stop_reason = ACP_STOP_REASON_BY_OUTCOME.get(
+                getattr(runtime.client, "last_turn_outcome", "")
+            ) or ("cancelled" if cancel.is_set() else ("end_turn" if ok else "max_turn_requests"))
             reply(request_id, {"stopReason": stop_reason, "sessionId": state["session"].uuid})
             continue
         if method == "authenticate":
