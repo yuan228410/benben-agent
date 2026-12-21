@@ -99,9 +99,14 @@ class Tasks(unittest.TestCase):
                 center.control('instruction','不要写入')
                 return call('write_file',path='forbidden',content='not allowed')
             self.assertIn('不要写入',messages[-1]['content'])
+            # 立即引导不拦工具：这一批调用是模型自己规划的，工具本身没错，
+            # 全部跑完；新消息在下一轮请求里送达（这里 write_file 真的执行了）。
+            tool_result = messages[-2]
+            self.assertEqual(tool_result['role'], 'tool')
+            self.assertNotIn('user instruction pending', tool_result['content'])
             return dict(role='assistant',content='ok')
         self.assertTrue(self.run_script(chat))
-        self.assertFalse((self.root/'forbidden').exists())
+        self.assertTrue((self.root/'forbidden').exists())
         self.assertEqual(len(turns),2)
 
     def test_interrupt_response(self):
@@ -420,6 +425,11 @@ class Tasks(unittest.TestCase):
         with self.assertRaises(a.ToolError) as ctx:
             w.todo([dict(title='漏传')])
         self.assertIn(f'needs version={current}',str(ctx.exception))
+        # 历史上把「首次写入可以省」误解成默认 0，所以漏传时要说清：
+        # version 是必填，首次写入也是显式传 0（而不是省略）。
+        missing = str(ctx.exception)
+        self.assertIn('required whenever changes', missing)
+        self.assertIn('first write passes 0', missing)
         # 传旧值：把两边数字都说出来
         with self.assertRaises(a.ToolError) as ctx:
             w.todo([dict(title='旧值')],current-1)
@@ -461,6 +471,17 @@ class Tasks(unittest.TestCase):
         ver_desc = todo_schema['function']['parameters']['properties']['version']['description']
         self.assertIn('do not add 1', ver_desc)
         self.assertIn('your last todo result', ver_desc)
+        # 「0 only before the first write」会被读成「首次写入可用默认 0」：
+        # 描述里必须明说首次写入也要显式传 0、且开新 batch 也不归零。
+        self.assertIn('first write', ver_desc)
+        self.assertIn('pass 0 explicitly', ver_desc)
+        self.assertIn('new batch', ver_desc)
+        # 传 0 而当前不是 0（以为开新 batch 会归零）：要把「新 batch 不归零」说出来
+        with self.assertRaises(a.ToolError) as ctx:
+            w.todo([dict(title='开新batch')], 0)
+        zero_msg = str(ctx.exception)
+        self.assertIn('new batch', zero_msg)
+        self.assertIn('never resets', zero_msg)
 
     def test_todo_unknown_id_messages(self):
         """id 找不到的三种原因分开说：计划/目标行、已归档、根本没有。"""

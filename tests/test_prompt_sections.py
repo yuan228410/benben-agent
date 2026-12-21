@@ -50,6 +50,13 @@ check("default has no GUI section", "## Screen" not in default_prompt)
 check("default has no SSH section", "SSH/SFTP" not in default_prompt)
 check("default keeps invariant rules", "Never seek or expose secrets" in default_prompt)
 check("default keeps verification rule", "Test the target behavior" in default_prompt)
+# 立即引导不拦工具（这一批调用是模型自己规划的），所以提示词里不该再有
+# 「工具会被 user instruction pending 拒掉」这种规则。
+check(
+    "prompt has no stale mid-turn refusal rule",
+    "user instruction pending" not in default_prompt,
+    default_prompt[:200],
+)
 
 # ---------- 开启后注入 ----------
 gui_prompt = build(mode="web", gui_enabled=True)

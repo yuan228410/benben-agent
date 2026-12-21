@@ -153,6 +153,16 @@ class Extensions(unittest.TestCase):
         for bad in (fixes[:1], fixes*2, [dict(fixes[0],new_string='other')], [dict(index=True,old_string='x')]):
             with self.assertRaises(self.a.ToolError):
                 self.call('multi_edit', batch_id=token, edits=bad)
+        # 重试只修匹配串：带 new_string 时要说清 new_string 沿用原批次、
+        # 要改新内容得放弃这个 batch 另发一枚新的 multi_edit（否则模型会连错几次）。
+        with self.assertRaises(self.a.ToolError) as ctx:
+            self.call('multi_edit', batch_id=token, edits=[dict(fixes[0],new_string='other')])
+        self.assertIn('new_string is reused', str(ctx.exception))
+        self.assertIn('fresh multi_edit', str(ctx.exception))
+        # 重试不能带 path：保存的批次自带它自己的文件
+        with self.assertRaises(self.a.ToolError) as ctx:
+            self.call('multi_edit', path='a', batch_id=token, edits=fixes)
+        self.assertIn('retry takes no path', str(ctx.exception))
         self.ws.session_uuid = 'another'
         with self.assertRaisesRegex(self.a.ToolError, 'expired'):
             self.call('multi_edit',batch_id=token,edits=fixes)

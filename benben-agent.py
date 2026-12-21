@@ -22089,8 +22089,8 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (the one your last todo result returned; do not add 1). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
-         dict(version=dict(integer, description='Checklist version; required when changes/rules are sent. Send the version from your last todo result (a read, or a successful change response) as-is — do not add 1 yourself; a successful call returns the next version to send. 0 only before the first write; never resets (archiving does not).'),
+        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (the one your last todo result returned; do not add 1; required on the first write too, where it is 0). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
+         dict(version=dict(integer, description='Checklist version. Always required when changes or rules are sent — including the very first write, which must pass 0 explicitly (omitting is an error, not "defaults to 0"). Send the version from your last todo result as-is; do not add 1. It never resets: archiving or starting a new batch keeps counting — only a new session starts at 0.'),
               history=dict({'type':'boolean'}, description='Include archived batches (read-only).'),
               proof=dict({'type':'boolean'}, description='Include recorded file/command evidence per row.'),
               batch_title=dict(string, description='Names the batch: becomes its heading and stays with the archive. Top-level, not per row.'),
@@ -22141,10 +22141,12 @@ def _register_code_tools():
     functions['read_file_outline']['description'] = 'List nested declarations with line numbers. Python AST, heuristics elsewhere. Use read_symbol for Python bodies.'
     functions['multi_edit']['description'] = ('Atomic exact replacements, in order. Use unique text unless replace_all=true. '
                                               'Each edit uses old_string (exact) OR symbol+version (Python definition); never both. '
-                                              'On mismatch use returned batch_id with only corrected edits; files must be unchanged.')
-    props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only.')
+                                              'On mismatch use returned batch_id with only corrected edits; files must be unchanged. '
+                                              'A retry can fix old_string only (new_string comes from the original batch); '
+                                              'to change new content, drop batch_id and send a fresh multi_edit.')
+    props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only — new_string, path and replace_all are reused from the saved batch; to change new_string, drop batch_id and send a fresh multi_edit.')
     batch = props('multi_edit')['edits']
-    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets; never mix both in one edit). Retry: [{index,old_string}].'
+    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets; never mix both in one edit). Retry: [{index,old_string}] — old_string only, new_string stays as saved.'
     batch['items']['properties'].update(index=integer, symbol=string, version=string)
     batch['items']['required'] = []
     batch['items']['properties']['path']['description'] = 'Overrides default path.'
@@ -31357,8 +31359,11 @@ class FileToolsMixin:
         return token
 
     def _resume_batch(self, batch_id, path, edits):
-        if path or not isinstance(batch_id, str) or not isinstance(edits, list) or not edits:
-            raise ToolError('retry needs batch_id and non-empty edits [{index,old_string}], no path')
+        if path:
+            raise ToolError('retry takes no path: the saved batch keeps its own files — '
+                            'send only batch_id and the corrected edits')
+        if not isinstance(batch_id, str) or not isinstance(edits, list) or not edits:
+            raise ToolError('retry needs batch_id and non-empty edits [{index,old_string}]')
         with self._edit_batch_lock:
             entry = self._edit_batches.get(batch_id)
             if not entry or entry[1] != self._batch_owner() or entry[0] <= time.monotonic():
@@ -31368,7 +31373,9 @@ class FileToolsMixin:
             seen = set()
             for item in edits:
                 if not isinstance(item, dict) or set(item) != {'index', 'old_string'}:
-                    raise ToolError('retry edits accept only index and old_string')
+                    raise ToolError('retry edits accept only index and old_string — '
+                                    'new_string is reused from the saved batch; to change it, '
+                                    'drop batch_id and send a fresh multi_edit')
                 i, old = item['index'], item['old_string']
                 if type(i) is not int or i not in failed or i in seen or not isinstance(old, str) or not old:
                     raise ToolError(f'expected a failed 1-based index and nonempty old_string; failed: {sorted(failed)}')
@@ -32876,9 +32883,11 @@ def _todo_version_error(state, version) -> ToolError:
     current = state['version']
     if version is None:
         # 漏传：它不是必填，模型常常忘。「读回当前版本」比「冲突」更准确。
+        # 历史上把省略当成「首次写入可用 0」而省略，所以连首次写入也要明说。
         return ToolError(
-            f"todo needs version={current}: call todo with no changes to read the list, "
-            "then send the same changes with that version"
+            f"todo needs version={current}: version is required whenever changes or rules "
+            "are sent (the first write passes 0 explicitly). Call todo with no changes to "
+            "read the list, then resend the same changes with that version"
         )
     if type(version) is not int:
         return ToolError(
@@ -32902,8 +32911,8 @@ def _todo_version_error(state, version) -> ToolError:
     extra = ''
     if version == 0:
         # 日志里真实发生过：上一批归档后模型以为开新批次 version 从 0 重新数。
-        extra = (" The version is per session file and never resets — "
-                 "archiving a batch does not restart it.")
+        extra = (" Version is per session file and never resets — archiving a batch "
+                 "or starting a new batch does not restart it (only a new session starts at 0).")
     return ToolError(
         f"todo version conflict: you sent {version}, current is {current} — "
         f"call todo with no changes to read the list and resend the same changes{extra}"
@@ -33886,8 +33895,12 @@ class _TaskRun:
         with self.lock:
             if model:
                 return self.budget.check_model()
-            if self.pending or self.reconsider:
-                return 'user instruction pending; reconsider before continuing'
+            # `pending`（立即引导）不拦工具：模型这一批调用是它自己规划好的，
+            # 工具本身没错，全部跑完、下一轮请求再带上新消息。只有中断引导
+            # 会通过 cancel（上面 cancel.is_set() 分支）当场停。
+            if self.reconsider:
+                return ('user changed the checklist mid-turn: the updated list arrives on the '
+                        'next request — stop calling tools and re-read it there')
             error = self.budget.check_tools()
             if not error:
                 self.budget.consume_tools()
@@ -38297,7 +38310,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
                 detail = f'子代理 {_CHILD.get()}\n{detail}'
             allowed = bool(handler(action, detail))
             run = _CENTER.get()
-            if (self.cancel_event and self.cancel_event.is_set()) or (run and (run.reconsider or run.pending)):
+            if (self.cancel_event and self.cancel_event.is_set()) or (run and run.reconsider):
                 allowed = False
             _center_event('approved' if allowed else 'denied',action)
             self._audit_event(
@@ -38534,8 +38547,9 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         name, arguments = _normalize_tool_call(name, arguments)
         run = _CENTER.get()
         if run is not None:
-            if run.reconsider or run.pending:
-                raise ToolError('user updated task; reconsider before continuing')
+            if run.reconsider:
+                raise ToolError('user changed the checklist mid-turn: the updated list arrives '
+                                'on the next request — stop calling tools and re-read it there')
             rules = run.rules
             if ((rules.get('no_agents') and name in ('spawn_task','spawn_tasks')) or
                     (rules.get('no_http') and name=='http_request') or
@@ -43492,8 +43506,8 @@ class TaskSubagentRunner:
                     limit = center.boundary(cancel,model=True)
                     if cancel.is_set():
                         raise ChatCancelled()
-                    if limit or center.pending or center.reconsider:
-                        return TaskSubagentResult(False,'[budget] '+limit if limit else '用户追加了指令',steps,usage_total)
+                    if limit or center.reconsider:
+                        return TaskSubagentResult(False,'[budget] '+limit if limit else '用户更新了任务清单',steps,usage_total)
                     center.event('request',steps=steps+1)
                 steps += 1
                 if steps == steps_limit and steps > 1 and not finish_reason:
