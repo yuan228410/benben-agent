@@ -378,7 +378,7 @@ Windows 乱码处理：
 | `trace` | `{enabled:false}` | 写 JSONL 事件追踪；仅配置文件/Web |
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
-| `notifications` | `{enabled:true, desktop:false, min_seconds:30}` | 长任务完成通知；仅配置文件/Web |
+| `notifications` | `{enabled:true, desktop:false, sound:true, min_seconds:30}` | 长任务完成通知（`sound` 控制提示音）；配置/Web/CLI `/notifications` |
 | `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90}` | trace/checkpoint/通知/计划/Goal/审计保留天数，`0` 不自动清理；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
@@ -1104,7 +1104,7 @@ CLI 命令：
 - `sandbox.mode`（CLI `--sandbox`）：`off`、`auto`、`bwrap`、`seatbelt`。`auto` 在 Linux 选 bubblewrap、macOS 选 Seatbelt；后端不可用时先询问是否无沙箱执行，没有审批通道则 fail-closed；`sandbox.allow_unsandboxed` 直接退化为无沙箱。`sandbox.network=false` 在沙箱内断网，工作区默认可写，额外可写目录用 `sandbox.writable_roots`。沙箱拦截命令时默认 `sandbox.on_denial=ask`，询问后只做一次显式无沙箱重试并写入审计；设为 `deny` 则直接返回错误。
 - `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。`max_seconds` 默认 0（不限制，只按单调时钟计时），`max_tool_calls` 默认 1000。长时间运行会在下一次正常模型请求时附带软提醒（累计约 300s、750s、1425s…，首次 300s，之后间隔每次 ×1.5），只提醒模型检查是否陷入重复调用或循环思考，不中断工具；设置 `max_seconds` 后，到点前 30s 再提醒一次，到点强制结束。子代理共用时长上限但不接收提醒。v7 配置里仍为旧默认值 900 / 500 的 budget 会在加载时一次性迁移为 0 / 1000 并写回。
 - `trace.enabled` 把每个会话的事件写成 `~/.benben-agent/traces/<session>.jsonl`；密钥、Cookie、Authorization 等字段自动打码。
-- `notifications.enabled`（默认开）把长任务完成记录写入 `~/.benben-agent/notifications.jsonl`；`notifications.desktop` 额外调用系统通知，`notifications.min_seconds` 控制最短时长（默认 30 秒）。**改完立刻生效，不需要重启**（`notifications` 在 live 键里，保存后直接应用到正在用的 notifier，当前这一轮结束就按新值走）：Web 的「⚙ 高级」菜单里就有「桌面通知」和「浏览器通知」两个开关，随时可开可关——**桌面通知**就是 `notifications.desktop`（和设置页「发送桌面通知」同一个值，若设置页的「启用完成通知」关着，在这里勾上会一并启用，不会出现"点了没反应"）；**浏览器通知**只在当前浏览器生效（存 `localStorage` 的 `benben-browser-notify`，首次开启会请求浏览器通知权限），一轮跑完时用 `Notification` 弹一条（标题带会话名、正文是回复末尾一小段；点通知会切到那一格会话）。**弹不弹按会话级判据，不是页面级**：你在看的那一格跑完不弹（页面可见且有焦点、且完成的正是当前这一格）；页面在前台但你盯着 A、B 在后台跑完时**照弹**（B 的结果你没看见）；页面在后台/窗口失焦时照弹；用户自己按「停止」的那一轮不弹。
+- `notifications.enabled`（默认开）把长任务完成记录写入 `~/.benben-agent/notifications.jsonl`；`notifications.desktop` 额外调用系统通知，`notifications.min_seconds` 控制最短时长（默认 30 秒）。**改完立刻生效，不需要重启**（`notifications` 在 live 键里，保存后直接应用到正在用的 notifier，当前这一轮结束就按新值走）：Web 的「⚙ 高级」菜单里就有「桌面通知」「浏览器通知」「提示音」三个开关，随时可开可关——**桌面通知**就是 `notifications.desktop`（和设置页「发送桌面通知」同一个值，若设置页的「启用完成通知」关着，在这里勾上会一并启用，不会出现"点了没反应"）；**提示音**就是 `notifications.sound`（默认开，和设置页「完成通知播放提示音」同一个值）：macOS 的 `osascript` 显式带 `sound name "Ping"`（不写它就只有静默横幅）、Windows 的 toast 显式写 `ms-winsoundevent:Notification.Default`（关闭时写 `silent="true"`）、Linux 的 `notify-send` 自己没有声音参数所以另起一个播放器子进程（依次试 `canberra-gtk-play -i complete`、`paplay`/`aplay` 播 freedesktop 的 `complete` 音，都没有就安静跳过）；**浏览器通知**只在当前浏览器生效（存 `localStorage` 的 `benben-browser-notify`，首次开启会请求浏览器通知权限），一轮跑完时用 `Notification` 弹一条（标题带会话名、正文是回复末尾一小段；点通知会切到那一格会话），开着提示音时同时用 WebAudio 合成一个短促双音（没有 `AudioContext` 就跳过）。**弹不弹按会话级判据，不是页面级**：你在看的那一格跑完不弹（页面可见且有焦点、且完成的正是当前这一格）；页面在前台但你盯着 A、B 在后台跑完时**照弹**（B 的结果你没看见）；页面在后台/窗口失焦时照弹；用户自己按「停止」的那一轮不弹。CLI 里 `/notifications sound on|off` 可即时切换提示音。
 - 自定义命令放在工作区 `.benben-agent/commands/` 或 `~/.benben-agent/commands/`，每个 Markdown 文件对应一个 `/名字`，支持 `$ARGUMENTS`、`$WORKSPACE`、`$SESSION`。`/commands` 列出。
 - `hooks.hooks` 是用户配置的 shell 钩子，事件包括 `turn_start`、`pre_tool`、`post_tool`、`turn_end`；`pre_tool` 非零退出且 `block: true` 时拒绝该工具调用。
 - `/rewind [N]` 丢弃最近 N 个用户回合（默认 1），只改对话不碰工作区；会话文件用 append-only rewind 标记记录，旧内容仍在审计记录里。`/fork [标题]` 从当前上下文复制出一个新会话，原会话不变。

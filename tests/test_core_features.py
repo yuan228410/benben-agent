@@ -186,6 +186,49 @@ check("notifier writes", notifier.notify("done", "body", kind="turn") is True)
 check("notification persisted", "done" in Path(notify_path).read_text(encoding="utf-8"))
 check("notification status", "notifications: log-only" in notifier.status_text())
 
+# ---------- 完成通知的提示音（notifications.sound，默认开） ----------
+import sys as _sys
+
+
+def _desktop_cmds(platform, sound):
+    n = agent.Notifier(enabled=True, desktop=True, sound=sound, min_seconds=0, path=notify_path)
+    real = _sys.platform
+    _sys.platform = platform
+    try:
+        return n._desktop_commands("done", "body")
+    finally:
+        _sys.platform = real
+
+
+_sound_off_linux = _desktop_cmds("linux", False)
+_sound_on_linux = _desktop_cmds("linux", True)
+check("linux 关提示音只发通知", [c[0] for c in _sound_off_linux] == ["notify-send"], _sound_off_linux)
+check(
+    "linux 开提示音多一个播放器候选",
+    [c[0] for c in _sound_on_linux][1:] == ["canberra-gtk-play", "paplay", "aplay"],
+    _sound_on_linux,
+)
+check(
+    "macOS 开提示音带 sound name",
+    "sound name" in _desktop_cmds("darwin", True)[0][2],
+    _desktop_cmds("darwin", True),
+)
+check(
+    "macOS 关提示音不带 sound name",
+    "sound name" not in _desktop_cmds("darwin", False)[0][2],
+    _desktop_cmds("darwin", False),
+)
+_win_off = _desktop_cmds("win32", False)[0][-1]
+_win_on = _desktop_cmds("win32", True)[0][-1]
+check("Windows 关提示音加 silent audio", "silent" in _win_off, _win_off)
+check(
+    "Windows 开提示音显式指定默认音",
+    "ms-winsoundevent:Notification.Default" in _win_on and "silent" not in _win_on,
+    _win_on,
+)
+_loud = agent.Notifier(enabled=True, desktop=True, sound=True, min_seconds=0, path=notify_path)
+check("status_text 标明有没有提示音", "+sound" in _loud.status_text(), _loud.status_text())
+
 
 # ---------- config normalization ----------
 errors = []
@@ -207,6 +250,20 @@ check("config notifications normalized", defaults["notifications"]["min_seconds"
 invalid_errors = []
 agent._normalize_defaults({"permissions": {"mode": "bogus"}}, invalid_errors)
 check("invalid permission mode warned", any("permissions.mode" in item for item in invalid_errors), invalid_errors)
+_default_sound = agent.default_settings()["notifications"]["sound"]
+check("提示音默认开", _default_sound is True, _default_sound)
+_sound_errors = []
+_sound_off = agent._normalize_defaults(
+    {"notifications": {"sound": False}}, _sound_errors
+)["notifications"]["sound"]
+check("sound=false 能正常读入", _sound_off is False and not _sound_errors, (_sound_off, _sound_errors))
+_bad_sound = []
+agent._normalize_defaults({"notifications": {"sound": "bogus"}}, _bad_sound)
+check(
+    "非布尔的 sound 会警告",
+    any("notifications.sound" in item for item in _bad_sound),
+    _bad_sound,
+)
 
 
 # ---------- tool search and structured dispatch ----------

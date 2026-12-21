@@ -231,6 +231,7 @@ try:
             "notifications": {
                 "enabled": True,
                 "desktop": True,
+                "sound": False,
                 "min_seconds": 5,
             },
             "retention": {
@@ -252,6 +253,9 @@ try:
     check("settings saved trace", hardened["defaults"]["trace"]["enabled"] is True, hardened["defaults"])
     check("settings saved commands", hardened["defaults"]["commands"]["enabled"] is False, hardened["defaults"])
     check("settings saved notifications", hardened["defaults"]["notifications"]["min_seconds"] == 5.0, hardened["defaults"])
+    check("settings saved notification sound", hardened["defaults"]["notifications"]["sound"] is False, hardened["defaults"]["notifications"])
+    check("notification sound default on", api("/api/settings")["builtin"]["notifications"]["sound"] is True,
+          api("/api/settings")["builtin"]["notifications"])
     check("settings saved retention", hardened["defaults"]["retention"]["checkpoint_days"] == 14 and hardened["defaults"]["retention"]["goal_days"] == 28, hardened["defaults"])
     for key in ("permissions", "sandbox", "budget", "trace", "commands", "notifications", "retention"):
         check("settings applied " + key, key in hardened["applied"], hardened["applied"])

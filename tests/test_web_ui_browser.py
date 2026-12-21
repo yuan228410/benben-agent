@@ -2949,7 +2949,7 @@ CHECK = r'''
     {
       const savedApi = api, savedOpen = document.getElementById('composer-more').open;
       const notifyCalls = [];
-      let state = { enabled: true, desktop: false, min_seconds: 30 };
+      let state = { enabled: true, desktop: false, sound: true, min_seconds: 30 };
       api = async (path, body) => {
         if (path !== '/api/settings') throw Error(path);
         if (body) {
@@ -2961,7 +2961,8 @@ CHECK = r'''
         return {ok: true, defaults: {notifications: state}, applied: [], restart_required: []};
       };
       const box = document.getElementById('composer-more');
-      check(!!box.querySelector('#notify-desktop-toggle') && !!box.querySelector('#notify-browser-toggle'),
+      check(!!box.querySelector('#notify-desktop-toggle') && !!box.querySelector('#notify-browser-toggle')
+        && !!box.querySelector('#notify-sound-toggle'),
         '「⚙ 高级」里缺少通知开关');
       box.open = true;
       box.dispatchEvent(new Event('toggle'));
@@ -2984,7 +2985,7 @@ CHECK = r'''
         '关闭桌面通知发的补丁不对：' + JSON.stringify(notifyCalls[1]));
       check(state.enabled === true, '关闭桌面通知不该顺手关掉 enabled：' + JSON.stringify(state));
       // 设置页的「启用完成通知」关着时：主界面开关仍可点，勾上会一并启用
-      state = { enabled: false, desktop: false, min_seconds: 30 };
+      state = { enabled: false, desktop: false, sound: true, min_seconds: 30 };
       notifyCalls.length = 0;
       await loadNotifyToggles();
       check(notifyDesktopToggleEl.checked === false && notifyDesktopToggleEl.disabled === false,
@@ -2994,6 +2995,22 @@ CHECK = r'''
       check(notifyCalls.length === 1 && notifyCalls[0].defaults.notifications.enabled === true
         && notifyCalls[0].defaults.notifications.desktop === true,
         'enabled 关着时勾桌面通知没有一并启用：' + JSON.stringify(notifyCalls));
+      // 提示音开关：与设置页同一个值，改完立即生效
+      notifyCalls.length = 0;
+      state = { enabled: true, desktop: true, sound: true, min_seconds: 30 };
+      await loadNotifyToggles();
+      check(notifySoundToggleEl.checked === true && notifySoundOn === true,
+        '提示音默认状态不对：' + notifySoundToggleEl.checked + ' / ' + notifySoundOn);
+      notifySoundToggleEl.checked = false;
+      await notifySoundToggleEl.onchange();
+      check(notifyCalls.length === 1
+        && notifyCalls[0].defaults.notifications.sound === false
+        && Object.keys(notifyCalls[0].defaults.notifications).length === 1,
+        '关提示音发的补丁不对：' + JSON.stringify(notifyCalls));
+      check(notifySoundOn === false, '提示音未实时生效：' + notifySoundOn);
+      notifySoundToggleEl.checked = true;
+      await notifySoundToggleEl.onchange();
+      check(notifySoundOn === true, '重新打开提示音没生效：' + notifySoundOn);
       // 浏览器通知：开关 + 权限 + 弹出判据（会话级，不是页面级）
       const realNotification = window.Notification;
       const popups = [];
@@ -3006,6 +3023,9 @@ CHECK = r'''
       window.Notification = FakeNotification;
       const savedHasFocus = document.hasFocus;
       const savedSession = currentSession;
+      const savedChime = playNotifyChime;
+      let chimes = 0;
+      playNotifyChime = () => { chimes++; };
       document.hasFocus = () => false;
       try {
         notifyBrowserToggleEl.checked = true;
@@ -3013,9 +3033,11 @@ CHECK = r'''
         check(browserNotifyOn === true && notifyBrowserToggleEl.checked === true,
           '浏览器通知没打开：' + browserNotifyOn);
         check(localStorage.getItem(BROWSER_NOTIFY_KEY) === '1', '浏览器通知开关没记住');
-        // 页面不在前台时回合结束 → 弹通知
+        // 页面不在前台时回合结束 → 弹通知（提示音开着→响一声）
+        chimes = 0;
         notifyTurnDone('sess-1', {ok: true, outcome: 'completed', stopped: false, session: 'sess-1'});
         check(popups.length === 1, '后台回合结束后没有浏览器通知：' + popups.length);
+        check(chimes === 1, '浏览器通知没响提示音：' + chimes);
         // 用户自己停掉的回合不弹
         notifyTurnDone('sess-1', {ok: false, outcome: 'stopped', stopped: true, session: 'sess-1'});
         check(popups.length === 1, '被停止的回合也弹了通知');
@@ -3052,10 +3074,25 @@ CHECK = r'''
         popups.length = 0;
         notifyTurnDone('sess-1', {ok: true, outcome: 'completed', stopped: false, session: 'sess-1'});
         check(popups.length === 0, '关掉后还在弹浏览器通知');
+        // 关掉提示音：弹窗可以弹，但不响
+        notifyBrowserToggleEl.checked = true;
+        await notifyBrowserToggleEl.onchange();
+        notifySoundToggleEl.checked = false;
+        await notifySoundToggleEl.onchange();
+        chimes = 0;
+        popups.length = 0;
+        notifyTurnDone('sess-1', {ok: true, outcome: 'completed', stopped: false, session: 'sess-1'});
+        check(popups.length === 1 && chimes === 0,
+          '关掉提示音后还响：' + chimes + ' popups=' + popups.length);
+        notifySoundToggleEl.checked = true;
+        await notifySoundToggleEl.onchange();
+        notifyBrowserToggleEl.checked = false;
+        await notifyBrowserToggleEl.onchange();
       } finally {
         window.Notification = realNotification;
         document.hasFocus = savedHasFocus;
         currentSession = savedSession;
+        playNotifyChime = savedChime;
       }
       box.open = savedOpen;
       api = savedApi;

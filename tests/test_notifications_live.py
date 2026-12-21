@@ -74,10 +74,19 @@ with open(config_path, "w", encoding="utf-8") as handle:
 bin_dir = os.path.join(home, "bin")
 os.makedirs(bin_dir)
 notify_log = os.path.join(home, "notify-send.log")
-fake = os.path.join(bin_dir, "notify-send")
-with open(fake, "w", encoding="utf-8") as handle:
-    handle.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + notify_log + "\n")
-os.chmod(fake, 0o755)
+# 假的提示音播放器：Linux 上声音是另起的子进程（canberra-gtk-play / paplay /
+# aplay），都把参数记到同一个文件，既不会被真播，也能验证声音到底响没响。
+sound_log = os.path.join(home, "sound.log")
+
+def write_stub(name, log_path):
+    path = os.path.join(bin_dir, name)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log_path + "\n")
+    os.chmod(path, 0o755)
+
+write_stub("notify-send", notify_log)
+for _player in ("canberra-gtk-play", "paplay", "aplay"):
+    write_stub(_player, sound_log)
 
 log_path = os.path.join(home, "web.log")
 log_handle = open(log_path, "w+", encoding="utf-8")
@@ -140,6 +149,23 @@ try:
         check("第二轮完成", api("/api/chat", {"session": session, "message": "hi again"}).get("ok") is True)
         check("desktop=true 立刻就调了 notify-send", lines_of(notify_log) >= 1, lines_of(notify_log))
         check("日志也继续写", lines_of(notes_file) == 2, lines_of(notes_file))
+        # 提示音默认开：Linux 上会另起一个播放器子进程
+        if sys.platform.startswith("linux"):
+            check("sound 默认开时响了提示音", lines_of(sound_log) >= 1, lines_of(sound_log))
+
+        # 2b) 关提示音（只改 sound）：下一轮只发通知、不响
+        before_sound = lines_of(sound_log)
+        res = api("/api/settings", {"defaults": {"notifications": {"sound": False}}})
+        check("2b applied 含 notifications", "notifications" in res.get("applied", []), res.get("applied"))
+        check("2b 不需要重启", "notifications" not in res.get("restart_required", []), res.get("restart_required"))
+        check("2b 轮完成", api("/api/chat", {"session": session, "message": "quiet"}).get("ok") is True)
+        if sys.platform.startswith("linux"):
+            check("sound=false 后不再响", lines_of(sound_log) == before_sound, lines_of(sound_log))
+        check("sound=false 仍然发通知", lines_of(notify_log) >= 2, lines_of(notify_log))
+        api("/api/settings", {"defaults": {"notifications": {"sound": True}}})
+        api("/api/chat", {"session": session, "message": "loud again"})
+        if sys.platform.startswith("linux"):
+            check("重新开提示音又响了", lines_of(sound_log) > before_sound, lines_of(sound_log))
 
         # 3) 关 enabled：不再写、不再弹；再开立刻恢复
         before_notes, before_desktop = lines_of(notes_file), lines_of(notify_log)

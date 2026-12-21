@@ -4865,6 +4865,7 @@ def default_settings() -> dict[str, Any]:
         "notifications": {
             "enabled": True,
             "desktop": False,
+            "sound": True,
             "min_seconds": 30,
         },
         "retention": {
@@ -5845,7 +5846,7 @@ def _normalize_defaults(
 
     notifications = raw.get("notifications")
     if isinstance(notifications, dict):
-        for key in ("enabled", "desktop"):
+        for key in ("enabled", "desktop", "sound"):
             value = notifications.get(key)
             if isinstance(value, bool):
                 defaults["notifications"][key] = value
@@ -8136,6 +8137,11 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
         getattr(args, "notifications_min_seconds", None)
         if getattr(args, "notifications_min_seconds", None) is not None
         else notifications.get("min_seconds", 30)
+    )
+    args.notifications_sound = bool(
+        getattr(args, "notifications_sound", None)
+        if getattr(args, "notifications_sound", None) is not None
+        else notifications.get("sound", True)
     )
     args.timeout = float(pick("timeout", 120.0))
     args.temperature = pick("temperature", None)
@@ -19418,51 +19424,101 @@ class Notifier:
         *,
         enabled: bool = True,
         desktop: bool = True,
+        sound: bool = True,
         min_seconds: float = 30.0,
         path: str | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.desktop = bool(desktop)
+        self.sound = bool(sound)
         self.min_seconds = max(0.0, float(min_seconds or 0.0))
         self.path = path or NOTIFICATIONS_FILE
         self._lock = threading.RLock()
 
+    def _desktop_commands(self, title: str, body: str) -> list[list[str]]:
+        """Commands for one desktop notification, in the order to launch them.
+
+        Kept separate from the spawning so the exact argv (including the
+        sound handling, which differs per platform) is testable without
+        touching the real desktop session.
+        """
+        commands: list[list[str]] = []
+        if sys.platform == "darwin":
+            # osascript 必须显式写 sound name 才会响；不写就只是静默横幅。
+            script = (
+                f'display notification {json.dumps(body)} '
+                f'with title {json.dumps(title)}'
+            )
+            if self.sound:
+                script += ' sound name "Ping"'
+            commands.append(["osascript", "-e", script])
+        elif sys.platform.startswith("win"):
+            safe_title = title.replace("'", "''")
+            safe_body = body.replace("'", "''")
+            audio = ""
+            if not self.sound:
+                # toast 默认带系统提示音；关掉时要显式加 silent 的 audio 元素。
+                audio = (
+                    "$a=$t.CreateElement('audio');"
+                    "$a.SetAttribute('silent','true');"
+                    "$t.DocumentElement.AppendChild($a)|Out-Null; "
+                )
+            else:
+                # 显式写默认音，不依赖系统对“没写 audio 的 toast”的默认行为。
+                audio = (
+                    "$a=$t.CreateElement('audio');"
+                    "$a.SetAttribute('src','ms-winsoundevent:Notification.Default');"
+                    "$t.DocumentElement.AppendChild($a)|Out-Null; "
+                )
+            script = (
+                "[Windows.UI.Notifications.ToastNotificationManager, "
+                "Windows.UI.Notifications, ContentType=WindowsRuntime] | "
+                "Out-Null; $t=[Windows.UI.Notifications.ToastNotificationManager]"
+                "::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]"
+                "::ToastText02); $x=$t.GetElementsByTagName('text'); "
+                f"$x.Item(0).AppendChild($t.CreateTextNode('{safe_title}'))|Out-Null; "
+                f"$x.Item(1).AppendChild($t.CreateTextNode('{safe_body}'))|Out-Null; "
+                + audio +
+                "[Windows.UI.Notifications.ToastNotificationManager]"
+                "::CreateToastNotifier('benben-agent').Show("
+                "[Windows.UI.Notifications.ToastNotification]::new($t))"
+            )
+            commands.append(["powershell", "-NoProfile", "-Command", script])
+        else:
+            commands.append(["notify-send", title, body])
+            if self.sound:
+                # libnotify 自己没有声音参数：单独找一个能播完提示音的
+                # 播放器，找不到就算了（三个候选按桌面环境常见度排序）。
+                commands.append(["canberra-gtk-play", "-i", "complete"])
+                commands.append([
+                    "paplay",
+                    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+                ])
+                commands.append([
+                    "aplay", "-q",
+                    "/usr/share/sounds/freedesktop/stereo/complete.wav",
+                ])
+        return commands
+
     def _desktop(self, title: str, body: str) -> None:
         if not self.desktop:
             return
-        try:
-            if sys.platform == "darwin":
-                script = (
-                    f'display notification {json.dumps(body)} '
-                    f'with title {json.dumps(title)}'
+        for index, command in enumerate(self._desktop_commands(title, body)):
+            try:
+                subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
-                command = ["osascript", "-e", script]
-            elif sys.platform.startswith("win"):
-                safe_title = title.replace("'", "''")
-                safe_body = body.replace("'", "''")
-                script = (
-                    "[Windows.UI.Notifications.ToastNotificationManager, "
-                    "Windows.UI.Notifications, ContentType=WindowsRuntime] | "
-                    "Out-Null; $t=[Windows.UI.Notifications.ToastNotificationManager]"
-                    "::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]"
-                    "::ToastText02); $x=$t.GetElementsByTagName('text'); "
-                    f"$x.Item(0).AppendChild($t.CreateTextNode('{safe_title}'))|Out-Null; "
-                    f"$x.Item(1).AppendChild($t.CreateTextNode('{safe_body}'))|Out-Null; "
-                    "[Windows.UI.Notifications.ToastNotificationManager]"
-                    "::CreateToastNotifier('benben-agent').Show("
-                    "[Windows.UI.Notifications.ToastNotification]::new($t))"
-                )
-                command = ["powershell", "-NoProfile", "-Command", script]
-            else:
-                command = ["notify-send", title, body]
-            subprocess.Popen(
-                command,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except (OSError, ValueError):
-            return
+            except (OSError, ValueError):
+                # 通知本体发不出去就到此为止；声音候选失败就换下一个。
+                if index == 0:
+                    return
+                continue
+            if index > 0:
+                # 第一个能起来的声音候选就够了，不等它结束。
+                return
 
     def notify(
         self,
@@ -19515,7 +19571,8 @@ class Notifier:
             return "notifications disabled"
         rows = self.pending(5)
         head = (
-            f"notifications: {'on' if self.desktop else 'log-only'} | "
+            f"notifications: {'on' if self.desktop else 'log-only'}"
+            f"{' +sound' if self.desktop and self.sound else ''} | "
             f"minimum {self.min_seconds:g}s | {self.path}"
         )
         if not rows:
@@ -51576,6 +51633,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
                      title="一轮对话跑完（≥30 秒）时发系统桌面通知；和设置页里的「发送桌面通知」是同一个开关"><input type="checkbox" id="notify-desktop-toggle"> 桌面通知</label>
               <label class="toggle" id="notify-browser-label"
                      title="一轮对话跑完时提醒（你正看着的那一格除外）；首次开启会请求通知权限"><input type="checkbox" id="notify-browser-toggle"> 浏览器通知</label>
+              <label class="toggle" id="notify-sound-label"
+                     title="桌面通知和浏览器通知完成时播放提示音（macOS / Windows / Linux 桌面与浏览器）；和设置页里的「完成通知播放提示音」是同一个开关"><input type="checkbox" id="notify-sound-toggle"> 提示音</label>
               <button type="button" id="undo-last" class="composer-more-action"
                       title="把上一次 write_file / edit_file 的改动撤回（写前快照；run_command 改的不算）">撤销上一次改动…</button>
             </div>
@@ -52632,6 +52691,9 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         </div>
         <div class="form-row">
           <label class="toggle"><input id="set-notifications-desktop" type="checkbox"> 发送桌面通知</label>
+        </div>
+        <div class="form-row">
+          <label class="toggle"><input id="set-notifications-sound" type="checkbox"> 完成通知播放提示音</label>
         </div>
       </div>
       <div class="settings-hint">数据保留：0 表示不自动清理；保存后立即执行一次。</div>
@@ -54516,6 +54578,7 @@ if (composerMoreEl) {
 const streamToggleEl = document.getElementById("stream-toggle");
 const notifyDesktopToggleEl = document.getElementById("notify-desktop-toggle");
 const notifyBrowserToggleEl = document.getElementById("notify-browser-toggle");
+const notifySoundToggleEl = document.getElementById("notify-sound-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
 const goalQuickEl = document.getElementById("goal-quick");
 const goalQuickWrapEl = document.getElementById("goal-quick-wrap");
@@ -62949,6 +63012,7 @@ function settingsFields(defaults) {
   const notifications = d.notifications || {};
   settingsSet("notifications-enabled", notifications.enabled !== false);
   settingsSet("notifications-desktop", notifications.desktop);
+  settingsSet("notifications-sound", notifications.sound !== false);
   settingsSet("notify-after", notifications.min_seconds);
   const retention = d.retention || {};
   settingsSet("trace-days", retention.trace_days);
@@ -63037,6 +63101,7 @@ function collectSettings() {
     notifications: {
       enabled: settingsBool("notifications-enabled"),
       desktop: settingsBool("notifications-desktop"),
+      sound: settingsBool("notifications-sound"),
       min_seconds: settingsNumber("notify-after"),
     },
     retention: {
@@ -64557,7 +64622,7 @@ if (notifyBrowserToggleEl) notifyBrowserToggleEl.checked = browserNotifyOn;
 // 把通知设置同步到设置页的那两个框（如果设置页已经加载）。同步完把基线也
 // 改了，不然设置页会冒出一个“有未保存改动”的例子。
 function syncSettingsNotifyFields(n) {
-  for (const [name, value] of [["notifications-enabled", n.enabled], ["notifications-desktop", n.desktop]]) {
+  for (const [name, value] of [["notifications-enabled", n.enabled], ["notifications-desktop", n.desktop], ["notifications-sound", n.sound]]) {
     const el = settingsInput(name);
     if (!el || !prefsBase.has(el)) continue;
     el.checked = !!value;
@@ -64569,17 +64634,21 @@ function syncSettingsNotifyFields(n) {
 // 主界面「⚙ 高级」里的桌面通知开关。显示的是“这一刻桌面通知是否真的会发”：
 // enabled 关着时 Notifier.notify 会直接 return，所以那种状态下勾上就把
 // enabled 一并打开（而不是把开关禁用掉——它要能随时开关才对）。
+let notifySoundOn = true;
 function applyComposerNotify(n) {
   const enabled = !n || n.enabled !== false;
   const desktop = !!(n && n.desktop);
+  const sound = !n || n.sound !== false;
+  notifySoundOn = sound;
   if (notifyDesktopToggleEl) notifyDesktopToggleEl.checked = enabled && desktop;
+  if (notifySoundToggleEl) notifySoundToggleEl.checked = sound;
   const label = document.getElementById("notify-desktop-label");
   if (label) {
     label.title = enabled
       ? "一轮对话跑完（≥30 秒）时发系统桌面通知；和设置页里的「发送桌面通知」是同一个开关"
       : "当前不会发：设置页的「启用完成通知」关着。在这里勾上会一并启用";
   }
-  syncSettingsNotifyFields({ enabled, desktop });
+  syncSettingsNotifyFields({ enabled, desktop, sound });
 }
 async function loadNotifyToggles() {
   try {
@@ -64632,6 +64701,46 @@ if (notifyBrowserToggleEl) notifyBrowserToggleEl.onchange = async () => {
   try { localStorage.setItem(BROWSER_NOTIFY_KEY, "1"); } catch (err) {}
   statusEl.textContent = "浏览器通知: on";
 };
+if (notifySoundToggleEl) notifySoundToggleEl.onchange = async () => {
+  const want = notifySoundToggleEl.checked;
+  notifySoundToggleEl.disabled = true;
+  try {
+    const data = await api("/api/settings", { defaults: { notifications: { sound: want } } });
+    applyComposerNotify((data.defaults || {}).notifications || {});
+    statusEl.textContent = "通知提示音: " + (notifySoundOn ? "on" : "off");
+  } catch (err) {
+    notifySoundToggleEl.checked = !want;
+    statusEl.textContent = String(err);
+  } finally {
+    notifySoundToggleEl.disabled = false;
+  }
+};
+// 浏览器通知的提示音：没有现成的音频文件，用 WebAudio 合一个短促的双音。
+// 只在真的弹了通知（且 sound 开着）时响；浏览器没 AudioContext 就安静地跳过。
+let notifyAudioCtx = null;
+function playNotifyChime() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!notifyAudioCtx) notifyAudioCtx = new Ctx();
+    const ctx = notifyAudioCtx;
+    if (ctx.state === "suspended" && ctx.resume) ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    for (const [freq, at, dur] of [[880, 0, 0.12], [1175, 0.13, 0.16]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, now + at);
+      gain.gain.exponentialRampToValueAtTime(0.18, now + at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + at + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + at);
+      osc.stop(now + at + dur + 0.02);
+    }
+  } catch (err) { /* 没声音就算了，弹窗本身还在 */ }
+}
 // 一轮跑完时用浏览器通知提醒。判据是「你在看的那一格是不是刚完成的这一格」，
 // 不是页面级的前台：盯着会话 A 时 B 跑完了，B 的结果你一个字都没看见，就该提
 // 醒——页面级判据会把这种也当成“人正看着”而吞掉。同一个会话且页面可见有焦点
@@ -64655,6 +64764,7 @@ function notifyTurnDone(sessionId, done) {
     excerpt = last ? String(last.textContent || "").replace(/\s+/g, " ").trim() : "";
   }
   const body = done.ok && excerpt ? (excerpt.length > 140 ? excerpt.slice(0, 140) + "…" : excerpt) : label;
+  if (notifySoundOn) playNotifyChime();
   try {
     const note = new Notification(title, { body, tag: "benben-turn-" + id });
     note.onclick = () => {
@@ -72913,6 +73023,9 @@ class WebApp:
                 )
                 workspace.notifier.desktop = bool(
                     notifications.get("desktop", workspace.notifier.desktop)
+                )
+                workspace.notifier.sound = bool(
+                    notifications.get("sound", workspace.notifier.sound)
                 )
                 workspace.notifier.min_seconds = float(
                     notifications.get("min_seconds", workspace.notifier.min_seconds)
@@ -83692,6 +83805,7 @@ def main(argv: list[str] | None = None) -> int:
     workspace.notifier = Notifier(
         enabled=bool(args.notifications_enabled),
         desktop=bool(args.notifications_desktop),
+        sound=bool(args.notifications_sound),
         min_seconds=float(args.notifications_min_seconds),
     )
     if args.commands_enabled:
@@ -84451,8 +84565,10 @@ def main(argv: list[str] | None = None) -> int:
                     workspace.notifier.enabled = argument == "on"
                 elif argument in ("desktop on", "desktop off"):
                     workspace.notifier.desktop = argument.endswith("on")
+                elif argument in ("sound on", "sound off"):
+                    workspace.notifier.sound = argument.endswith("on")
                 elif argument:
-                    print("usage: /notifications [on|off|desktop on|desktop off]")
+                    print("usage: /notifications [on|off|desktop on|desktop off|sound on|sound off]")
                     continue
                 print(workspace.notifier.status_text())
                 continue
