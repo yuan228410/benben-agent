@@ -1911,6 +1911,29 @@ CHECK = r'''
   inputEl.value='拒绝';el('guide-send').click();await tick();check(inputEl.value==='拒绝','失败保留草稿');
   guidedPane.busy=false;syncSessionControls();check(el('guide-send').hidden&&el('guide-interrupt').hidden,'空闲隐藏引导');
   {
+    // 引导（立即/中断）的状态提示是正常行为，不该标红：以前「中断」两个字
+    // 命中了错误关键字正则，一条正常状态被染成错误色。
+    const paneG=sessionPanes.get('abcd5678');
+    const savedApi=api;
+    paneG.busy=true;syncSessionControls();
+    api=async(path,args)=>({...fixture,run:{...fixture.run,inputs:[args.value]}});
+    const st=el('status');
+    inputEl.value='新方向';el('guide-interrupt').click();await tick();
+    check(st.textContent.includes('收尾后按新指令继续'),'中断引导状态文案不对：'+st.textContent);
+    check(st.dataset.level==='info','中断引导状态不该标红：'+st.dataset.level);
+    inputEl.value='另一方向';el('guide-send').click();await tick();
+    check(st.textContent.includes('引导已接收')&&st.dataset.level==='info',
+      '立即引导状态不该标红：'+st.textContent+' / '+st.dataset.level);
+    // 真错误仍然要红
+    setSessionStatus('请求失败','abcd5678');
+    check(st.dataset.level==='error','错误状态应标红：'+st.dataset.level);
+    // 切会话恢复状态时颜色也要跟着那一格走（以前只换了文字，颜色留在上一格）
+    visit('b');visit('abcd5678');
+    check(st.dataset.level==='error','切回带错误状态的会话应恢复红色：'+st.dataset.level);
+    setSessionStatus('','abcd5678');
+    api=savedApi;paneG.busy=false;syncSessionControls();
+  }
+  {
     // 工作区右键菜单的 git 区块 + 工作空间管理面板。
     const priorApi=api, priorList=workspaceList, priorRows=sessionRows, priorLoad=loadSessions;
     loadSessions=async()=>{};

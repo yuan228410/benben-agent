@@ -149,6 +149,7 @@ python3 tests/test_bots.py
 | `test_skills.py` | 技能发现、技能工具、脚本 |
 | `test_skills_manage.py` | 技能创建/更新/删除、默认全局作用域、目录/zip/git 安装、风险扫描、待确认批准、备份、工具暴露、CLI |
 | `test_skills_web.py` | Web 技能列表/搜索/详情/创建/编辑/删除/安装/批准/拒绝、禁用模式 |
+| `test_skill_install_approval_web.py` | 技能安装/删除的审批在 Web 上弹审批框（不再只藏在「技能」弹窗里）：SSE 收到 `action=install_skill` 的 approval，详情带来源/风险/原因，允许就装上、拒绝就丢弃且不留待批单 |
 | `test_web_js.py` | 用 Node 假 DOM 执行内嵌页面脚本，捕获初始化顺序和运行时错误（`web_js_harness.js`）；另有几个专项回归：切会话时日志区不消失、侧栏圆点状态、发送按钮收尾、点开会话渲染历史（本地 busy 卡住时也照常渲染）、工作区分组（会话删光后工作区仍在）、新建会话对话框不把事件对象当路径、设置面板连接与模型保持同步（切连接后模型列表跟着换、无效模型名自动纠正、改模型写回配置、全局默认显示正确），以及输入框单一模型下拉按连接分组、显示提供者和能力配置状态、切换时提交连接和模型 |
 | `test_web_approval.py` | Web 审批：允许/拒绝/停止/超时、计划模式严格只读、非流式 409、前端弹窗 HTML |
 | `test_approval_diff.py` | 审批框里看得到改了什么：`edit_file` 给带上下文行的 unified diff（`---`/`+++`/`@@`/被删行/新增行/相邻未改行）、`multi_edit` 每个文件各一份、`write_file` 覆盖已有文件时给 diff（能看到被覆盖的原文）、新建文件退回内容预览、内容未变时不显示空 diff 头、拒绝审批时 diff 只作展示而文件保持原样 |

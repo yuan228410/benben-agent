@@ -418,6 +418,39 @@ check(
 )
 ws.skill_manager.reject(pending_data["approval_id"])
 
+print("== 有审批通道时弹确认（而不是只留待批单）==")
+# 以前 install_skill 只返回 approval_required，按钮藏在「技能」弹窗里；
+# Web 上不弹窗，用户根本不知道要去哪里点。有 handler（Web 审批弹窗 /
+# CLI 确认）时应当场问一句。
+seen = []
+def approve_all(action, detail):
+    seen.append((action, detail))
+    return True
+ws.approval_handler = approve_all
+ok_text = ws.dispatch("install_skill", {"source": risky})
+ok_data = json.loads(ok_text)
+check("确认通道被问到一次", len(seen) == 1 and seen[0][0] == "install_skill", seen)
+check("审批弹窗带来源与风险", "source-risky" in seen[0][1] and "medium" in seen[0][1], seen[0][1])
+check("同意后直接装上", ok_data["status"] in ("installed", "updated"), ok_data)
+check("装完不在待批里", not ws.skill_manager.list_pending(), ws.skill_manager.list_pending())
+check("技能在盘上", os.path.isdir(os.path.join(home_skills, "risky-skill")))
+# 拒绝：丢掉暂存，也不留待批单
+ws.approval_handler = lambda action, detail: False
+denied = json.loads(ws.dispatch("install_skill", {"source": risky}))
+check("拒绝后状态是 rejected", denied["status"] == "rejected", denied)
+check("拒绝后不在待批里", not ws.skill_manager.list_pending(), ws.skill_manager.list_pending())
+# remove_skill 走同一条通道
+ws.approval_handler = approve_all
+seen.clear()
+gone = json.loads(ws.dispatch("remove_skill", {"name": "risky-skill"}))
+check("remove 也被问了一次", len(seen) == 1 and seen[0][0] == "remove_skill", seen)
+check("同意后真的删了", gone["status"] == "removed", gone)
+# 无审批通道（无头/定时任务）仍只留待批单
+ws.approval_handler = None
+headless = json.loads(ws.dispatch("install_skill", {"source": risky}))
+check("无通道时仍旧留待批", headless["status"] == "approval_required", headless)
+ws.skill_manager.reject(headless["approval_id"])
+
 print("== disabled ==")
 plain = agent.Workspace(workspace_root)
 plain_names = {

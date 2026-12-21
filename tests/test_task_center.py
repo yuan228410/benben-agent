@@ -604,7 +604,12 @@ class Tasks(unittest.TestCase):
         a,w=self.a,self.ws
         w.todo([dict(title='one',status='completed'),dict(title='two')],0)
         a._center_command(w,'/todo cancel t2')
-        self.assertEqual(a._todo_note(a._todos(w)),'')
+        # 全部结束时不写列表明细 —— 但要留一行版本提示：这正是模型容易以为
+        # 「新批 → 版本归零」的时刻（真实会话 74524373 就是这么错的）。
+        finished = a._todo_note(a._todos(w))
+        self.assertIn(f"version={a._todos(w)['version']}", finished)
+        self.assertIn('new batch keeps this version', finished)
+        self.assertNotIn('open/blocked', finished)
         with self.assertRaises(a.ToolError): w.todo([dict(title='TWO')],2)
         self.assertEqual(len(a._todos(w)['items']),2)
         w.todo([dict(title='new')],2)

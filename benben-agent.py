@@ -22089,8 +22089,8 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (the one your last todo result returned; do not add 1; required on the first write too, where it is 0). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
-         dict(version=dict(integer, description='Checklist version. Always required when changes or rules are sent — including the very first write, which must pass 0 explicitly (omitting is an error, not "defaults to 0"). Send the version from your last todo result as-is; do not add 1. It never resets: archiving or starting a new batch keeps counting — only a new session starts at 0.'),
+        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (from your last todo result or checklist note; never add 1, never back to 0 for a new batch; first write is 0). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
+         dict(version=dict(integer, description='Required whenever changes or rules are sent. Send the version from your last todo result (or the `version=` in the checklist note) as-is: do not add 1, and do not reset it to 0 for a new batch — the counter never resets, only a new session starts at 0. The first write in a session must pass 0 explicitly (omitting is an error, not "defaults to 0").'),
               history=dict({'type':'boolean'}, description='Include archived batches (read-only).'),
               proof=dict({'type':'boolean'}, description='Include recorded file/command evidence per row.'),
               batch_title=dict(string, description='Names the batch: becomes its heading and stays with the archive. Top-level, not per row.'),
@@ -33327,7 +33327,16 @@ def _todo_note(state):
     position = _todo_numbers(rows)
     active = [r for r in rows if r['status'] not in ('completed','cancelled')]
     if not active:
-        return ('\nUser session constraints: ' + json.dumps(state['rules'],ensure_ascii=False)) if state['rules'] else ''
+        # 全部结束（正等着开新批）时以前什么都不写，模型在这一刻看不到 version，
+        # 就按「新批 → 版本归零」去猜 0，被冲突拒一次（真实会话 74524373）。
+        # 这里只补一行：版本号是多少、新批不归零。
+        note = ''
+        if rows or int(state.get('version') or 0) > 0:
+            note = (f"\nChecklist finished; version={state['version']} — starting a new batch keeps "
+                    "this version (send it as-is, not 0; only a new session starts at 0).")
+        if state['rules']:
+            note += '\nUser session constraints: ' + json.dumps(state['rules'],ensure_ascii=False)
+        return note
     active.sort(key=lambda r: r['status'] != 'in_progress')
     # 首列是面板上的序号（和任务面板 / todo 返回的 number 一致），不是内部 id：
     # 模型照着它复述"第 2 条"，用户就能直接对上，也不会抄错 id。
@@ -35453,6 +35462,62 @@ class SkillToolsMixin:
         result = manager.create(name, description, instructions, scope)
         return json.dumps(result, ensure_ascii=False, indent=2)
 
+    def _skill_pending_detail(self, pending: dict[str, Any]) -> str:
+        """审批弹窗里展示的那段话：来源、风险、原因、影响。"""
+        action = str(pending.get("action") or "install")
+        name = str(pending.get("name") or "?")
+        scope = str(pending.get("scope") or "")
+        if action == "remove":
+            return (
+                f"删除技能 {name}（{scope}）\n"
+                f"路径：{pending.get('path') or pending.get('directory') or '?'}"
+                f"（{pending.get('file_count', 0)} 个文件）\n"
+                "确认删除会把它移到备份目录，不是直接消失。"
+            )
+        lines = [
+            f"安装技能 {name}（{scope}）",
+            f"来源：{pending.get('source') or '?'}",
+            f"风险：{pending.get('risk') or 'unknown'}，{pending.get('file_count', 0)} 个文件",
+        ]
+        reasons = pending.get("reasons") or []
+        if reasons:
+            lines.append("原因：" + "\n  - ".join([""] + [str(r) for r in reasons]))
+        lines.append("批准后立即安装；拒绝则丢弃这份暂存，不会写入。")
+        return "\n".join(lines)
+
+    def _confirm_skill_pending(
+        self, manager: "SkillManager", pending: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """把技能待批单变成一次即时的审批请求（和 write_file 同一条通道）。
+
+        以前 install_skill/remove_skill 只把待批单写到磁盘、让模型去说“等
+        你批准”，按钮藏在「技能」弹窗里——Web 上不弹窗、不提示，用户根本
+        不知道要去哪里点。有审批通道（Web 的审批弹窗、CLI/TUI 的确认提示）
+        就地提问；没有通道（无头、定时任务、子代理无主会话）就还是留着待
+        批单，等用户从「技能」面板或 `/skill approve` 处理。
+        """
+        handler = _turn_context().approval or self.approval_handler
+        if handler is None:
+            return None
+        action = "remove_skill" if pending.get("action") == "remove" else "install_skill"
+        detail = self._skill_pending_detail(pending)
+        child = _CHILD.get()
+        if child:
+            detail = f"子代理 {child}\n" + detail
+        allowed = bool(handler(action, detail))
+        # 取消/改待办和 _approve 一个口径：人已经叫停，就不能当成同意。
+        run = _CENTER.get()
+        if (self.cancel_event and self.cancel_event.is_set()) or (run and run.reconsider):
+            allowed = False
+        self._audit_event(
+            "permission", action,
+            "allow" if allowed else "deny",
+            "human decision", str(pending.get("name") or ""),
+        )
+        if allowed:
+            return manager.approve(str(pending["approval_id"]))
+        return manager.reject(str(pending["approval_id"]))
+
     def install_skill(
         self,
         source: str,
@@ -35462,22 +35527,30 @@ class SkillToolsMixin:
         manager = self._require_skill_manager()
         result = manager.install(source, name, scope)
         if result.get("status") == "approval_required":
-            result["message"] = (
-                "The skill was NOT installed. Tell the user about the source "
-                "and the risk reasons, then wait for approval in the CLI or "
-                "web UI. Do not claim it is installed and do not approve it "
-                "yourself."
-            )
+            decided = self._confirm_skill_pending(manager, result)
+            if decided is not None:
+                result = decided
+            else:
+                result["message"] = (
+                    "The skill was NOT installed. Tell the user about the source "
+                    "and the risk reasons, then wait for approval in the CLI or "
+                    "web UI. Do not claim it is installed and do not approve it "
+                    "yourself."
+                )
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     def remove_skill(self, name: str, scope: str = "") -> str:
         manager = self._require_skill_manager()
         result = manager.request_remove(name, scope)
-        result["message"] = (
-            "The skill was NOT removed. Tell the user what would be removed "
-            "and wait for approval in the CLI or web UI. Do not claim it is "
-            "removed and do not approve it yourself."
-        )
+        decided = self._confirm_skill_pending(manager, result)
+        if decided is not None:
+            result = decided
+        else:
+            result["message"] = (
+                "The skill was NOT removed. Tell the user what would be removed "
+                "and wait for approval in the CLI or web UI. Do not claim it is "
+                "removed and do not approve it yourself."
+            )
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     def run_skill_script(
@@ -53410,6 +53483,7 @@ function newPane(el, key) {
     // 这一格会话自己的状态提示（处理中 / 已停止 / 请求失败）。
     // 状态栏是全局共用的，切换会话时靠它恢复成对应那一格的内容。
     statusNote: "",
+    statusLevel: "",
     // 这一格挂着的审批请求。弹窗只有一个，切走时要收起，切回来再恢复；
     // 否则在 A 等确认时切到 B，点"允许"会把请求发到 B 上（后端会拒绝，
     // 但 A 就白白等到超时）。
@@ -53638,7 +53712,7 @@ function switchToPane(key, options) {
   // 已停止、请求失败）。切过去要换成那一格自己的，否则上一格的信息会
   // 留在下面显示。与具体会话无关的提示（设置已保存之类）保持不动。
   if (statusEl) {
-    if (pane.statusNote !== undefined) statusEl.textContent = pane.statusNote;
+    if (pane.statusNote !== undefined) renderSessionStatus(pane);
   }
   // 审批弹窗跟着会话走：收起上一格的，换上这一格的（如果有）。
   renderApproval(pane.approval || null);
@@ -53655,17 +53729,26 @@ function switchToPane(key, options) {
 // 底部按钮和"处理中"只反映当前这一格会话。
 // 写一条"属于当前这一格会话"的状态提示：同时记到 pane 上，切走再切回来
 // 能恢复；切到别的会话时不会带着这一格的信息过去。
-function setSessionStatus(text, key = curPaneKey) {
+// level 是给"正常行为"准备的：引导、排队这种带「中断」字样但没错的事，
+// 显式写 'info'，不要染成红色。
+function setSessionStatus(text, key = curPaneKey, level = '') {
   const pane = sessionPanes.get(key);
-  if (pane) pane.statusNote = String(text || '');
-  if (key === curPaneKey) renderSessionStatus(pane, text);
+  const note = String(text || '');
+  if (pane) {
+    pane.statusNote = note;
+    pane.statusLevel = note ? String(level || '') : '';
+  }
+  if (key === curPaneKey) renderSessionStatus(pane, note);
 }
 
 function renderSessionStatus(pane, fallback = '') {
   const node = document.getElementById('status');
   if (!node) return;
   const text = pane?.statusNote ?? fallback;
-  const error = /失败|错误|异常|中断|error|⚠/i.test(text);
+  // 颜色跟着「这是不是出错」走：调用方给了 level 的就听它（中断引导、引导
+  // 已接收都是正常行为，不该标红），没给的才拿文案关键字兜底。
+  const explicit = pane && pane.statusNote ? String(pane.statusLevel || '') : '';
+  const error = explicit ? explicit === 'error' : /失败|错误|异常|中断|error|⚠/i.test(text);
   node.dataset.level = error ? 'error' : 'info';
   node.textContent = text;
   node.hidden = !text || !!(pane?.waiting || pane?.compacting || pane?.retry) && !error;
@@ -69392,6 +69475,7 @@ function finishQueuedTurn(pane, success) {
   if (pane.key !== curPaneKey) {
     pane.unread = true;
     pane.statusNote = success ? '已完成' : '回合已结束，请查看结果';
+    pane.statusLevel = 'info';
     renderSessionRows();
   }
   const item = pane.queued;
@@ -69448,7 +69532,7 @@ async function guideCurrentTurn(interrupt) {
     const result=await api('/api/tasks',{session:sid,turn:run.turn,action:interrupt?'interrupt_instruction':'instruction',value:text});
     if (result.session!==sid) throw Error('会话不匹配');
     if (sid===activeSessionId() && inputEl.value===draft) clearInput();
-    if (result.run?.inputs?.length) setSessionStatus(interrupt?'已请求中断，收尾后按新指令继续':'引导已接收，下一次模型请求生效',sid);
+    if (result.run?.inputs?.length) setSessionStatus(interrupt?'已请求中断，收尾后按新指令继续':'引导已接收，下一次模型请求生效',sid,'info');
   } catch(err) {
     setSessionStatus('引导未确认，输入已保留：'+String(err),sid);
   } finally {
