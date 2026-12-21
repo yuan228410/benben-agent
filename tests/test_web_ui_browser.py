@@ -47,6 +47,46 @@ CHECK = r'''
     wsBrowserPickEl.click();check(wsBrowserEl.hidden && wsAddPathEl.value===created,'选择目录回填');
     wsAddCancelEl.click();
   }
+  {
+    // 添加工作区：不同目录末级同名（/tmp/a/yzx、/tmp/b/yzx）时默认名自动
+    // 带上上级目录，并且没被用户改过的默认名不当成「用户填的名字」发出去
+    // —— 发过去就会被服务端的重名查重整次拒掉。
+    const priorList=workspaceList, priorApi=api, priorLoad=loadSessions;
+    workspaceList=[{workspace:'/tmp/a/yzx',name:'yzx',dir:'yzx',pinned:false}];
+    const addBodies=[];
+    loadSessions=async()=>{};
+    api=async(path,body)=>{addBodies.push([path,body]);
+      if(path==='/api/workspace/register')return {ok:true,name:body.name||'yzx（b）',workspace:body.workspace};
+      throw Error(path);};
+    openWorkspaceAddDialog();
+    wsAddPathEl.value='/tmp/b/yzx';
+    wsAddPathEl.dispatchEvent(new Event('input'));
+    check(wsAddNameEl.value==='yzx（b）','同名默认名没带上上级目录：'+wsAddNameEl.value);
+    check(wsAddStatusEl.textContent.includes('已自动区分'),'没说明默认名为什么变了：'+wsAddStatusEl.textContent);
+    await submitWorkspaceAdd();
+    const defaultBody=addBodies.find(c=>c[0]==='/api/workspace/register');
+    check(defaultBody && defaultBody[1].name==='',
+      '默认名被当成用户填的名字发出去：'+JSON.stringify(defaultBody));
+    check(wsAddModalEl.hidden,'添加成功后弹窗该关上');
+    // 用户自己改过名字：照常发过去（重名由服务端严格拒绝并说清原因）
+    addBodies.length=0;
+    openWorkspaceAddDialog();
+    wsAddPathEl.value='/tmp/c/yzx';
+    wsAddPathEl.dispatchEvent(new Event('input'));
+    wsAddNameEl.value='我的名字';
+    wsAddNameEl.dispatchEvent(new Event('input'));
+    await submitWorkspaceAdd();
+    const typedBody=addBodies.find(c=>c[0]==='/api/workspace/register');
+    check(typedBody && typedBody[1].name==='我的名字','用户手填的名字没发出去：'+JSON.stringify(typedBody));
+    // 不冲突时默认名就是目录名，也不出提示
+    openWorkspaceAddDialog();
+    wsAddPathEl.value='/tmp/b/其它';
+    wsAddPathEl.dispatchEvent(new Event('input'));
+    check(wsAddNameEl.value==='其它','不冲突时默认名就是目录名：'+wsAddNameEl.value);
+    check(wsAddStatusEl.textContent==='','不冲突时不该有提示：'+wsAddStatusEl.textContent);
+    closeWorkspaceAddDialog();
+    api=priorApi;workspaceList=priorList;loadSessions=priorLoad;
+  }
   const restored={session:'restored',messages:[],connection:'session',model:'B18-Standard-6.3',context:{tokens:333,window:8192},model_info:{context_window:8192},reasoning:{label:'high',supported:true}};
   const displayName=()=>el('ctx-meter').querySelector('.ctx-model')?.textContent;
   const selectedName=()=>parseSessionChoiceKey(sessionModelEl.value).model;
@@ -2905,6 +2945,121 @@ CHECK = r'''
     const inMore = document.querySelector('#composer-more #compact');
     check(!!inMore, '压缩没被收进「⚙ 高级」');
     check(inMore && inMore.textContent.includes('压缩'), '「⚙ 高级」里的压缩按钮文案不对：' + (inMore && inMore.textContent));
+    // 通知开关（桌面 / 浏览器）也在「⚙ 高级」里，随时可开可关，改完立即生效。
+    {
+      const savedApi = api, savedOpen = document.getElementById('composer-more').open;
+      const notifyCalls = [];
+      let state = { enabled: true, desktop: false, min_seconds: 30 };
+      api = async (path, body) => {
+        if (path !== '/api/settings') throw Error(path);
+        if (body) {
+          notifyCalls.push(body);
+          const patch = body.defaults.notifications;
+          state = {...state, ...patch};
+          return {ok: true, defaults: {notifications: state}, applied: ['notifications'], restart_required: []};
+        }
+        return {ok: true, defaults: {notifications: state}, applied: [], restart_required: []};
+      };
+      const box = document.getElementById('composer-more');
+      check(!!box.querySelector('#notify-desktop-toggle') && !!box.querySelector('#notify-browser-toggle'),
+        '「⚙ 高级」里缺少通知开关');
+      box.open = true;
+      box.dispatchEvent(new Event('toggle'));
+      await tick();
+      check(notifyDesktopToggleEl.checked === false && notifyDesktopToggleEl.disabled === false,
+        '桌面通知初始状态不对：' + notifyDesktopToggleEl.checked + ' disabled=' + notifyDesktopToggleEl.disabled);
+      // 勾上：发 desktop+enabled，并且立刻生效（不需要重启）
+      notifyDesktopToggleEl.checked = true;
+      await notifyDesktopToggleEl.onchange();
+      check(notifyCalls.length === 1
+        && notifyCalls[0].defaults.notifications.desktop === true
+        && notifyCalls[0].defaults.notifications.enabled === true,
+        '打开桌面通知发的补丁不对：' + JSON.stringify(notifyCalls));
+      check(state.desktop === true && state.enabled === true, '桌面通知未实时生效：' + JSON.stringify(state));
+      // 关掉：只把 desktop 关掉，不影响文件日志（enabled 保持）
+      notifyDesktopToggleEl.checked = false;
+      await notifyDesktopToggleEl.onchange();
+      check(notifyCalls.length === 2 && notifyCalls[1].defaults.notifications.desktop === false
+        && !('enabled' in notifyCalls[1].defaults.notifications),
+        '关闭桌面通知发的补丁不对：' + JSON.stringify(notifyCalls[1]));
+      check(state.enabled === true, '关闭桌面通知不该顺手关掉 enabled：' + JSON.stringify(state));
+      // 设置页的「启用完成通知」关着时：主界面开关仍可点，勾上会一并启用
+      state = { enabled: false, desktop: false, min_seconds: 30 };
+      notifyCalls.length = 0;
+      await loadNotifyToggles();
+      check(notifyDesktopToggleEl.checked === false && notifyDesktopToggleEl.disabled === false,
+        'enabled 关闭时主界面开关被禁用了（应随时可切）');
+      notifyDesktopToggleEl.checked = true;
+      await notifyDesktopToggleEl.onchange();
+      check(notifyCalls.length === 1 && notifyCalls[0].defaults.notifications.enabled === true
+        && notifyCalls[0].defaults.notifications.desktop === true,
+        'enabled 关着时勾桌面通知没有一并启用：' + JSON.stringify(notifyCalls));
+      // 浏览器通知：开关 + 权限 + 弹出判据（会话级，不是页面级）
+      const realNotification = window.Notification;
+      const popups = [];
+      function FakeNotification(title, options) {
+        popups.push([title, options, this]);
+        this.close = () => {};
+      }
+      FakeNotification.permission = 'default';
+      FakeNotification.requestPermission = async () => { FakeNotification.permission = 'granted'; return 'granted'; };
+      window.Notification = FakeNotification;
+      const savedHasFocus = document.hasFocus;
+      const savedSession = currentSession;
+      document.hasFocus = () => false;
+      try {
+        notifyBrowserToggleEl.checked = true;
+        await notifyBrowserToggleEl.onchange();
+        check(browserNotifyOn === true && notifyBrowserToggleEl.checked === true,
+          '浏览器通知没打开：' + browserNotifyOn);
+        check(localStorage.getItem(BROWSER_NOTIFY_KEY) === '1', '浏览器通知开关没记住');
+        // 页面不在前台时回合结束 → 弹通知
+        notifyTurnDone('sess-1', {ok: true, outcome: 'completed', stopped: false, session: 'sess-1'});
+        check(popups.length === 1, '后台回合结束后没有浏览器通知：' + popups.length);
+        // 用户自己停掉的回合不弹
+        notifyTurnDone('sess-1', {ok: false, outcome: 'stopped', stopped: true, session: 'sess-1'});
+        check(popups.length === 1, '被停止的回合也弹了通知');
+        // 页面在前台：正在看的那一格跑完不打扰
+        document.hasFocus = () => true;
+        const savedVis = document.visibilityState;
+        Object.defineProperty(document, 'visibilityState', {value: 'visible', configurable: true});
+        currentSession = 'sess-A';
+        popups.length = 0;
+        notifyTurnDone('sess-A', {ok: true, outcome: 'completed', stopped: false, session: 'sess-A'});
+        check(popups.length === 0, '前台看着的那一格跑完还弹了：' + popups.length);
+        // 但前台看着 A、B 跑完了：B 的结果人没看见，要弹（会话级判据）
+        notifyTurnDone('sess-B', {ok: true, outcome: 'completed', stopped: false, session: 'sess-B'});
+        check(popups.length === 1, '后台另一格会话跑完没提醒：' + popups.length);
+        // 点通知直接跳到那一格
+        if (popups.length) {
+          const note = popups[popups.length - 1][2];
+          const savedOpen = openSession;
+          const opened = [];
+          openSession = async (id) => { opened.push(id); };
+          note.onclick();
+          openSession = savedOpen;
+          check(opened.length === 1 && opened[0] === 'sess-B',
+            '点通知没跳到那一格会话：' + JSON.stringify(opened));
+        }
+        // 关掉 → 立即不再弹
+        document.hasFocus = () => false;
+        Object.defineProperty(document, 'visibilityState', {value: savedVis || 'hidden', configurable: true});
+        currentSession = savedSession;
+        notifyBrowserToggleEl.checked = false;
+        await notifyBrowserToggleEl.onchange();
+        check(browserNotifyOn === false && localStorage.getItem(BROWSER_NOTIFY_KEY) === '0',
+          '浏览器通知没关掉');
+        popups.length = 0;
+        notifyTurnDone('sess-1', {ok: true, outcome: 'completed', stopped: false, session: 'sess-1'});
+        check(popups.length === 0, '关掉后还在弹浏览器通知');
+      } finally {
+        window.Notification = realNotification;
+        document.hasFocus = savedHasFocus;
+        currentSession = savedSession;
+      }
+      box.open = savedOpen;
+      api = savedApi;
+    }
     // 列宽是自适应的（不是写死 736）：主区变宽它要跟着长，封顶 62rem（992px）。
     {
       const m = document.querySelector('main');

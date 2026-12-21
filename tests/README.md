@@ -16,7 +16,8 @@ python3 tests/run_all.py
 - `test_builtin_efficiency.py`、`test_tool_extensions.py`：内置工具效率、参数归一化、版本行编辑、跨文件预检、批次隔离、并发领取及外部修改保护。
 - `test_cache_gateway.py`、`test_prompt_matrix.py`：缓存网关和请求模式组合。
 - `test_job_cursor.py`、`test_session_lifecycle_cache.py`：后台输出游标、会话生命周期与缓存。
-- `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互，含历史懒加载和清空确认、工具语义分组与乱序结果、1200 次工具回放、4000 行补丁合并与任务变化面板。
+- `test_web_ui_browser.py`：离线 Chrome 桌面和移动布局交互，含历史懒加载和清空确认、工具语义分组与乱序结果、1200 次工具回放、4000 行补丁合并与任务变化面板、工作区同名目录的默认名自动区分、添加工作区的通知开关（桌面/浏览器，浏览器通知含权限与后台弹出）。
+- `test_notifications_live.py`：完成通知开关实时生效（真 Web 服务 + 假模型 + 假 `notify-send`）：`notifications` 改完 `applied` 里有、`restart_required` 里没有，下一轮立刻按新值走（desktop 开→调 notify-send、enabled 关→不写日志也不弹、再开立刻恢复）。
 
 ## 手动验证（需要真实模型）
 

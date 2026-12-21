@@ -85,12 +85,15 @@ check("routes are registered", len(keys) >= 90, len(keys))
 check("no duplicate method+path", len(keys) == len(set(keys)), len(keys) - len(set(keys)))
 get_count = sum(1 for method, _path in keys if method == "GET")
 post_count = sum(1 for method, _path in keys if method == "POST")
+# 这两个数字是故意的：增删路由时在这里停下来确认一次。上次 `1d02e0a` 加了
+# POST /api/checkpoints（撤销快照）却没同步，这条测试白挂了一整批提交。
 check("GET routes present", get_count == 40, get_count)
-check("POST routes present", post_count == 80, post_count)
+check("POST routes present", post_count == 81, post_count)
 
 samples = {
     ('POST', '/api/workspace/mkdir'),
     ('POST', '/api/workspace/browse'),
+    ('POST', '/api/checkpoints'),
     ("GET", "/api/sessions"),
     ("POST", "/api/new"),
     ("POST", "/api/chat/stream"),

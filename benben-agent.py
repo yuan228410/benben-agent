@@ -12511,6 +12511,58 @@ def _workspace_display_default(workspace: str) -> str:
     return os.path.basename(normalised.rstrip(os.sep)) or normalised
 
 
+def _workspace_parent_names(workspace: str) -> list[str]:
+    """Path segments above the workspace itself, nearest first.
+
+    Used to disambiguate default display names: `/a/yzx` and `/b/yzx` both
+    default to `yzx`, so the parent segment (`a` / `b`) is what tells them
+    apart in the sidebar.
+    """
+    root = str(workspace or "").strip()
+    if not root:
+        return []
+    normalised = os.path.normpath(_expand_user(root))
+    parts = [part for part in re.split(r"[/\\]+", normalised) if part]
+    return list(reversed(parts[:-1]))
+
+
+def _unique_workspace_name(
+    rows: dict[str, Any], key: str, base: str, workspace: str
+) -> str:
+    """A display name nobody else in the table uses.
+
+    Two directories with the same last segment (`/a/yzx`, `/b/yzx`) derive
+    the same default label, and display names have to stay unique -- two
+    sidebar groups with one label cannot be told apart. Session directories
+    already disambiguate this way (_unique_workspace_dir); the display name
+    used to just refuse, so the second same-named directory could never be
+    added at all. The default label is derived by the system, never picked
+    by the user, so deriving it is fine here. A name the user typed stays
+    strict (see _reject_duplicate_workspace_name).
+    """
+    taken = {
+        str(entry.get("name") or "")
+        for other, entry in rows.items()
+        if other != key and isinstance(entry, dict)
+    }
+    base = base or "未指定工作区"
+    if base not in taken:
+        return base
+    parents = _workspace_parent_names(workspace)
+    for depth in range(1, min(len(parents), 3) + 1):
+        label = "/".join(reversed(parents[:depth]))
+        candidate = f"{base}（{label}）"
+        if len(candidate) <= 80 and candidate not in taken:
+            return candidate
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:6]
+    candidate = f"{base}（{digest}）"
+    index = 2
+    while candidate in taken:
+        candidate = f"{base}（{digest}-{index}）"
+        index += 1
+    return candidate
+
+
 _WORKSPACES_LOCK = threading.Lock()
 # 分配会话序号时用：扫最大序号 + O_EXCL 占位必须是原子的，否则并发新建会撞号。
 _SESSION_SEQ_LOCK = threading.Lock()
@@ -12663,8 +12715,9 @@ def _set_workspace_pinned(workspace: str, pinned: bool) -> dict[str, Any]:
         if not isinstance(entry, dict):
             # 目录名要算，但必须复用同一份 rows，否则会多写一次盘、
             # 而且那一次写进去的还是不带 pinned 的旧内容。
-            display = _workspace_display_default(workspace)
-            dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+            default = _workspace_display_default(workspace)
+            display = _unique_workspace_name(rows, key, default, workspace)
+            dir_name, _conflict = _unique_workspace_dir(default, workspace, rows)
             entry = {"name": display, "dir": dir_name}
         entry["pinned"] = bool(pinned)
         rows[key] = entry
@@ -12743,7 +12796,11 @@ def _reject_duplicate_workspace_name(
         if other == key or not isinstance(other_entry, dict):
             continue
         if str(other_entry.get("name") or "") == clean:
-            raise SessionError(f"another workspace is already named {clean!r}")
+            raise SessionError(
+                f"another workspace is already named {clean!r} ({other}); "
+                "pick another name, or leave the name empty and it will be "
+                "disambiguated automatically"
+            )
 
 
 def _register_workspace(workspace: str, name: str | None = None) -> dict[str, Any]:
@@ -12770,8 +12827,9 @@ def _register_workspace(workspace: str, name: str | None = None) -> dict[str, An
         if not isinstance(entry, dict):
             # 目录名始终由路径推导，不跟着显示名走：显示名可以随时改，
             # 而目录名是会话文件的宿主，改了就等于把记录搬到别处。
-            display = _workspace_display_default(workspace)
-            dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+            default = _workspace_display_default(workspace)
+            display = _unique_workspace_name(rows, key, default, workspace)
+            dir_name, _conflict = _unique_workspace_dir(default, workspace, rows)
             entry = {"name": display, "dir": dir_name}
         if wanted:
             _reject_duplicate_workspace_name(rows, key, wanted)
@@ -13127,8 +13185,11 @@ def _workspace_dir_name(workspace: str) -> str:
         if isinstance(entry, dict) and entry.get("dir"):
             return str(entry["dir"])
         name = str(entry.get("name") or "") if isinstance(entry, dict) else ""
-        display = name or _workspace_display_default(workspace)
-        dir_name, _conflict = _unique_workspace_dir(display, workspace, rows)
+        default = _workspace_display_default(workspace)
+        # 显示名要唯一（重名时自动带上级目录），目录名仍从原始默认名推导，
+        # 不跟着自动区分出来的显示名走——会话所在目录不该因为侧栏里重名而变。
+        display = name or _unique_workspace_name(rows, key, default, workspace)
+        dir_name, _conflict = _unique_workspace_dir(name or default, workspace, rows)
         rows[key] = {**(entry if isinstance(entry, dict) else {}), "name": display, "dir": dir_name}
         need["dir"] = dir_name
         return dir_name
@@ -51511,6 +51572,10 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
               </div>
               <button type="button" id="compact" class="composer-more-action"
                       title="把较早的对话总结成摘要，减少上下文（上下文快满了才需要）">压缩上下文…</button>
+              <label class="toggle" id="notify-desktop-label"
+                     title="一轮对话跑完（≥30 秒）时发系统桌面通知；和设置页里的「发送桌面通知」是同一个开关"><input type="checkbox" id="notify-desktop-toggle"> 桌面通知</label>
+              <label class="toggle" id="notify-browser-label"
+                     title="一轮对话跑完时提醒（你正看着的那一格除外）；首次开启会请求通知权限"><input type="checkbox" id="notify-browser-toggle"> 浏览器通知</label>
               <button type="button" id="undo-last" class="composer-more-action"
                       title="把上一次 write_file / edit_file 的改动撤回（写前快照；run_command 改的不算）">撤销上一次改动…</button>
             </div>
@@ -51915,9 +51980,9 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div class="form-row">
       <label for="workspace-add-name">名称</label>
       <input id="workspace-add-name" autocomplete="off"
-             placeholder="默认取目录名，可以改">
+             placeholder="默认取目录名；同名时自动加上了上级目录">
     </div>
-    <div class="modal-note">只改显示名，磁盘上的目录不受影响。</div>
+    <div class="modal-note">只改显示名，磁盘上的目录不受影响。名称留空由服务端推导，同名会自动区分。</div>
     <div id="workspace-add-status" class="modal-status"></div>
     <div class="modal-actions">
       <button id="workspace-add-ok" class="primary" type="button">添加</button>
@@ -54449,6 +54514,8 @@ if (composerMoreEl) {
   });
 }
 const streamToggleEl = document.getElementById("stream-toggle");
+const notifyDesktopToggleEl = document.getElementById("notify-desktop-toggle");
+const notifyBrowserToggleEl = document.getElementById("notify-browser-toggle");
 const planToggleEl = document.getElementById("plan-toggle");
 const goalQuickEl = document.getElementById("goal-quick");
 const goalQuickWrapEl = document.getElementById("goal-quick-wrap");
@@ -63949,6 +64016,8 @@ async function loadSettings() {
     if(!data.defaults)throw Error('未返回默认设置');
     settingsData=data; settingsBuiltin=data.builtin||{};
     for(const page of prefsPages)populateSettings(data.defaults,page);
+    // 「⚙ 高级」里的两个完成通知开关跟着设置页一起同步（同一份值）。
+    applyComposerNotify(((data.defaults||{}).notifications)||{});
     botPermission.checked=data.defaults.create_bot===true;
     botPermissionStatus.textContent='全局开关，修改后自动保存。';
     manageTaskPermission.checked=data.defaults.manage_task_profile===true;
@@ -64039,6 +64108,7 @@ async function saveSettings() {
   const data=await api('/api/settings',{defaults});
   if(!data.defaults)throw Error('服务器未返回保存结果');
   settingsData=data; populateSettings(data.defaults,page);
+  applyComposerNotify(((data.defaults||{}).notifications)||{});
   const runtime=data.runtime||{};
   if(typeof runtime.stream==='boolean')streamToggleEl.checked=runtime.stream;
   if(typeof runtime.plan_mode==='boolean')planToggleEl.checked=runtime.plan_mode;
@@ -64473,6 +64543,129 @@ streamToggleEl.onchange = async () => {
     statusEl.textContent = String(err);
   }
 };
+
+// 「⚙ 高级」里的两个完成通知开关（不用再进设置页翻）：
+//   桌面通知 = 服务端 Notifier 的 desktop（defaults.notifications.desktop），
+//              和设置页「发送桌面通知」是同一个值，改完立即生效；
+//   浏览器通知 = 只在当前浏览器生效的 Notification API 提醒，开关存 localStorage
+//              （通知权限本身就是这个浏览器的，存服务端会让别的浏览器也亮起来）。
+const BROWSER_NOTIFY_KEY = "benben-browser-notify";
+let browserNotifyOn = false;
+try { browserNotifyOn = localStorage.getItem(BROWSER_NOTIFY_KEY) === "1"; } catch (err) {}
+if (notifyBrowserToggleEl) notifyBrowserToggleEl.checked = browserNotifyOn;
+
+// 把通知设置同步到设置页的那两个框（如果设置页已经加载）。同步完把基线也
+// 改了，不然设置页会冒出一个“有未保存改动”的例子。
+function syncSettingsNotifyFields(n) {
+  for (const [name, value] of [["notifications-enabled", n.enabled], ["notifications-desktop", n.desktop]]) {
+    const el = settingsInput(name);
+    if (!el || !prefsBase.has(el)) continue;
+    el.checked = !!value;
+    prefsBase.set(el, !!value);
+  }
+  if (prefsReady && prefsPage === "defaults") prefsRefresh();
+}
+
+// 主界面「⚙ 高级」里的桌面通知开关。显示的是“这一刻桌面通知是否真的会发”：
+// enabled 关着时 Notifier.notify 会直接 return，所以那种状态下勾上就把
+// enabled 一并打开（而不是把开关禁用掉——它要能随时开关才对）。
+function applyComposerNotify(n) {
+  const enabled = !n || n.enabled !== false;
+  const desktop = !!(n && n.desktop);
+  if (notifyDesktopToggleEl) notifyDesktopToggleEl.checked = enabled && desktop;
+  const label = document.getElementById("notify-desktop-label");
+  if (label) {
+    label.title = enabled
+      ? "一轮对话跑完（≥30 秒）时发系统桌面通知；和设置页里的「发送桌面通知」是同一个开关"
+      : "当前不会发：设置页的「启用完成通知」关着。在这里勾上会一并启用";
+  }
+  syncSettingsNotifyFields({ enabled, desktop });
+}
+async function loadNotifyToggles() {
+  try {
+    const data = await api("/api/settings");
+    applyComposerNotify((data.defaults || {}).notifications || {});
+  } catch (err) { /* 读不到就保持现状 */ }
+}
+if (composerMoreEl) composerMoreEl.addEventListener("toggle", () => {
+  if (composerMoreEl.open) loadNotifyToggles();
+});
+if (notifyDesktopToggleEl) notifyDesktopToggleEl.onchange = async () => {
+  const want = notifyDesktopToggleEl.checked;
+  notifyDesktopToggleEl.disabled = true;
+  try {
+    // notifications 在 LIVE_DEFAULT_KEYS 里：保存后马上应用到 workspace.notifier，
+    // 当前正在跑的那一轮结束时就用新值，不用重启。
+    const patch = want ? { desktop: true, enabled: true } : { desktop: false };
+    const data = await api("/api/settings", { defaults: { notifications: patch } });
+    applyComposerNotify((data.defaults || {}).notifications || {});
+    statusEl.textContent = "桌面通知: " + (notifyDesktopToggleEl.checked ? "on" : "off");
+  } catch (err) {
+    notifyDesktopToggleEl.checked = !want;
+    statusEl.textContent = String(err);
+  } finally {
+    notifyDesktopToggleEl.disabled = false;
+  }
+};
+if (notifyBrowserToggleEl) notifyBrowserToggleEl.onchange = async () => {
+  if (!notifyBrowserToggleEl.checked) {
+    browserNotifyOn = false;
+    try { localStorage.setItem(BROWSER_NOTIFY_KEY, "0"); } catch (err) {}
+    statusEl.textContent = "浏览器通知: off";
+    return;
+  }
+  if (typeof Notification === "undefined") {
+    notifyBrowserToggleEl.checked = false;
+    statusEl.textContent = "这个浏览器不支持系统通知";
+    return;
+  }
+  let permission = Notification.permission;
+  if (permission === "default") {
+    try { permission = await Notification.requestPermission(); } catch (err) { permission = "denied"; }
+  }
+  if (permission !== "granted") {
+    notifyBrowserToggleEl.checked = false;
+    statusEl.textContent = "浏览器没给通知权限（可以在地址栏左侧的网站设置里重新允许）";
+    return;
+  }
+  browserNotifyOn = true;
+  try { localStorage.setItem(BROWSER_NOTIFY_KEY, "1"); } catch (err) {}
+  statusEl.textContent = "浏览器通知: on";
+};
+// 一轮跑完时用浏览器通知提醒。判据是「你在看的那一格是不是刚完成的这一格」，
+// 不是页面级的前台：盯着会话 A 时 B 跑完了，B 的结果你一个字都没看见，就该提
+// 醒——页面级判据会把这种也当成“人正看着”而吞掉。同一个会话且页面可见有焦点
+// （你正看着它出字）不弹；用户自己按的停止也不弹。点通知直接跳到那一格。
+// 正文取这格会话里最后一条助手回复的尾巴。
+function notifyTurnDone(sessionId, done) {
+  if (!browserNotifyOn) return;
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  if (!done || done.stopped) return;
+  const id = (done && done.session) || sessionId || "";
+  const pageForeground = document.visibilityState === "visible" && document.hasFocus();
+  if (pageForeground && id === activeSessionId()) return;
+  const row = (sessionRows || []).find(item => item.uuid === id);
+  const title = row && row.title ? "benben-agent · " + row.title : "benben-agent";
+  const label = OUTCOME_STATUS_TEXT[done.outcome] || (done.ok ? "回复完成" : "本轮结束");
+  let excerpt = "";
+  const pane = sessionPanes.get(id);
+  if (pane) {
+    const bubbles = pane.el.querySelectorAll(".msg.assistant");
+    const last = bubbles.length ? bubbles[bubbles.length - 1] : null;
+    excerpt = last ? String(last.textContent || "").replace(/\s+/g, " ").trim() : "";
+  }
+  const body = done.ok && excerpt ? (excerpt.length > 140 ? excerpt.slice(0, 140) + "…" : excerpt) : label;
+  try {
+    const note = new Notification(title, { body, tag: "benben-turn-" + id });
+    note.onclick = () => {
+      // 点通知 = 我来看这一格：光 window.focus() 只会把当前本来就显示着的
+      // 那一格抬起来，后台完成的 B 还是得自己去侧栏里找。
+      window.focus();
+      if (id && id !== activeSessionId()) openSession(id);
+      note.close();
+    };
+  } catch (err) { /* 某些环境禁止直接构造 Notification（如 Android Chrome） */ }
+}
 
 // 守卫下拉在计划模式关掉时禁用。它现在收在"高级"里，不再需要跟着显隐
 // ——折叠面板本身就是低频区，展开时能看见全部选项反而更好。
@@ -65992,10 +66185,54 @@ function defaultWorkspaceName(path) {
   return parts[parts.length - 1] || stripped;
 }
 
+// 路径上比工作区自己更高层的目录名，从近到远。与服务端
+// _workspace_parent_names 同一口径：给重名的默认显示名做区分用。
+function workspaceParentNames(path) {
+  const raw = String(path || "").trim();
+  if (!raw) return [];
+  const parts = raw.replace(/[/\\]+$/, "").split(/[/\\]+/).filter(Boolean);
+  return parts.slice(0, -1).reverse();
+}
+
+// 已有工作区的显示名不能重复（侧栏两个同名组分不清谁是谁）。人的
+// 两个目录常常末级同名（`/a/yzx` 和 `/b/yzx`），默认名都是 `yzx`，
+// 以前第二个永远加不进去。这里只用默认名时自动带上上级目录（“yzx（b）”），
+// 用户自己填的名字仍交给服务端严格查重。
+function workspaceNameTaken(name, path) {
+  for (const item of workspaceList) {
+    if (String(item.workspace || "") === String(path || "")) continue;
+    if (String(item.name || "") === name) return true;
+  }
+  return false;
+}
+function uniqueWorkspaceName(path) {
+  const base = defaultWorkspaceName(path);
+  if (!base || !workspaceNameTaken(base, path)) return base;
+  const parents = workspaceParentNames(path);
+  for (let depth = 1; depth <= Math.min(parents.length, 3); depth++) {
+    const label = parents.slice(0, depth).reverse().join("/");
+    const candidate = `${base}（${label}）`;
+    if (candidate.length <= 80 && !workspaceNameTaken(candidate, path)) return candidate;
+  }
+  return base;   // 后端还有哈希/序号兜底，不会因为这里算不出来就加不进去
+}
+
 // 路径变化时刷新默认名。handEdited 为真说明用户改过名字，不覆盖。
 function syncWorkspaceDefaultName() {
   if (wsNameEdited) return;
-  wsAddNameEl.value = defaultWorkspaceName(wsAddPathEl.value);
+  const path = wsAddPathEl.value;
+  const plain = defaultWorkspaceName(path);
+  const name = plain ? uniqueWorkspaceName(path) : "";
+  wsAddNameEl.value = name;
+  // 默认名被自动区分开时得说一声，否则用户看到名字不是目录名，
+  // 会以为自己填错了。这条提示只在它自己写的状态下才清。
+  if (name && name !== plain) {
+    wsAddStatusEl.textContent = `已有工作区叫「${plain}」，已自动区分为「${name}」`;
+    wsAddStatusEl.dataset.hint = "1";
+  } else if (wsAddStatusEl.dataset.hint === "1") {
+    wsAddStatusEl.textContent = "";
+    delete wsAddStatusEl.dataset.hint;
+  }
 }
 
 function renderWorkspaceAddOptions() {
@@ -66020,6 +66257,7 @@ function openWorkspaceAddDialog() {
   wsAddNameEl.value = "";
   wsNameEdited = false;
   wsAddStatusEl.textContent = "";
+  delete wsAddStatusEl.dataset.hint;
   hideWorkspaceBrowser();
   browsePath = "";
   wsAddModalEl.hidden = false;
@@ -66114,10 +66352,13 @@ function openWorkspaceBrowser() {
 async function submitWorkspaceAdd() {
   if (wsAddOkEl.disabled) return;
   const value = wsAddPathEl.value.trim();
-  // 名称可空：留空就让服务端用目录名。
-  const name = wsAddNameEl.value.trim();
+  // 名称是系统推的默认值（用户没动过）就不发：让服务端用同一套规则
+  // 推导并自动消歧。发过去等于把默认名当成了用户填的，一旦这个目录名
+  // 刚好和旧工作区撞了，就会被当成“用户填的重名”整次拒掉。
+  const name = wsNameEdited ? wsAddNameEl.value.trim() : "";
   wsAddOkEl.disabled = true;
   wsAddStatusEl.textContent = "正在添加…";
+  delete wsAddStatusEl.dataset.hint;
   try {
     const data = await api("/api/workspace/register", { workspace: value, name });
     await loadSessions();
@@ -68916,6 +69157,7 @@ async function attachToTurn(sessionId, opened = null, refreshBaseline = false) {
           pane.waiting = false;
           pane.stopping = false;
           applyDoneStatus(event, sessionId);
+          notifyTurnDone(sessionId, event);
           syncSessionControls();
           // done 不会再带完整历史：重新拉一次，确保与服务端一致。
           // 也适用于服务端在 subscribe 时发现回合已经结束的情况
@@ -69419,6 +69661,8 @@ async function send(explicitText, options) {
         // pane 的 key 刚换成真实 uuid，侧栏这一行才对得上。
         syncSessionDots();
       }
+      // 浏览器通知：后台会话跑完也要提醒，所以不放在 runKey === curPaneKey 里。
+      if (!failed) notifyTurnDone(doneEvent.session || runKey, doneEvent);
       if (runKey === curPaneKey) {
         // 只在前台会话真正完成时更新全局 id；后台会话完成不能抢走当前视图、
         // 也不能清空别人的 pending id。

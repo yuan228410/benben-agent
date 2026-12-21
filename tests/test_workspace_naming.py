@@ -104,6 +104,37 @@ result = agent._register_workspace(plain)
 check("名字默认取目录名", result["name"] == "plain", result)
 check("目录名同样取目录名", result["dir"] == "plain", result)
 
+# ---------------------------------------------------------------- 默认名重名
+
+print("\n== 不同目录末级同名：默认名自动区分，不再加不进去 ==")
+zza = make_dir(os.path.join("a", "yzx"))
+zzb = make_dir(os.path.join("b", "yzx"))
+zzc = make_dir(os.path.join("b", "c", "yzx"))
+check("第一个拿到目录名", agent._register_workspace(zza)["name"] == "yzx")
+second = agent._register_workspace(zzb)
+check("第二个不再报错，带上了上级目录", second["name"] == "yzx（b）", second)
+check("目录名仍然靠哈希去重", second["dir"] != "yzx", second)
+third = agent._register_workspace(zzc)
+check("第三个拿更近的上级目录名", third["name"] == "yzx（c）", third)
+check(
+    "三个名字互不相同",
+    len({agent._register_workspace(p)["name"] for p in (zza, zzb, zzc)}) == 3,
+    [table()[agent._workspace_key(p)]["name"] for p in (zza, zzb, zzc)],
+)
+# 同名且父目录也同名：继续往上带一级
+xxa = make_dir(os.path.join("x", "dup", "same"))
+yya = make_dir(os.path.join("y", "dup", "same"))
+zza = make_dir(os.path.join("z", "dup", "same"))
+check("先到先得", agent._register_workspace(xxa)["name"] == "same")
+check("父目录名不同时带一级就够", agent._register_workspace(yya)["name"] == "same（dup）", table())
+check(
+    "父目录名也撞了就往更上层带",
+    agent._register_workspace(zza)["name"] == "same（z/dup）",
+    table(),
+)
+# 已经有工作区时再登记不传名字：不改名
+check("重复登记不改已取的名字", agent._register_workspace(zzb)["name"] == "yzx（b）", table())
+
 # ---------------------------------------------------------------- 传名字
 
 print("\n== 传名字：显示名被采用 ==")
@@ -156,6 +187,8 @@ check(
 dupe = make_dir("dupe")
 message = expect_error(dupe, "我的项目")
 check("重名被拒绝", "already named" in message, message)
+check("报错里说清是谁占了这个名字", "named" in message and "我的项目" in message, message)
+check("报错给出出路：换名或留空", "pick another name" in message and "disambiguated" in message, message)
 check(
     "重名失败同样不留下半成品工作区",
     agent._workspace_key(dupe) not in table(),
@@ -291,6 +324,40 @@ try:
             "400 之后 web-b 没有进表",
             agent._workspace_key(web_b) not in table(),
             list(table()),
+        )
+        # 不带名字（对话框里没改过默认名时就是这么发的）：同名目录自动区分，不报错。
+        web_c = make_dir("网页加的")      # 目录名正好和 web_a 的显示名一样
+        status, body = call("POST", "/api/workspace/register", {"workspace": web_c})
+        check("不传 name 时自动区分", status == 200, body)
+        check(
+            "区分后的名字带上了上级目录",
+            body.get("name") == "网页加的（dirs）",
+            body,
+        )
+
+        # 原始场景：两个末级同名的目录，都不带名字（对话框没改默认名时就这样发）
+        same_a = make_dir(os.path.join("pair-a", "yzx"))
+        same_b = make_dir(os.path.join("pair-b", "yzx"))
+        status, body = call("POST", "/api/workspace/register", {"workspace": same_a})
+        # 模型层测试已经占了一个 yzx，所以这里第一个也带上了上级目录。
+        check(
+            "同名目录第一个也能加上",
+            status == 200 and body.get("name") == "yzx（pair-a）",
+            body,
+        )
+        status, body = call("POST", "/api/workspace/register", {"workspace": same_b})
+        check(
+            "同名目录第二个自动区分",
+            status == 200 and body.get("name") == "yzx（pair-b）",
+            body,
+        )
+        status, listing = call("GET", "/api/workspaces")
+        listed = {row["workspace"]: row["name"] for row in listing.get("workspaces", [])}
+        check(
+            "列表里两个都在且名字不同",
+            listed.get(agent._workspace_key(same_a)) == "yzx（pair-a）"
+            and listed.get(agent._workspace_key(same_b)) == "yzx（pair-b）",
+            listed,
         )
 
         status, body = call(
