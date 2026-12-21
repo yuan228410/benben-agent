@@ -1795,7 +1795,7 @@ class BaseChatClient:
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 3,
+        max_retries: int = 5,
         temperature: float | None = None,
         reasoning: ReasoningConfig | None = None,
         max_tokens: int | None = None,
@@ -3138,7 +3138,7 @@ class AnthropicClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 3,
+        max_retries: int = 5,
         temperature: float | None = None,
         max_tokens: int | None = None,
         anthropic_version: str = "2023-06-01",
@@ -3723,7 +3723,7 @@ class ResponsesClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 3,
+        max_retries: int = 5,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning: ReasoningConfig | None = None,
@@ -4479,7 +4479,7 @@ class GeminiClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 3,
+        max_retries: int = 5,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning: ReasoningConfig | None = None,
@@ -4833,6 +4833,8 @@ def default_settings() -> dict[str, Any]:
         "stream_connect_timeout": 30,
         "stream_idle_timeout": 60,
         "stream_flush_ms": 40,
+        # 模型请求失败时的重试次数（不含首次尝试）；0 = 不重试。
+        "max_retries": 5,
         "debug_stream": False,
         "mcp": False,
         "mcp_timeout": 60,
@@ -4903,6 +4905,7 @@ LIVE_DEFAULT_KEYS = frozenset({
     "manage_task_profile",
     "stream_idle_timeout",
     "stream_connect_timeout",
+    "max_retries",
     "ssh",
     "ssh_timeout",
     "ssh_max_bytes",
@@ -5895,6 +5898,7 @@ def _normalize_defaults(
         ("live_max_lines", 1, 1000, "lines"),
         ("stream_idle_timeout", 10, 3600, "seconds"),
         ("stream_connect_timeout", 5, 600, "seconds"),
+        ("max_retries", 0, 10, "retries"),
         ("stream_flush_ms", 0, 1000, "milliseconds"),
         ("mcp_timeout", 1, 3600, "seconds"),
         ("ssh_timeout", 1, 3600, "seconds"),
@@ -8215,6 +8219,7 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.stream = bool(pick("stream", True))
     args.stream_idle_timeout = int(pick("stream_idle_timeout", 60))
     args.stream_connect_timeout = int(pick("stream_connect_timeout", 30))
+    args.max_retries = int(pick("max_retries", 5))
     args.stream_flush_ms = int(pick("stream_flush_ms", 40))
     args.debug_stream = bool(pick("debug_stream", False))
     args.mcp = bool(pick("mcp", False))
@@ -8313,6 +8318,7 @@ def settings_from_runtime(
         "stream": bool(args.stream),
         "stream_idle_timeout": int(args.stream_idle_timeout),
         "stream_connect_timeout": int(args.stream_connect_timeout),
+        "max_retries": int(args.max_retries),
         "stream_flush_ms": int(args.stream_flush_ms),
         "debug_stream": bool(args.debug_stream),
         "mcp": bool(args.mcp),
@@ -8555,7 +8561,7 @@ def build_client(
     connection: Connection,
     *,
     timeout: float = 120.0,
-    max_retries: int = 3,
+    max_retries: int = 5,
     temperature: float | None = None,
     max_tokens: int | None = None,
     reasoning: ReasoningConfig | None = None,
@@ -41543,7 +41549,10 @@ TASK_PHASE_BY_OUTCOME = {
     TURN_OUTCOME_LIMIT: "stopped",
     TURN_OUTCOME_BLOCKED: "stopped",
     TURN_OUTCOME_INTERRUPTED: "interrupted",
-    TURN_OUTCOME_ERROR: "interrupted",
+    # 模型请求失败单独一个 phase（前端 tcLabels.failed = '失败'）：以前跟
+    # interrupted 共用「中断」，任务中心第二行把网关/网络失败写成「! 中断」，
+    # 跟真被中断、进程崩了分不开。
+    TURN_OUTCOME_ERROR: "failed",
 }
 
 # ACP（Agent Client Protocol）的 stopReason 词表，同样从 outcome 映射，
@@ -53138,6 +53147,10 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
           <input id="set-stream-connect" type="number" min="5" max="600">
         </div>
         <div class="form-row">
+          <label for="set-max-retries">模型请求重试次数</label>
+          <input id="set-max-retries" type="number" min="0" max="10">
+        </div>
+        <div class="form-row">
           <label for="set-stream-flush">流式刷新间隔（毫秒）</label>
           <input id="set-stream-flush" type="number" min="0">
         </div>
@@ -55390,13 +55403,14 @@ function tcRender() {
   tcLive(); if(tcPanel.hidden) return;
   tcGit();
   const {session:sid,run:r={},todo:t={}}=tcData;
-  const ctl=tc('controls'),key=JSON.stringify([sid,r.turn,r.live,r.phase==='interrupted']);
+  const ctl=tc('controls'),key=JSON.stringify([sid,r.turn,r.live,r.phase]);
   if (ctl.dataset.key!==key) {
     ctl.dataset.key=key; ctl.textContent='';
     // 回合在跑时这里**不再放按钮**：暂停/恢复、停止、把一句话塞进当前回合
     // （追加指令 = 输入框底部的「立即引导」）都在输入框那一排里 —— 同一件事
     // 只有一个入口，不搞两份文案两个地方。这里只剩「中断后用新一轮接着做」。
-    if (!r.live && (r.phase==='interrupted'||r.phase==='stopped'||r.phase==='cancelled')) {
+    // 模型请求失败（failed）同样给：先核对现场再继续是同一件事。
+    if (!r.live && ['interrupted','failed','stopped','cancelled'].includes(r.phase)) {
       tcButton(ctl,'检查现场并继续',async()=>{
         if (await askConfirm({title:'新一轮继续',body:'先核对文件、未完成项及结果未知的调用，不自动重放命令。'}) && sid===activeSessionId() && r.turn===tcData.run?.turn)
           send('继续中断的任务。先用 todo 和 get_changes 核对现场，检查文件版本和上轮结果；不要重放结果不明的写入，缺少授权时先询问。');
@@ -63233,6 +63247,7 @@ function settingsFields(defaults) {
   settingsSet("debug-stream", d.debug_stream);
   settingsSet("stream-idle", d.stream_idle_timeout);
   settingsSet("stream-connect", d.stream_connect_timeout);
+  settingsSet("max-retries", d.max_retries);
   settingsSet("stream-flush", d.stream_flush_ms);
   const permissions = d.permissions || {};
   settingsSet("permissions-mode", permissions.mode || "auto");
@@ -63321,6 +63336,7 @@ function collectSettings() {
     debug_stream: settingsBool("debug-stream"),
     stream_idle_timeout: settingsNumber("stream-idle"),
     stream_connect_timeout: settingsNumber("stream-connect"),
+    max_retries: settingsNumber("max-retries"),
     stream_flush_ms: settingsNumber("stream-flush"),
     permissions: {
       mode: settingsText("permissions-mode") || "auto",
@@ -64093,7 +64109,7 @@ function prefsReset(fields,source=prefsBuilt) {
 }
 function prefsDecorate(page) {
   const optional=['set-temperature','set-max-tokens','cc-auto-threshold','cc-auto-target','cc-auto-keep','cc-compress-limit'];
-  const maxima={'set-command-timeout':86400,'set-max-command-timeout':86400,'set-mcp-timeout':3600,'set-stream-idle':3600,'set-stream-flush':1000,'set-ssh-max-bytes':107374182400,'set-timeout':3600,'cc-compress-limit':1000000};
+  const maxima={'set-command-timeout':86400,'set-max-command-timeout':86400,'set-mcp-timeout':3600,'set-stream-idle':3600,'set-stream-flush':1000,'set-max-retries':10,'set-ssh-max-bytes':107374182400,'set-timeout':3600,'cc-compress-limit':1000000};
   for(const el of prefsFields(page)) {
     if(el.id==='cc-persist')continue;
     if(prefsRows.has(el))continue;
@@ -72998,11 +73014,16 @@ class WebApp:
             "show_thinking": show_thinking,
             "stream_enabled": True,
         }
-        # Stream timeouts live on the client, and every session builds its own
-        # client, so these values get re-applied whenever one is created.
+        # Stream timeouts and the retry budget live on the client, and every
+        # session builds its own client, so these values get re-applied whenever
+        # one is created. `stream_timeouts` stays exactly the two timeouts
+        # (it is part of /api/runtime); retries live next to it.
         stream_timeouts: dict[str, int] = {
             "idle": int(getattr(client, "stream_idle_timeout", 60)),
             "connect": int(getattr(client, "stream_connect_timeout", 30)),
+        }
+        client_retries: dict[str, int] = {
+            "retries": int(getattr(client, "max_retries", 5)),
         }
         config_state: dict[str, Any] = {"config": config}
         # Bots live in ~/.benben-agent/bots/ as Markdown files. One store for the
@@ -73016,11 +73037,12 @@ class WebApp:
         workspace.bot_store = bot_store
 
         def apply_stream_timeouts(target: Any) -> None:
-            """套用已保存的流式超时到（可能刚建好的）client 上。"""
+            """套用已保存的流式超时与重试次数到（可能刚建好的）client 上。"""
             if target is None:
                 return
             target.stream_idle_timeout = float(stream_timeouts["idle"])
             target.stream_connect_timeout = float(stream_timeouts["connect"])
+            target.max_retries = int(client_retries["retries"])
 
         def build_system_message(
             session: "WebSession | None" = None,
@@ -73353,10 +73375,10 @@ class WebApp:
                     1.0, float(values["live_tick_seconds"])
                 )
                 applied.append("live_tick_seconds")
-            if "stream_idle_timeout" in values or "stream_connect_timeout" in values:
-                # The two stream timeouts live on the client, which a model switch
-                # replaces, so update whichever client is current and remember the
-                # values for the next one.
+            if "stream_idle_timeout" in values or "stream_connect_timeout" in values or "max_retries" in values:
+                # The two stream timeouts and the retry budget live on the client,
+                # which a model switch replaces, so update whichever client is
+                # current and remember the values for the next one.
                 # Every session owns a client, so re-apply to the default one and
                 # to whatever clients already exist.
                 if "stream_idle_timeout" in values:
@@ -73365,6 +73387,9 @@ class WebApp:
                 if "stream_connect_timeout" in values:
                     stream_timeouts["connect"] = max(5, int(values["stream_connect_timeout"]))
                     applied.append("stream_connect_timeout")
+                if "max_retries" in values:
+                    client_retries["retries"] = max(0, min(10, int(values["max_retries"])))
+                    applied.append("max_retries")
                 apply_stream_timeouts(defaults["client"])
                 for entry in registry.all():
                     entry.refresh_timeouts()
@@ -73991,6 +74016,10 @@ class Handler(BaseHTTPRequestHandler):
                 active_client.last_turn_outcome = TURN_OUTCOME_STOPPED
             except ChatError as exc:
                 detail = f"model request failed: {exc}"
+                # 控制台也得有一行：重试耗尽后的失败只走 SSE（前端红圈 + 状态栏），
+                # 不写 stderr 的话服务端日志里只有前面那几行 [retry]，看不到
+                # 最后到底是为了什么失败。
+                print(f"[chat] model request failed: {exc}", file=sys.stderr, flush=True)
                 failure = {
                     "type": "done", "session": turn_session.uuid, "ok": False,
                     "outcome": TURN_OUTCOME_ERROR, "stopped": False,
@@ -83922,6 +83951,9 @@ def main(argv: list[str] | None = None) -> int:
     if not 0 <= args.stream_flush_ms <= 1000:
         print("error: --stream-flush-ms must be between 0 and 1000", file=sys.stderr)
         return 2
+    if not 0 <= args.max_retries <= 10:
+        print("error: max_retries must be between 0 and 10", file=sys.stderr)
+        return 2
     if not 1 <= args.mcp_timeout <= 3600:
         print("error: --mcp-timeout must be between 1 and 3600", file=sys.stderr)
         return 2
@@ -83984,6 +84016,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             reasoning=reasoning_state["config"],
+            max_retries=args.max_retries,
         )
         client.stream_idle_timeout = float(args.stream_idle_timeout)
         client.stream_connect_timeout = float(args.stream_connect_timeout)

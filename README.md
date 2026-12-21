@@ -358,6 +358,7 @@ Windows 乱码处理：
 | `live_flush_ms` / `live_max_lines` / `live_tick_seconds` | `200` / `10` / `5` | 运行中命令的实时输出节流、保留行数和心跳间隔 |
 | `stream_idle_timeout` | `60` | 流式连接连续多少秒没有收到数据视为超时 |
 | `stream_connect_timeout` | `30` | 请求发出后多少秒还没收到响应头就放弃 |
+| `max_retries` | `5` | 模型请求失败时的重试次数（不含首次尝试，0 = 不重试）；可热更新，设置页「模型请求重试次数」 |
 | `stream_flush_ms` | `40` | CLI 流式刷新间隔；`0` 表示每块都刷新 |
 | `mcp_timeout` | `60` | MCP 请求超时（秒） |
 | `ssh_timeout` | `60` | SSH 默认连接/命令超时（秒） |
@@ -1161,7 +1162,9 @@ CLI/TUI/ACP/Web 共用这些语义事件；trace JSONL 带版本号并对敏感�
 | `limit` | 被安全限制停手（循环检测、输出被截断） | `stopped` | `max_turn_requests` |
 | `blocked` | 模型没给出可用结果：拒答、内容过滤、流不完整，或任务状态不可读 | `stopped` | `refusal` |
 | `interrupted` | 回合里抛出异常 | `interrupted` | — |
-| `error` | 模型请求失败（`ChatError`） | `interrupted` | — |
+| `error` | 模型请求失败（`ChatError`，重试用尽） | `failed` | — |
+
+模型请求失败单独映射成 `failed`（前端徽章 `✕ 失败`），不再和 `interrupted` 共用“中断”：任务中心第二行把网关/网络失败写成“! 中断”时，跟真被中断、进程崩了分不开。`failed` 跟 `interrupted`/`stopped`/`cancelled` 一样都给「检查现场并继续」按钮。Web 这条路径同时发一条 SSE `error`（会话行红圈 + 状态栏“请求失败”）并在服务端 stderr 打一行 `[chat] model request failed: <原因>`（控制台可查）；重试阶段另有 `[retry] …` 行。
 
 `ok` 现在就是 `outcome == "completed"`；`stopped` 就是 `outcome == "stopped"`。Web 的 `/api/runtime` 与 `/api/open` 另外返回 `stopping` 布尔（`active` 且取消标记已置位），表示「停止已请求、本轮还没收尾」。
 
@@ -2780,7 +2783,7 @@ Markdown 支持范围贴近 GFM：
 ## 实现要点
 
 - HTTP 使用 `urllib.request`，JSON 使用 `json`，命令使用 `subprocess`，没有任何第三方依赖。
-- `429`、`5xx` 和网络错误会按指数退避重试（最多 3 次），遵守 `Retry-After`。
+- `429`、`5xx` 和网络错误会按指数退避重试（默认 5 次，`defaults.max_retries` 可改，`0` 不重试），遵守 `Retry-After`。
 - 模型返回的工具调用参数如果不是合法 JSON，错误会作为工具结果回传给模型，让它自行修正。
 - 工具结果超过字符上限（默认 20000）时按内容压缩：先保住报错、警告和声明行，再用剩余预算覆盖首尾，跳过的部分标出省略行数；JSON 会解析后保留结构，压缩结果仍是合法 JSON。把 `compress.enabled` 设为 `false` 则恢复成从头截断。文件读取默认最多 3000 行。
 - 命令输出超过 20000 字符时不再只截断，而是把已拿到的输出写到 `~/.benben-agent/tmp/<会话>/<随机>.out`（权限 0600，目录 0700），进上下文的只有前 15000 + 后 5000 字符，中间标出省略字符数和文件路径，并告诉模型怎么用 `read_file`/`search` 续读。两个关键点：一是阈值与上下文预算对齐，不留「被砍了就真没了」的空档；二是保留首尾而非纯头部截断——构建日志、测试输出、编译错误的结论都在尾巴上，只留开头丢的恰好是唯一有用的那部分。给模型的字节数仍然不超过 20000，不多花 token。以前 20000 字符之后的内容直接消失，模型不知道自己是残缺的，会照着半份日志下结论。落盘按会话分目录，随会话删除一起清理：彻底删除和清空回收站会删掉，仅移入回收站则保留（恢复会话时那些链路还得能打开）。单路输出另有 10 MB 硬上限，防的是进程吐几个 GB 把内存吃穿；碰到这个上限时提示会明确说明文件里也缺这一段，不会谎称“完整输出”。

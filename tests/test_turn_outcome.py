@@ -74,6 +74,13 @@ class Outcomes(unittest.TestCase):
         with self.assertRaises(self.a.ChatError):
             self.run_script(script)
         self.assertEqual(self.client.last_turn_outcome, "error")
+        # 任务中心的 phase 要与「真中断」分开：模型请求失败是 failed，
+        # 不是把网关/网络失败写成「! 中断」。
+        a = self.a
+        self.assertEqual(a.TASK_PHASE_BY_OUTCOME[a.TURN_OUTCOME_ERROR], "failed")
+        self.assertEqual(
+            a.TASK_PHASE_BY_OUTCOME[a.TURN_OUTCOME_INTERRUPTED], "interrupted"
+        )
 
     def test_turn_end_event_carries_outcome(self):
         events = []

@@ -67,6 +67,31 @@ check(
     and "stream_idle_timeout" in agent.LIVE_DEFAULT_KEYS,
     sorted(agent.LIVE_DEFAULT_KEYS),
 )
+# 重试次数也做成可配置：默认 5，客户端默认跟着走，并且是可热更新的键。
+check(
+    "retry budget default is 5",
+    defaults["max_retries"] == 5 and fresh.max_retries == 5,
+    (defaults["max_retries"], fresh.max_retries),
+)
+check(
+    "retry budget is live-updatable",
+    "max_retries" in agent.LIVE_DEFAULT_KEYS,
+    sorted(agent.LIVE_DEFAULT_KEYS),
+)
+_retry_errors = []
+_retry_defaults = agent._normalize_defaults({"max_retries": 2}, _retry_errors)
+check(
+    "retry budget reads from config",
+    _retry_defaults["max_retries"] == 2 and not _retry_errors,
+    (_retry_defaults.get("max_retries"), _retry_errors),
+)
+_bad_retry = []
+agent._normalize_defaults({"max_retries": 99}, _bad_retry)
+check(
+    "out-of-range retry budget warns",
+    any("max_retries" in item for item in _bad_retry),
+    _bad_retry,
+)
 
 # ---------- the live web settings really apply ----------
 
@@ -199,6 +224,20 @@ if status == 200:
         timeouts == {"idle": 90, "connect": 45},
         timeouts,
     )
+
+# 重试次数走同一条 live 通道：保存后 applied 里有、不需要重启。
+status, body = call("/api/settings", {"defaults": {"max_retries": 1}})
+applied = (body.get("applied") or []) if isinstance(body, dict) else []
+restart = (body.get("restart_required") or []) if isinstance(body, dict) else []
+check("max_retries save accepted", status == 200, body)
+check("max_retries applied live", "max_retries" in applied, applied)
+check("max_retries needs no restart", "max_retries" not in restart, restart)
+status, settings = call("/api/settings")
+check(
+    "max_retries persisted",
+    settings["defaults"]["max_retries"] == 1,
+    settings["defaults"].get("max_retries"),
+)
 
 proc.terminate()
 try:

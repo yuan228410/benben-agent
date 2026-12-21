@@ -1545,6 +1545,27 @@ CHECK = r'''
       && pauseBtn.textContent === '暂停',
       '第二次点应该发 resume 并把按钮改回「暂停」：' + JSON.stringify(resumes));
   }
+  {
+    // 回合结局的徽章：模型请求失败是「失败」（✕），不能和真中断共用「! 中断」。
+    // 两种都（连同 stopped/cancelled）给「检查现场并继续」按钮。
+    const saved = {live: tcData.run.live, phase: tcData.run.phase};
+    tcData.run.live = false;
+    tcData.run.phase = 'failed';
+    tcRender();
+    const badge = () => tc('live').children[1].querySelector('.tc-badge');
+    check(badge().textContent.includes('失败') && badge().dataset.tone === 'fail',
+      '这句 phase=failed 应显示 ✕ 失败：' + badge().textContent + ' / ' + badge().dataset.tone);
+    check(!!tc('controls').querySelector('button'),
+      'phase=failed 也该给「检查现场并继续」按钮');
+    tcData.run.phase = 'interrupted';
+    tcRender();
+    check(badge().textContent.includes('中断'), 'interrupted 仍是中断：' + badge().textContent);
+    tcData.run.phase = 'ended';
+    tcRender();
+    check(!tc('controls').querySelector('button'), '正常结束不该给继续按钮');
+    tcData.run.live = saved.live; tcData.run.phase = saved.phase;
+    tcRender();
+  }
   const priority=[...tc('items').querySelectorAll('button')].find(b=>b.textContent.includes('优先级'));
   priority.click();await tick();check(mutations[1].version===3&&fixture.todo.items[0].priority==='high','增量编辑');
   check(!tc('items').textContent.includes('test.py'),'历史按需加载');

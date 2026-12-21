@@ -247,8 +247,9 @@ python3 tests/test_bots.py
 | `test_ssh.py` | SSH/SFTP：多主机与默认主机、密钥/sshpass 密码、密码不进 argv、host key 策略、连接复用、只读/审批、SFTP 上传下载与原子替换、路径注入、工具暴露 |
 | `test_terminal.py` | Web 终端：本地 PTY 生命周期、输出/输入/resize/关闭，WebSSH 交互参数、伪 ssh 输入输出、只读/未知主机拒绝；SFTP 列表解析、上传/下载/建目录/删除路由 |
 | `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响 |
-| `test_turn_outcome.py` | 回合结局（outcome）由核心统一产出：正常回答是 `completed`、用户取消是 `stopped`、预算耗尽是 `budget`（不是「达到最大步数」）、模型拒答是 `blocked`、抛异常是 `interrupted`、`ChatError` 是 `error`；`turn_end` 事件带 `outcome`/`ok`；任务中心 phase / ACP stopReason / 定时任务报错表都覆盖全部 outcome |
-| `test_stream_timeout_settings.py` | 流式超时：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值而不是回到默认 |
+| `test_turn_outcome.py` | 回合结局（outcome）由核心统一产出：正常回答是 `completed`、用户取消是 `stopped`、预算耗尽是 `budget`（不是「达到最大步数」）、模型拒答是 `blocked`、抛异常是 `interrupted`、`ChatError` 是 `error`（任务中心 phase 是 `failed`，不是 `interrupted`）；`turn_end` 事件带 `outcome`/`ok`；任务中心 phase / ACP stopReason / 定时任务报错表都覆盖全部 outcome |
+| `test_model_failure_reporting.py` | 模型请求失败（`ChatError`）的表述：SSE 发 `error`、`done.outcome==error`、任务中心 phase `failed`、`max_retries=0` 时不重试、服务端 stderr 打 `[chat] model request failed: …` |
+| `test_stream_timeout_settings.py` | 流式超时与重试预算：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值；`max_retries` 默认 5、可配置且热更新 |
 | `test_confirm_skip_paths.py` | 免确认目录：默认包含 /tmp 与 /var/tmp、`write_file`/`edit_file`/`multi_edit` 命中时不再询问、`..` 与符号链接不能逃出白名单、同前缀目录不误匹配、空列表等于全部询问、`multi_edit` 有一个文件在外就询问、只读运行仍然拒绝写入、不影响 shell 重定向的只读判定 |
 | `test_parallel_tools.py` | 性能改动的等价性：`tool_schemas` 按签名缓存及失效（含 MCP 同数量换 schema）、同回合工具按「连续读取段」调度（段内只读工具并发且结果顺序/内容与串行一致、写操作是切断点且段间严格串行、写完之后的读取重新执行不被去重、段内取消不产生 tool_call 缺项）、重复 `(tool, args)` 去重返回指向而非副本且不跨越写操作、每个 `tool_call` 都有对应 tool 消息（`submit_plan` 后跳过但占位、中途取消占位、拒绝计划后下一回合不受影响、`submit_plan` 失败不算提交）、并发路径单个工具意外异常不丢整批结果、`search` 字面量预过滤与无预过滤参照逐 pattern 输出一致（含内联 `(?i)`、非 ASCII、VERBOSE、可选量词）、`IncrementalTokenCounter` 与全量 `estimate_tokens` 等价、`compact_history` 原地改写及各类原地修改均被检测、append 保持增量、HTTP 端到端 tool 消息序列 |
 | `test_tool_fixes.py` | 基于历史会话统计的工具修补：`cd`/`pushd`/`popd`/`dirs` 前缀的复合命令算只读（confirm 模式不再弹窗，带变量/命令替换/未知选项的仍不算）、`run_command` 描述明确不要 `cd`、工具名/参数名别名（`read_command`、`cmd`/`timeout`/`timeout_ms`、`file`/`file_path`、`query`/`dir` 等）映射后仍走原审批与只读检查、正确拼写的参数不被覆盖、`job_output(wait_seconds)` 阻塞等任务退出且可被取消/上限封顶/非法值忽略 |
