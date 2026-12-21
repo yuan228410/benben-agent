@@ -44,6 +44,9 @@ agent.CODEX_ADMIN_SKILLS_DIR = os.path.join(base, "codex-admin")
 agent.SKILL_BACKUP_DIR = os.path.join(base, "backups")
 agent.SKILL_STAGING_DIR = os.path.join(base, "staging")
 agent.SKILL_PENDING_DIR = os.path.join(base, "pending")
+# 单个技能的启用/停用状态存在这个文件里；测试里指向临时目录，
+# 否则独立跑这个测试会把状态写进真实 home。
+agent.SKILL_STATE_FILE = os.path.join(base, "skill-state.json")
 
 ws = agent.Workspace(workspace_root)
 ws.skills_enabled = True
@@ -450,6 +453,58 @@ ws.approval_handler = None
 headless = json.loads(ws.dispatch("install_skill", {"source": risky}))
 check("无通道时仍旧留待批", headless["status"] == "approval_required", headless)
 ws.skill_manager.reject(headless["approval_id"])
+
+print("== 单个技能停用 / 启用 ==")
+# 停用：模型看不见、load_skill 被拒，但库里和 inventory 里还有它（能点回来）
+manager.create("dan-skill", "Dan skill.", "# Dan\n\nDo the thing.")
+manager.create("dan-other", "Other skill.", "# Other\n")
+disabled = manager.set_disabled("dan-skill", "user", True)
+check("disable 返回 disabled", disabled["status"] == "disabled" and disabled["disabled"] is True, disabled)
+rows = {r["name"]: r for r in manager.inventory()}
+check("inventory 仍列出且标了 disabled", rows["dan-skill"].get("disabled") is True, rows.get("dan-skill"))
+check("其它技能不受影响", rows["dan-other"].get("disabled") is False, rows.get("dan-other"))
+ws.skills = agent.discover_skills(ws.root, only_own=ws.only_own_skills)
+prompt = agent.build_system_prompt(ws.root, ws.skills, ws.shell_state, "interactive",
+                                   tools=agent.tool_schemas(ws))
+check("停用的技能不出现在系统提示词里", "dan-skill" not in prompt, prompt[-600:])
+check("其它技能还在提示词里", "dan-other" in prompt, prompt[-600:])
+try:
+    ws.load_skill("dan-skill")
+    check("停用后 load_skill 被拒", False)
+except agent.ToolError as exc:
+    check("停用后 load_skill 被拒且说清原因", "disabled" in str(exc) and "enable" in str(exc), str(exc))
+check("停用不影响磁盘上的技能", os.path.isfile(os.path.join(home_skills, "dan-skill", "SKILL.md")))
+check("停用状态写进了状态文件", os.path.isfile(agent.SKILL_STATE_FILE) and
+      "dan-skill" in open(agent.SKILL_STATE_FILE, encoding="utf-8").read())
+enabled = manager.set_disabled("dan-skill", "user", False)
+check("enable 返回 enabled", enabled["status"] == "enabled" and enabled["disabled"] is False, enabled)
+ws.skills = agent.discover_skills(ws.root, only_own=ws.only_own_skills)
+prompt2 = agent.build_system_prompt(ws.root, ws.skills, ws.shell_state, "interactive",
+                                    tools=agent.tool_schemas(ws))
+check("启用后回到提示词里", "dan-skill" in prompt2)
+check("启用后 load_skill 又能读到", "Dan" in ws.load_skill("dan-skill"))
+# 同名不同目录各管各的：工作区那个同名技能不该被连带停用
+ws_shadow = os.path.join(ws.root, ".agents", "skills", "dan-skill")
+os.makedirs(ws_shadow, exist_ok=True)
+with open(os.path.join(ws_shadow, "SKILL.md"), "w", encoding="utf-8") as handle:
+    handle.write("---\nname: dan-skill\ndescription: Workspace shadow.\n---\n# Workspace\n")
+manager.set_disabled("dan-skill", "workspace", True)
+rows = {(r["scope"], r["name"]): r for r in manager.inventory()}
+check("工作区那份被停用", rows[("workspace", "dan-skill")].get("disabled") is True, rows.get(("workspace", "dan-skill")))
+check("user 那份不受影响", rows[("user", "dan-skill")].get("disabled") is False, rows.get(("user", "dan-skill")))
+manager.set_disabled("dan-skill", "workspace", False)
+shutil.rmtree(os.path.join(ws.root, ".agents", "skills"), ignore_errors=True)
+manager.reload()
+# 删除技能 / 重新安装都会清掉停用记录
+manager.set_disabled("dan-other", "user", True)
+manager.delete_confirmed("dan-other", "user")
+check("删除后停用记录被清掉", "dan-other" not in agent._load_disabled_skills(), agent._load_disabled_skills())
+# 状态文件损坏 → 当作全部启用，而不是全关
+with open(agent.SKILL_STATE_FILE, "w", encoding="utf-8") as handle:
+    handle.write("{not json")
+check("状态文件损坏时全部算启用", agent._load_disabled_skills() == set(), agent._load_disabled_skills())
+check("损坏后技能照常可用", "Dan" in ws.load_skill("dan-skill"))
+os.unlink(agent.SKILL_STATE_FILE)
 
 print("== disabled ==")
 plain = agent.Workspace(workspace_root)

@@ -264,6 +264,22 @@ try:
     reloaded = api_json("/api/skills/reload", {})
     check("web reload", reloaded["status"] == "reloaded", reloaded)
 
+    # 单个技能停用 / 启用（走 /api/skills/{action}）
+    disabled = api_json("/api/skills/disable", {"name": "seed-skill", "scope": "user"})
+    check("web disable", disabled.get("status") == "disabled" and disabled.get("disabled") is True, disabled)
+    listing = api_json("/api/skills")
+    seeded = next((row for row in listing["skills"] if row["name"] == "seed-skill"), None)
+    check("web disabled 标记出现在列表里", seeded is not None and seeded.get("disabled") is True, seeded)
+    detail = api_json("/api/skills/detail?name=seed-skill&scope=user")["skill"]
+    check("web disabled 标记出现在详情里", detail.get("disabled") is True, detail)
+    enabled = api_json("/api/skills/enable", {"name": "seed-skill", "scope": "user"})
+    check("web enable", enabled.get("status") == "enabled" and enabled.get("disabled") is False, enabled)
+    listing = api_json("/api/skills")
+    seeded = next((row for row in listing["skills"] if row["name"] == "seed-skill"), None)
+    check("web enabled 标记恢复", seeded is not None and seeded.get("disabled") is False, seeded)
+    code, _text = api("/api/skills/disable", {"name": "missing-skill"}, expect_error=True)
+    check("web disable 不存在的技能报 400", code == 400, code)
+
     code, _text = api(
         "/api/skills/detail?name=missing-skill", None, expect_error=True
     )

@@ -1934,6 +1934,64 @@ CHECK = r'''
     api=savedApi;paneG.busy=false;syncSessionControls();
   }
   {
+    // 技能面板：停用的技能带「已停用」小旗标但仍列着（能点回来）；
+    // 详情面板里的按钮在「停用/启用」之间切，只读的外部技能也能停。
+    const priorApi=api;
+    const skillRows=[
+      {name:'alpha-skill',directory:'alpha-skill',scope:'user',scope_label:'全局',
+       description:'A',has_scripts:false,has_resources:false,file_count:1,size:10,
+       editable:true,invalid:false,disabled:false,error:''},
+      {name:'beta-skill',directory:'beta-skill',scope:'external',scope_label:'~/.claude',
+       description:'B',has_scripts:false,has_resources:false,file_count:1,size:10,
+       editable:false,invalid:false,disabled:true,error:''},
+    ];
+    const calls=[];
+    api=async(path,body)=>{
+      calls.push([path,body]);
+      if(path==='/api/skills')return {ok:true,enabled:true,skills:skillRows,pending:[]};
+      if(path.startsWith('/api/skills/detail')){
+        const name=decodeURIComponent(path.split('name=')[1].split('&')[0]);
+        const row=skillRows.find(r=>r.name===name);
+        return {ok:true,skill:{...row,body:'# body',content:'',meta:{},files:[]}};
+      }
+      if(path==='/api/skills/disable'||path==='/api/skills/enable'){
+        const row=skillRows.find(r=>r.name===body.name);
+        row.disabled=path==='/api/skills/disable';
+        return {ok:true,status:row.disabled?'disabled':'enabled',name:row.name,scope:row.scope,disabled:row.disabled};
+      }
+      throw Error(path);
+    };
+    await openSkillModal();
+    const entries=[...document.querySelectorAll('#skill-list .skill-entry')];
+    const beta=entries.find(e=>e.dataset.name==='beta-skill');
+    check(!!beta&&beta.classList.contains('disabled')&&!!beta.querySelector('.flag.off'),
+      '停用的技能没标记出来：'+(beta&&beta.outerHTML.slice(0,200)));
+    const alpha=entries.find(e=>e.dataset.name==='alpha-skill');
+    check(!!alpha&&!alpha.classList.contains('disabled')&&!alpha.querySelector('.flag.off'),
+      '启用的技能不该带停用标记：'+(alpha&&alpha.outerHTML.slice(0,200)));
+    // 只读（外部）技能：不能删也不能改，但能停用
+    await openSkillDetail('beta-skill','external');
+    check(skillDetailDeleteEl.hidden===true&&skillDetailSaveEl.hidden===true,
+      '只读技能不该出现删除/保存按钮');
+    check(skillDetailDisableEl.hidden===false&&skillDetailDisableEl.textContent==='启用',
+      '停用技能详情里按钮文案不对：'+skillDetailDisableEl.textContent);
+    check(skillDetailMetaEl.textContent.includes('已停用'),'详情没写已停用：'+skillDetailMetaEl.textContent);
+    calls.length=0;
+    await toggleSkillDisabled(currentSkill);
+    const enableCall=calls.find(c=>c[0]==='/api/skills/enable');
+    check(!!enableCall&&enableCall[1].name==='beta-skill'&&enableCall[1].scope==='external',
+      '启用请求不对：'+JSON.stringify(calls.filter(c=>c[0].startsWith('/api/skills/'))));
+    check(currentSkill.disabled===false&&skillDetailDisableEl.textContent==='停用',
+      '启用后按钮没切成停用：'+skillDetailDisableEl.textContent);
+    calls.length=0;
+    await toggleSkillDisabled(currentSkill);
+    const disableCall=calls.find(c=>c[0]==='/api/skills/disable');
+    check(!!disableCall&&disableCall[1].name==='beta-skill','停用请求不对：'+JSON.stringify(calls));
+    check(skillDetailStatusEl.textContent.includes('已停用'),'停用后没给状态反馈：'+skillDetailStatusEl.textContent);
+    closeSkillModal();
+    api=priorApi;
+  }
+  {
     // 工作区右键菜单的 git 区块 + 工作空间管理面板。
     const priorApi=api, priorList=workspaceList, priorRows=sessionRows, priorLoad=loadSessions;
     loadSessions=async()=>{};
@@ -3297,6 +3355,26 @@ CHECK = r'''
       check(parseFloat(getComputedStyle(cb).borderTopWidth)===0,
         '勾选框被套上了输入框的边框：'+getComputedStyle(cb).borderTopWidth);
       ref.remove(); probe.remove();
+    }
+    // 「设置 → 连接与模型」的模型能力表：工具和思考的草稿默认都是「是」，
+    // 不能一个默认「是」另一个停在「未知」。显式 false 仍然保留。
+    {
+      const blank = capDraftFromInfo({});
+      check(blank.supports_tools === true && blank.supports_reasoning === true,
+        '模型能力草稿默认应都为是：tools=' + blank.supports_tools + ' reasoning=' + blank.supports_reasoning);
+      const no = capDraftFromInfo({supports_tools: false, supports_reasoning: false});
+      check(no.supports_tools === false && no.supports_reasoning === false,
+        '显式否被默认值吃掉了：' + JSON.stringify(no));
+      // 下拉框跟着草稿显示：默认是 true 时对应选项是「是」而不是「未知」
+      const row = {draft: blank, locked: false};
+      const sel = capBoolSelect(row, {className: ''}, 'supports_reasoning');
+      check(sel.value === 'true', '思考下拉默认没选中「是」：' + sel.value);
+      // 单模型「模型能力」弹窗同一口径：未知显示「是」，明确 false 才是「否」
+      openModelInfoModal({context_window: 1000, max_output_tokens: 100}, 'p', 'm', 'c');
+      check(miReasoningEl.value === 'true', '模型能力弹窗思考默认不是是：' + miReasoningEl.value);
+      openModelInfoModal({context_window: 1000, max_output_tokens: 100, supports_reasoning: false}, 'p', 'm', 'c');
+      check(miReasoningEl.value === 'false', '模型能力弹窗明确否被改成是：' + miReasoningEl.value);
+      closeModelInfoModal();
     }
   }
   console.log('BENBEN_UI_OK');

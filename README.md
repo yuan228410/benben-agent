@@ -668,7 +668,7 @@ Web 输入框下方是单一模型下拉框：按连接分组，选项同时显�
 
 Web 端：
 
-- 「设置 → 连接与模型」中的模型能力表格按 provider 分组展示，联网汇总各连接发现的模型
+- 「设置 → 连接与模型」中的模型能力表格按 provider 分组展示，联网汇总各连接发现的模型；「工具」和「思考」两列在没有显式值时默认都是**是**（草稿默认 true，不像以前「工具」是、「思考」停在未知），要关掉显式选「否」
 - `models.json` 中已有记录的模型默认在「已设置」；只有能力元数据、未配置的模型在「未设置」，显示「加入到已配置」后才能编辑并保存；已设置模型也可以移除回未设置
 - 已设置模型支持行内编辑、勾选多个模型批量设置，保存时一次性写入；连接级 `model_info` 覆盖的模型只读
 - 切换未配置模型或保存新连接后，仍会自动打开单模型能力对话框
@@ -1646,12 +1646,24 @@ git clone --depth 1 --single-branch <url> <temp>
 
 Web 端：弹审批框（有通道时）；另外「技能 → 管理技能 → 待确认」里也仍然能批准或拒绝。
 
+### 单个技能停用 / 启用
+
+不想用某个技能（或它干扰了任务），不用删：**停用**只是不再交给模型。
+
+- 停用后：系统提示词的 `## Skills` 里不再列它（模型看不到就不会调），硬调 `load_skill` / `read_skill_resource` / `run_skill_script` 会得到 `skill 'x' is disabled by the user; do not retry — ask the user to enable it…`。
+- **技能文件原样留在盘上**，库里和面板里仍然看得到（带一个「已停用」小旗标），随时点回来；**只读的外部技能（`~/.claude/skills` 等）也能停用**——它们本来就不能删。
+- 状态记在 `~/.benben-agent/skill-state.json`（`{"version":1,"disabled":["<技能目录真实路径>", …]}`），**按目录而不是按名字**：同名技能可能来自不同根（工作区 `.agents/skills` 会盖住 `~/.benben-agent/skills`），那是两个不同的东西，各管各的；改 frontmatter 的 `name` 也不会丢掉选择。
+- 生效点是「用的时候」而不是发现阶段，所以旧副本也拦得住：已开的会话、定时任务里当初快照下的 `skills` 同样会被过滤。改完立即生效（`reload()` 清缓存 + 触发 `on_change` 重建系统提示并让已开会话重扫），**不用重启、不用重开会话**，正在跑的那一轮结束后的下一次请求就用新状态。
+- 删除技能、重新安装/更新到同一目录会自动清掉停用记录（重新安装 = 你又想要它了）；技能目录被手动删了也无害；状态文件损坏时当作**全部启用**（不会因为一个坏文件把所有技能都关掉）。
+- 入口：Web 「技能 → 管理技能」详情面板里的「停用 / 启用」按钮（列表条目带「已停用」旗标）；CLI `/skill disable <name>` / `/skill enable <name>`（`/skill` 列表标 `[已停用]`）；API `POST /api/skills/disable` / `enable`（`{name, scope}`），`/api/skills` 每行带 `disabled`。
+
 ### 备份与暂存
 
 ```text
 ~/.benben-agent/skill-backups/    # 每个技能保留最近 5 个版本
 ~/.benben-agent/skill-staging/    # 安装暂存
 ~/.benben-agent/skill-pending/    # 待确认记录
+~/.benben-agent/skill-state.json  # 单技能启用/停用状态
 ```
 
 待确认记录默认 24 小时过期。批准前会重新校验暂存内容或技能目录指纹，内容变化时要求重新确认。备份目录是普通技能目录，需要恢复时手动复制回对应的技能根目录即可。
@@ -1665,6 +1677,8 @@ Web 端：弹审批框（有通道时）；另外「技能 → 管理技能 → 
 /skill create                 引导式创建或更新（默认全局）
 /skill install                从目录、zip 或 git URL 安装
 /skill remove <name> [scope]  删除技能（移动到备份）
+/skill disable <name>          停用技能（不删，只是不给模型看）
+/skill enable <name>           重新启用技能
 /skill reload                 重新扫描技能目录
 /skill pending                查看待确认操作
 /skill approve <id>           批准安装或删除
@@ -1680,6 +1694,7 @@ Web 端：弹审批框（有通道时）；另外「技能 → 管理技能 → 
 - 创建技能
 - 编辑描述和正文
 - 安装本地目录、zip 或 git URL
+- 停用 / 启用单个技能（详情里的按钮，列表带「已停用」旗标；目录不动）
 - 删除（确认后移动到备份）
 - 查看待确认并批准/拒绝
 - 刷新和重载
@@ -1695,6 +1710,8 @@ POST /api/skills/update
 POST /api/skills/install
 POST /api/skills/remove
 POST /api/skills/reload
+POST /api/skills/disable
+POST /api/skills/enable
 POST /api/skills/approve
 POST /api/skills/reject
 ```
