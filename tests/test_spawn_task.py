@@ -240,6 +240,37 @@ check("提示达到上限", "上限" in result.text, result.text[:80])
 server.shutdown()
 
 # ---------------------------------------------------------------------------
+print("\n== 5b. 剩 2 轮时提前提醒收尾 ==")
+server, model, port = start_server(infinite)
+ws = make_workspace()
+runner = make_runner(ws, port)
+result = runner.run("一直列目录", read_only=True, max_steps=5)
+check("5 轮上限后停止", not result.ok, result.text[:60])
+reminders = [
+    (idx, msg) for idx, call in enumerate(model.calls)
+    for msg in call.get("messages", [])
+    if msg.get("role") == "user" and "步数预算提示" in str(msg.get("content"))
+]
+# 提醒消息会留在 messages 里跟着后续请求（和 finish_reason 那条一样），
+# 所以按「哪一次调用里首次出现」来数，而不是把所有历史里的都算上。
+first_idx = reminders[0][0] if reminders else -1
+check("提前提醒恰好一次", bool(reminders) and first_idx == 2,
+      "首次出现于第 " + str(first_idx) + " 次调用")
+check("提醒前的调用里没有它",
+      all("步数预算提示" not in str(m.get("content"))
+          for call in model.calls[:max(0, first_idx)] for m in call.get("messages", [])),
+      "提醒出现得太早")
+if reminders:
+    idx, msg = reminders[0]
+    check("提醒说对剩几轮", "还剩 2 轮模型调用" in msg["content"], msg["content"])
+    # 提醒那轮仍然给工具（只是提示，不打断干活）；最后一轮才收回
+    check("提醒那轮仍给工具", bool(model.calls[idx].get("tools")),
+          str(model.calls[idx].get("tools"))[:80])
+last_tools = model.calls[-1].get("tools")
+check("最后一轮不再给工具", not last_tools, str(last_tools)[:80])
+server.shutdown()
+
+# ---------------------------------------------------------------------------
 print("\n== 6. 不嵌套：工具列表无 spawn_task ==")
 ws = make_workspace()
 runner = make_runner(ws, 12345)
@@ -379,7 +410,11 @@ runner = make_runner(ws, port)
 runner.run("看看结构", read_only=True, max_steps=5)
 sysm = model.calls[0]["messages"][0]["content"]
 check("提示词含工作目录", ws.root in sysm, sysm[:200])
-check("提示词含步数预算", "5 次模型调用" in sysm, sysm[-200:])
+check("提示词含步数预算", "5 轮模型调用" in sysm, sysm[-200:])
+# 预算按「轮模型调用」计，工具次数不限；得写清楚，否则子代理会把一次
+# 工具调用当成扣一格预算。
+check("预算说明工具次数不限", "工具次数本身不限" in sysm, sysm[-300:])
+check("预算说明会提醒收尾", "提醒你收尾" in sysm, sysm[-300:])
 check("只读子代理被告知只能读", "只读" in sysm, sysm[-200:])
 check("只读子代理拿到替代方案", "写进你的最终结论" in sysm, sysm[-200:])
 check("提示词无三连空行", "\n\n\n" not in sysm)
@@ -393,7 +428,7 @@ runner.run("看看结构", read_only=False, max_steps=8)
 sysm = model.calls[0]["messages"][0]["content"]
 check("可写子代理不出现只读限制", "只读工具" not in sysm, sysm[-200:])
 check("可写子代理仍有工作目录", ws.root in sysm)
-check("可写子代理步数正确", "8 次模型调用" in sysm, sysm[-160:])
+check("可写子代理步数正确", "8 轮模型调用" in sysm, sysm[-160:])
 server.shutdown()
 
 # 预设的 instructions 排在运行信息之后，两者都在
@@ -408,7 +443,7 @@ check("运行信息与预设工作方式共存",
       "运行信息" in sysm and "独特的工作方式标记" in sysm, sysm[-260:])
 check("运行信息在预设工作方式之前",
       sysm.index("运行信息") < sysm.index("独特的工作方式标记"))
-check("预设的步数进了运行信息", "7 次模型调用" in sysm, sysm[-200:])
+check("预设的步数进了运行信息", "7 轮模型调用" in sysm, sysm[-200:])
 server.shutdown()
 
 # ---------------------------------------------------------------------------

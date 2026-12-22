@@ -43322,7 +43322,11 @@ def _subagent_runtime_notes(
     lines = [
         "运行信息：",
         f"- 工作目录：{workspace.root}",
-        f"- 步数预算：最多 {steps_limit} 次模型调用（含本轮）",
+        # 步数预算按「轮模型调用」计，不是按工具次数：一轮里可以发多个工具调用，
+        # 工具次数本身不限。写明这一点，免得子代理把一次工具调用当成扣一格预算。
+        f"- 步数预算：最多 {steps_limit} 轮模型调用（含本轮）；"
+        "每轮可以发多个工具调用，工具次数本身不限；"
+        "剩 2 轮时会提醒你收尾，最后一轮不再给工具、只要求给出结论",
     ]
     if read_only:
         lines.append(
@@ -43700,6 +43704,8 @@ class TaskSubagentRunner:
         final_text = ""
         detector = TurnLoopDetector()
         finish_reason = ''
+        # 剩 2 轮时提醒一次收尾（以前只有最后一轮才说，来不及写结论）。
+        budget_warned = False
         last_evidence = ''
 
         try:
@@ -43719,6 +43725,14 @@ class TaskSubagentRunner:
                     finish_reason = '步数即将达到上限'
                 if finish_reason:
                     messages.append({'role':'user','content':finish_reason + '。停止调用工具，按已有证据报告结论、实际进展和未验证项。'})
+                elif (not budget_warned and steps > 1 and steps_limit >= 4
+                        and steps_limit - steps <= 2):
+                    # 提前一拍：还剩 2 轮时提醒，让它有时间把结论写出来（工具
+                    # 照常给，不影响当前这轮干活）。
+                    budget_warned = True
+                    messages.append({'role': 'user', 'content': (
+                        f'步数预算提示：还剩 {steps_limit - steps} 轮模型调用（不含本轮）。'
+                        '优先收尾：把已核实的证据写成结论，未验证的项明确标注。')})
                 try:
                     reply = client.chat(messages, [] if finish_reason else tools, cancel_event=cancel)
                 except ChatCancelled:
