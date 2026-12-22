@@ -3397,6 +3397,77 @@ CHECK = r'''
       check(miReasoningEl.value === 'false', '模型能力弹窗明确否被改成是：' + miReasoningEl.value);
       closeModelInfoModal();
     }
+    // 面板快捷键：侧栏 Ctrl/Cmd+B、任务中心 Alt+T。
+    // 要求：焦点在输入框里也能用；终端 dock 里不抢（bash 的 Ctrl+B / Alt+T）；
+    // 模态框开着时不抢；Mac 只认 ⌘、其它平台只认 Ctrl。
+    {
+      // 返回事件对象本身（dispatchEvent 返回的是布尔，拿它读 defaultPrevented 永远是 undefined）。
+      const key = (target, init) => {
+        const ev = new KeyboardEvent('keydown',
+          Object.assign({bubbles: true, cancelable: true}, init));
+        target.dispatchEvent(ev);
+        return ev;
+      };
+      const collapsed = () => appEl.classList.contains('sidebar-collapsed');
+      // 保存现场
+      const wasCollapsed = collapsed();
+      const savedPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
+      const savedTcHidden = document.getElementById('task-center').hidden;
+      const setPlatform = (value) => Object.defineProperty(navigator, 'platform',
+        {value: value, configurable: true});
+      // jsdom 式环境里 navigator.platform 可能不可重定义，这里按能否生效决定用哪个修饰键
+      setPlatform('Win32');
+      const useMeta = !/Win32/.test(navigator.platform || '');
+      const mod = useMeta ? {metaKey: true} : {ctrlKey: true};
+      // 1) 焦点在输入框里：Ctrl/Cmd+B 也要切换侧栏
+      setSidebarCollapsed(false, false);
+      inputEl.focus();
+      const ev = key(inputEl, Object.assign({key: 'b', code: 'KeyB'}, mod));
+      check(collapsed(), '输入框里按 Ctrl/Cmd+B 没收起侧栏');
+      check(ev.defaultPrevented, 'Ctrl/Cmd+B 没有 preventDefault');
+      key(inputEl, Object.assign({key: 'b', code: 'KeyB'}, mod));
+      check(!collapsed(), '再按一次没把侧栏展开');
+      // 2) 反平台的修饰键不算（Mac 上的 Ctrl+B、其它平台的 Meta+B）
+      const other = useMeta ? {ctrlKey: true} : {metaKey: true};
+      key(inputEl, Object.assign({key: 'b', code: 'KeyB'}, other));
+      check(!collapsed(), '非主修饰键也触发了侧栏切换（会抢输入法/光标键）');
+      // 3) 终端 dock 里不抢
+      const dock = document.getElementById('terminal-dock');
+      const wasHidden = dock.hidden;
+      dock.hidden = false;
+      key(dock, Object.assign({key: 'b', code: 'KeyB'}, mod));
+      check(!collapsed(), '终端 dock 里 Ctrl/Cmd+B 被抢走了（bash 是光标左移）');
+      key(dock, {key: '†', code: 'KeyT', altKey: true});
+      check(document.getElementById('task-center').hidden === savedTcHidden,
+        '终端 dock 里 Alt+T 被抢走了（bash 是交换词）');
+      dock.hidden = wasHidden;
+      // 4) 任务中心 Alt+T：开关切换；key 是 '†'（macOS Option+T）也认
+      document.getElementById('task-center').hidden = true;
+      const evT = key(inputEl, {key: 't', code: 'KeyT', altKey: true});
+      check(!document.getElementById('task-center').hidden, 'Alt+T 没打开任务中心');
+      check(evT.defaultPrevented, 'Alt+T 没 preventDefault（macOS 会打出 †）');
+      key(inputEl, {key: '†', code: 'KeyT', altKey: true});
+      check(document.getElementById('task-center').hidden, 'Alt+T（key=† 的 macOS 形态）没关掉任务中心');
+      // 5) 模态框开着时两个都不抢
+      const settingsEl = document.getElementById('settings-modal');
+      const wasOpen = settingsEl.hidden;
+      settingsEl.hidden = false;
+      setSidebarCollapsed(false, false);
+      document.getElementById('task-center').hidden = true;
+      key(inputEl, Object.assign({key: 'b', code: 'KeyB'}, mod));
+      key(inputEl, {key: 't', code: 'KeyT', altKey: true});
+      check(!collapsed() && document.getElementById('task-center').hidden,
+        '模态框开着时面板快捷键还在抢键');
+      settingsEl.hidden = wasOpen;
+      // 6) 提示里写了键位
+      check(/\(Ctrl\+B\)|\(⌘B\)/.test(document.getElementById('sidebar-collapse').title),
+        '收起侧栏按钮没写快捷键：' + document.getElementById('sidebar-collapse').title);
+      // 收尾
+      setSidebarCollapsed(wasCollapsed, false);
+      document.getElementById('task-center').hidden = savedTcHidden;
+      if (savedPlatform) Object.defineProperty(Navigator.prototype, 'platform', savedPlatform);
+      else delete navigator.platform;
+    }
   }
   console.log('BENBEN_UI_OK');
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));

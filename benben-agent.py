@@ -55988,7 +55988,14 @@ if (tcPanel && tc('tabs')?.children?.length===3) {
   tc('open').onclick=()=>tcPanel.hidden?tcShow():tcHide();
   tc('hide').onclick=tcHide;
   [...tc('tabs').children].forEach((b,i)=>b.onclick=()=>tcShow(i));
-  document.addEventListener('keydown',e=>{if(e.altKey&&e.key.toLowerCase()==='t'){e.preventDefault();tc('open').click();}});
+  // Alt+T 开关任务中心（键位与守卫见前面的 shortcutBlocked：终端 dock 里
+  // 不抢 —— bash 里 Alt+T 是 transpose-words；模态框开着也不抢）。
+  document.addEventListener('keydown',event=>{
+    if(!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)return;
+    if(!shortcutKey(event,'KeyT','t') || shortcutBlocked(event))return;
+    event.preventDefault();
+    tc('open').click();
+  });
   const grip=tc('grip');
   grip.onpointerdown=e=>grip.setPointerCapture(e.pointerId);
   grip.onpointermove=e=>{if(grip.hasPointerCapture(e.pointerId))tcPanel.style.setProperty('--tc-width',Math.max(300,innerWidth-e.clientX)+'px');};
@@ -56033,12 +56040,40 @@ try {
 }
 sidebarCollapseEl.onclick = () => setSidebarCollapsed(true, true);
 sidebarExpandEl.onclick = () => setSidebarCollapsed(false, true);
-// Ctrl/Cmd + B 切换，和常见编辑器一致；输入框里不拦截，免得影响打字。
+// ---- 面板快捷键（侧栏 Ctrl/Cmd+B、任务中心 Alt+T）----
+// 规则：
+//   * Mac 用 ⌘（metaKey）、其它平台用 Ctrl —— 不能两个都认：macOS 上 Ctrl+B
+//     在输入框里是「光标左移」，劫掉会打断打字；
+//   * 键位优先看 event.code（布局无关）：macOS 的 Option+T 产出的 key 是 '†'，
+//     俄文等布局下 Ctrl+B 的 key 也不是 'b'；
+//   * 输入框里也生效（Ctrl+B 在普通输入框不产生字符，不像 Ctrl+A/C），
+//     但终端 dock 里不抢（bash：Ctrl+B=光标左移、Alt+T=交换词），
+//     有模态框 / 对话框 / 灯箱开着时也不抢；输入法合成中一律忽略。
+function primaryModifierHeld(event) {
+  const mac = /Mac/.test(navigator.platform || "");
+  return mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+}
+function shortcutBlocked(event) {
+  if (event.isComposing) return true;
+  const target = event.target;
+  if (target && target.closest && target.closest("#terminal-dock")) return true;
+  return !!document.querySelector(".modal:not([hidden]), dialog[open], .lightbox:not([hidden])");
+}
+function shortcutKey(event, code, letter) {
+  // 合成事件（测试、旧浏览器）可能没有 code，退回看 key。
+  if (event.code) return event.code === code;
+  return String(event.key || "").toLowerCase() === letter;
+}
+// 提示里写平台对应的主修饰键：Mac 显示 ⌘B。
+{
+  const label = /Mac/.test(navigator.platform || "") ? "⌘B" : "Ctrl+B";
+  sidebarCollapseEl.title = "收起侧栏 (" + label + ")";
+  sidebarExpandEl.title = "展开侧栏 (" + label + ")";
+}
+// Ctrl/Cmd + B 切换侧栏。
 document.addEventListener("keydown", (event) => {
-  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "b") return;
-  const tag = (event.target && event.target.tagName) || "";
-  if (tag === "INPUT" || tag === "TEXTAREA" || (event.target && event.target.isContentEditable)) return;
-  if (event.target && event.target.closest && event.target.closest("#terminal-dock")) return;
+  if (!primaryModifierHeld(event) || event.shiftKey || event.altKey) return;
+  if (!shortcutKey(event, "KeyB", "b") || shortcutBlocked(event)) return;
   event.preventDefault();
   setSidebarCollapsed(!appEl.classList.contains("sidebar-collapsed"), true);
 });
