@@ -207,7 +207,7 @@ python3 tests/test_bots.py
 | `test_read_files_diff.py` | `read_files` 多文件读取（共享行预算、单文件出错不中断、数量上限）与 `edit_file`/`multi_edit` 的默认摘要及显式 unified diff 回显 |
 | `test_list_dir.py` | `list_dir` 排序、大小/条目数显示、隐藏文件、非目录报错 |
 | `test_multi_edit.py` | `multi_edit` 跨文件原子提交、顺序应用、失败全回滚 |
-| `test_search_context.py` | `search` 的 `context=N` 前后行、`output=lines`、`max_results` 上限 |
+| `test_search_context.py` | `search` 的 `context=N` 前后行、`output=lines`、`max_results` 上限；显式点名单文件不再被 `SKIP_EXTENSIONS` 滤掉（目录扫描仍然跳过） |
 | `test_compress.py` | 工具输出压缩：保留报错/警告/声明行、JSON 结构、`--no-compress` 回退 |
 | `test_web_compress.py` | Web 工具输出压缩设置、GET/POST、范围校验、持久化 |
 | `test_web_markdown.py` | Web Markdown 渲染：基础语法、行内代码跨边界的强调/链接、引用块内列表、HTML 转义 |
@@ -217,11 +217,13 @@ python3 tests/test_bots.py
 | `test_context_meter.py` | 输入框上方的上下文指示器：格式、分段着色、窄屏降级、无悬浮、`usage_live` 驱动实时刷新 |
 | `test_context_inspect.py` | 上下文查看器：只读快照、summary/system/tools/body/raw/all、图片 base64 脱敏、本地私有字段不进原始请求、CLI/TUI/Web 接线、`/context` 子命令与右键弹窗 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
+| `test_web_security.py` | Web 纵深防御：500 只回 `internal error (id …)` 不回显异常原文（traceback 进 stderr）、4xx/5xx 访问日志（2xx 不打、查询串不打）、跨站 `Origin`/`Sec-Fetch-Site` POST 403、HTML 的 CSP 头、前端重连有上限 |
+| `test_file_locks.py` | 跨进程文件锁 `_path_lock`：互斥阻塞、4 进程自增不丢更新、`load_schedule_tasks` 读+重写同锁、`edit_file` 的校验→写盘拿锁 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_retention.py` | trace/checkpoint/notification/plan/goal/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
 | `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
-| `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量、鼠标拖选文本按显示列切片（含宽字符/反向拖选） |
+| `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量、鼠标拖选文本按显示列切片（含宽字符/反向拖选）；`addnstr` 按显示宽度截断（CJK 两列）、`_enable_windows_vt` 退出时恢复控制台 mode |
 | `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |
 | `test_core_features.py` | 0.66 核心能力：权限模式/规则/审计、沙箱 fail-closed 与 bwrap 包装、回合预算、结构化 ToolOutcome、事件总线与脱敏 trace、自定义命令、hooks、通知、新配置字段、工具搜索、rewind/fork 数据层与 ACP prompt 解析 |
 | `test_plan_controller.py` | `PlanModeController`：切换/保存/恢复计划模式、无状态会话回落默认值、切模式清挂起计划、CLI 与 Web 各持一份互不干扰；计划状态写入独立目录 |
@@ -246,7 +248,7 @@ python3 tests/test_bots.py
 | `test_gui_backends.py` | GUI 后端与安全：X11/Wayland 检测、新工具 schema、dispatch 参数白名单、`move_mouse`/`clipboard` 审批、窗口相对坐标、敏感窗口拒绝、截图清理、OCR 行分组、`find_text`/`click_text`、稳定等待 |
 | `test_ssh.py` | SSH/SFTP：多主机与默认主机、密钥/sshpass 密码、密码不进 argv、host key 策略、连接复用、只读/审批、SFTP 上传下载与原子替换、路径注入、工具暴露 |
 | `test_terminal.py` | Web 终端：本地 PTY 生命周期、输出/输入/resize/关闭，WebSSH 交互参数、伪 ssh 输入输出、只读/未知主机拒绝；SFTP 列表解析、上传/下载/建目录/删除路由 |
-| `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响 |
+| `test_stream_cancel.py` | 停止流式请求：流中途静默能被停止且报 `ChatCancelled`（而不是"流提前结束"）、请求一直不返回响应头也能停止（不再卡到 idle 超时）、重试退避期间停止不被延迟、正常流不受影响；`Retry-After` 认 HTTP-date、重试耗尽保留 `__cause__` |
 | `test_turn_outcome.py` | 回合结局（outcome）由核心统一产出：正常回答是 `completed`、用户取消是 `stopped`、预算耗尽是 `budget`（不是「达到最大步数」）、模型拒答是 `blocked`、抛异常是 `interrupted`、`ChatError` 是 `error`（任务中心 phase 是 `failed`，不是 `interrupted`）；`turn_end` 事件带 `outcome`/`ok`；任务中心 phase / ACP stopReason / 定时任务报错表都覆盖全部 outcome |
 | `test_model_failure_reporting.py` | 模型请求失败（`ChatError`）的表述：SSE 发 `error`、`done.outcome==error`、任务中心 phase `failed`、`max_retries=0` 时不重试、服务端 stderr 打 `[chat] model request failed: …` |
 | `test_stream_timeout_settings.py` | 流式超时与重试预算：连接超时与空闲超时是两个独立值（默认 30/60）、两项均可热更新、保存即时生效、换连接后保留新值；`max_retries` 默认 5、可配置且热更新 |

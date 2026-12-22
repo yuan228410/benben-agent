@@ -169,6 +169,69 @@ try:
 finally:
     agent.os.get_terminal_size = _original_size
 
+# ---- addnstr 按显示宽度截断：CJK 宽字符占两列 ----------------------------
+width_screen = agent._AnsiScreen()
+width_screen._cols, width_screen._rows = 8, 2
+width_screen.erase()
+width_screen.addnstr(0, 0, "中文abc", 5, 0)
+row = width_screen._cells[0]
+check(
+    "addnstr writes a wide char into two columns",
+    row[0][0] == "中" and row[1][0] == "" and row[2][0] == "文" and row[3][0] == "",
+    row,
+)
+check("addnstr stops at n display columns", row[4][0] == "a" and row[5][0] == " ", row)
+width_window = width_screen.newwin(3, 8, 0, 0)
+width_window.addnstr(1, 1, "汉字x", 4, 0)
+wrow = width_window._cells[1]
+check(
+    "window addnstr also counts columns",
+    wrow[1][0] == "汉" and wrow[2][0] == "" and wrow[3][0] == "字" and wrow[4][0] == ""
+    and wrow[5][0] == " ",
+    wrow,
+)
+
+# ---- _enable_windows_vt 记住旧 mode 并在退出时恢复 ------------------------
+import types  # noqa: E402
+import ctypes as _ctypes  # noqa: E402
+from unittest.mock import patch as _patch  # noqa: E402
+
+
+class _FakeKernel32:
+    def __init__(self):
+        self.calls = []
+
+    def GetStdHandle(self, which):
+        return 1234
+
+    def GetConsoleMode(self, handle, pointer):
+        return 1
+
+    def SetConsoleMode(self, handle, mode):
+        self.calls.append((handle, int(mode)))
+        return 1
+
+
+fake_kernel = _FakeKernel32()
+fake_windll = types.SimpleNamespace(kernel32=fake_kernel)
+with _patch.object(_ctypes, "windll", fake_windll, create=True):
+    with _patch.object(agent.os, "name", "nt"):
+        enabled = agent._enable_windows_vt()
+check("windows vt enable reports success", enabled is True, enabled)
+check(
+    "windows vt sets the processing bit",
+    fake_kernel.calls and fake_kernel.calls[0][1] & 0x0004,
+    fake_kernel.calls,
+)
+check("windows vt remembers the previous mode", 1234 in agent._WINDOWS_CONSOLE_MODES, agent._WINDOWS_CONSOLE_MODES)
+agent._restore_windows_console()
+check(
+    "restore puts the console back",
+    fake_kernel.calls[-1] == (1234, 0),
+    fake_kernel.calls,
+)
+check("restore clears the record", not agent._WINDOWS_CONSOLE_MODES, agent._WINDOWS_CONSOLE_MODES)
+
 print()
 if failures:
     print("FAILURES: " + ", ".join(failures))

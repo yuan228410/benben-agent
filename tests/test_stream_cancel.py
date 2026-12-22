@@ -241,6 +241,50 @@ except BaseException as exc:  # noqa: BLE001
     check("healthy stream still completes", False, f"{type(exc).__name__}: {exc}")
 ok_server.shutdown()
 
+# ---------- Retry-After 也认 HTTP-date；重试耗尽保留 __cause__ ----------
+from email.utils import formatdate as _http_date
+
+
+class DateRetryAfter(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = b'{"error":"busy"}'
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", _http_date(time.time() + 30, usegmt=True))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+date_server = ThreadingHTTPServer(("127.0.0.1", 0), DateRetryAfter)
+threading.Thread(target=date_server.serve_forever, daemon=True).start()
+date_client = agent.ChatClient(
+    f"http://127.0.0.1:{date_server.server_address[1]}/v1", "", "m", timeout=10
+)
+date_client.max_retries = 0
+try:
+    date_client.chat([{"role": "user", "content": "hi"}], [])
+    check("503 报错", False)
+except agent.ChatError as exc:
+    check("503 仍是 ChatError", True)
+    check("HTTPError 保留为 __cause__", isinstance(exc.__cause__, Exception), exc.__cause__)
+date_server.shutdown()
+
+check("retry-after numeric", agent._retry_delay("5", 0) == 5.0)
+_dated = agent._retry_delay(_http_date(time.time() + 30, usegmt=True), 0)
+check("retry-after http-date 生效", 25 <= _dated <= 31, _dated)
+check(
+    "retry-after 过去的日期按 0 处理",
+    agent._retry_delay(_http_date(time.time() - 60, usegmt=True), 0) == 0.0,
+)
+check("retry-after 垃圾值回退到退避", agent._retry_delay("nope", 2) == 4.0)
+
 server.shutdown()
 
 print()

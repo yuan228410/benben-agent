@@ -402,6 +402,14 @@ else:
     print("skip sandbox denial retry (bwrap unavailable)")
 
 print()
+# _file_version 只吞 FileNotFoundError 时，PermissionError 会穿透把本来要报的
+# 错误盖掉（read_files 那种按路径循环的调用整批中断）。
+from unittest.mock import patch as _patch  # noqa: E402
+
+with _patch.object(agent.os, "stat", side_effect=PermissionError("denied")):
+    check("_file_version swallows OSError", agent._file_version("/nope") is None)
+check("_file_version still returns a tuple for a real file", agent._file_version(agent.__file__) is not None)
+
 if failures:
     print("FAILURES: " + ", ".join(failures))
     raise SystemExit(1)

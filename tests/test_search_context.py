@@ -179,6 +179,28 @@ def large_file_memory_case():
         shutil.rmtree(root)
 
 
+def single_file_skip_ext_case():
+    """点名到某个文件时，SKIP_EXTENSIONS 不该把它滤成 "(no matches)"。"""
+    root = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(root, "data.png"), "w", encoding="utf-8") as handle:
+            handle.write("hello inside a png-named file\n")
+        os.makedirs(os.path.join(root, "sub"), exist_ok=True)
+        with open(os.path.join(root, "sub", "data.png"), "w", encoding="utf-8") as handle:
+            handle.write("hello elsewhere\n")
+        workspace = agent.Workspace(root=root)
+        out = workspace.search("hello", path="data.png")
+        check("explicit single .png is searchable", "data.png:1:" in out, out)
+        out_dir = workspace.search("hello", path="sub")
+        check(
+            "directory scan still skips SKIP_EXTENSIONS",
+            "(no matches)" in out_dir,
+            out_dir,
+        )
+    finally:
+        shutil.rmtree(root)
+
+
 no_context_case()
 context_case()
 context_clamp_case()
@@ -189,6 +211,7 @@ schema_case()
 negative_context_case()
 dense_match_case()
 large_file_memory_case()
+single_file_skip_ext_case()
 
 failures = [label for label, ok, _ in results if not ok]
 print()

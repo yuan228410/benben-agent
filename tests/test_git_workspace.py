@@ -118,6 +118,32 @@ check("staged and unstaged counted separately",
 check("one file reported twice with both columns",
       any(f["path"] == "a.txt" and f["unstaged"] and not f["staged"] for f in status["files"]), status)
 
+print("== 中文 / 带空格文件名与 detached ==")
+# 以前 core.quotepath 默认开：中文名会被转成八进制转义（"\344\270\255..."），
+# 和磁盘上的路径对不上；带空格的还会被包一层双引号。解析侧现在两种都还原。
+cnrepo = base / "cn"
+cnrepo.mkdir()
+agent._git_init(str(cnrepo))
+agent._git_run(str(cnrepo), ["config", "user.email", "t@example.com"])
+agent._git_run(str(cnrepo), ["config", "user.name", "tester"])
+(cnrepo / "中文文件.txt").write_text("cn\n")
+(cnrepo / "带 空格.txt").write_text("sp\n")
+agent._git_stage(str(cnrepo), None)
+agent._git_commit(str(cnrepo), "init")
+(cnrepo / "中文文件.txt").write_text("changed\n")
+(cnrepo / "带 空格.txt").write_text("changed\n")
+agent._git_cache_clear()
+cn_status = agent._git_status(str(cnrepo))
+cn_paths = {f["path"] for f in cn_status["files"]}
+check("chinese filename kept as-is", "中文文件.txt" in cn_paths, cn_paths)
+check("space filename unquoted", "带 空格.txt" in cn_paths, cn_paths)
+check("branch name parsed", bool(cn_status["branch"]) and " " not in cn_status["branch"], cn_status["branch"])
+agent._git_run(str(cnrepo), ["checkout", "--quiet", "--detach", "HEAD"])
+agent._git_cache_clear()
+detached_status = agent._git_status(str(cnrepo))
+check("detached detected", detached_status["detached"] is True, detached_status)
+check("detached branch is the short sha", len(detached_status["branch"]) >= 7, detached_status["branch"])
+
 print("== 缓存与失效 ==")
 agent._git_cache_clear()
 calls = {"n": 0}

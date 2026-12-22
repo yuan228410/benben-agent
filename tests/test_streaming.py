@@ -423,6 +423,75 @@ check("anthropic deltas", deltas == [("thinking", "想"), ("content", "你好")]
 check("anthropic usage", client.last_usage.get("prompt_tokens") == 7, client.last_usage)
 
 
+class AnthropicZeroUsageHandler(BaseHTTPRequestHandler):
+    """message_delta 里重复 input_tokens: 0（不少网关这么干）"""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        sse_start(self)
+        for event in [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 9}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+             "usage": {"input_tokens": 0, "output_tokens": 4}},
+            {"type": "message_stop"},
+        ]:
+            write_event(self, event)
+
+
+server3, base3 = start(AnthropicZeroUsageHandler)
+zero_client = agent.AnthropicClient(base3, "k", "m", timeout=5, max_retries=0)
+zero_client.chat(
+    [{"role": "user", "content": "hi"}], [],
+    on_delta=lambda kind, text: None,
+)
+check(
+    "anthropic input_tokens 不被 message_delta 的 0 覆盖",
+    zero_client.last_usage.get("prompt_tokens") == 9,
+    zero_client.last_usage,
+)
+check(
+    "anthropic output_tokens 仍然更新",
+    zero_client.last_usage.get("completion_tokens") == 4,
+    zero_client.last_usage,
+)
+
+
+class AnthropicNoTypeHandler(BaseHTTPRequestHandler):
+    """没有 event: 行、JSON 里也没有 type，还没等 message_stop 就断"""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        sse_start(self)
+        for payload in ({"hello": 1}, {"hello": 2}):
+            self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
+            self.wfile.flush()
+
+
+server4, base4 = start(AnthropicNoTypeHandler)
+notype_client = agent.AnthropicClient(base4, "k", "m", timeout=5, max_retries=0)
+try:
+    notype_client.chat(
+        [{"role": "user", "content": "hi"}], [],
+        on_delta=lambda kind, text: None,
+    )
+    check("anthropic 缺 type 的流应当报错", False)
+except agent.ChatError as exc:
+    message = str(exc)
+    check("截断错误带已收事件摘要", "events:" in message, message)
+    check("摘要标出没有 type 的事件", "(no type)" in message, message)
+
+
 class ResponsesHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

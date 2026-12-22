@@ -227,6 +227,24 @@ check("small window drops the oldest", stats4["dropped"] > 0, stats4["dropped"])
 # web notice shape
 check("notice keep label", "保留最近 2 轮" in view[0]["text"], view[0]["text"])
 
+# _compact_clean: 泛指的 token/secret 只有在像凭据时才抹，普通计数文案不动
+check(
+    "compact keeps plain token counts",
+    agent._compact_clean("输入 token: 500 个") == "输入 token: 500 个",
+    agent._compact_clean("输入 token: 500 个"),
+)
+check(
+    "compact redacts credential-looking tokens",
+    agent._compact_clean("token: abcd1234efgh") == "[redacted]",
+    agent._compact_clean("token: abcd1234efgh"),
+)
+check(
+    "compact still redacts passwords and api keys",
+    agent._compact_clean("password: hunter2") == "[redacted]"
+    and agent._compact_clean("api_key=whatever") == "[redacted]",
+    agent._compact_clean("password: hunter2"),
+)
+
 server.shutdown()
 shutil.rmtree(HOME, ignore_errors=True)
 print()

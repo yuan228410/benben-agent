@@ -109,6 +109,26 @@ check("update backup", os.path.isdir(agent.SKILL_BACKUP_DIR)
       and any(name.startswith("user-alpha-skill-")
               for name in os.listdir(agent.SKILL_BACKUP_DIR)))
 
+print("== 备份保留按 mtime 取最新 ==")
+# 名字是 `{scope}-{name}-{时间戳到秒}-{随机hex}`：同一秒里两次备份按名字排序
+# 等于掷硬币，可能删掉新的那份。现在按 mtime 取最新的 5 份。
+os.makedirs(agent.SKILL_BACKUP_DIR, exist_ok=True)
+suffixes = ["0001", "ffff", "2222", "eeee", "3333", "dddd"]
+for index, suffix in enumerate(suffixes):
+    folder = os.path.join(agent.SKILL_BACKUP_DIR, f"user-x-20260101-000000-{suffix}")
+    os.makedirs(folder, exist_ok=True)
+    # 故意让 mtime 顺序与名字顺序相反：名字最大的 0001 实际最新
+    stamp = 2000 + (len(suffixes) - 1 - index)
+    os.utime(folder, (stamp, stamp))
+manager._prune_backups("x", "user")
+kept = {
+    name.rsplit("-", 1)[-1]
+    for name in os.listdir(agent.SKILL_BACKUP_DIR)
+    if name.startswith("user-x-20260101-")
+}
+check("prune keeps 5 backups", len(kept) == 5, sorted(kept))
+check("prune keeps the newest by mtime", "0001" in kept and "dddd" not in kept, sorted(kept))
+
 print("== workspace scope ==")
 result = manager.create(
     "beta-skill",

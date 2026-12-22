@@ -1103,7 +1103,7 @@ CLI 命令：
   - `bypass`：跳过审批（规则里的 `deny` 仍然生效）。
 - `permissions.rules` 支持按 action/路径 glob 的 `allow`/`deny`，拒绝规则优先。CLI 里可用 `/permissions` 查看、切换模式和临时增删规则；决策写入 `~/.benben-agent/audit/decisions.jsonl`。
 - `sandbox.mode`（CLI `--sandbox`）：`off`、`auto`、`bwrap`、`seatbelt`。`auto` 在 Linux 选 bubblewrap、macOS 选 Seatbelt；后端不可用时先询问是否无沙箱执行，没有审批通道则 fail-closed；`sandbox.allow_unsandboxed` 直接退化为无沙箱。`sandbox.network=false` 在沙箱内断网，工作区默认可写，额外可写目录用 `sandbox.writable_roots`。沙箱拦截命令时默认 `sandbox.on_denial=ask`，询问后只做一次显式无沙箱重试并写入审计；设为 `deny` 则直接返回错误。
-- `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。`max_seconds` 默认 0（不限制，只按单调时钟计时），`max_tool_calls` 默认 1000。长时间运行会在下一次正常模型请求时附带软提醒（累计约 300s、750s、1425s…，首次 300s，之后间隔每次 ×1.5），只提醒模型检查是否陷入重复调用或循环思考，不中断工具；设置 `max_seconds` 后，到点前 30s 再提醒一次，到点强制结束。子代理共用时长上限但不接收提醒。v7 配置里仍为旧默认值 900 / 500 的 budget 会在加载时一次性迁移为 0 / 1000 并写回。
+- `budget.max_seconds` / `max_tool_calls` / `max_model_calls` 限制单回合；达到上限会说明原因并停止，不会静默截断。`max_seconds` 默认 0（不限制，只按单调时钟计时），`max_tool_calls` 默认 1000。**`max_model_calls` 在 config 里写了值时以 config 为准**（调用方传的 `max_model_calls` 参数只是没配 config 时的简写）——不是 CLI > env > config 的覆盖关系。长时间运行会在下一次正常模型请求时附带软提醒（累计约 300s、750s、1425s…，首次 300s，之后间隔每次 ×1.5），只提醒模型检查是否陷入重复调用或循环思考，不中断工具；设置 `max_seconds` 后，到点前 30s 再提醒一次，到点强制结束。子代理共用时长上限但不接收提醒。v7 配置里仍为旧默认值 900 / 500 的 budget 会在加载时一次性迁移为 0 / 1000 并写回。
 - `trace.enabled` 把每个会话的事件写成 `~/.benben-agent/traces/<session>.jsonl`；密钥、Cookie、Authorization 等字段自动打码。
 - `notifications.enabled`（默认开）把长任务完成记录写入 `~/.benben-agent/notifications.jsonl`；`notifications.desktop` 额外调用系统通知，`notifications.min_seconds` 控制最短时长（默认 30 秒）。**改完立刻生效，不需要重启**（`notifications` 在 live 键里，保存后直接应用到正在用的 notifier，当前这一轮结束就按新值走）：Web 的「⚙ 高级」菜单里就有「桌面通知」「浏览器通知」「提示音」三个开关，随时可开可关——**桌面通知**就是 `notifications.desktop`（和设置页「发送桌面通知」同一个值，若设置页的「启用完成通知」关着，在这里勾上会一并启用，不会出现"点了没反应"）；**提示音**就是 `notifications.sound`（默认开，和设置页「完成通知播放提示音」同一个值）：macOS 的 `osascript` 显式带 `sound name "Ping"`（不写它就只有静默横幅）、Windows 的 toast 显式写 `ms-winsoundevent:Notification.Default`（关闭时写 `silent="true"`）、Linux 的 `notify-send` 自己没有声音参数所以另起一个播放器子进程（依次试 `canberra-gtk-play -i complete`、`paplay`/`aplay` 播 freedesktop 的 `complete` 音，都没有就安静跳过）；**浏览器通知**只在当前浏览器生效（存 `localStorage` 的 `benben-browser-notify`，首次开启会请求浏览器通知权限），一轮跑完时用 `Notification` 弹一条（标题带会话名、正文是回复末尾一小段；点通知会切到那一格会话），开着提示音时同时用 WebAudio 合成一个短促双音（没有 `AudioContext` 就跳过）。**弹不弹按会话级判据，不是页面级**：你在看的那一格跑完不弹（页面可见且有焦点、且完成的正是当前这一格）；页面在前台但你盯着 A、B 在后台跑完时**照弹**（B 的结果你没看见）；页面在后台/窗口失焦时照弹；用户自己按「停止」的那一轮不弹。CLI 里 `/notifications sound on|off` 可即时切换提示音。
 - 自定义命令放在工作区 `.benben-agent/commands/` 或 `~/.benben-agent/commands/`，每个 Markdown 文件对应一个 `/名字`，支持 `$ARGUMENTS`、`$WORKSPACE`、`$SESSION`。`/commands` 列出。
@@ -1881,7 +1881,7 @@ once 2026-11-12T15:00
 once 2026-11-12 15:00
 ```
 
-时间按本机本地时间计算，不支持时区后缀和 cron 表达式。权限默认是**完整权限**：定时触发时无人审批，可以读写文件和执行命令。创建时传 `read_only=true` 则只暴露 `list_dir`、`read_file`、`search`、`glob`。定时任务运行在独立会话里，不插入当前聊天；任务内部不再暴露调度工具，避免递归创建任务。
+时间按本机本地时间计算，不支持时区后缀和 cron 表达式。**不处理夏令时**（时间是 naive 本地墙钟）：春季跳过的那一小时当天的 `daily` 会顺延或跳过，秋季回拨会重复触发一次——这是已知限制，跨 DST 的任务别用 `daily`。`every` 类任务按**原定时间 + 整数倍间隔**顺延（不是每次从 `now` 重算），所以不会随着 tick 延迟慢慢漂移；落后多个周期时直接跳到未来最近的那一个相位，不补跑中间那些。权限默认是**完整权限**：定时触发时无人审批，可以读写文件和执行命令。创建时传 `read_only=true` 则只暴露 `list_dir`、`read_file`、`search`、`glob`。定时任务运行在独立会话里，不插入当前聊天；任务内部不再暴露调度工具，避免递归创建任务。`tasks.json` 的读/改写有跨进程文件锁（`_path_lock`：POSIX `flock` / Windows `msvcrt.locking`），两个进程同时启动不会互相盖掉对方加的任务。
 
 数据位置：
 
@@ -1937,6 +1937,8 @@ Web 在输入框上方提供「任务中心」入口（Alt+T；Mac 上是 `Optio
 
 待办每项必填 `title`，可选 `details`（具体内容，换行原样保留，只在展开时显示）。每次带 `changes` / `rules` 的 `todo` 调用都要带当前 `version`（乐观锁，面板上点一下也会 +1）；**它是必填、不是可省略**：首次写入也要显式传 `0`（参数描述里写明「omitting is an error, not "defaults to 0"」），连开新 batch 也不归零（只有新会话从 0 起）。对不上就整批拒收并说明差在哪：漏传是 `todo needs version=7: version is required whenever changes or rules are sent (the first write passes 0 explicitly)…`，传旧值是 `todo version conflict: you sent 6, current is 7 — …`（若传的是 `0` 还会补一句「archiving a batch or starting a new batch does not restart it…」），比存储还新（文件被换或清过）是 `todo version 99 is newer than the stored one (7); …`，而正好多 1（把「成功后 +1」误当成要自己加 1，历史上真实发生过）单独说 `todo version 8 is one ahead of the stored one (7); send the version from your last todo result (7) as-is, do not add 1 yourself…`，类型不对是 `todo version must be an integer…`；提示里都给出版本号和下一步（先不带 `changes` 读一次再重发同样的改动），不做自动重试。`version` 参数描述里写明「必填、首次写入显式传 0、开新 batch 不归零、别自己加 1」。`id` 找不到时也分成三种情况说明：计划/目标镜像出来的行（`plan:<plan>:<step>` / `goal:<goal>:<ms>`）提示改用 `update_plan_step` / `update_goal_progress`；已归档的行（`already archived (batch N)`，只读，用户在面板里恢复）；以及真的不存在（`unknown todo id 't99': current ids are …`，并列出当前 id）。`evidence` 与顶层 `summary` 一直可用，但**默认不强制**：打开设置页的「待办完成需证据、清单结束需总结」（对应 `defaults.todo.strict`，默认 `false`）后，标 `completed` 必须带 `evidence`、清单全部结束时必须带顶层 `summary`，否则拒收并提示还差什么；关着时少了也不会多一轮模型调用。总结跟批次一起归档，历史批次里仍能看到；用户手动操作不受这两条限制。Web 面板里 details / 证据 放在折叠块里（默认只显示标题一行）；当前清单的**总结**直接接在待办列表末尾的一段（带「总结」小标题和分隔线，不用点开就能看到结论），归档后的批次总结仍是折叠块。
 
+乐观锁的作用范围：有会话 uuid 时 todo 落在 `~/.benben-agent/todos/<uuid>.json`，读/写都拿 `_path_lock`（POSIX `flock` / Windows `msvcrt.locking`）做跨进程互斥，CLI 与 Web 服务同时改同一个清单不会互相覆盖（版本对不上还是会拒，那是另一层）。**没有会话 uuid（例如一次性 CLI 任务）时状态只在进程内**（`ws._local_todos`），没有共享文件，跨进程也就没有可比对的版本。
+
 普通待办全部结束后，下次新增时自动归档上一批；仍有待办、进行中或阻塞项时继续追加。手动归档只移走结束项，不影响 Plan/Goal。历史按批次保留原 ID 和证据，恢复后重新计入进度；取消项不计入进度。Web 任务中心默认折叠结束项，展开历史才加载历史详情，可逐条恢复，或在批次标题行勾选整批后批量删除；清空历史需要确认，且不会重用 ID。清空或删除会移除已归档待办及其证据，不删除聊天、文件或独立运行记录；用户取消标题的摘要值仍阻止模型重建同名项，用户可以主动重新添加。
 
 模型收到当前待办摘要和会话约束；执行中用户取消会单独通知一次。多步任务要求边验证边更新。连续 15 轮实际工作未改变待办状态时，随下一次正常请求轻提醒一次；并行调用按一轮计，查询待办和轮询后台任务不计入，不按耗时触发。压缩后的会话仍使用相同门槛，整轮对话最多提醒一次。仍在同一步时无需重复更新。提醒不增加模型请求、不中断工作、不自动修改待办。`todo` 读取可用 `history:true` 包含归档项，`proof:true` 包含执行证据。
@@ -1991,7 +1993,7 @@ Web 会话约束由用户手动设置，文字要求随模型请求传递；显�
 约束：
 
 - 该工作区**有会话正在运行时**，提交、切换分支、建/删 worktree、丢弃改动这类写操作会被拒绝（409），只读查询（状态、分支、worktree 列表）仍然可用。这是为了防止用户的操作和模型半成品改动混进同一个提交。
-- 所有 git 调用走 argv 列表、不经 shell；只读命令加 `GIT_OPTIONAL_LOCKS=0`，网络命令设 `GIT_TERMINAL_PROMPT=0`。**不做交互式凭据输入**：需要密码或 key 的远端会立刻失败并回显 git 的原始报错。
+- 所有 git 调用走 argv 列表、不经 shell；只读命令加 `GIT_OPTIONAL_LOCKS=0`，网络命令设 `GIT_TERMINAL_PROMPT=0`。**输出固定 C locale**（`LC_ALL=C` / `LANGUAGE=C`）且每条命令带 `-c core.quotepath=false`：中文 locale 下 git 会把 `status -b` 的头翻译掉、把中文文件名转成八进制转义（`"\344\270\255..."`），两种都会让解析失效；带空格/引号的文件名还会被包一层双引号，解析侧会还原（`_git_unquote_path`）。分支名与 detached 状态以 `symbolic-ref` 的结果为准（与语言无关），不靠 `-b` 头那几句英文串猜。**不做交互式凭据输入**：需要密码或 key 的远端会立刻失败并回显 git 的原始报错。
 - 分支名走 `git check-ref-format --branch`，参数一律拒绝 `-` 开头；远端地址只接受 `http(s)/ssh/git/file`、`user@host:path` 与绝对路径，`ext::` 这类会执行程序的 `<transport>::<address>` 形式直接拒绝；worktree 与 clone 的目标目录必须是绝对路径、不在仓库内、且不存在或为空目录。
 - 仓库识别覆盖 `.git` 是目录与是文件（链接 worktree）两种形态，也识别「工作区是仓库子目录」的情况（此时分支与改动按仓库根报告）。
 - 只读查询有 3 秒内存缓存、按仓库一把锁，写入后立刻失效；clone 走 `git clone`，不做浅克隆。
@@ -2399,6 +2401,7 @@ python3 benben-agent.py --web --no-web-token
 - 默认只监听 `127.0.0.1`，`--host` / `--port` 可改，`--port 0` 由系统分配；
 - **token 默认启用**：启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。显式加 `--no-web-token` 才关闭，适合可信环境；关闭后绑到非回环 `--host`（例如 `0.0.0.0`）也会正常启动，只打印无鉴权警告；
 - `GET /healthz` 始终免 token，返回 `ok`；`GET /api/health` 返回版本、运行时间和状态；
+- **纵深防御**（token 关着时也在）：`POST` 会校验 `Origin`/`Sec-Fetch-Site`，跨站的浏览器请求直接 403（不带 `Origin` 的 curl/脚本照旧放行）；HTML 响应带 `Content-Security-Policy`（`default-src 'self'`，内联脚本/样式与 xterm 的 `blob:` 脚本仍允许，页面没有任何外链资源）与 `frame-ancestors 'none'`；未预期的 500 只回 `internal error (id xxxx)`，异常原文与 traceback 进服务端 stderr（用同一 id 对得上）；4xx/5xx 请求各打一行 `[web] 500 GET /api/x 12ms` 到 stderr（2xx 不打、查询串不打，不会把 `?token=` 写进日志）；
 - `--version` 输出当前版本；`--check` / `--doctor` 用于部署前后自检；
 - 输入框上方有一行上下文指示器，显示 `in:267k cache:262k new:5k·hit:98%·ctx:26%(267k/1.0M)`：灰段是输入构成、青绿是缓存命中率、蓝段是上下文占用（≥70% 转橙、≥90% 转红加粗）。它跟着每次模型调用的 `usage_live` 事件实时刷新，不用等整轮结束；窗口宽度小于 900px 时自动隐去灰段，只留 `hit` 和 `ctx`；
 - Web 的思考块标题显示 `thinking… 0.8s` 或 `thinking done · 1.4s`，重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；

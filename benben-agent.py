@@ -267,8 +267,9 @@ import io
 import itertools
 from concurrent.futures import ThreadPoolExecutor
 import copy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import difflib
+from email.utils import parsedate_to_datetime
 import fnmatch
 import getpass
 import glob as glob_mod
@@ -566,6 +567,18 @@ AUTO_COMPACT_LEVELS = tuple(AUTO_COMPACT_PRESETS)
 REASONING_LEVELS = ("off", "minimal", "low", "medium", "high", "max")
 WEB_PORT = 8765
 WEB_MAX_BODY = 60 * 1024 * 1024
+# 页面本身没有任何外链资源（无 CDN / 字体 / iframe / worker），所以把外链全挡掉；
+# 内联脚本与样式是整页的实现方式，'unsafe-inline' 去不掉；终端组件（xterm.js）
+# 是从内嵌 gzip 解出来后用 blob: URL 加载的，所以 script-src 要带 blob:。
+WEB_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
 # 一个请求体最多允许多久读完。Content-Length 撒谎（声明很大却不发）
 # 或客户端半途断掉时，靠它把 handler 线程放出来，避免线程泄漏。
 WEB_BODY_TIMEOUT = float(os.environ.get("BENBEN_WEB_BODY_TIMEOUT", "30"))
@@ -1485,6 +1498,53 @@ def reasoning_payload(config: ReasoningConfig) -> dict[str, Any]:
 _SSE_DONE = object()
 
 
+def _merge_stream_usage(usage: dict[str, Any], incoming: Any) -> None:
+    """Merge a later stream event's usage into the running totals.
+
+    Anthropic sends the prompt count in ``message_start`` and only the output
+    count in ``message_delta``; many gateways nevertheless repeat
+    ``input_tokens: 0`` in the delta, and a plain ``dict.update`` would zero
+    out what we already know. Only non-zero numbers (or keys we did not have)
+    are applied, and nested dicts are merged the same way.
+    """
+    if not isinstance(incoming, dict):
+        return
+    for key, value in incoming.items():
+        if isinstance(value, dict):
+            sub = usage.get(key)
+            if not isinstance(sub, dict):
+                sub = {}
+                usage[key] = sub
+            _merge_stream_usage(sub, value)
+        elif value is None:
+            usage.setdefault(key, None)
+        elif isinstance(value, bool):
+            usage[key] = value
+        elif isinstance(value, (int, float)):
+            if value == 0 and usage.get(key) not in (None, 0):
+                continue
+            usage[key] = value
+        else:
+            usage[key] = value
+
+
+def _sse_event_summary(seen: dict[str, int], limit: int = 8) -> str:
+    """One-line "what did we actually receive" summary for stream errors.
+
+    A gateway that omits the ``event:`` line and has no ``type`` in the JSON
+    used to fail with a bare "stream ended before message_stop"; this shows
+    the event types (and their counts) so the failure can be diagnosed from
+    the error text alone.
+    """
+    if not seen:
+        return "no events received"
+    items = sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))
+    text = ", ".join(f"{name}x{count}" for name, count in items[:limit])
+    if len(items) > limit:
+        text += f", +{len(items) - limit} more"
+    return "events: " + text
+
+
 class _ConnectionRecorder:
     """Keeps track of the live HTTP connections so they can be aborted."""
 
@@ -1495,13 +1555,6 @@ class _ConnectionRecorder:
     def add(self, connection: Any) -> None:
         with self._lock:
             self._connections.append(connection)
-
-    def discard(self, connection: Any) -> None:
-        with self._lock:
-            try:
-                self._connections.remove(connection)
-            except ValueError:
-                pass
 
     def abort(self) -> None:
         with self._lock:
@@ -1789,6 +1842,11 @@ class _ModelOptionRejected(ChatError):
 
 
 class BaseChatClient:
+    # 每个协议拒 Prompt cache 时的选项名不同：Anthropic 是 cache_control，
+    # OpenAI Responses 是 prompt_cache_key。子类改这个类属性，基类按名字
+    # setattr/getattr，不需要 isinstance(self, SubClass)。
+    cache_flag_attr = 'supports_prompt_cache_key'
+
     def __init__(
         self,
         base_url: str,
@@ -1914,7 +1972,7 @@ class BaseChatClient:
         self.last_finish_reason = self.last_result = None
         self.last_usage = {}
         history = list(self._scoped_history(messages))
-        attr = 'supports_cache_control' if isinstance(self, AnthropicClient) else 'supports_prompt_cache_key'
+        attr = self.cache_flag_attr
         scope = self._cache_scope()
         if self._cache_connection:
             with _CACHE_REJECTION_LOCK:
@@ -2005,6 +2063,7 @@ class BaseChatClient:
             url, data=data, headers=headers, method="POST" if data is not None else "GET"
         )
 
+        last_exc: BaseException | None = None
         for attempt in range(self.max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise ChatCancelled()
@@ -2027,13 +2086,17 @@ class BaseChatClient:
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
                 if exc.code not in (408, 409, 429) and exc.code < 500:
                     raise error from exc
+                last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, HTTPException) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ChatCancelled() from exc
                 error = ChatError(f"Cannot reach {url}: {getattr(exc, 'reason', exc)}")
+                last_exc = exc
 
             if attempt == self.max_retries:
-                raise error
+                # 重试耗尽：保留最后一次的真实异常当 __cause__，不然只能看到
+                # 包装后的 ChatError，丢掉原始 errno/HTTPError 类型。
+                raise error from last_exc
             delay = _retry_delay(retry_after, attempt)
             _center_event('retry', f'网络重试 {attempt+1} · 等待 {delay:.1f}s')
             print(f"[retry] {error}; retrying in {delay:.1f}s", file=sys.stderr)
@@ -2218,6 +2281,7 @@ class BaseChatClient:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode("utf-8")
         timeout_value = timeout or self.stream_connect_timeout
+        last_exc: BaseException | None = None
         for attempt in range(self.max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise ChatCancelled()
@@ -2245,13 +2309,16 @@ class BaseChatClient:
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
                 if exc.code not in (408, 409, 429) and exc.code < 500:
                     raise error from exc
+                last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 error = ChatError(
                     f"Cannot reach {url}: {getattr(exc, 'reason', exc)}"
                 )
+                last_exc = exc
 
             if attempt == self.max_retries:
-                raise error
+                # 重试耗尽：保留最后一次的真实异常当 __cause__。
+                raise error from last_exc
             delay = _retry_delay(retry_after, attempt)
             _center_event('retry', f'网络重试 {attempt+1} · 等待 {delay:.1f}s')
             print(f"[retry] {error}; retrying in {delay:.1f}s", file=sys.stderr)
@@ -3132,6 +3199,10 @@ def _anthropic_response(data: dict[str, Any]) -> tuple[dict[str, Any], str | Non
 
 
 class AnthropicClient(BaseChatClient):
+    # 被网关 400 拒掉的 prompt-cache 开关叫什么名字，由子类自己声明，
+    # BaseChatClient 不用去 isinstance 查子类。
+    cache_flag_attr = 'supports_cache_control'
+
     def __init__(
         self,
         base_url: str,
@@ -3301,6 +3372,10 @@ class AnthropicClient(BaseChatClient):
         stop_reason: str | None = None
         saw_event = False
         saw_stop = False
+        # 收到的每个事件类型一次计数：流提前断了时把这份摘要写进错误信息，
+        # 否则只有一个 "stream ended before message_stop"，看不出对方到底发
+        # 了什么（比如整条流都缺 event: 行、JSON 里也没有 type）。
+        seen_types: dict[str, int] = {}
 
         response = self._open_stream(
             f"{self._root()}/messages", payload, cancel_event=cancel_event
@@ -3314,6 +3389,8 @@ class AnthropicClient(BaseChatClient):
                 break
             saw_event = True
             event_type = event.get("type")
+            label = str(event_type) if isinstance(event_type, str) and event_type else "(no type)"
+            seen_types[label] = seen_types.get(label, 0) + 1
             if event_type == "error":
                 detail = event.get("error")
                 if isinstance(detail, dict):
@@ -3322,9 +3399,7 @@ class AnthropicClient(BaseChatClient):
             if event_type == "message_start":
                 message = event.get("message")
                 if isinstance(message, dict):
-                    start_usage = message.get("usage")
-                    if isinstance(start_usage, dict):
-                        usage.update(start_usage)
+                    _merge_stream_usage(usage, message.get("usage"))
                 continue
             if event_type == "content_block_start":
                 index = event.get("index")
@@ -3389,7 +3464,10 @@ class AnthropicClient(BaseChatClient):
                         stop_reason = reason
                 event_usage = event.get("usage")
                 if isinstance(event_usage, dict):
-                    usage.update(event_usage)
+                    # 只补/更新非零值：很多网关在 message_delta 里重复
+                    # input_tokens: 0，会把 message_start 拿到的真实 prompt
+                    # 数清零。
+                    _merge_stream_usage(usage, event_usage)
                 continue
             if event_type in ("message_stop", "ping"):
                 if event_type == 'message_stop':
@@ -3398,11 +3476,17 @@ class AnthropicClient(BaseChatClient):
                 continue
 
         if partial_json:
-            raise ChatError('stream ended before tool content_block_stop')
+            raise ChatError(
+                f'stream ended before tool content_block_stop ({_sse_event_summary(seen_types)})'
+            )
         if not saw_event and not blocks:
-            raise ChatError("stream ended without an Anthropic message")
+            raise ChatError(
+                f"stream ended without an Anthropic message ({_sse_event_summary(seen_types)})"
+            )
         if not saw_stop and stop_reason is None:
-            raise ChatError('stream ended before message_stop')
+            raise ChatError(
+                f'stream ended before message_stop ({_sse_event_summary(seen_types)})'
+            )
         self.last_stream_incomplete = not saw_stop
         data = {
             "content": [blocks[index] for index in sorted(blocks)],
@@ -9493,6 +9577,17 @@ def _retry_delay(retry_after: str | None, attempt: int) -> float:
             return max(0.0, min(float(retry_after), 60.0))
         except ValueError:
             pass
+        # RFC 7231 also allows an HTTP-date ("Wed, 21 Oct 2015 07:28:00 GMT");
+        # treated as a delta from now, capped like the numeric form.
+        try:
+            when = parsedate_to_datetime(str(retry_after))
+        except (TypeError, ValueError, IndexError):
+            when = None
+        if when is not None:
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            delta = (when - datetime.now(timezone.utc)).total_seconds()
+            return max(0.0, min(delta, 60.0))
     return min(2.0 ** attempt, 16.0)
 
 
@@ -14348,13 +14443,23 @@ def create_session(
 
 
 _COMPACT_PRIVATE = re.compile(
-    r'''(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|密码|密钥)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}&]+)'''
+    r'''(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|密码|密钥)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}&]+)'''
     r'|\bbearer\s+[\w./+=-]+|\bsk-[a-z0-9_-]{16,}'
+)
+# 光写 `token: 12` / `secret: 500` 的多半是普通数字（token 用量、计数），整个
+# 抹掉会把摘要里正常内容也删掉。只有「看着像凭据」的值才抹：至少 8 个字符、
+# 字母和数字混在一起（纯数字或纯单词的计数/标识符不动）。
+_COMPACT_PRIVATE_GENERIC = re.compile(
+    r"(?i)\b(?:token|secret)[\"']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"
+    r'"(?=[^"\n]*[A-Za-z])(?=[^"\n]*\d)[^"\n]{8,}"'
+    r"|'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)[^'\n]{8,}'"
+    r"|(?=[\w./+=-]*[A-Za-z])(?=[\w./+=-]*\d)[\w./+=-]{8,})"
 )
 
 
 def _compact_clean(text):
-    return _COMPACT_PRIVATE.sub('[redacted]', text)
+    text = _COMPACT_PRIVATE.sub('[redacted]', text)
+    return _COMPACT_PRIVATE_GENERIC.sub('[redacted]', text)
 
 
 def _task_state(prefix):
@@ -16980,7 +17085,15 @@ class SkillManager:
             ]
         except OSError:
             return
-        rows.sort(reverse=True)
+        # 按修改时间取最新的几份：名字里带时间戳只到秒，后面跟的是随机
+        # hex，同一秒里做两次备份时按名字排序等于掷硬币，可能把新的删了。
+        def stamp(entry: str) -> "tuple[int, str]":
+            try:
+                return (os.stat(os.path.join(SKILL_BACKUP_DIR, entry)).st_mtime_ns, entry)
+            except OSError:
+                return (0, entry)
+
+        rows.sort(key=stamp, reverse=True)
         for entry in rows[SKILL_BACKUP_KEEP:]:
             shutil.rmtree(
                 os.path.join(SKILL_BACKUP_DIR, entry), ignore_errors=True
@@ -24635,13 +24748,18 @@ def _git_run(
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
+    # git 的输出被程序解析（status -b 的头、ls-files 之类）。中文 locale 下
+    # 输出是翻译过的、非 ASCII 文件名会被转成八进制转义（core.quotepath 默认开）：
+    # 两种都会让解析失效。固定 C locale，并且对每条命令都关掉 quotepath。
+    env["LC_ALL"] = "C"
+    env["LANGUAGE"] = "C"
     if read_only:
         # 只读命令顺手关掉 optional locks：否则 git status 会去抢 index.lock，
         # 和同时进行的写操作互相 500ms 重试。
         env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         done = subprocess.run(
-            [exe, *args],
+            [exe, "-c", "core.quotepath=false", *args],
             cwd=root,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -24804,6 +24922,43 @@ def _git_repo_info(root: str) -> dict[str, Any]:
 _GIT_STATUS_CONFLICTS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 
 
+def _git_unquote_path(path: str) -> str:
+    """Undo git's C-style quoting for porcelain paths.
+
+    core.quotepath=false stops octal-escaping non-ASCII names, but git still
+    wraps paths containing spaces or quotes in double quotes with backslash
+    escapes. Only the parser sees those quotes; the file on disk has none.
+    """
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    body = path[1:-1]
+    out = bytearray()
+    i = 0
+    simple = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11,
+              "\\": 92, '"': 34}
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        i += 1
+        if i >= len(body):
+            break
+        nxt = body[i]
+        if nxt in "01234567":
+            digits = nxt
+            i += 1
+            while len(digits) < 3 and i < len(body) and body[i] in "01234567":
+                digits += body[i]
+                i += 1
+            out.append(int(digits, 8) & 0xFF)
+            continue
+        out.append(simple.get(nxt, 63))
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
 def _git_parse_status(text: str) -> dict[str, Any]:
     """Parse ``git status --porcelain=v1 -b`` into counts plus a file list.
 
@@ -24855,6 +25010,7 @@ def _git_parse_status(text: str) -> dict[str, Any]:
             continue
         if "->" in path and index[0] in "RC":
             path = path.split("->", 1)[1].strip()
+        path = _git_unquote_path(path)
         item = {
             "path": path,
             "index": index,
@@ -24923,6 +25079,13 @@ def _git_status(root: str) -> dict[str, Any]:
         _git_cache_put(("status", root), empty)
         return empty
     data = _git_parse_status(out)
+    # `-b` 头那段是按英文串匹配的（"HEAD (no branch)" / "No commits yet on"），
+    # 非英文 locale 下会解析成乱七八糟的值；仓库信息那边走的是
+    # symbolic-ref，与语言无关，以它为准覆盖。
+    if info.get("branch"):
+        data["branch"] = info["branch"]
+    if info.get("detached"):
+        data["detached"] = True
     # 刚 init、还没提交过：branch 有名字，但 HEAD 指向的分支还不存在。
     unborn_code, _o, _e = _git_run(
         root,
@@ -25597,8 +25760,11 @@ def _git_worktree_add(
 def _git_validate_start(root: str, name: Any) -> str:
     """新建分支的起点：必须是本地已有的分支或能解析出的提交。
 
-    分支名走和 branch 同一套校验；解析不出来就直接报错——让 git 抛
-    "not a valid object name" 那种英文长句用户看不懂。
+    这里不做 `check-ref-format --branch`（那是分支名自己的规则）：起点允许
+    任何 commit-ish（分支、tag、HEAD~1、短 sha），所以改用
+    `rev-parse --verify <text>^{commit}` 验证它确实解析得到一个提交，解析
+    不出来就直接报错——让 git 抛 "not a valid object name" 那种英文长句
+    用户看不懂。开头的 `-` 与控制字符先挡掉，别让它当选项传给 git。
     """
     text = str(name if name is not None else "").strip()
     if not text:
@@ -29915,7 +30081,9 @@ def _file_version(path):
     try:
         st = os.stat(path)
         return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-    except FileNotFoundError:
+    except OSError:
+        # 不只是 FileNotFoundError：PermissionError 之类穿透上去会盖掉调用
+        # 方本来要报的消息（read_files 整批因此中断）。
         return None
 
 
@@ -29944,6 +30112,89 @@ def _lock_files(paths):
     with contextlib.ExitStack() as stack:
         for i in sorted(ids):
             stack.enter_context(_COMMIT_LOCKS[i])
+        yield
+
+
+_PATH_LOCK_DIR = os.path.join(SESSION_DIR, "locks")
+
+
+@contextlib.contextmanager
+def _path_lock(path: str, *, lock_path: str | None = None):
+    """One state file, locked both in-process and across processes.
+
+    `_lock_files` / `_transcript_lock` only serialise threads inside this
+    process; a CLI and the web server (or two CLIs) can still interleave a
+    read-modify-write. This adds a real file lock (fcntl.flock on POSIX,
+    msvcrt.locking on Windows) on top of the in-process RLock, using the
+    same pattern `_todo_lock` already had.
+
+    The lock file defaults to ``<path>.lock``; pass ``lock_path`` to keep it
+    out of directories the user owns (see `_commit_edits`, which parks them
+    under ~/.benben-agent/locks keyed by realpath hash).
+    """
+    if not path:
+        yield
+        return
+    key = os.path.normcase(os.path.abspath(str(path)))
+    in_process = _COMMIT_LOCKS[hash(key) % len(_COMMIT_LOCKS)]
+    target = lock_path or (str(path) + ".lock")
+    with in_process:
+        try:
+            _ensure_private_dir(os.path.dirname(os.path.abspath(target)))
+            handle = open(target, "a+b")
+        except OSError:
+            # 锁文件建不出来（只读目录等）也不能把功能挡死：退化成进程内锁。
+            yield
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def _path_lock_file(path: str) -> str:
+    """Lock file for an arbitrary user-facing path, parked under ~/.benben-agent/locks."""
+    key = os.path.normcase(os.path.realpath(str(path)))
+    digest = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return os.path.join(_PATH_LOCK_DIR, digest + ".lock")
+
+
+@contextlib.contextmanager
+def _lock_files_cross_process(paths):
+    """`_lock_files` plus a cross-process file lock per resolved path.
+
+    Sorted order, so two processes locking {a, b} cannot take them in
+    opposite orders and deadlock.
+    """
+    resolved = sorted({os.path.normcase(os.path.realpath(p)): p for p in paths}.items())
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(_lock_files([p for _key, p in resolved]))
+        for _key, p in resolved:
+            stack.enter_context(_path_lock(p, lock_path=_path_lock_file(p)))
         yield
 
 
@@ -30841,7 +31092,10 @@ class FileToolsMixin:
                     break
                 if any(fnmatch.fnmatch(filename,g) for g in exclude or ()) or not fnmatch.fnmatch(filename, name_glob):
                     continue
-                if os.path.splitext(filename)[1].lower() in SKIP_EXTENSIONS:
+                if not single_file and os.path.splitext(filename)[1].lower() in SKIP_EXTENSIONS:
+                    # 目录遍历时跳过二进制/媒体扩展名；但用户把 `path` 点名到
+                    # 一个文件时，那是他明确要搜的东西（之前 .png/.pdf 之类会被
+                    # 这里静默滤掉，只剩一句 "(no matches)"）。
                     continue
                 file_path = os.path.join(dirpath, filename)
                 try:
@@ -31150,7 +31404,10 @@ class FileToolsMixin:
         scope = _TASK_SCOPE.get()
         if scope is not None and any(self._resolve(p) not in scope.targets or self._resolve(p) != p for p, _, _ in pending):
             raise ToolError('write target changed or outside delegated scope')
-        with _lock_files(p for p, _, _ in pending):
+        # 进程内互斥之外再拿跨进程文件锁：verify→写盘之间如果另一个进程（CLI
+        # 与 Web 服务同时改同一文件）插进来写了，这里会互相覆盖。锁按 realpath
+        # 排序取，两个进程锁同一组文件不会死锁。
+        with _lock_files_cross_process([p for p, _, _ in pending]):
             versions = {p: _digest_text(old) if old is not None else None for p, old, _ in pending}
             def verify(p):
                 key = self._version_key(p)
@@ -32972,23 +33229,11 @@ def _todo_lock(path):
     # Atomic rename alone cannot protect read/compare/write across CLI and Web.
     with _transcript_lock(path or 'local-todo'):
         if not path:
+            # 没有会话 uuid 时状态只在进程内（ws._local_todos），没有可锁的文件。
             yield
             return
-        _ensure_private_dir(os.path.dirname(path))
-        with open(os.path.join(os.path.dirname(path), '.lock'), 'a+b') as guard:
-            if os.name == 'nt':
-                import msvcrt
-                guard.seek(0)
-                msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    guard.seek(0)
-                    msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(guard, fcntl.LOCK_EX)
-                yield
+        with _path_lock(path, lock_path=os.path.join(os.path.dirname(path), '.lock')):
+            yield
 
 
 def _copy_todos(source, target, move=False):
@@ -39930,48 +40175,56 @@ def resolve_schedule_api_key(raw: dict[str, Any]) -> str:
     return ""
 
 
+def _write_schedule_tasks(tasks: list[dict[str, Any]], path: str) -> None:
+    _atomic_write_json(
+        path,
+        {"version": SCHEDULE_VERSION, "tasks": tasks},
+    )
+
+
 def load_schedule_tasks(base_dir: str | None = None) -> list[dict[str, Any]]:
     path = _schedule_tasks_path(base_dir)
     if not os.path.exists(path):
         return []
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
-        return []
-    raw_tasks = payload.get("tasks") if isinstance(payload, dict) else payload
-    if not isinstance(raw_tasks, list):
-        print(f"warning: {path}: tasks must be a list", file=sys.stderr)
-        return []
-    tasks = []
-    stripped = False
-    for raw in raw_tasks:
-        if not isinstance(raw, dict):
-            continue
-        if not isinstance(raw.get("id"), str) or not raw["id"]:
-            continue
-        connection = raw.get("connection")
-        if isinstance(connection, dict) and "api_key" in connection:
-            raw = dict(raw)
-            raw["connection"] = _blank_api_key(connection)
-            stripped = True
-        tasks.append(raw)
-    if stripped:
-        # Rewrite once so the key stops living in the task file.
+    # 读 + 「剥掉旧 api_key 后整份重写」必须在同一把跨进程锁里：两个进程同时
+    # 启动时，A 读到的旧内容重写会把 B 刚加进去的任务盖掉。
+    with _path_lock(path):
         try:
-            save_schedule_tasks(tasks, base_dir)
-        except OSError as exc:
-            print(f"warning: cannot rewrite {path}: {exc}", file=sys.stderr)
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
+            return []
+        raw_tasks = payload.get("tasks") if isinstance(payload, dict) else payload
+        if not isinstance(raw_tasks, list):
+            print(f"warning: {path}: tasks must be a list", file=sys.stderr)
+            return []
+        tasks = []
+        stripped = False
+        for raw in raw_tasks:
+            if not isinstance(raw, dict):
+                continue
+            if not isinstance(raw.get("id"), str) or not raw["id"]:
+                continue
+            connection = raw.get("connection")
+            if isinstance(connection, dict) and "api_key" in connection:
+                raw = dict(raw)
+                raw["connection"] = _blank_api_key(connection)
+                stripped = True
+            tasks.append(raw)
+        if stripped:
+            # Rewrite once so the key stops living in the task file.
+            try:
+                _write_schedule_tasks(tasks, path)
+            except OSError as exc:
+                print(f"warning: cannot rewrite {path}: {exc}", file=sys.stderr)
     return tasks
 
 
 def save_schedule_tasks(tasks: list[dict[str, Any]], base_dir: str | None = None) -> str:
     path = _schedule_tasks_path(base_dir)
-    _atomic_write_json(
-        path,
-        {"version": SCHEDULE_VERSION, "tasks": tasks},
-    )
+    with _path_lock(path):
+        _write_schedule_tasks(tasks, path)
     return path
 
 
@@ -40447,6 +40700,27 @@ class SchedulerService:
                 if task_type == "once":
                     task["enabled"] = False
                     task["next_run"] = None
+                elif task_type == "every":
+                    # 步长型按「原定时间 + 整数倍间隔」顺延，而不是从 now 重算：
+                    # 从 now 算的话每次 tick 的延迟都会累积成相位漂移（每 5 分钟
+                    # 一次的任务一天 288 次之后就会偏出好几分钟）。落后多个周期
+                    # 时直接跳到未来最近的相位。
+                    interval = 0
+                    try:
+                        interval = int(
+                            parse_schedule_when(str(task.get("when") or ""), now).get("interval") or 0
+                        )
+                    except (ValueError, TypeError):
+                        interval = 0
+                    if interval > 0:
+                        missed = int(max(0.0, late) // interval) + 1
+                        task["next_run"] = _format_schedule_time(
+                            due_at + timedelta(seconds=interval * missed)
+                        )
+                    else:
+                        task["enabled"] = False
+                        task["next_run"] = None
+                        task["last_status"] = "invalid schedule"
                 else:
                     try:
                         task["next_run"] = next_schedule_time(str(task.get("when") or ""), now)
@@ -55218,7 +55492,7 @@ function tcPlan(plan) {
     tcSetFoldState(box, false);
   }
 }
-async function tcLoad(sid, params={}) {
+async function tcLoad(sid, params={}, retry=0) {
   if (!tcReady || !/^[a-f0-9]{8}$/i.test(sid) || sid!==activeSessionId()) return;
   const ticket=++tcTicket;
   try {
@@ -55226,7 +55500,7 @@ async function tcLoad(sid, params={}) {
     const agentsHistory=tcData.session===sid && !!tc('agents').querySelector('[data-id="agents-history"][open]');
     const data=await api('/api/tasks',{session:sid,history,agents_history:agentsHistory,action:'show',...params});
     if (ticket!==tcTicket || sid!==activeSessionId() || data.session!==sid) {
-      if(params.action && sid===activeSessionId()) tcLoad(sid);
+      if(params.action && sid===activeSessionId() && retry < 1) tcLoad(sid, params, retry + 1);
       return;
     }
     const old=tcData.run;
@@ -55243,7 +55517,8 @@ async function tcLoad(sid, params={}) {
   } catch(err) {
     if (sid!==activeSessionId() || (ticket!==tcTicket && !params.action)) return;
     statusEl.textContent='任务中心：'+String(err);
-    if (params.action) tcLoad(sid);
+    // 动作失败重读一次就行；服务端重启时无上限自递归会把请求打成一团。
+    if (params.action && retry < 1) tcLoad(sid, params, retry + 1);
   }
 }
 function tcEvent(sid,d) {
@@ -71099,6 +71374,7 @@ async function terminalConnectStream(tab, after) {
     );
     if (!response.ok) throw new Error(await response.text() || response.statusText);
     if (!response.body) throw new Error("浏览器不支持流式读取");
+    tab.reconnectDelay = 0;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -71122,7 +71398,10 @@ async function terminalConnectStream(tab, after) {
     }
   } catch (err) {
     if (controller.signal.aborted || tab.closed) return;
-    terminalSetNotice("终端连接中断，正在重连…", 2500);
+    // 重连退避：服务端重启时每个终端都 0.9s 硬闹一次，8 个终端就是一场请求风暴。
+    const next = tab.reconnectDelay ? Math.min(10000, tab.reconnectDelay * 2) : 900;
+    tab.reconnectDelay = next;
+    terminalSetNotice("终端连接中断，正在重连…", next);
   } finally {
     if (tab.streamAbort === controller) tab.streamAbort = null;
   }
@@ -71130,7 +71409,7 @@ async function terminalConnectStream(tab, after) {
     tab.reconnectTimer = setTimeout(() => {
       tab.reconnectTimer = null;
       if (!tab.closed && tab.alive) terminalConnectStream(tab, tab.after || 0);
-    }, 900);
+    }, tab.reconnectDelay || 900);
   }
 }
 
@@ -71211,6 +71490,7 @@ function terminalCreateTab(snapshot) {
     inputTimer: null,
     streamAbort: null,
     reconnectTimer: null,
+    reconnectDelay: 0,
     lastSize: "",
     sftpPath: "",
     sftpParent: ".",
@@ -73117,8 +73397,9 @@ class WebApp:
                 "auto": resolve_auto_compact(raw_auto),
                 "idle": resolve_idle_compact(raw_auto, raw_idle),
             }
-        # Token 是可选的：默认不生成，这样本机打开 web UI 不用带一长串随机串。
-        # 一旦开启（--web-token），行为与以前一致：页面要 ?token=，API 要 X-Token。
+        # Token 默认生成（defaults.web.token 默认 true）：页面要 ?token=，API 要
+        # X-Token。只有显式关掉（--no-web-token 或配置 web.token=false）才留空，
+        # 那种情况下端口能连上的人就能操作 agent，只适合本机回环。
         token = secrets.token_urlsafe(16) if require_token else ""
         token_bytes = token.encode("utf-8")
         lock = threading.Lock()
@@ -73652,6 +73933,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args: Any) -> None:
         pass
 
+    def send_response(self, code: int, message: "str | None" = None) -> None:
+        # 记下状态码，`_access_log` 只打 4xx/5xx（2xx 太多会把 stderr 淹掉）。
+        self._status_code = int(code)
+        super().send_response(code, message)
+
     def handle_one_request(self) -> None:
         """Catch-all for unexpected errors in any HTTP method handler.
 
@@ -73684,17 +73970,25 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
         except Exception as exc:  # noqa: BLE001 - last line of defence
-            import traceback
+            self._internal_error(exc)
 
-            traceback.print_exc()
-            self._client_gone = True
-            self.close_connection = True
-            # Headers may already be out (SSE streams), in which case a
-            # second write is impossible and _send swallows the error.
-            try:
-                self._error(500, f"internal error: {type(exc).__name__}: {exc}")
-            except Exception:  # noqa: BLE001
-                pass
+    def _internal_error(self, exc: BaseException) -> None:
+        """Answer 500 without echoing the exception text.
+
+        The message can carry paths and config values; the client only gets a
+        short id, and the full traceback goes to stderr under that id so it
+        can be matched up later. Headers may already be out (SSE streams), in
+        which case the second write is impossible and _send swallows it.
+        """
+        error_id = secrets.token_hex(4)
+        print(f"[web] internal error id={error_id}", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        self._client_gone = True
+        self.close_connection = True
+        try:
+            self._error(500, f"internal error (id {error_id})")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _send(
         self,
@@ -74190,11 +74484,55 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         """Single entry point: match a route, run shared middleware, call it."""
+        self._status_code = 0
+        started = time.monotonic()
+        try:
+            self._dispatch_inner(method)
+        finally:
+            self._access_log(method, started)
+
+    def _access_log(self, method: str, started: float) -> None:
+        """Log failed requests only (4xx/5xx) — 2xx would flood stderr."""
+        code = int(getattr(self, "_status_code", 0) or 0)
+        if code < 400:
+            return
+        # 只写路径不写查询串：?token=... 不该进日志。
+        path = urlparse(self.path).path
+        ms = (time.monotonic() - started) * 1000
+        print(
+            f"[web] {code} {method} {path} {ms:.0f}ms",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _same_origin(self) -> bool:
+        """False when a browser sent this request on behalf of another site.
+
+        With --no-web-token (or a token-less 0.0.0.0 bind) any page the user
+        visits could otherwise POST to /api/chat or /api/settings. Browsers
+        always attach Origin to cross-site POSTs; non-browser clients (curl,
+        the test-suite) usually send none, and those are left alone.
+        """
+        origin = self.headers.get("Origin")
+        if origin:
+            host = (self.headers.get("Host") or "").strip().lower()
+            netloc = urlparse(origin).netloc.lower()
+            if origin.strip().lower() == "null" or not netloc or netloc != host:
+                return False
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            return False
+        return True
+
+    def _dispatch_inner(self, method: str) -> None:
         app = self.app
         registry = app.registry
         router = app.router
         registry.evict_idle()
         parsed = urlparse(self.path)
+        if method == "POST" and not self._same_origin():
+            self._error(403, "cross-origin request refused")
+            return
         try:
             matched = router.match(method, parsed.path)
         except ApiError as exc:
@@ -74230,16 +74568,8 @@ class Handler(BaseHTTPRequestHandler):
             self._client_gone = True
             self.close_connection = True
         except Exception as exc:  # noqa: BLE001 - last line of defence
-            traceback.print_exc()
-            self._client_gone = True
-            self.close_connection = True
-            try:
-                self._error(
-                    500,
-                    "internal error: %s: %s" % (type(exc).__name__, exc),
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            # 异常原文（路径、配置值之类）不能回给客户端；走统一的 _internal_error。
+            self._internal_error(exc)
 
     def do_POST(self) -> None:
         self._dispatch("POST")
@@ -74269,7 +74599,12 @@ def route_get_root(self, request):
         self._send(403, "invalid or missing token\n", "text/plain; charset=utf-8")
         return
     # 页面内嵌了全部 CSS/JS：重启服务后浏览器若用缓存，看到的还是旧界面。
-    self._send(200, WEB_HTML, "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+    self._send(
+        200,
+        WEB_HTML,
+        "text/html; charset=utf-8",
+        {"Cache-Control": "no-store", "Content-Security-Policy": WEB_CSP},
+    )
     return
 
 def route_get_api_health(self, request):
@@ -79170,8 +79505,26 @@ def route_post_api_chat(self, request):
 
 
 
+_WINDOWS_CONSOLE_MODES: dict[int, "tuple[Any, int]"] = {}
+
+
+def _restore_windows_console() -> None:
+    """Undo `_enable_windows_vt` before the process exits (atexit hook)."""
+    for handle, (kernel32, previous) in list(_WINDOWS_CONSOLE_MODES.items()):
+        try:
+            kernel32.SetConsoleMode(handle, previous)
+        except Exception:  # noqa: BLE001
+            pass
+    _WINDOWS_CONSOLE_MODES.clear()
+
+
 def _enable_windows_vt() -> bool:
-    """Enable ANSI escape processing on the Windows console."""
+    """Enable ANSI escape processing on the Windows console.
+
+    The previous output mode is remembered and put back at exit: leaving
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING on changes how the parent shell (and
+    whatever runs next in that console) renders after we quit.
+    """
     if os.name != "nt":
         return True
     try:
@@ -79181,12 +79534,17 @@ def _enable_windows_vt() -> bool:
         mode = ctypes.c_ulong()
         if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             return False
+        previous = int(mode.value)
         ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-        return bool(
+        changed = bool(
             kernel32.SetConsoleMode(
-                handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                handle, previous | ENABLE_VIRTUAL_TERMINAL_PROCESSING
             )
         )
+        if changed and handle not in _WINDOWS_CONSOLE_MODES:
+            _WINDOWS_CONSOLE_MODES[handle] = (kernel32, previous)
+            atexit.register(_restore_windows_console)
+        return changed
     except Exception:  # noqa: BLE001
         return False
 
@@ -79553,9 +79911,22 @@ class _AnsiWindow:
     def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
         if y < 0 or y >= self.height:
             return
-        limit = min(len(text), max(0, n), self.width - x - 1)
-        for offset, char in enumerate(text[:limit]):
-            self._put(y, x + offset, char, attr)
+        col = max(0, x)
+        limit = max(0, n)
+        # 按「最多占 n 个显示列」算：CJK 宽字符占两列，按字符数截断会把
+        # 后面的字顶到边框外面（渲染时错位一格）。
+        used = 0
+        for char in str(text):
+            if used >= limit or col >= self.width - 1:
+                break
+            width = max(1, _char_width(char))
+            if used + width > limit or col + width > self.width - 1:
+                break
+            self._put(y, col, char, attr)
+            for extra in range(1, width):
+                self._put(y, col + extra, "", attr)
+            col += width
+            used += width
 
     def refresh(self) -> None:
         self.parent._flush_window(self._cells, self.top, self.left)
@@ -79749,16 +80120,20 @@ class _AnsiScreen:
             return
         col = max(0, x)
         limit = max(0, n)
-        for char in str(text)[:limit]:
-            if col >= self._cols:
+        # n 是可见列数，不是字符数：先按 len 截一遍会在 CJK 行上多占列，
+        # 把尾部文字挤到屏幕外或被截掉。
+        used = 0
+        for char in str(text):
+            if used >= limit or col >= self._cols:
                 break
             width = max(1, _char_width(char))
-            if col + width > self._cols:
+            if used + width > limit or col + width > self._cols:
                 break
             self._cells[y][col] = (char, attr)
             for extra in range(1, width):
                 self._cells[y][col + extra] = ("", attr)
             col += width
+            used += width
 
     def move(self, y: int, x: int) -> None:
         self._cursor_y = max(0, min(y, self._rows - 1))

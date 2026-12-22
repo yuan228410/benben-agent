@@ -204,6 +204,30 @@ service._tick()
 check("catch-up queued once", service._queued == {periodic["id"]}, service._queued)
 check("catch-up advanced", service.list_tasks()[1]["next_run"] > datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
 
+# ---------- every 任务按相位顺延，不从 now 重算 ----------
+service.create_task("步长任务", "do", "every 30m")
+step_task = [item for item in service.list_tasks() if item["name"] == "步长任务"][0]
+phase_due = (datetime.now() - timedelta(hours=3)).replace(second=17, microsecond=0)
+with service._lock:
+    for item in service._tasks:
+        if item["id"] == step_task["id"]:
+            item["next_run"] = phase_due.strftime("%Y-%m-%dT%H:%M:%S")
+    service._save()
+service._tick()
+stepped = [item for item in service.list_tasks() if item["id"] == step_task["id"]][0]
+next_dt = datetime.fromisoformat(stepped["next_run"])
+check(
+    "every 顺延保持相位（是原定时间的整数倍间隔后）",
+    (next_dt - phase_due).total_seconds() % 1800 == 0
+    and next_dt.second == phase_due.second,
+    (phase_due.isoformat(), stepped["next_run"]),
+)
+check(
+    "every 顺延后在未来",
+    next_dt > datetime.now() - timedelta(minutes=1),
+    stepped["next_run"],
+)
+
 service.create_task("一次性任务", "do once", "once 2030-01-01T10:00")
 once_task = [item for item in service.list_tasks() if item["name"] == "一次性任务"][0]
 with service._lock:

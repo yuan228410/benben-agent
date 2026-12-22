@@ -187,8 +187,13 @@ try:
         check("catch-all handles arbitrary exceptions",
               "except Exception" in block, "")
         check("catch-all returns a 500", "500" in block, "")
+        # 顶层兜底的 500 现在统一走 _internal_error()：它打 traceback、记 id，
+        # 回给客户端的只有 id（不回显异常原文）。
         check("catch-all logs the traceback",
-              "traceback.print_exc" in block, "")
+              "traceback.print_exc" in block
+              or ("_internal_error(" in block
+                  and "traceback.print_exc" in source.split("def _internal_error", 1)[-1][:2000]),
+              "")
         check("socket timeout set before dispatching",
               "settimeout(" in block, "")
     check("body reader rejects negative length",
