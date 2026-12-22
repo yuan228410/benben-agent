@@ -335,6 +335,75 @@ check("anthropic version", anthropic.anthropic_version == "2024-01-01")
 check("anthropic default max tokens", anthropic.max_tokens == 8192)
 
 shutil.rmtree(root, ignore_errors=True)
+
+# ---------- 调度任务取 env key 的边界 ----------
+# resolve_schedule_api_key 会把进程的 OPENAI_API_KEY 发给调度任务，但只在
+# 任务的 base_url 同源时（命中已保存连接或官方预设）。配置读失败时不能把
+# 任务打崩，只能退化成“没有已保存连接”，继续按预设白名单判断。
+sched_dir = tempfile.mkdtemp(prefix="sched-key-")
+saved_env = {name: os.environ.get(name) for name in ("BENBEN_CONFIG", "OPENAI_API_KEY")}
+try:
+    os.environ["OPENAI_API_KEY"] = "sk-env-1234567890abcdef"
+    broken = os.path.join(sched_dir, "broken.json")
+    with open(broken, "w", encoding="utf-8") as handle:
+        handle.write("{not json")
+    os.environ["BENBEN_CONFIG"] = broken
+    check(
+        "broken config falls back to the preset allow-list",
+        agent.resolve_schedule_api_key({"base_url": "https://api.deepseek.com/v1"})
+        == "sk-env-1234567890abcdef",
+    )
+    check(
+        "broken config still refuses a foreign base_url",
+        agent.resolve_schedule_api_key({"base_url": "https://attacker.example/v1"}) == "",
+    )
+
+    good = os.path.join(sched_dir, "good.json")
+    with open(good, "w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "version": agent.CONFIG_VERSION,
+                "connections": {
+                    "corp": {
+                        "provider": "openai",
+                        "base_url": "https://gw.corp.internal/v1",
+                        "api_format": "openai-chat-completions",
+                        "model": "gpt-5",
+                        "api_key": "sk-corp-1234567890ab",
+                    }
+                },
+                "active": "corp",
+            },
+            handle,
+        )
+    os.environ["BENBEN_CONFIG"] = good
+    check(
+        "saved connection base_url uses that connection's key",
+        agent.resolve_schedule_api_key({"base_url": "https://gw.corp.internal/v1"})
+        == "sk-corp-1234567890ab",
+    )
+    check(
+        "task without base_url follows the scheduler connection",
+        agent.resolve_schedule_api_key({}) == "sk-env-1234567890abcdef",
+    )
+    check(
+        "unknown base_url gets no env key",
+        agent.resolve_schedule_api_key({"base_url": "https://attacker.example/v1"}) == "",
+    )
+    check(
+        "named connection keeps using its own key",
+        agent.resolve_schedule_api_key(
+            {"name": "corp", "base_url": "https://attacker.example/v1"}
+        )
+        == "sk-corp-1234567890ab",
+    )
+finally:
+    for name, value in saved_env.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    shutil.rmtree(sched_dir, ignore_errors=True)
 print()
 print("FAILURES:", failures if failures else "none")
 if failures:

@@ -228,6 +228,150 @@ finally:
     shutil.rmtree(home, ignore_errors=True)
 
 print()
+
+# ---------- Host 头白名单：挡 DNS rebinding，但别挡住正常访问 ----------
+# rebinding 里 Origin 和 Host 都是攻击者域名，Origin 对比天然放行，只能靠
+# Host 白名单。反过来说，--host 非回环就是为了让别的机器访问，此时用户会用
+# 网卡 IP 当 Host——那个 IP 枚举不完（Docker/VPN 随时新增网卡），不能一律拒。
+def host_status(port_, host_header, path="/"):
+    sock = socket.create_connection(("127.0.0.1", port_), timeout=10)
+    try:
+        request = f"GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+        sock.sendall(request.encode())
+        data = sock.recv(4096)
+    except OSError as exc:
+        return f"error: {exc!r}"
+    finally:
+        sock.close()
+    return data.split(b"\r\n", 1)[0].decode("latin-1") if data else ""
+
+
+def start_bound(bind_host, prefix, extra_env=None):
+    """Start a no-token server on *bind_host*; return (proc, port, cleanup)."""
+    bind_home = tempfile.mkdtemp(prefix=prefix)
+    bind_log = os.path.join(bind_home, "web.log")
+    bind_handle = open(bind_log, "w+", encoding="utf-8")
+    bind_proc = subprocess.Popen(
+        [sys.executable, str(AGENT), "--web", "--no-web-token", "--port", "0",
+         "--host", bind_host],
+        stdout=bind_handle,
+        stderr=bind_handle,
+        env=dict(os.environ, HOME=bind_home, **(extra_env or {})),
+        cwd=bind_home,
+    )
+    found = None
+    for _ in range(600):
+        bind_handle.flush()
+        match = re.search(r"http://[\d.]+:(\d+)/", open(bind_log, encoding="utf-8").read())
+        if match:
+            found = int(match.group(1))
+            break
+        time.sleep(0.05)
+
+    def cleanup():
+        bind_proc.terminate()
+        try:
+            bind_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            bind_proc.kill()
+        bind_handle.close()
+        shutil.rmtree(bind_home, ignore_errors=True)
+
+    return bind_proc, found, cleanup
+
+
+loop_proc, loop_port, loop_cleanup = start_bound("127.0.0.1", "web-host-loop-")
+try:
+    check("loopback-bound server started", loop_port is not None)
+    if loop_port:
+        check("loopback bind rejects a foreign IP Host",
+              "403" in host_status(loop_port, f"10.1.2.3:{loop_port}"),
+              host_status(loop_port, f"10.1.2.3:{loop_port}"))
+        check("loopback bind rejects a foreign domain Host",
+              "403" in host_status(loop_port, "rebind.attacker.test"),
+              host_status(loop_port, "rebind.attacker.test"))
+        check("loopback bind still accepts localhost",
+              "200" in host_status(loop_port, f"localhost:{loop_port}"),
+              host_status(loop_port, f"localhost:{loop_port}"))
+finally:
+    loop_cleanup()
+
+lan_proc, lan_port, lan_cleanup = start_bound("0.0.0.0", "web-host-lan-")
+try:
+    check("lan-bound server started", lan_port is not None)
+    if lan_port:
+        check("lan bind accepts loopback Host",
+              "200" in host_status(lan_port, f"127.0.0.1:{lan_port}"),
+              host_status(lan_port, f"127.0.0.1:{lan_port}"))
+        check("lan bind accepts a NIC IP Host",
+              "200" in host_status(lan_port, f"10.1.2.3:{lan_port}"),
+              host_status(lan_port, f"10.1.2.3:{lan_port}"))
+        check("lan bind still refuses a domain Host",
+              "403" in host_status(lan_port, "rebind.attacker.test"),
+              host_status(lan_port, "rebind.attacker.test"))
+finally:
+    lan_cleanup()
+
+# 行为断言：导入模块后验证「同一 app 的第二个请求不再触发 getaddrinfo」。
+# 以前这里是两条源码字符串匹配，改个变量名就红、真的重复计算反而抓不到。
+import importlib.util
+_spec = importlib.util.spec_from_file_location("agent_for_hostcheck", str(AGENT))
+agent = importlib.util.module_from_spec(_spec)
+import sys as _sys
+_sys.modules["agent_for_hostcheck"] = agent
+_spec.loader.exec_module(agent)
+_addrinfo_calls = []
+_real_addrinfo = socket.getaddrinfo
+def _counting_addrinfo(*args, **kwargs):
+    _addrinfo_calls.append(args)
+    return _real_addrinfo(*args, **kwargs)
+try:
+    socket.getaddrinfo = _counting_addrinfo
+    first = agent._web_allowed_hosts("127.0.0.1")
+    second = agent._web_allowed_hosts("127.0.0.1")
+finally:
+    socket.getaddrinfo = _real_addrinfo
+check("host whitelist is stable across calls", first == second, sorted(first ^ second))
+check("whitelist helper itself does not blow up on empty bind",
+      bool(agent._web_allowed_hosts("")), sorted(agent._web_allowed_hosts(""))[:5])
+# Handler._allowed_hosts 的 app 级缓存：第二个请求不吃 getaddrinfo。
+class _StubApp:
+    allowed_hosts = None
+    bind_host = "127.0.0.1"
+_stub = agent.Handler.__new__(agent.Handler)
+_stub.app = _StubApp()
+_addrinfo_calls.clear()
+try:
+    socket.getaddrinfo = _counting_addrinfo
+    a1 = _stub._allowed_hosts()
+    calls_after_first = len(_addrinfo_calls)
+    a2 = _stub._allowed_hosts()
+    cached_ok = len(_addrinfo_calls) == calls_after_first and a1 == a2
+finally:
+    socket.getaddrinfo = _real_addrinfo
+check("app caches the whitelist across requests", cached_ok)
+
+# 反向代理（nginx/caddy 默认转发 Host: <域名>）与自定义域名：域名一律 403 会把
+# 这类部署全挡掉，所以留了一个显式声明的口子。
+proxy_proc, proxy_port, proxy_cleanup = start_bound(
+    "127.0.0.1", "web-host-proxy-",
+    {"BENBEN_WEB_ALLOWED_HOSTS": "agent.example.com,proxy.internal:8443"},
+)
+try:
+    check("proxy-host server started", proxy_port is not None)
+    if proxy_port:
+        check("declared domain Host is accepted",
+              "200" in host_status(proxy_port, "agent.example.com"),
+              host_status(proxy_port, "agent.example.com"))
+        check("declared Host ignores the port and case",
+              "200" in host_status(proxy_port, "PROXY.internal:8443"),
+              host_status(proxy_port, "PROXY.internal:8443"))
+        check("undeclared domain is still refused",
+              "403" in host_status(proxy_port, "rebind.attacker.test"),
+              host_status(proxy_port, "rebind.attacker.test"))
+finally:
+    proxy_cleanup()
+
 if failures:
     print("FAILURES: %s" % ", ".join(failures))
     raise SystemExit(1)

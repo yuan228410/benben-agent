@@ -253,6 +253,32 @@ compact_checks = [
 for label, ok in compact_checks:
     check(f"compaction README matches code: {label}", ok and label in readme)
 
+# ---------- 9. tests/README.md 承诺的 SKIP 点名必须真的会输出 ----------
+# 缺 node/Chrome 的测试自己打一行 "SKIP: ..." 然后 SystemExit(0)，runner 只看
+# 退出码的话会报成通过。README 承诺“runner 会点名”，那就得真的点名。
+runner_spec = importlib.util.spec_from_file_location(
+    "run_all_probe", ROOT / "tests" / "run_all.py"
+)
+runner = importlib.util.module_from_spec(runner_spec)
+runner_spec.loader.exec_module(runner)
+check("runner detects a declared SKIP line",
+      bool(runner.SKIP_LINE.search("SKIP: 未安装 Chrome")) if hasattr(runner, "SKIP_LINE") else False)
+check("runner ignores SKIP inside other identifiers",
+      runner.SKIP_LINE.search("SKIP_EXTENSIONS stays filtered") is None)
+runner_source = (ROOT / "tests" / "run_all.py").read_text(encoding="utf-8")
+check("runner records skipped files",
+      "SKIPPED (declared by test output)" in runner_source)
+check("tests/README.md promises the SKIP report",
+      "runner" in tests_readme and "SKIP" in tests_readme)
+check("tests/README.md states the real per-test timeout",
+      f"{runner.PER_TEST_TIMEOUT} 秒" in tests_readme,
+      f"code says {runner.PER_TEST_TIMEOUT}s")
+check("tests/README.md uses the runner's constant name",
+      "PER_TEST_TIMEOUT" in tests_readme)
+check("runner runs tests in parallel by default",
+      hasattr(runner, "jobs") and hasattr(runner, "SERIAL_TESTS")
+      and "ThreadPoolExecutor" in runner_source)
+
 print()
 if failures:
     print("FAILURES: %s" % ", ".join(failures))

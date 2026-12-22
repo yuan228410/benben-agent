@@ -15,7 +15,7 @@ function calling、会话持久化、Agent Skills、图片输入和网页界面�
     prompt ...              一次性任务；省略则进入交互模式
     --base-url URL          接口地址，默认 $OPENAI_BASE_URL 或 https://api.deepseek.com/v1
     --api-key KEY           API key，默认 $OPENAI_API_KEY（代码不内置 key）
-    -m, --model NAME        模型名，默认 $OPENAI_MODEL 或 deepseek-flash
+    -m, --model NAME        模型名，默认 $OPENAI_MODEL 或 deepseek-v4-flash
     --temperature FLOAT     采样温度；默认不发送
     --max-tokens N          最大输出 token；Anthropic/Responses 默认 8192，OpenAI 默认不发送
     --api-format FORMAT     接口协议：
@@ -277,6 +277,7 @@ import hashlib
 import http.client
 import http.cookiejar
 import inspect
+import ipaddress
 import json
 import locale
 import os
@@ -307,7 +308,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from typing import Any, Callable, NamedTuple, Protocol
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 try:
     import fcntl
@@ -386,8 +387,8 @@ PRESET_API_FORMATS = API_FORMATS[:3]
 DEFAULT_API_FORMAT = "openai-chat-completions"
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 # DeepSeek 当前的模型名。原名 deepseek-chat / deepseek-reasoner 已废弃，
-# 官方文档现在的两个档位是 deepseek-flash（快）和 deepseek-v4-pro（强）。
-DEFAULT_MODEL = "deepseek-flash"
+# 官方文档现在的两个档位是 deepseek-v4-flash（快）和 deepseek-v4-pro（强）。
+DEFAULT_MODEL = "deepseek-v4-flash"
 # DeepSeek 官方接口需要在 OPENAI_API_KEY 或 --api-key 中提供 key，不在代码里内置。
 DEFAULT_API_KEY = ""
 MAX_TOOL_OUTPUT = 20_000
@@ -579,6 +580,26 @@ WEB_CSP = (
     "frame-ancestors 'none'; "
     "base-uri 'none'"
 )
+# 页面把 URL 上的 ?token= 抹掉之后，刷新就带不回 query 了。首次用合法 token
+# 打开页面时下发这个 cookie（HttpOnly + SameSite=Strict），浏览器原地刷新、
+# 收藏重进都还能取到页面；跨站请求不会带上它，所以不能当 CSRF 的跳板。
+WEB_TOKEN_COOKIE = "benben_web_token"
+
+
+def _web_token_cookie_name(port: int | None) -> str:
+    """鉴权 cookie 的名字带上监听端口。
+
+    cookie 按 host 隔离、不按 port 隔离：同一台机器开两个 `--web`（8765/8766）
+    时，同名 cookie 会互相覆盖——后打开的那个把前一个的凭据顶掉，另一个标签
+    刷新就是 403。把端口编进名字，两个实例各存各的互不干扰。
+    """
+    if not port:
+        return WEB_TOKEN_COOKIE
+    return f"{WEB_TOKEN_COOKIE}_{int(port)}"
+# Host 白名单挡 DNS rebinding，代价是域名形式的 Host 一律 403：反向代理
+# （nginx/caddy 默认把 Host 原样转发）和自定义域名部署用这个环境变量声明，
+# 逗号分隔，不带端口。
+WEB_ALLOWED_HOSTS_ENV = "BENBEN_WEB_ALLOWED_HOSTS"
 # 一个请求体最多允许多久读完。Content-Length 撒谎（声明很大却不发）
 # 或客户端半途断掉时，靠它把 handler 线程放出来，避免线程泄漏。
 WEB_BODY_TIMEOUT = float(os.environ.get("BENBEN_WEB_BODY_TIMEOUT", "30"))
@@ -672,7 +693,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
             "openai-responses": "https://api.deepseek.com/v1",
             "anthropic-messages": "https://api.deepseek.com/anthropic",
         },
-        "fallback_models": ("deepseek-flash", "deepseek-v4-pro"),
+        "fallback_models": ("deepseek-v4-flash", "deepseek-v4-pro"),
         # Anthropic 端点两种 auth 都收，保守用官方默认的 x-api-key。
         "anthropic_auth": "x-api-key",
     },
@@ -4966,6 +4987,7 @@ def default_settings() -> dict[str, Any]:
             "plan_days": 30,
             "goal_days": 30,
             "audit_days": 90,
+            "lock_days": 30,
         },
     }
 
@@ -5960,7 +5982,7 @@ def _normalize_defaults(
     if isinstance(retention, dict):
         for key in (
             "trace_days", "checkpoint_days", "notification_days",
-            "plan_days", "goal_days", "audit_days"
+            "plan_days", "goal_days", "audit_days", "lock_days"
         ):
             if key not in retention:
                 continue
@@ -10286,6 +10308,69 @@ def prune_trace_files(
     return removed
 
 
+def prune_lock_files(
+    days: Any,
+    now: float | None = None,
+    directory: str | None = None,
+) -> int:
+    """删掉过期的跨进程锁文件。
+
+    锁文件名是 realpath 的 sha1，每个会话、每个被改过的文件各一个，只增不
+    减。删之前先非阻塞抢一次锁：抢不到说明正有人在用，跳过（把别人持着的
+    锁文件删掉会让后来的进程拿到新 inode，互斥直接失效）。
+    """
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or _PATH_LOCK_DIR
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".lock"):
+            continue
+        path = os.path.join(root, name)
+        try:
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        if not _lock_file_idle(path):
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _lock_file_idle(path: str) -> bool:
+    """没人持有这把锁吗？非阻塞试抢一次，抢到就立刻放掉。"""
+    if os.name == "nt":
+        # Windows 上删正被打开的文件本来就会失败，交给 OSError 处理。
+        return True
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        with open(path, "r+b") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return True
+    except OSError:
+        return False
+
+
 def prune_checkpoint_files(
     days: Any,
     now: float | None = None,
@@ -10416,6 +10501,7 @@ def prune_data_retention(
     audit_path: str | None = None,
     plans_dir: str | None = None,
     goals_dir: str | None = None,
+    lock_dir: str | None = None,
 ) -> dict[str, int]:
     """Apply the configured age limits to traces, checkpoints, plans, goals and logs."""
     if not isinstance(retention, dict):
@@ -10442,6 +10528,9 @@ def prune_data_retention(
             audit_path or os.path.join(AUDIT_DIR, "decisions.jsonl"),
             retention.get("audit_days", 90),
             now,
+        ),
+        "locks": prune_lock_files(
+            retention.get("lock_days", 30), now, lock_dir
         ),
     }
 
@@ -13886,8 +13975,17 @@ def _transcript_lock(path: str):
 
 
 def _append_records(path: str, records) -> None:
-    """整批编码后追加。只有 create_session 可以新建文件。"""
-    with _transcript_lock(path):
+    """整批编码后追加。只有 create_session 可以新建文件。
+
+    锁分两层：`_transcript_lock` 串行化本进程的线程；`_path_lock` 用真实的
+    文件锁（flock / msvcrt.locking）把 CLI 和 Web 两个进程隔开——否则 A 进程
+    的两次 append 之间插进 B 进程的写入，行会互相穿插，JSONL 直接写坏。
+
+    注意：并发检测抛的 SessionError 是写**之后**才抛的——行已经落盘，只
+    是长度对不上。调用方不能把这次失败当成“没写进去”直接重试，那会把同
+    一批记录再追加一遍；正确做法是重新读一遍文件再决定。
+    """
+    with _transcript_lock(path), _path_lock(path, lock_path=_path_lock_file(path)):
         try:
             with open(path, 'ab', opener=lambda name, flags: os.open(name, flags & ~os.O_CREAT)) as handle:
                 before = os.fstat(handle.fileno())
@@ -13904,9 +14002,17 @@ def _append_records(path: str, records) -> None:
                 handle.write(data)
                 handle.flush()
                 after = os.fstat(handle.fileno())
+                if after.st_size != before.st_size + len(data):
+                    # 落盘长度对不上说明有别的进程在同一时刻也在写这个文件：
+                    # 内容已经损坏，继续往下走只会把脏状态留在摘要缓存里，
+                    # 调用方必须知道这次写入不可信。
+                    raise SessionError(
+                        f"concurrent write detected on {os.path.basename(path)}: "
+                        f"size {before.st_size}+{len(data)} != {after.st_size}"
+                    )
         except OSError as exc:
             raise SessionError(str(exc)) from exc
-        if summary is not None and after.st_size == before.st_size + len(data):
+        if summary is not None:
             with _SESSION_SUMMARY_LOCK:
                 if _SESSION_SUMMARY_CACHE.get(path) is cached:
                     _SESSION_SUMMARY_CACHE[path] = (_transcript_key(after), summary)
@@ -14447,13 +14553,14 @@ _COMPACT_PRIVATE = re.compile(
     r'|\bbearer\s+[\w./+=-]+|\bsk-[a-z0-9_-]{16,}'
 )
 # 光写 `token: 12` / `secret: 500` 的多半是普通数字（token 用量、计数），整个
-# 抹掉会把摘要里正常内容也删掉。只有「看着像凭据」的值才抹：至少 8 个字符、
-# 字母和数字混在一起（纯数字或纯单词的计数/标识符不动）。
+# 抹掉会把摘要里正常内容也删掉。只有「看着像凭据」的值才抹：至少 8 个字符且
+# 含字母（纯数字或纯标点的计数/标识符不动；纯字母的口令如 token=swordfish
+# 也要抹掉，所以不能要求必须混入数字）。
 _COMPACT_PRIVATE_GENERIC = re.compile(
     r"(?i)\b(?:token|secret)[\"']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"
-    r'"(?=[^"\n]*[A-Za-z])(?=[^"\n]*\d)[^"\n]{8,}"'
-    r"|'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)[^'\n]{8,}'"
-    r"|(?=[\w./+=-]*[A-Za-z])(?=[\w./+=-]*\d)[\w./+=-]{8,})"
+    r'"(?=[^"\n]*[A-Za-z])[^"\n]{8,}"'
+    r"|'(?=[^'\n]*[A-Za-z])[^'\n]{8,}'"
+    r"|(?=[\w./+=-]*[A-Za-z])[\w./+=-]{8,})"
 )
 
 
@@ -14665,16 +14772,51 @@ def _last_compact_offset(path: str) -> int | None:
     return last
 
 
-def _ensure_session_file_newline(path: str) -> bool:
-    """Make sure the JSONL ends on a line boundary after a kill or crash."""
+def _ensure_session_file_newline(path: str) -> "bool | str":
+    """Make sure the JSONL ends on a line boundary after a kill or crash.
+
+    崩溃可能留下两种残尾：缺换行（补一个就够）和半截 JSON 行（缺换行的补法
+    只会让下一批追加黏在残行后面，那行连同下一批一起永远解析失败）。所以
+    在补换行之前先看最后一行是不是完整 JSON：不完整就整行截掉——半截记录
+    本来就读不回来，截掉它才能让后续追加落在干净的行边界上。
+
+    返回 True（补了换行）/ "truncated"（截掉了残行）/ False（无需处理）。
+    """
     try:
-        with open(path, "rb+") as handle:
+        with _path_lock(path, lock_path=_path_lock_file(path)), open(path, "rb+") as handle:
             handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
                 return False
             handle.seek(-1, os.SEEK_END)
             if handle.read(1) == b"\n":
                 return False
+            # 尾行残缺判断：从文件尾往回找最后一个换行，取出完整尾行。
+            # 没有更早的换行说明整个文件就一行，起点取 0。
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            window = min(end, 1 << 20)
+            handle.seek(end - window)
+            chunk = handle.read(window)
+            newline = chunk.rfind(b"\n")
+            if newline < 0 and end > window:
+                # 尾行本身比扫描窗口还长（含图片 base64 的会话里很常见）。
+                # 看不到行首就无法判断它是不是半截，按“半截”截掉会毁掉一
+                # 条完整记录，所以只补换行——即使真是残行，它已经独占一行，
+                # 不会再把下一批追加黏上去。
+                handle.seek(0, os.SEEK_END)
+                handle.write(b"\n")
+                return True
+            tail_start = 0 if newline < 0 else newline + 1
+            tail = chunk[tail_start:]
+            try:
+                json.loads(tail.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # 半截 JSON：截掉残行。它前面的字节是上一行的 \n，截完文件
+                # 已经落在干净的行边界上，不要再补 \n（会多出空行）。
+                handle.truncate(end - len(tail))
+                handle.flush()
+                return "truncated"
+            handle.seek(0, os.SEEK_END)
             handle.write(b"\n")
             return True
     except OSError:
@@ -14793,8 +14935,9 @@ def load_session(
         except SessionError as exc:
             print(f"[session] {exc}", file=sys.stderr)
     if newline_fixed:
+        detail = "truncated a partial JSON line" if newline_fixed == "truncated" else "added the missing newline"
         print(
-            f"[session] fixed incomplete last line in {os.path.basename(path)}",
+            f"[session] repaired {os.path.basename(path)}: {detail}",
             file=sys.stderr,
         )
     messages.extend(loaded)
@@ -17066,17 +17209,31 @@ class SkillManager:
 
     # -- backups ---------------------------------------------------------- #
 
+    def _backup_prefix(self, name: str, scope: str) -> str:
+        """备份名的前缀：创建和清理共用同一个算方法。
+
+        name/scope 拼进文件名。正常路径下 name 是磁盘目录的 basename（不
+        含分隔符）、scope 只会是 user/workspace，但审批记录等外部来源可能
+        带进来奇怪字符——统一走 basename 兜底，保证备份永远落在
+        SKILL_BACKUP_DIR 自己的目录里，不往别处写。
+        """
+        safe_name = os.path.basename(str(name or "skill").strip()) or "skill"
+        safe_scope = os.path.basename(str(scope or "user").strip()) or "user"
+        return f"{safe_scope}-{safe_name}-"
+
     def _backup_path(self, name: str, scope: str) -> str:
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         return os.path.join(
             SKILL_BACKUP_DIR,
-            f"{scope}-{name}-{stamp}-{secrets.token_hex(2)}",
+            f"{self._backup_prefix(name, scope)}{stamp}-{secrets.token_hex(2)}",
         )
 
     def _prune_backups(self, name: str, scope: str) -> None:
         if not os.path.isdir(SKILL_BACKUP_DIR):
             return
-        prefix = f"{scope}-{name}-"
+        # 前缀必须和 _backup_path 用同一个算方法：否则名字带分隔符时备份能
+        # 写进去、却永远匹配不到，旧备份就一直堆着不清。
+        prefix = self._backup_prefix(name, scope)
         try:
             rows = [
                 entry
@@ -17087,11 +17244,18 @@ class SkillManager:
             return
         # 按修改时间取最新的几份：名字里带时间戳只到秒，后面跟的是随机
         # hex，同一秒里做两次备份时按名字排序等于掷硬币，可能把新的删了。
-        def stamp(entry: str) -> "tuple[int, str]":
+        # mtime_ns 在多数文件系统是纳秒级；粗粒度文件系统（FAT 等）上同
+        # 值时退回名称里的秒级时间戳，再退回条目名，保证稳定且新者优先。
+        def stamp(entry: str) -> "tuple[int, str, str]":
+            # 条目名形如 <scope>-<name>-YYYYmmdd-HHMMSS-<hex>，秒级时间戳
+            # 固定在倒数第二、第三段。
+            parts = entry.rsplit("-", 3)
+            name_stamp = parts[1] + "-" + parts[2] if len(parts) == 4 else ""
             try:
-                return (os.stat(os.path.join(SKILL_BACKUP_DIR, entry)).st_mtime_ns, entry)
+                stat = os.stat(os.path.join(SKILL_BACKUP_DIR, entry))
+                return (stat.st_mtime_ns, name_stamp, entry)
             except OSError:
-                return (0, entry)
+                return (0, name_stamp, entry)
 
         rows.sort(key=stamp, reverse=True)
         for entry in rows[SKILL_BACKUP_KEEP:]:
@@ -18183,7 +18347,11 @@ class BotStore:
             matches = [
                 os.path.join(self.root, entry)
                 for entry in self._entries()
-                if entry.endswith(f"-{target}.md")
+                # 精确切出末尾的 id 段再比对，不用后缀匹配：entry 形如
+                # <slug>-<id>.md（slug 里不会有 `-<8hex>` 形式的段，id 由
+                # _bot_filename 生成），rsplit 一次取到的就是 id。直接
+                # endswith(f"-{id}.md") 会把 slug 恰好以同串结尾的文件误认。
+                if entry.rsplit("-", 1)[-1] == f"{target}.md"
             ]
         if len(matches) != 1:
             return None
@@ -27060,6 +27228,7 @@ class McpHttpTransport:
     def _read_sse(self, response: Any, request_id: Any) -> dict[str, Any]:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
+        buffer_limit = 4 * 1024 * 1024
         while True:
             chunk = response.readline()
             if not chunk:
@@ -27082,6 +27251,12 @@ class McpHttpTransport:
                 if isinstance(message, dict) and "method" in message:
                     if self.on_notification is not None and "id" not in message:
                         self.on_notification(message)
+            # 恶意/异常的服务端可以一直发不带换行的数据，无上限的 buffer
+            # 会把客户端内存拖爆；到上限直接断开报错。
+            if len(buffer) > buffer_limit:
+                raise McpError(
+                    f"MCP {self.name}: event-stream line exceeds {buffer_limit} bytes"
+                )
         raise McpError("MCP HTTP stream ended before the response")
 
     def request(
@@ -27186,27 +27361,30 @@ class McpManager:
     def _start_server(self, name: str) -> None:
         config = self.configs.get(name) or {}
         if not self.enabled or not config.get("enabled", True):
-            self.states[name] = self._disabled_state(name)
+            with self._lock:
+                self.states[name] = self._disabled_state(name)
             return
         try:
             transport, tools, capabilities = self._connect(name, config)
-            self.states[name] = {
-                "name": name,
-                "status": "connected",
-                "tools": tools,
-                "capabilities": capabilities,
-                "error": "",
-                "transport": transport,
-            }
+            with self._lock:
+                self.states[name] = {
+                    "name": name,
+                    "status": "connected",
+                    "tools": tools,
+                    "capabilities": capabilities,
+                    "error": "",
+                    "transport": transport,
+                }
         except Exception as exc:
-            self.states[name] = {
-                "name": name,
-                "status": "failed",
-                "tools": [],
-                "capabilities": {},
-                "error": str(exc),
-                "transport": None,
-            }
+            with self._lock:
+                self.states[name] = {
+                    "name": name,
+                    "status": "failed",
+                    "tools": [],
+                    "capabilities": {},
+                    "error": str(exc),
+                    "transport": None,
+                }
             print(
                 f"warning: mcp server {name!r} failed: {exc}",
                 file=sys.stderr,
@@ -27223,6 +27401,9 @@ class McpManager:
                     transport.close()
                 except Exception:
                     pass
+                # 关掉后清掉引用，避免 logs_text/restart 拿到死对象。
+                with self._lock:
+                    state["transport"] = None
 
     def set_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -27260,6 +27441,8 @@ class McpManager:
                     transport.close()
                 except Exception:
                     pass
+                with self._lock:
+                    state["transport"] = None
         self.configs[name] = config
         if self.enabled:
             self._start_server(name)
@@ -27782,6 +27965,8 @@ class McpManager:
                 transport.close()
             except Exception:
                 pass
+            with self._lock:
+                state["transport"] = None
         self._start_server(server)
         state = self.states.get(server) or {}
         return f"{server}: {state.get('status', 'unknown')}" + (
@@ -28570,6 +28755,7 @@ class _WinConPty:
 
         self.ctypes = ctypes
         self._closed = False
+        self._pipe_broken = False
         self._attr_buffer: Any = None
         self._attr_list: Any = None
         self._hpc: Any = None
@@ -28805,6 +28991,9 @@ class _WinConPty:
             self._output_read, None, 0, None,
             ctypes.byref(available), None,
         ):
+            # 管道断了（子进程退出）和"暂时没数据"要区分开：前者让调用方
+            # 走会话收尾，不能当成无输出一直空转。
+            self._pipe_broken = True
             return b""
         if not available.value:
             return b""
@@ -28818,24 +29007,35 @@ class _WinConPty:
             ctypes.byref(read),
             None,
         ):
+            self._pipe_broken = True
             return b""
         return buffer.raw[:read.value]
+
+    @property
+    def pipe_broken(self) -> bool:
+        """True once ReadFile/PeekNamedPipe reported a broken pipe."""
+        return bool(getattr(self, "_pipe_broken", False))
 
     def write(self, data: bytes) -> None:
         if self._closed or self._input_write is None:
             raise ToolError("terminal is not running")
         ctypes = self.ctypes
-        written = ctypes.c_uint32(0)
-        if not self.k32.WriteFile(
-            self._input_write,
-            ctypes.c_char_p(data),
-            len(data),
-            ctypes.byref(written),
-            None,
-        ):
-            raise ToolError("cannot write to terminal")
-        if written.value != len(data):
-            raise ToolError("cannot write all terminal input")
+        # WriteFile 对慢速 conpty（大段粘贴/多字节序列）可能只写入一部分，
+        # 循环把剩余字节补写完，而不是直接报错丢输入。
+        view = memoryview(data)
+        while view:
+            written = ctypes.c_uint32(0)
+            if not self.k32.WriteFile(
+                self._input_write,
+                ctypes.c_char_p(bytes(view)),
+                len(view),
+                ctypes.byref(written),
+                None,
+            ):
+                raise ToolError("cannot write to terminal")
+            if written.value <= 0:
+                raise ToolError("cannot write all terminal input")
+            view = view[written.value :]
 
     def exited(self) -> bool:
         if self._process is None:
@@ -29038,11 +29238,12 @@ class TerminalSession:
                     break
                 if chunk:
                     self._append_output(chunk)
-                if win.exited():
+                if win.exited() or win.pipe_broken:
                     # ConPTY can still have several pipe buffers queued after
                     # the shell exits. Drain until the pipe is empty (or a
                     # short grace period expires) so the final prompt/output is
-                    # not dropped.
+                    # not dropped. 管道断了（ReadFile 报错）同样只做收尾排水，
+                    # 不再按"无输出"每 20ms 空转。
                     deadline = time.monotonic() + 0.35
                     while time.monotonic() < deadline:
                         try:
@@ -30643,10 +30844,10 @@ class FileToolsMixin:
             raise ToolError('symbols must be a list of 1-32 names')
         full = self._resolve(path)
         try:
+            if not os.path.isfile(full):
+                raise ToolError(f"not a file: {self._display(full)}")
             if os.path.getsize(full) > 10 * 1024 * 1024:
                 raise ToolError('source exceeds 10 MiB; use search')
-            if not os.path.isfile(full) or os.path.getsize(full) > 10 * 1024 * 1024:
-                raise ToolError('expected source file <= 10 MiB')
             with open(full, encoding='utf-8-sig') as handle:
                 source = handle.read()
             lang = _source_language(full, source, language)
@@ -30942,6 +31143,10 @@ class FileToolsMixin:
                 )
             except ToolError as exc:
                 # 单个文件出错不影响其余文件，把原因就地写出来
+                chunks.append(f"=== {raw_path} ===\n(error: {exc})")
+            except OSError as exc:
+                # read_file 内部已把可预期的错误归成 ToolError；这里的裸
+                # OSError（权限拒绝/被并发删除等）同样不该打断整批读取。
                 chunks.append(f"=== {raw_path} ===\n(error: {exc})")
         return "\n".join(chunks)
 
@@ -40171,6 +40376,24 @@ def resolve_schedule_api_key(raw: dict[str, Any]) -> str:
                     return key
     env_key = os.environ.get("OPENAI_API_KEY")
     if env_key:
+        # 这个 key 是给「默认官方网关」申请的凭据，只应发回同源地址：任务
+        # 显式配了 base_url 时，它必须命中某个已保存连接或官方预设，否则
+        # 任何第三方地址（甚至是任务文件里被改过的值）都能白拿这把 key。
+        # 任务没配 base_url 时跟随调度器当前连接，天然同源。
+        task_base = str(raw.get("base_url") or "").strip()
+        if task_base:
+            try:
+                stored_connections = load_config(None).get("connections") or {}
+            except ConfigError:
+                stored_connections = {}
+            allowed = set()
+            for stored in stored_connections.values():
+                if isinstance(stored, dict):
+                    allowed.add(str(stored.get("base_url") or "").strip())
+            for preset in PROVIDER_PRESETS.values():
+                allowed.update(str(u).strip() for u in (preset.get("base_urls") or {}).values())
+            if task_base not in allowed:
+                return ""
         return env_key
     return ""
 
@@ -42220,12 +42443,14 @@ def _run_turn_impl(
     turn_budget = budget
     if turn_budget is None:
         cfg = workspace.budget_config if isinstance(workspace.budget_config, dict) else {}
-        # 模型调用上限只有一个来源：budget.max_model_calls。调用方传的
-        # max_model_calls 是它的简写，config 里写了值时以 config 为准。
+        # 模型调用上限：调用方显式传了非零值就以它为准（例如调度任务的
+        # max_steps、子代理的步数预算）；没传（0 = 未指定）才落到 config
+        # 的 budget.max_model_calls。反过来的话 config 里写的值会悄悄盖掉
+        # 调用方每次任务特意传入的上限。
         turn_budget = TurnBudget(
             max_seconds=cfg.get("max_seconds", 0),
             max_tool_calls=cfg.get("max_tool_calls", 0),
-            max_model_calls=cfg.get("max_model_calls", 0) or max_model_calls,
+            max_model_calls=max_model_calls or cfg.get("max_model_calls", 0),
         )
     budget_exceeded = {"reason": ""}
     plan_reminders = 0
@@ -49663,6 +49888,24 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
      折行（上面已有 pre-wrap + break-word），高度让它自然撑开。 */
   overflow: visible;
 }
+/* 用量行（每轮结束时的一行 [usage]）：纯信息，不是对话内容，也不是命令
+   输出，所以不套 .tool 那张卡片——深色底 + 边框 + 粗竖线会比正文还抢镜。
+   只要一行小字：最小字号、最淡的灰、无背景无边框，读得到就行。 */
+.usage-line {
+  align-self: flex-start;
+  max-width: var(--msg-max);
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--text-faint);
+  font-size: var(--fs-2xs);
+  font-family: var(--font-mono);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 /* 工具块（L1）：左侧竖线把它和对话消息分开，标题行分三段（工具名/参数/状态）。
    竖线从 --divider-soft 提到 --border-strong：之前涂得和白底差不多，
    展开的工具有几条完全看不出来。 */
@@ -53872,6 +54115,13 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 </div>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
+// token 从 URL 进来后立刻把 query 从地址栏抹掉：带 token 的 URL 一旦被复制、
+// 收藏或经 Referer 带到外链，凭据就泄出去了。抹掉不影响本页已读到的值。
+if (token && window.history && window.history.replaceState) {
+  try {
+    window.history.replaceState(null, "", location.pathname + location.hash);
+  } catch (err) { /* file:// 等场景可能抛错，留着 query 不致命 */ }
+}
 // The session this tab is looking at. Each browser tab has its own value, so
 // two tabs are two independent conversations; the server keeps them apart by
 // this id. A brand new conversation already has its final id (the transcript
@@ -56159,7 +56409,7 @@ function tcAgentCard(parent, a, sid, r, opts={}) {
   for(const e of notes) tcNode(d,'div',`${tcLabels[e.kind]||e.kind} ${e.detail}`,'tc-trace-note');
   if(a.result) {
     tcNode(d,'pre',a.result);
-    tcButton(d,'复制结果',()=>navigator.clipboard.writeText(a.result).catch(()=>statusEl.textContent='复制失败'));
+    tcButton(d,'复制结果',()=>copyText(a.result).then(ok=>{if(!ok)statusEl.textContent='复制失败'}));
   }
 }
 function tcAgents(r,sid) {
@@ -56965,6 +57215,19 @@ function addLine(cls, text) {
   div.textContent = text;
   logEl.appendChild(div);
   // 尊重用户的滚动位置：翻看历史时新插入的行不应该把页面拽回底部。
+  scrollLog();
+  return div;
+}
+
+// 用量行：[usage] 前缀不需要（位置本身就说明它是什么），分隔符从 " | " 换成
+// " · "——“必须小、不抢眼”，但不能丢信息。文本内容之外的排版在 .usage-line。
+function addUsageLine(text) {
+  const raw = String(text || "").replace(/^\[usage\]\s*/, "").trim();
+  if (!raw) return null;
+  const div = document.createElement("div");
+  div.className = "usage-line";
+  div.textContent = raw.split(/\s+\|\s+/).join(" · ");
+  logEl.appendChild(div);
   scrollLog();
   return div;
 }
@@ -59037,26 +59300,33 @@ function closeContextModal() {
   contextRequestSeq += 1;
 }
 
+async function copyText(text) {
+  const value = String(text ?? "");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (err) { /* 权限被拒 / 非安全上下文，回退 */ }
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch (err) {
+    return false;
+  }
+}
+
 async function copyContextText() {
   if (!contextText) return;
-  try {
-    await navigator.clipboard.writeText(contextText);
-    if (contextStatusEl) contextStatusEl.textContent = "已复制";
-  } catch (err) {
-    try {
-      const area = document.createElement("textarea");
-      area.value = contextText;
-      area.style.position = "fixed";
-      area.style.left = "-9999px";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      area.remove();
-      if (contextStatusEl) contextStatusEl.textContent = "已复制";
-    } catch (fallback) {
-      if (contextStatusEl) contextStatusEl.textContent = "复制失败: " + String(fallback);
-    }
-  }
+  const ok = await copyText(contextText);
+  if (contextStatusEl) contextStatusEl.textContent = ok ? "已复制" : "复制失败";
 }
 
 if (contextTabsEl) {
@@ -60680,16 +60950,10 @@ if (gitResultModalEl) {
   document.getElementById("git-result-ok").onclick = gitResultClose;
   gitResultCopyEl.onclick = async () => {
     const status = document.getElementById("git-result-status");
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(gitResultLastOutput);
-      } else {
-        throw Error("这个环境不支持剪贴板");
-      }
-      if (status) status.textContent = "已复制 " + gitResultLastOutput.length + " 个字符";
-    } catch (err) {
-      if (status) status.textContent = "复制失败：" + (err && err.message || err);
-    }
+    const ok = await copyText(gitResultLastOutput);
+    if (status) status.textContent = ok
+      ? "已复制 " + gitResultLastOutput.length + " 个字符"
+      : "复制失败：浏览器不允许访问剪贴板";
   };
 }
 
@@ -65347,7 +65611,12 @@ if (notifyBrowserToggleEl) notifyBrowserToggleEl.onchange = async () => {
   }
   if (permission !== "granted") {
     notifyBrowserToggleEl.checked = false;
-    statusEl.textContent = "浏览器没给通知权限（可以在地址栏左侧的网站设置里重新允许）";
+    // 非安全上下文（http:// + 非 localhost，地址栏标 Not secure）下浏览器直接
+    // 拒掉通知权限，去网站设置里允许也没用——那种情况得说清真正的原因，不然
+    // 用户会一直在设置里白折腾。
+    statusEl.textContent = window.isSecureContext
+      ? "浏览器没给通知权限（可以在地址栏左侧的网站设置里重新允许）"
+      : "HTTP 明文页面拿不到通知权限：改用 https 或 http://127.0.0.1（SSH 隧道）打开";
     return;
   }
   browserNotifyOn = true;
@@ -66549,7 +66818,7 @@ connFormatEl.onchange = () => {
 connBaseEl.onchange = () => {
   if (loadingConnectionForm) return;
   // 手动换了地址，上一家服务的模型名多半已经作废，而换服务商/协议那两条路
-  // 都会重置模型，这里漏了就容易存下 provider=minimax、model=deepseek-flash
+  // 都会重置模型，这里漏了就容易存下 provider=minimax、model=deepseek-v4-flash
   // 这种自相矛盾的组合。重新拉一次列表，至少让模型下拉反映新地址上真实
   // 可用的模型。
   resetFetchedModels();
@@ -69777,7 +70046,7 @@ function dispatchStreamEvent(event, sessionId) {
       if (event.data && typeof event.data.window === 'number') renderContextMeter(event.data);
       else renderUsageMeter(event.text);
     }
-    addLine("tool", event.text);
+    addUsageLine(event.text);
   }
   else if (event.type === "approval") {
     finishStreamBubble();
@@ -73915,6 +74184,53 @@ class WebApp:
         return app
 
 
+_LOOPBACK_BIND_HOSTS = {"", "127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def _is_loopback_bind(bind_host: str) -> bool:
+    """监听地址是不是回环（含缺省）。非回环部署才需要放宽 Host 白名单。"""
+    host = str(bind_host or "").strip().lower()
+    if host in _LOOPBACK_BIND_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_without_port(raw: str) -> str:
+    """把 Host 头的值归一成裸主机名：小写、去端口、去 IPv6 方括号。"""
+    host = str(raw or "").strip().lower()
+    if host.startswith("[") and "]" in host:
+        return host[1 : host.index("]")]
+    if host.count(":") == 1:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+def _web_allowed_hosts(bind_host: str) -> frozenset[str]:
+    """Host 头白名单：回环、本机名及其解析结果、实际监听地址、环境变量声明的域名。"""
+    allowed = {"127.0.0.1", "localhost", "::1", "[::1]"}
+    host = str(bind_host or "").strip().lower()
+    if host and host not in ("0.0.0.0", "::", "[::]", "*"):
+        allowed.add(host)
+        allowed.add(host.strip("[]"))
+    try:
+        hostname = socket.gethostname().lower()
+        allowed.add(hostname)
+        for info in socket.getaddrinfo(hostname, None):
+            allowed.add(str(info[4][0]).lower())
+    except OSError:
+        pass
+    # 反向代理（nginx/caddy 默认转发 Host: <域名>）和自定义域名本机无从得知，
+    # 只能由用户显式声明，不然升级后这类部署会全部 403。
+    for item in os.environ.get(WEB_ALLOWED_HOSTS_ENV, "").replace(";", ",").split(","):
+        value = _host_without_port(item)
+        if value:
+            allowed.add(value)
+    return frozenset(allowed)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "benben-agent"
 
@@ -74138,10 +74454,51 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return secrets.compare_digest(value.encode("utf-8"), token_bytes)
 
+    def _token_cookie_name(self) -> str:
+        return _web_token_cookie_name(getattr(self.app, "bound_port", 0))
+
+    def _cookie_tokens(self) -> list[str]:
+        """所有名为本站鉴权 cookie 的值。
+
+        同名的 cookie 可能有多条（不同 Path、或旧版本残留的死 cookie），
+        只认第一条的话，一条废值排在前就会把好 cookie 挡住。
+        """
+        wanted = self._token_cookie_name()
+        raw = self.headers.get("Cookie") or ""
+        values: list[str] = []
+        for part in raw.split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name == wanted:
+                values.append(unquote(value.strip()))
+        return values
+
+    def _authorized_cookie(self) -> bool:
+        """鉴权 cookie 任一条对得上就通过。"""
+        if not self.app.token_bytes:
+            return True
+        return any(self._authorized(value) for value in self._cookie_tokens())
+
+    def _token_cookie_header(self) -> str:
+        """下发鉴权 cookie。不给 Max-Age：跟随浏览器会话，和服务重启后换 token 一致。"""
+        return (
+            f"{self._token_cookie_name()}={quote(self.app.token, safe='')}; "
+            "Path=/; HttpOnly; SameSite=Strict"
+        )
+
+    def _authorized_request(self) -> bool:
+        """X-Token 头或鉴权 cookie 任一对得上就算通过。
+
+        页面首次是用 ?token= 打开的，之后前端会把 URL 上的 token 抹掉（防
+        复制/收藏/Referer 泄露）。刷新时浏览器只带回 cookie，所以二者都得认。
+        """
+        if not self.app.token_bytes:
+            return True
+        if self._authorized(self.headers.get("X-Token")):
+            return True
+        return self._authorized_cookie()
+
     def _check_token(self) -> bool:
-        app = self.app
-        token = app.token
-        if not self._authorized(self.headers.get("X-Token")):
+        if not self._authorized_request():
             self._error(403, "invalid or missing token")
             return False
         return True
@@ -74524,10 +74881,53 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _host_allowed(self) -> bool:
+        """Host 头必须在白名单里，挡 DNS rebinding。
+
+        rebinding 攻击里 Origin 和 Host 都是攻击者域名，`_same_origin` 的
+        对比天然相等，防不住它。白名单只认回环地址、本机名、本机网卡地址、
+        实际监听的地址（去掉端口、去括号的 IPv6）和
+        `BENBEN_WEB_ALLOWED_HOSTS` 里显式声明的域名，其他一律 403。Host
+        缺失也放行：HTTP/1.0 客户端和测试套件不发这个头，浏览器总是发。
+        """
+        raw = (self.headers.get("Host") or "").strip()
+        if not raw:
+            return True
+        host = _host_without_port(raw)
+        if host in self._allowed_hosts():
+            return True
+        # 监听非回环地址（--host 0.0.0.0 / 指定网卡）时，用户可能用任意一张
+        # 网卡的 IP 访问，而网卡地址没法在进程启动时枚举穷尽（Docker、VPN、
+        # 热插网线都会变）。此时改为按形状判断：IP 字面量放行，域名不放行
+        # —— rebinding 用的必然是一个被攻击者控制的域名。
+        if _is_loopback_bind(getattr(self.app, "bind_host", "")):
+            return False
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return True
+
+    def _allowed_hosts(self) -> frozenset[str]:
+        cached = getattr(self.app, "allowed_hosts", None)
+        if cached is None:
+            # 白名单算一次就够：每请求做一次 getaddrinfo 在 macOS 上可能是
+            # 几十毫秒的阻塞解析。首请求时 app.bind_host 已就位。
+            cached = _web_allowed_hosts(getattr(self.app, "bind_host", "") or "")
+            self.app.allowed_hosts = cached
+        return cached
+
     def _dispatch_inner(self, method: str) -> None:
         app = self.app
         registry = app.registry
         router = app.router
+        if not self._host_allowed():
+            self._error(
+                403,
+                "host header not allowed"
+                f" (set {WEB_ALLOWED_HOSTS_ENV} to allow a proxy/custom domain)",
+            )
+            return
         registry.evict_idle()
         parsed = urlparse(self.path)
         if method == "POST" and not self._same_origin():
@@ -74595,15 +74995,23 @@ def route_get_root(self, request):
     parsed = request.parsed
     payload = request.body
     supplied = (parse_qs(parsed.query).get("token") or [""])[0]
-    if not self._authorized(supplied):
+    # query 里的 token 或者已下发的 cookie 都可以。后者是刷新/收藏重进的路：
+    # 前端拿到 token 后会把地址栏的 query 抹掉，此时只剩 cookie 能证明身份。
+    query_ok = bool(supplied) and self._authorized(supplied)
+    if not (query_ok or self._authorized_cookie()):
         self._send(403, "invalid or missing token\n", "text/plain; charset=utf-8")
         return
     # 页面内嵌了全部 CSS/JS：重启服务后浏览器若用缓存，看到的还是旧界面。
+    headers = {"Cache-Control": "no-store", "Content-Security-Policy": WEB_CSP}
+    # 只在 URL 里的 token 真的证明过身份时下发 cookie（刷新就靠它）；
+    # 已经靠 cookie 进来的请求没必要每次都重发一份 Set-Cookie。
+    if app.token_bytes and query_ok:
+        headers["Set-Cookie"] = self._token_cookie_header()
     self._send(
         200,
         WEB_HTML,
         "text/html; charset=utf-8",
-        {"Cache-Control": "no-store", "Content-Security-Policy": WEB_CSP},
+        headers,
     )
     return
 
@@ -80252,28 +80660,42 @@ class _AnsiScreen:
                     return None
                 time.sleep(0.005)
         deadline = None if timeout is None else time.monotonic() + timeout
+        # 多字节 UTF-8（中文等）会分成多次 read 到达，逐字节 decode 会把每
+        # 个字节都变成 U+FFFD。增量解码器缓存住不完整的序列，凑齐才返回。
+        if not hasattr(self, "_utf8_decoder") or self._utf8_decoder is None:
+            self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            self._utf8_buffer = ""
+        # 先吐上一次 read 里多解出来的字符。timeout=None 是阻塞语义：不先看
+        # 缓冲区的话，这些已经拿到手的字符要等下一次按键/EOF 才回得去。
+        if self._utf8_buffer:
+            key, self._utf8_buffer = self._utf8_buffer[0], self._utf8_buffer[1:]
+            return key
         while True:
             wait = 0.05
             if deadline is not None:
                 wait = min(wait, max(0.0, deadline - time.monotonic()))
                 if wait <= 0:
+                    # 超时但缓冲里已有解出的字符：先返回字符，超时留到下次。
+                    if self._utf8_buffer:
+                        key, self._utf8_buffer = self._utf8_buffer[0], self._utf8_buffer[1:]
+                        return key
                     return None
             try:
                 ready, _w, _x = select.select([self._fd], [], [], wait)
             except (OSError, ValueError):
                 return None
             if not ready:
-                return None
+                continue
             try:
-                data = os.read(self._fd, 1)
+                data = os.read(self._fd, 1024)
             except OSError:
                 return None
             if not data:
                 return None
-            try:
-                return data.decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001
-                return data.decode("latin-1", "replace")
+            self._utf8_buffer += self._utf8_decoder.decode(data)
+            if self._utf8_buffer:
+                key, self._utf8_buffer = self._utf8_buffer[0], self._utf8_buffer[1:]
+                return key
 
 
 class _AnsiCursesModule:
@@ -83469,6 +83891,8 @@ def run_web(
         require_token=require_token,
     )
     Handler.app = app
+    # Host 白名单要放行实际绑定的地址（非回环部署时用户会用机器 IP 访问）。
+    app.bind_host = str(host or "").strip().lower()
     token = app.token
     workspace = app.workspace
     defaults = app.defaults
@@ -83615,6 +84039,9 @@ def run_web(
         print(f"error: cannot bind {host}:{port}: {exc}", file=sys.stderr)
         return 1
     bound_port = server.server_address[1]
+    # 鉴权 cookie 的名字带端口，多实例各存各的不互相覆盖（app 建好时还不知道
+    # 最终端口，--port 0 由内核分配，只能绑定之后补上）。
+    app.bound_port = bound_port
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     suffix = f"?token={token}" if token else ""
     print(f"web ui: http://{display_host}:{bound_port}/{suffix}", flush=True)
@@ -83661,6 +84088,12 @@ def run_web(
                 f"[web] warning: listening on {host} over plain HTTP; anyone who can "
                 "reach this port and obtain the URL token can use the agent; "
                 "prefer an SSH tunnel or a TLS reverse proxy",
+                file=sys.stderr,
+            )
+            print(
+                "[web] note: the auth cookie name carries this port, but cookies are "
+                "scoped to the host — other services on this machine serving the same "
+                "host can still receive it",
                 file=sys.stderr,
             )
         else:
@@ -84232,6 +84665,7 @@ def main(argv: list[str] | None = None) -> int:
         "--no-web-token",
         dest="web_token",
         action="store_false",
+        default=None,
         help="do not require a web token (default: on)",
     )
     parser.add_argument(

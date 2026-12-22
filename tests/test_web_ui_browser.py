@@ -809,6 +809,23 @@ CHECK = r'''
   const inputBox=inputEl.closest('.composer-box').getBoundingClientRect();
   check(Math.abs(btn.left-inputBox.left)<1 && Math.abs(meter.right-inputBox.right)<1,'任务中心和用量未对齐输入框两侧');
   check(!ctxMeterEl.hidden && Math.abs(bar.right-meter.right)<1 && btn.right<meter.left && Math.abs(btn.top+btn.height/2-meter.top-meter.height/2)<1,'用量未与任务中心同行靠右');
+  // 每轮结束落进对话流的那行用量：应该是小字，不是 .tool 卡片（深底 + 边框 +
+  // 粗竖线比正文还抢眼）。信息不能丢，只是不再占焦点。
+  {
+    const savedKids=[...logEl.children];
+    const usageNode=addUsageLine('[usage] in:9494 | cached:9472 | new:22 | hit:99% | think:301ms/39ms ttft:341ms | ctx:0%(9601/1000000)');
+    check(usageNode && usageNode.classList.contains('usage-line'),'用量行应是小字行而不是 .tool 卡片');
+    check(logEl.lastElementChild===usageNode,'用量行没进对话流');
+    check(!usageNode.textContent.includes('[usage]') && !usageNode.textContent.includes('|')
+      && usageNode.textContent.includes('in:9494') && usageNode.textContent.includes('ttft:341ms')
+      && usageNode.textContent.includes('ctx:0%(9601/1000000)'),'用量行文本变形：'+usageNode.textContent);
+    const usageStyle=getComputedStyle(usageNode);
+    check(parseFloat(usageStyle.fontSize)<=10.5,'用量行字号不是最小的：'+usageStyle.fontSize);
+    check(parseFloat(usageStyle.borderLeftWidth)===0 && (usageStyle.backgroundColor==='rgba(0, 0, 0, 0)'||usageStyle.backgroundColor==='transparent'),
+      '用量行不该有卡片边框/底色：'+usageStyle.borderLeftWidth+' '+usageStyle.backgroundColor);
+    usageNode.remove();
+    check(logEl.children.length===savedKids.length,'用量行没清理干净');
+  }
   toggle.click();await tick();check(!tcPanel.hidden && toggle.getAttribute('aria-expanded')==='true','按钮未展开');
   toggle.click();await tick();check(tcPanel.hidden && toggle.getAttribute('aria-expanded')==='false','再次点击未收起');
   toggle.click();await tick();
@@ -3199,6 +3216,84 @@ CHECK = r'''
       box.open = savedOpen;
       api = savedApi;
     }
+    // 非安全上下文下浏览器直接拒通知权限，提示要说清真正原因（换 https 或
+    // 127.0.0.1），别让人去网站设置里白折腾；安全上下文保持原来的文案。
+    {
+      const savedNotification = window.Notification;
+      const savedSecure = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+      const savedNotifyChecked = notifyBrowserToggleEl.checked;
+      function DeniedNotification() {}
+      DeniedNotification.permission = 'denied';
+      DeniedNotification.requestPermission = async () => 'denied';
+      window.Notification = DeniedNotification;
+      try {
+        Object.defineProperty(window, 'isSecureContext', {value: false, configurable: true});
+        notifyBrowserToggleEl.checked = true;
+        await notifyBrowserToggleEl.onchange();
+        check(notifyBrowserToggleEl.checked === false, '拿不到通知权限时开关应该弹回去');
+        check(/https|127\.0\.0\.1/.test(statusEl.textContent),
+          '非安全上下文下的通知提示没说清原因：' + statusEl.textContent);
+        Object.defineProperty(window, 'isSecureContext', {value: true, configurable: true});
+        notifyBrowserToggleEl.checked = true;
+        await notifyBrowserToggleEl.onchange();
+        check(statusEl.textContent.includes('网站设置'),
+          '安全上下文下的通知提示变形了：' + statusEl.textContent);
+      } finally {
+        window.Notification = savedNotification;
+        if (savedSecure) Object.defineProperty(window, 'isSecureContext', savedSecure);
+        notifyBrowserToggleEl.checked = savedNotifyChecked;
+      }
+    }
+    // 非安全上下文（http:// + 非 localhost，地址栏标 Not secure）：
+    // navigator.clipboard 是 undefined，直接 navigator.clipboard.writeText(...)
+    // 会同步抛 TypeError，后面的 .catch 根本走不到。copyText 要能回退到
+    // textarea + execCommand("copy")，否则按钮点了没任何反应。
+    {
+      const savedClip = navigator.clipboard;
+      const savedExec = document.execCommand;
+      let execCalls = 0;
+      let execValue = "";
+      Object.defineProperty(navigator, "clipboard", {value: undefined, configurable: true});
+      document.execCommand = (cmd) => {
+        execCalls += 1;
+        const area = document.querySelector('textarea[style*="-9999px"]');
+        if (area) execValue = area.value;
+        return cmd === "copy";
+      };
+      try {
+        const ok = await copyText("你好，剪贴板");
+        check(ok === true, "非安全上下文下 copyText 没回退成功：" + ok);
+        check(execCalls === 1 && execValue === "你好，剪贴板",
+          "没有用 execCommand 复制：" + execCalls + " / " + execValue);
+        check(!document.querySelector('textarea[style*="-9999px"]'),
+          "回退用的 textarea 没清理");
+        // execCommand 也不支持时：返回 false，让调用方给出提示，不抛异常
+        document.execCommand = () => { throw Error("execCommand unsupported"); };
+        const failed = await copyText("x");
+        check(failed === false, "execCommand 抛错时 copyText 不该冒泡：" + failed);
+        // clipboard 存在但 writeText 被拒（权限/无焦点的常见情形）→ 也要回退
+        Object.defineProperty(navigator, "clipboard", {
+          value: {writeText: async () => { throw Error("NotAllowedError"); }},
+          configurable: true,
+        });
+        execCalls = 0;
+        document.execCommand = (cmd) => { execCalls += 1; return cmd === "copy"; };
+        const fellBack = await copyText("y");
+        check(fellBack === true && execCalls === 1,
+          "writeText 被拒后没回退：" + fellBack + " / " + execCalls);
+      } finally {
+        Object.defineProperty(navigator, "clipboard", {value: savedClip, configurable: true});
+        document.execCommand = savedExec;
+        document.querySelectorAll('textarea[style*="-9999px"]').forEach((el) => el.remove());
+      }
+      // 三处复制入口都要走这个助手，不能再裸调 navigator.clipboard
+      const bareCalls = [...document.scripts]
+        .map((s) => s.textContent || "")
+        .join("\n")
+        .split("navigator.clipboard.writeText(").length - 1;
+      check(bareCalls === 1,
+        "除了 copyText 自己，不应再裸调 navigator.clipboard.writeText：" + bareCalls);
+    }
     // 列宽是自适应的（不是写死 736）：主区变宽它要跟着长，封顶 62rem（992px）。
     {
       const m = document.querySelector('main');
@@ -3474,8 +3569,40 @@ CHECK = r'''
 '''
 
 
+def find_chrome():
+    """找可用的 Chrome/Chromium 可执行文件，找不到返回 None。
+
+    除了 PATH，还要看各平台的默认安装位置：GitHub 托管的 macOS/Windows
+    runner 预装了 Chrome，只是不在 PATH 里，只看 which 的话那些平台永远
+    是跳过状态。
+    """
+    for name in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = []
+    if os.name == 'nt':
+        for base in (os.environ.get('PROGRAMFILES'), os.environ.get('PROGRAMFILES(X86)'),
+                     os.environ.get('LOCALAPPDATA')):
+            if base:
+                candidates.append(os.path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+        candidates.append(r'C:\Program Files\Google\Chrome\Application\chrome.exe')
+        candidates.append(r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')
+    else:
+        candidates.extend([
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+            os.path.expanduser('~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+            '/snap/bin/chromium',
+        ])
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def main():
-    chrome = shutil.which('google-chrome') or shutil.which('chromium')
+    chrome = find_chrome()
     if not chrome:
         print('SKIP: 未安装 Chrome')
         return

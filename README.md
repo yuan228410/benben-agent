@@ -10,7 +10,7 @@ export OPENAI_API_KEY=sk-...
 python3 benben-agent.py "列出当前目录，并总结这些文件是做什么的"
 ```
 
-默认地址和模型由 `benben-agent.py` 里的 `DEFAULT_BASE_URL` / `DEFAULT_MODEL` 决定，代码当前是 `https://api.deepseek.com/v1` 和 `deepseek-flash`。也可以用 `OPENAI_BASE_URL` / `OPENAI_MODEL` 环境变量覆盖。
+默认地址和模型由 `benben-agent.py` 里的 `DEFAULT_BASE_URL` / `DEFAULT_MODEL` 决定，代码当前是 `https://api.deepseek.com/v1` 和 `deepseek-v4-flash`。也可以用 `OPENAI_BASE_URL` / `OPENAI_MODEL` 环境变量覆盖。
 
 换其他网关、模型或 key：
 
@@ -286,7 +286,7 @@ Windows 乱码处理：
 | `prompt` | 无 | 一次性任务；省略则进入交互模式 |
 | `--base-url` | `$OPENAI_BASE_URL` 或 `https://api.deepseek.com/v1` | 接口地址，末尾的 `/v1` 由此参数给出 |
 | `--api-key` | `$OPENAI_API_KEY` | DeepSeek key，也可用环境变量或此参数提供 |
-| `-m, --model` | `$OPENAI_MODEL` 或 `deepseek-flash` | 模型名 |
+| `-m, --model` | `$OPENAI_MODEL` 或 `deepseek-v4-flash` | 模型名 |
 | `--api-format` | `openai-chat-completions` | `openai-chat-completions`（`/chat/completions`）、`openai-responses`（`/responses`）、`anthropic-messages`（`/v1/messages`）、`gemini-generate-content`（Gemini 原生 `generateContent`）；默认值可在代码顶部 `DEFAULT_API_FORMAT` 修改 |
 | `--anthropic-version` | `2023-06-01` | Anthropic API 版本头 |
 | `--anthropic-auth` | `x-api-key` | Anthropic 认证方式：`x-api-key` 或 `bearer` |
@@ -380,7 +380,7 @@ Windows 乱码处理：
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
 | `notifications` | `{enabled:true, desktop:false, sound:true, min_seconds:30}` | 长任务完成通知（`sound` 控制提示音）；配置/Web/CLI `/notifications` |
-| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90}` | trace/checkpoint/通知/计划/Goal/审计保留天数，`0` 不自动清理；仅配置文件/Web |
+| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90, lock_days:30}` | trace/checkpoint/通知/计划/Goal/审计/锁文件保留天数，`0` 不自动清理；`lock_days` 清的是 `~/.benben-agent/locks` 下按 realpath 命名的跨进程锁（会话一个、被改过的文件一个），正被持有的锁跳过不删；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
@@ -1373,6 +1373,8 @@ Web 端点击「+ 新建」会打开工作空间对话框，默认填当前全�
 | `req:` | 时间 | 非流式请求总耗时；没有 token 级首字，不伪装成 `ttft` |
 | `ctx:` | `percent%(tokens/window)` | 下一轮上下文占用；以最后一次真实 prompt token 为锚点，加上本轮输出和本地估算增量。没有可用基线时才回退到字符估算并带 `~`，如 `ctx:5%(~50000/1000000)` |
 | `total:` | `Nx` / `in` / `hit` / `out` / [`reasoning`] / `tokens` | 本次回答内所有模型调用的累计；`Nx` 是调用次数，`tokens = in + out` |
+
+Web 端这行落在对话流里时降级成一行小字（`.usage-line`）：最小字号、最淡的灰色、无底色无边框，去掉 `[usage]` 前缀，分隔符从 ` | ` 换成 ` · `，免得占焦点；字段和内容不变。stderr 与 CLI 仍是上面这些原始格式。
 
 - **只调用一次模型时不打印 `total` 段**：它与第一段数值完全相同，省掉可缩短一半长度；
 - 第一段是“最后一次调用”，不是整轮累计；
@@ -2400,6 +2402,8 @@ python3 benben-agent.py --web --no-web-token
 
 - 默认只监听 `127.0.0.1`，`--host` / `--port` 可改，`--port 0` 由系统分配；
 - **token 默认启用**：启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。显式加 `--no-web-token` 才关闭，适合可信环境；关闭后绑到非回环 `--host`（例如 `0.0.0.0`）也会正常启动，只打印无鉴权警告；
+- 页面读到 `?token=` 就立刻把它从地址栏抹掉（防复制/收藏/Referer 泄露），同时下发一个 `HttpOnly; SameSite=Strict` 的 `benben_web_token_<监听端口>` cookie，所以**刷新/后退还能用**：`GET /` 和 API 都接受 `X-Token` 头或这个 cookie，两者都缺才 403。名字带端口是为了同一台机器开两个 `--web` 时互不覆盖；cookie 本身仍按 host 隔离，同主机其它端口的服务也能收到它。`--no-web-token` 时不下发 cookie；
+- **Host 头白名单**（挡 DNS rebinding）：`Host` 只认回环、本机名及其解析结果、实际监听地址；监听非回环地址（`--host 0.0.0.0` 或指定网卡）时额外放行任意 **IP 字面量**（网卡 IP 枚举不完），域名始终拒绝。反向代理（nginx/caddy 默认把 `Host` 原样转发成域名）或自定义域名部署用环境变量 `BENBEN_WEB_ALLOWED_HOSTS=agent.example.com,proxy.internal` 声明放行的域名（逗号分隔，端口大小写都不敏感），没声明的域名照旧 403；
 - `GET /healthz` 始终免 token，返回 `ok`；`GET /api/health` 返回版本、运行时间和状态；
 - **纵深防御**（token 关着时也在）：`POST` 会校验 `Origin`/`Sec-Fetch-Site`，跨站的浏览器请求直接 403（不带 `Origin` 的 curl/脚本照旧放行）；HTML 响应带 `Content-Security-Policy`（`default-src 'self'`，内联脚本/样式与 xterm 的 `blob:` 脚本仍允许，页面没有任何外链资源）与 `frame-ancestors 'none'`；未预期的 500 只回 `internal error (id xxxx)`，异常原文与 traceback 进服务端 stderr（用同一 id 对得上）；4xx/5xx 请求各打一行 `[web] 500 GET /api/x 12ms` 到 stderr（2xx 不打、查询串不打，不会把 `?token=` 写进日志）；
 - `--version` 输出当前版本；`--check` / `--doctor` 用于部署前后自检；
@@ -2682,7 +2686,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 
 ## 图片识别
 
-模型需要支持多模态。识图时请确认默认模型 `deepseek-flash` 支持图片输入，否则通过 `--base-url` / `-m` 换成支持图片的模型。
+模型需要支持多模态。识图时请确认默认模型 `deepseek-v4-flash` 支持图片输入，否则通过 `--base-url` / `-m` 换成支持图片的模型。
 
 ```bash
 python3 benben-agent.py -i screenshot.png "这个报错是什么原因"

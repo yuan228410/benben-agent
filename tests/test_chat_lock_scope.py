@@ -146,6 +146,15 @@ log_handle = open(log_path, "w")
 env = dict(os.environ)
 env["HOME"] = home
 env["BENBEN_AGENT_HOME"] = str(Path(home) / ".benben-agent")
+# max_retries=0：这个服务没配真实模型，回合必然连接失败；默认 5 次退避重试
+# 会把整个文件从 3 秒拖到 35 秒。这里验的是会话锁范围，不是重试。
+# BENBEN_CONFIG 必须一起覆盖：runner 会传一个指向自己沙箱的 BENBEN_CONFIG，
+# 它的优先级比 BENBEN_AGENT_HOME 高，不覆盖的话下面这份 config 读不到。
+_agent_home = Path(home) / ".benben-agent"
+_agent_home.mkdir(parents=True, exist_ok=True)
+_config_path = _agent_home / "config.json"
+_config_path.write_text('{"defaults": {"max_retries": 0}}', encoding="utf-8")
+env["BENBEN_CONFIG"] = str(_config_path)
 
 
 def _free_port() -> int:

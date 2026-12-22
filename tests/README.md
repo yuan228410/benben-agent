@@ -1,10 +1,25 @@
 # 测试
 
-全部测试只使用标准库和本地假服务器，不访问真实 API。
+全部测试只使用标准库和本地假服务器，不访问真实 API。两个例外（缺依赖时
+`SystemExit(0)` 静默跳过，不会报红）：
+
+- `test_web_js.py` 等 5 个前端测试需要 `node` 在 PATH 里。
+- `test_web_ui_browser.py` 需要 Chrome/Chromium；macOS/Windows 的 CI 上
+  通常找不到可执行文件，实际是跳过状态，本地跑 Linux CI 前请确认装了。
 
 ```bash
 python3 tests/run_all.py
 ```
+
+每个测试文件最多跑 240 秒（`run_all.py` 的 `PER_TEST_TIMEOUT`），超时按失败
+处理并把已产生的输出打出来、继续其余文件；缺依赖的测试打一行 `SKIP:` 时，
+runner 会在末尾点名列出，不算默默通过。`OPENAI_API_KEY` 等连接环境变量会被
+runner 清空，避免开发者 shell / CI secret 污染断言。
+
+默认**并行**跑（`min(8, CPU 数)`，`BENBEN_TEST_JOBS=1` 可强制串行）：每个测试
+文件一个独立子进程 + 一份独立 HOME，web 测试都用 `--port 0`，所以互不干扰。
+138 个文件串行约 5 分钟、8 路并行 1 分钟内。`SERIAL_TESTS` 里那几个断言亚秒级
+耗时的（并行工具、编辑大文件、web attach 等）固定串行，免得抢 CPU 假红。
 
 ## 补充回归覆盖
 

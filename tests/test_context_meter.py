@@ -83,7 +83,10 @@ check("final usage event still logged", delta_full is not None)
 if delta_full:
     body = delta_full.group(1)
     check("final usage also feeds meter", "renderUsageMeter" in body, body[:200])
-    check("final usage appended to transcript", "addLine" in body, body[:200])
+    # 整轮结束的用量要落进对话流，但走的是 .usage-line 小字行（不是 .tool
+    # 卡片）：深底 + 边框 + 粗竖线比正文还抢眼。
+    check("final usage appended to transcript",
+          "addUsageLine(event.text)" in body, body[:200])
 
 check("usage_live emitted per model call",
       'report("usage_live"' in text)

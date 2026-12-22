@@ -56,6 +56,21 @@ plans = os.path.join(root, "plans")
 os.makedirs(plans, exist_ok=True)
 goals = os.path.join(root, "goals")
 os.makedirs(goals, exist_ok=True)
+locks = os.path.join(root, "locks")
+os.makedirs(locks, exist_ok=True)
+old_lock = os.path.join(locks, "aaaa000000000000.lock")
+new_lock = os.path.join(locks, "bbbb111111111111.lock")
+held_lock = os.path.join(locks, "cccc222222222222.lock")
+for path, stamp in ((old_lock, old), (new_lock, new), (held_lock, old)):
+    Path(path).write_text("", encoding="utf-8")
+    os.utime(path, (stamp, stamp))
+# 正被持有的锁文件不能删：把别人拿在手里的锁删掉，后来的进程会拿到新
+# inode，互斥直接失效。先把它锁住，再看清理会不会动它。
+held_handle = None
+if os.name != "nt":
+    import fcntl
+    held_handle = open(held_lock, "r+b")
+    fcntl.flock(held_handle, fcntl.LOCK_EX)
 old_plan = os.path.join(plans, "aabbccdd.json")
 old_pending_plan = os.path.join(plans, "11223344.json")
 new_plan = os.path.join(plans, "55667788.json")
@@ -83,7 +98,7 @@ for path, status, stamp in (
 
 result = agent.prune_data_retention(
     {"trace_days": days, "checkpoint_days": days, "notification_days": days,
-     "plan_days": days, "goal_days": days, "audit_days": days},
+     "plan_days": days, "goal_days": days, "audit_days": days, "lock_days": days},
     now=now,
     trace_dir=traces,
     checkpoint_dir=checkpoints,
@@ -91,6 +106,7 @@ result = agent.prune_data_retention(
     audit_path=audit,
     plans_dir=plans,
     goals_dir=goals,
+    lock_dir=locks,
 )
 check("old trace removed", not os.path.exists(old_trace), result)
 check("new trace kept", os.path.exists(new_trace), result)
@@ -100,6 +116,14 @@ check("old checkpoint group cleaned", not os.path.isdir(os.path.join(checkpoints
 check("notification line pruned", "kind\": \"old" not in Path(notifications).read_text(encoding="utf-8") and "kind\": \"new" in Path(notifications).read_text(encoding="utf-8"), result)
 check("audit line pruned", "kind\": \"old" not in Path(audit).read_text(encoding="utf-8") and "kind\": \"new" in Path(audit).read_text(encoding="utf-8"), result)
 check("retention counts", result["traces"] == 1 and result["checkpoints"] == 1 and result["notifications"] == 1 and result["audit"] == 1 and result["plans"] == 1 and result["goals"] == 1, result)
+check("old lock file removed", not os.path.exists(old_lock), result)
+check("new lock file kept", os.path.exists(new_lock), result)
+check("lock count reported", result["locks"] == 1, result)
+if held_handle is not None:
+    check("held lock file is not removed", os.path.exists(held_lock), result)
+    import fcntl as _fcntl
+    _fcntl.flock(held_handle, _fcntl.LOCK_UN)
+    held_handle.close()
 check("old terminal plan removed", not os.path.exists(old_plan), result)
 check("old pending plan kept", os.path.exists(old_pending_plan), result)
 check("new terminal plan kept", os.path.exists(new_plan), result)
@@ -109,7 +133,7 @@ check("new terminal goal kept", os.path.exists(new_goal), result)
 
 zero = agent.prune_data_retention(
     {"trace_days": 0, "checkpoint_days": 0, "notification_days": 0,
-     "plan_days": 0, "goal_days": 0, "audit_days": 0},
+     "plan_days": 0, "goal_days": 0, "audit_days": 0, "lock_days": 0},
     now=now,
     trace_dir=traces,
     checkpoint_dir=checkpoints,
@@ -117,6 +141,7 @@ zero = agent.prune_data_retention(
     audit_path=audit,
     plans_dir=plans,
     goals_dir=goals,
+    lock_dir=locks,
 )
 check("zero days disables cleanup", all(value == 0 for value in zero.values()), zero)
 

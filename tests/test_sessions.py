@@ -131,6 +131,13 @@ check(
 )
 
 # ---------- CLI /session ----------
+# 下面的 #1/#2 编号依赖 session_summaries 的排序（置顶 → 日期倒序 → mtime
+# 倒序 → sequence）。两个文件的日期都是 20261111，谁更新完全看上面那几次
+# set_title 写到哪一秒；机器稍慢时 mtime 会翻过来，#2 变成第二个（空）会话，
+# 「导出 2」和「删除 2」就随机指向错的那一个。显式固定 mtime，把顺序钉死。
+stale_stamp = 1_700_000_000.0
+os.utime(path, (stale_stamp, stale_stamp))
+os.utime(second_path, (stale_stamp + 60, stale_stamp + 60))
 env = dict(os.environ, HOME=HOME, BENBEN_CONFIG=os.path.join(HOME, "config.json"))
 export_path = os.path.join(HOME, "session-export.md")
 result = subprocess.run(

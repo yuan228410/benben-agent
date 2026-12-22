@@ -41,6 +41,9 @@ config["connections"]["second"] = {
     "api_key": "key-b",
 }
 config["active"] = "first"
+# max_retries=0：两个 base_url 都是死端口，默认 5 次退避重试会把 /model list
+# 拖到 30 秒。这个文件验的是连接/模型切换，不是重试。
+config["defaults"]["max_retries"] = 0
 agent.save_config(config, config_path)
 
 agent_path = str(Path(__file__).resolve().parents[1] / "benben-agent.py")

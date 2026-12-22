@@ -127,6 +127,62 @@ check(
     '"tool_call_id": "m1"' not in open(mid_path, encoding="utf-8").read(),
 )
 
+# ---------- 崩溃残尾：半截行要截掉，超长的完整行不能动 ----------
+# 缺换行的修复以前只会补一个 \n，半截 JSON 行会被钉死在文件里，并让下一批
+# 追加密在一起。现在改成先判断尾行是不是完整 JSON 再决定补换行还是截掉。
+partial_path = write_session("dddd4444", [
+    {"_type": "meta", "version": 1, "uuid": "dddd4444", "sequence": 4,
+     "created": "2026-11-13T10:00:00", "model": "m", "workspace": "/tmp/ws"},
+    {"role": "user", "content": "kept"},
+], partial=b'{"role": "assistant", "content": "half wri')
+check(
+    "partial tail detected",
+    agent._ensure_session_file_newline(partial_path) == "truncated",
+)
+kept = open(partial_path, "rb").read().split(b"\n")
+check(
+    "partial tail dropped, earlier lines intact",
+    [json.loads(line).get("role") for line in kept if line] == [None, "user"],
+    kept,
+)
+check(
+    "file ends on a line boundary",
+    open(partial_path, "rb").read().endswith(b"\n"),
+)
+with open(partial_path, "ab") as handle:
+    handle.write((json.dumps({"role": "user", "content": "after crash"}) + "\n").encode())
+tail_parsed = []
+for line in open(partial_path, "rb").read().split(b"\n"):
+    if not line:
+        continue
+    try:
+        tail_parsed.append(json.loads(line.decode("utf-8")))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+check(
+    "append after repair stays parseable",
+    any(record.get("content") == "after crash" for record in tail_parsed),
+    tail_parsed,
+)
+
+# 图片以 base64 进会话，单行轻松超过 1 MiB；回扫窗口只看最后 1 MiB 时找不到
+# 行首，误判成半截行会把一条完整记录整段砍掉（每次加载再砍一刀）。
+big_path = os.path.join(_session_dir, "005-20261113-eeee5555.jsonl")
+big_record = {"role": "user", "content": "x" * (1_500_000), "uuid": "eeee5555"}
+with open(big_path, "wb") as handle:
+    handle.write((json.dumps({"role": "user", "content": "small"}) + "\n").encode())
+    handle.write(json.dumps(big_record).encode())  # 故意不写结尾换行
+big_before = os.path.getsize(big_path)
+big_result = agent._ensure_session_file_newline(big_path)
+big_lines = [line for line in open(big_path, "rb").read().split(b"\n") if line]
+check("oversized tail keeps its bytes", os.path.getsize(big_path) >= big_before, big_result)
+check("oversized tail reported as newline fix", big_result is True, big_result)
+check(
+    "oversized tail still parses",
+    len(big_lines) == 2 and json.loads(big_lines[1].decode("utf-8"))["uuid"] == "eeee5555",
+    len(big_lines),
+)
+
 if failures:
     print("\nFAILURES:", ", ".join(failures))
     raise SystemExit(1)

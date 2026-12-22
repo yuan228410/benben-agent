@@ -184,8 +184,10 @@ with open(path, "w", encoding="utf-8") as handle:
         handle.write(agent.json.dumps(record, ensure_ascii=False) + "\n")
 
 import json as _json
+# max_retries=0：base_url 是个死端口，默认的 5 次退避重试白白烧 30 秒（全量
+# 里这个文件曾经是最慢的三个之一）。我们验的是恢复回放，不是重试。
 with open(env["BENBEN_CONFIG"], "w", encoding="utf-8") as handle:
-    _json.dump({"defaults": {"resume_history_turns": 2}}, handle)
+    _json.dump({"defaults": {"resume_history_turns": 2, "max_retries": 0}}, handle)
 
 run = subprocess.run(
     [sys.executable, AGENT, "--no-env", "--base-url", "http://127.0.0.1:1/v1",
@@ -203,9 +205,15 @@ run = subprocess.run(
 )
 # /exit makes the agent stop on its own; a connection error from the fake
 # base URL does not affect the replay we are checking.
+# 只看“除了预期的连接失败之外没有别的 error”，比旧写法（看第一次 retry 之前
+# 有没有 error）更严——max_retries=0 时根本没有 retry 行。
+unexpected_errors = [
+    line for line in run.stderr.splitlines()
+    if line.startswith("error: ") and "Cannot reach" not in line
+]
 check("resume exits without crashing",
-      "Traceback" not in run.stderr and "error: " not in run.stderr.split("retry")[0],
-      run.stderr[-600:])
+      "Traceback" not in run.stderr and not unexpected_errors,
+      (run.stderr[-600:], unexpected_errors))
 check("resume replays only the configured 2 turns",
       "唯一编号问题2" in run.stdout and "唯一编号问题3" in run.stdout
       and "唯一编号问题0" not in run.stdout and "唯一编号问题1" not in run.stdout,
@@ -215,7 +223,7 @@ check("resume points at the full context", "完整历史都在上下文里" in r
 
 # 0 turns restores the old behaviour: only the one-line banner.
 with open(env["BENBEN_CONFIG"], "w", encoding="utf-8") as handle:
-    _json.dump({"defaults": {"resume_history_turns": 0}}, handle)
+    _json.dump({"defaults": {"resume_history_turns": 0, "max_retries": 0}}, handle)
 run = subprocess.run(
     [sys.executable, AGENT, "--no-env", "--base-url", "http://127.0.0.1:1/v1",
      "--api-key", "k", "-m", "m", "--yes", "-c", "abcdef01"],

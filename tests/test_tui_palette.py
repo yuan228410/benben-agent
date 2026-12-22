@@ -232,6 +232,85 @@ check(
 )
 check("restore clears the record", not agent._WINDOWS_CONSOLE_MODES, agent._WINDOWS_CONSOLE_MODES)
 
+# ---------- ANSI 后端的按键读取 ----------
+# 增量 UTF-8 解码会把一次 read 里的多个字符留在缓冲区里；timeout=None 是阻塞
+# 语义，不先把缓冲区吐出来的话，已解出的字符要等下一次按键甚至 EOF 才回得去。
+import codecs as _codecs
+import threading as _threading
+import time as _time
+
+
+def _read_key_probe(buffer, timeout, write_after=None, payload=b""):
+    """读一次键，返回 (结果, 耗时) 或 "BLOCKED"（超过 1.5s 没返回）。"""
+    read_fd, write_fd = os.pipe()
+    probe_screen = agent._AnsiScreen()
+    probe_screen._fd = read_fd
+    probe_screen._utf8_decoder = _codecs.getincrementaldecoder("utf-8")("replace")
+    probe_screen._utf8_buffer = buffer
+    result = []
+
+    def run():
+        started = _time.monotonic()
+        try:
+            key = probe_screen._read_key(timeout)
+        except OSError as exc:
+            key = f"oserror:{exc}"
+        result.append((key, _time.monotonic() - started))
+
+    worker = _threading.Thread(target=run, daemon=True)
+    worker.start()
+    if write_after is not None:
+        _time.sleep(write_after)
+        os.write(write_fd, payload)
+    worker.join(1.5)
+    try:
+        os.close(write_fd)
+        os.close(read_fd)
+    except OSError:
+        pass
+    return result[0] if result else "BLOCKED"
+
+
+_buffered = _read_key_probe("xy", None)
+check(
+    "buffered char is returned before waiting for input",
+    isinstance(_buffered, tuple) and _buffered[0] == "x" and _buffered[1] < 0.5,
+    _buffered,
+)
+_empty_wait = _read_key_probe("", 0.2)
+check(
+    "timeout still returns None when nothing arrives",
+    isinstance(_empty_wait, tuple) and _empty_wait[0] is None and 0.1 < _empty_wait[1] < 1.0,
+    _empty_wait,
+)
+
+# 一个中文字符分两次到达（2 字节 + 1 字节）：逐字节 decode 会变成 U+FFFD，
+# 增量解码器要凑齐三字节才吐字符。
+_split_fd_in, _split_fd_out = os.pipe()
+_split_screen = agent._AnsiScreen()
+_split_screen._fd = _split_fd_in
+_split_result = []
+
+
+def _run_split():
+    _split_result.append(_split_screen._read_key(1.0))
+
+
+_split_worker = _threading.Thread(target=_run_split, daemon=True)
+_split_worker.start()
+_payload = "中".encode("utf-8")
+os.write(_split_fd_out, _payload[:2])
+_time.sleep(0.1)
+os.write(_split_fd_out, _payload[2:])
+_split_worker.join(1.5)
+try:
+    os.close(_split_fd_out)
+    os.close(_split_fd_in)
+except OSError:
+    pass
+check("split multibyte input is decoded incrementally",
+      _split_result == ["中"], _split_result)
+
 print()
 if failures:
     print("FAILURES: " + ", ".join(failures))

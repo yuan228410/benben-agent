@@ -129,6 +129,27 @@ kept = {
 check("prune keeps 5 backups", len(kept) == 5, sorted(kept))
 check("prune keeps the newest by mtime", "0001" in kept and "dddd" not in kept, sorted(kept))
 
+print("== name 带分隔符时备份与清理用同一个前缀 ==")
+# _backup_path 用 basename 兜底防目录穿越，但 _prune_backups 过去直接拼
+# scope-name，带分隔符的名字于是「写得进、清不掉」，旧备份一直堆着。
+
+for index in range(7):
+    folder = os.path.join(agent.SKILL_BACKUP_DIR, f"user-evil-name-20260101-00000{index}-aa{index}")
+    os.makedirs(folder, exist_ok=True)
+    os.utime(folder, (3000 + index, 3000 + index))
+manager._prune_backups("a/evil-name", "user")
+kept_sep = [
+    name for name in os.listdir(agent.SKILL_BACKUP_DIR)
+    if name.startswith("user-evil-name-20260101-")
+]
+check("prune matches the sanitized backup prefix", len(kept_sep) == 5, sorted(kept_sep))
+check(
+    "backup path and prune prefix agree",
+    os.path.basename(manager._backup_path("a/evil-name", "user")).startswith(
+        manager._backup_prefix("a/evil-name", "user")
+    ),
+)
+
 print("== workspace scope ==")
 result = manager.create(
     "beta-skill",

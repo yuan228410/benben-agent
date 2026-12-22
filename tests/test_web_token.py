@@ -3,6 +3,7 @@
 默认页面要 ?token=，API 要 X-Token，缺了或不对都 403；--no-web-token 时
 本机 UI/API 直接可用。配置 defaults.web.token 也可覆盖默认值。
 """
+import http.client
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 AGENT = str(Path(__file__).resolve().parents[1] / "benben-agent.py")
 failures = []
@@ -41,6 +43,27 @@ def request(url, token_header=None, method="GET", payload=None):
         return exc.code, exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
         return None, str(exc)
+
+
+def call(url, method="GET", headers=None, payload=None):
+    """Return (status, lowercased headers, body) without raising on 4xx."""
+    parts = urlsplit(url)
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    body = None
+    hdrs = dict(headers or {})
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        conn.request(method, target, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", "replace")
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, text
+    finally:
+        conn.close()
 
 
 def start(extra_args, home):
@@ -187,6 +210,102 @@ try:
 finally:
     stop(proc)
 
+# ---------- 地址栏抹掉 token 后刷新仍要能用（鉴权 cookie） ----------
+# 前端拿到 token 就 replaceState 把 ?token= 抹掉（防复制/收藏/Referer 泄露），
+# 浏览器原地刷新带不回 query。首次带合法 token 打开页面时下发 HttpOnly
+# cookie，刷新和 API 请求靠它继续工作。
+home6 = tempfile.mkdtemp(prefix="web-token-cookie-")
+os.makedirs(os.path.join(home6, ".benben-agent"), exist_ok=True)
+proc, url = start(["--web-token"], home6)
+try:
+    check("cookie server started", bool(url), url or "(no url line)")
+    if url:
+        token = url.rsplit("token=", 1)[1]
+        base = url.split("?")[0].rstrip("/")
+        port = urlsplit(base).port
+        # cookie 名带端口：同一台机器开两个 --web 时互不覆盖。
+        cookie_name = f"benben_web_token_{port}"
+        status, headers, _ = call(base + "/?token=" + token)
+        check("page load with token succeeds", status == 200, status)
+        cookie_header = headers.get("set-cookie", "")
+        check("page load sets the auth cookie",
+              cookie_header.startswith(cookie_name + "="), cookie_header)
+        check("cookie is HttpOnly", "httponly" in cookie_header.lower(), cookie_header)
+        check("cookie is SameSite=Strict", "samesite=strict" in cookie_header.lower(), cookie_header)
+        value = cookie_header.split(cookie_name + "=", 1)[-1].split(";", 1)[0]
+        cookie = cookie_name + "=" + value
+        check("cookie carries the token", unquote(value) == token, (unquote(value), token))
+        # 刷新：没有 query，只带 cookie
+        status, headers_refresh, body = call(base + "/", headers={"Cookie": cookie})
+        check("refresh with cookie serves the page", status == 200 and "<html" in body.lower(), status)
+        # 已经靠 cookie 进来的请求不必每次重发 Set-Cookie：只在 URL 里的 token
+        # 真的证明过身份时下发一次。
+        check("refresh does not re-send Set-Cookie",
+              "set-cookie" not in {key.lower() for key in headers_refresh},
+              headers_refresh.get("set-cookie", ""))
+        # 同名 cookie 可能有多条（不同 Path / 旧版本残留），排在前面的废值不能
+        # 把好 cookie 挡住。
+        status, _, _ = call(
+            base + "/", headers={"Cookie": cookie_name + "=stale; " + cookie}
+        )
+        check("stale duplicate cookie does not block the good one", status == 200, status)
+        status, _, _ = call(base + "/api/settings", headers={"Cookie": cookie})
+        check("api accepts the cookie", status == 200, status)
+        # cookie 不能变成万能的：错的、没有的、别的端口名的都还是 403
+        status, _, _ = call(base + "/", headers={"Cookie": cookie_name + "=wrong"})
+        check("wrong cookie rejected", status == 403, status)
+        status, _, _ = call(base + "/api/settings", headers={"Cookie": cookie_name + "=wrong"})
+        check("wrong cookie rejected by api", status == 403, status)
+        status, _, _ = call(
+            base + "/", headers={"Cookie": f"benben_web_token_{port + 1}={token}"}
+        )
+        check("a cookie named after another port is ignored", status == 403, status)
+        status, _, _ = call(base + "/")
+        check("no cookie, no token still rejected", status == 403, status)
+        # 跨站请求即使能带上 cookie（SameSite 已挡大部分）也要被 Origin 检查拒
+        status, _, _ = call(
+            base + "/api/chat",
+            method="POST",
+            headers={"Cookie": cookie, "Origin": "http://evil.example"},
+            payload={"message": "hi"},
+        )
+        check("cross-origin POST with cookie refused", status == 403, status)
+finally:
+    stop(proc)
+
+# ---------- 同一台机器上两个 --web 各存各的 cookie ----------
+# cookie 按 host 隔离、不按 port 隔离；同名的话后打开的那个会把前一个的凭据
+# 顶掉，另一个标签刷新就 403。
+home7 = tempfile.mkdtemp(prefix="web-token-two-a-")
+home8 = tempfile.mkdtemp(prefix="web-token-two-b-")
+for home_i in (home7, home8):
+    os.makedirs(os.path.join(home_i, ".benben-agent"), exist_ok=True)
+proc_a, url_a = start(["--web-token"], home7)
+proc_b, url_b = start(["--web-token"], home8)
+try:
+    check("two cookie servers started", bool(url_a) and bool(url_b), (url_a, url_b))
+    if url_a and url_b:
+        token_a = url_a.rsplit("token=", 1)[1]
+        base_a = url_a.split("?")[0].rstrip("/")
+        token_b = url_b.rsplit("token=", 1)[1]
+        base_b = url_b.split("?")[0].rstrip("/")
+        name_a = "benben_web_token_" + str(urlsplit(base_a).port)
+        name_b = "benben_web_token_" + str(urlsplit(base_b).port)
+        check("cookie names differ per port", name_a != name_b, (name_a, name_b))
+        _, headers_a, _ = call(base_a + "/?token=" + token_a)
+        _, headers_b, _ = call(base_b + "/?token=" + token_b)
+        cookie_a = name_a + "=" + headers_a.get("set-cookie", "").split(name_a + "=", 1)[-1].split(";", 1)[0]
+        cookie_b = name_b + "=" + headers_b.get("set-cookie", "").split(name_b + "=", 1)[-1].split(";", 1)[0]
+        status, _, _ = call(base_a + "/", headers={"Cookie": cookie_a})
+        check("first instance cookie keeps working", status == 200, status)
+        status, _, _ = call(base_b + "/", headers={"Cookie": cookie_b})
+        check("second instance cookie works too", status == 200, status)
+        status, _, _ = call(base_a + "/", headers={"Cookie": name_a + "=" + token_b})
+        check("second instance token does not open the first", status == 403, status)
+finally:
+    stop(proc_a)
+    stop(proc_b)
+
 # ---------- 前端不能因为 token 为空就拒绝工作 ----------
 # 默认无 token 时页面自身必须能跑：早期版本有 4 处 `if (!token)` 前置检查，
 # 会让页面停在“缺少 token”，一个会话都加载不出来。
@@ -241,6 +360,10 @@ try:
         base = url.rstrip("/")
         status, _ = request(base + "/")
         check("non-loopback no-token page opens", status == 200, status)
+        # 不要求 token 时不下发鉴权 cookie（否则会在浏览器里留一个无用凭据）
+        status, headers, _ = call(base + "/")
+        check("no-token server sets no auth cookie",
+              "set-cookie" not in {key.lower() for key in headers}, headers.get("set-cookie", ""))
 finally:
     stop(proc)
 

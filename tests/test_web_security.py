@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -85,9 +86,20 @@ def request(path, method="GET", body=None, headers=None):
 
 try:
     # ---- 500 body must not echo the exception ------------------------------- #
+    def wait_for_log(stream, needle, timeout=3.0):
+        """等到某行日志出现在 stream 里再离开 redirect_stderr。
+
+        `_access_log` 跑在 `_dispatch` 的 finally 里，比响应写完还晚一步：
+        客户端收到响应就退出 redirect，那时日志可能还没打印，偶尔会抓不到。
+        """
+        deadline = time.time() + timeout
+        while needle not in stream.getvalue() and time.time() < deadline:
+            time.sleep(0.01)
+
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         status, _headers, body = request("/api/boom")
+        wait_for_log(err, "[web] 500 GET /api/boom")
     log = err.getvalue()
     check("internal error is a 500", status == 500, status)
     payload = json.loads(body)
@@ -102,6 +114,7 @@ try:
     with contextlib.redirect_stderr(err):
         status, _headers, _body = request("/api/nope")
         ok_status, _headers, _body = request("/api/echo", "POST", {"x": 1})
+        wait_for_log(err, "[web] 404 GET /api/nope")
     log = err.getvalue()
     check("unknown path is 404", status == 404, status)
     check("404 is logged", "[web] 404 GET /api/nope" in log, log)
@@ -147,6 +160,12 @@ try:
     check(
         "terminal stream reconnect backs off",
         "Math.min(10000, tab.reconnectDelay * 2)" in html,
+    )
+    # token 从 URL 读进来后立刻从地址栏抹掉，避免复制/收藏/Referer 泄露。
+    check(
+        "token is scrubbed from the address bar",
+        'history.replaceState(null, "", location.pathname + location.hash)' in html
+        and html.index("history.replaceState") < html.index("let currentSession"),
     )
 finally:
     server.shutdown()
