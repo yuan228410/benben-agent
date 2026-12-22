@@ -596,6 +596,39 @@ def _web_token_cookie_name(port: int | None) -> str:
     if not port:
         return WEB_TOKEN_COOKIE
     return f"{WEB_TOKEN_COOKIE}_{int(port)}"
+
+
+WEB_TOKEN_MIN_LEN = 8
+
+
+def _validate_web_token(value: str) -> str:
+    """校验用户给的固定 token；不合格抛 ValueError（带可读原因）。"""
+    token = str(value or "").strip()
+    if not token:
+        raise ValueError("web token must not be empty")
+    if len(token) < WEB_TOKEN_MIN_LEN:
+        raise ValueError(
+            f"web token must be at least {WEB_TOKEN_MIN_LEN} characters"
+        )
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise ValueError(
+            "web token must not contain whitespace or control characters"
+        )
+    return token
+
+
+def _resolve_web_token(spec: Any) -> str:
+    """把 web token 的三种写法归一成实际用的 token。
+
+    True        -> 每次启动随机生成（默认）
+    False / ""  -> 不要 token（返回空串）
+    非空字符串   -> 你指定的固定值；重启/换端口都不变
+    """
+    if isinstance(spec, str):
+        return spec.strip()
+    return secrets.token_urlsafe(16) if spec else ""
+
+
 # Host 白名单挡 DNS rebinding，代价是域名形式的 Host 一律 403：反向代理
 # （nginx/caddy 默认把 Host 原样转发）和自定义域名部署用这个环境变量声明，
 # 逗号分隔，不带端口。
@@ -5739,8 +5772,13 @@ def _normalize_defaults(
             token = value.get("token")
             if isinstance(token, bool):
                 defaults["web"]["token"] = token
+            elif isinstance(token, str) and token.strip():
+                try:
+                    defaults["web"]["token"] = _validate_web_token(token)
+                except ValueError as exc:
+                    warn(f"web.token: {exc}")
             elif token is not None:
-                warn("web.token must be true or false")
+                warn("web.token must be true, false, or a token string")
         elif value is not None:
             warn("web must be an object")
 
@@ -8360,7 +8398,9 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     # token 存在 defaults.web.token（跟 host/port 一起），不在 defaults 顶层，
     # 所以不能走 pick("web_token") —— 那查的是 defaults.web_token，永远取不到。
     if getattr(args, "web_token", None) is None:
-        args.web_token = bool(web.get("token", True))
+        # 配置里的 web.token 可以是 bool 或固定 token 字符串，两种都原样接过来；
+        # 字符串在 _normalize_defaults 里已经校验过。
+        args.web_token = web.get("token", True)
 
 
 def settings_from_runtime(
@@ -8456,7 +8496,18 @@ def settings_from_runtime(
             getattr(getattr(workspace, "ssh", None), "default_host", None)
             or getattr(args, "ssh_default_host", None)
         ),
-        "web": {"host": args.host, "port": int(args.port), "token": bool(args.web_token)},
+        # 固定 token（字符串）也照样写回：/config save 不该把钉死的值悄悄
+        # 改回 true。bool(args.web_token) 会把字符串归一成 True，那样重启
+        # 后就变成随机了。
+        "web": {
+            "host": args.host,
+            "port": int(args.port),
+            "token": (
+                args.web_token
+                if isinstance(args.web_token, str)
+                else bool(args.web_token)
+            ),
+        },
         # 预算也属于"当前有效设置"：/config save 不该把它悄悄写回默认值。
         "budget": {
             "max_seconds": float(getattr(args, "budget_max_seconds", 0) or 0),
@@ -73637,7 +73688,7 @@ class WebApp:
         *,
         show_thinking: bool = True,
         reasoning_state: dict[str, Any] | None = None,
-        require_token: bool = False,
+        require_token: "bool | str" = False,
     ) -> "WebApp":
         app = cls()
         workspace = runtime.workspace
@@ -73669,7 +73720,7 @@ class WebApp:
         # Token 默认生成（defaults.web.token 默认 true）：页面要 ?token=，API 要
         # X-Token。只有显式关掉（--no-web-token 或配置 web.token=false）才留空，
         # 那种情况下端口能连上的人就能操作 agent，只适合本机回环。
-        token = secrets.token_urlsafe(16) if require_token else ""
+        token = _resolve_web_token(require_token)
         token_bytes = token.encode("utf-8")
         lock = threading.Lock()
         config_lock = threading.Lock()
@@ -74155,7 +74206,7 @@ class WebApp:
         app.scheduler = scheduler
         app.model_registry = model_registry
         app.compact_settings = compact_settings
-        app.require_token = require_token
+        app.require_token = bool(token)
         app.started_at = started_at
         app.token = token
         app.token_bytes = token_bytes
@@ -83882,7 +83933,7 @@ def run_web(
     *,
     show_thinking: bool = True,
     reasoning_state: dict[str, Any] | None = None,
-    require_token: bool = False,
+    require_token: "bool | str" = False,
 ) -> int:
     app = WebApp.create(
         runtime,
@@ -84045,6 +84096,14 @@ def run_web(
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     suffix = f"?token={token}" if token else ""
     print(f"web ui: http://{display_host}:{bound_port}/{suffix}", flush=True)
+    if token and isinstance(require_token, str):
+        # 固定 token 不是自己生成的，说一声：用户才知道这次重启后 URL 没变，
+        # 也提醒这是个长期凭据。
+        print(
+            "[web] token: pinned by --web-token / config (same value across restarts)",
+            file=sys.stderr,
+            flush=True,
+        )
     active_client = defaults["client"]
     active_connection = defaults["connection"]
     print(
@@ -84653,11 +84712,15 @@ def main(argv: list[str] | None = None) -> int:
     web_token_group.add_argument(
         "--web-token",
         dest="web_token",
-        action="store_true",
+        nargs="?",
+        const=True,
         default=None,
+        metavar="TOKEN",
         help=(
             "require a token in the web UI URL and on every API request "
-            "(default: on). Anyone who can reach the port can otherwise run "
+            "(default: on, random per start). Pass --web-token=TOKEN (at least "
+            f"{WEB_TOKEN_MIN_LEN} chars) to pin a fixed token that survives "
+            "restarts. Anyone who can reach the port can otherwise run "
             "commands as you; use --no-web-token only on a trusted loopback."
         ),
     )
@@ -84885,6 +84948,14 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.mcp_timeout <= 3600:
         print("error: --mcp-timeout must be between 1 and 3600", file=sys.stderr)
         return 2
+    if isinstance(args.web_token, str):
+        # 固定 token 走 --web-token=TOKEN 或 config defaults.web.token；
+        # 太短/带空白的直接拒，免得钉了个没用的凭据还以为安全。
+        try:
+            args.web_token = _validate_web_token(args.web_token)
+        except ValueError as exc:
+            print(f"error: --web-token: {exc}", file=sys.stderr)
+            return 2
     if (
         args.auto_compact_threshold is not None
         and not 1 <= args.auto_compact_threshold <= 100
@@ -85372,7 +85443,7 @@ def main(argv: list[str] | None = None) -> int:
             args.port,
             show_thinking=True,
             reasoning_state=reasoning_state,
-            require_token=bool(args.web_token),
+            require_token=args.web_token,
         )
     messages: list[dict[str, Any]] = []
     resume_uuid: str | None = None

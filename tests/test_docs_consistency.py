@@ -279,6 +279,24 @@ check("runner runs tests in parallel by default",
       hasattr(runner, "jobs") and hasattr(runner, "SERIAL_TESTS")
       and "ThreadPoolExecutor" in runner_source)
 
+# ---------- 10. config 默认值表里要有 web 行，且数值与代码对得上 ----------
+# web（host/port/token）以前只在「网页入口」那节写，参数表里查不到，想改配置
+# 的人找不着。加一行之后钉住：行在、默认端口跟代码一致、token 三态写全。
+web_row = next(
+    (line for line in readme.splitlines() if line.startswith("| `web` |")), ""
+)
+check("config table documents the web key", bool(web_row))
+check("config table states the default web port",
+      str(mod.WEB_PORT) in web_row, web_row[:160])
+check("config table explains all three token forms",
+      "true" in web_row and "false" in web_row and "固定 token" in web_row,
+      web_row[:160])
+check("config table marks web settings as next-start",
+      "下次启动生效" in web_row, web_row[:160])
+# CLI 参数表也要写明可以带固定值
+check("cli table documents --web-token[=TOKEN]",
+      "--web-token[=TOKEN]" in readme)
+
 print()
 if failures:
     print("FAILURES: %s" % ", ".join(failures))

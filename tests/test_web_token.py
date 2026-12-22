@@ -367,6 +367,83 @@ try:
 finally:
     stop(proc)
 
+# ---------- 固定 token：--web-token=VALUE / 配置里的字符串 ----------
+# 默认随机（重启即失效）是设计；但有人希望 URL 不随重启变——那就钉死一个值：
+# 指定了用指定的，没指定还是随机。
+PINNED = "pinned-token-123"
+home_pin = tempfile.mkdtemp(prefix="web-token-pinned-")
+os.makedirs(os.path.join(home_pin, ".benben-agent"), exist_ok=True)
+proc, url = start(["--web-token=" + PINNED], home_pin)
+try:
+    check("pinned server started", bool(url), url or "(no url line)")
+    if url:
+        check("pinned token appears in the url", url.endswith("token=" + PINNED), url)
+        base = url.split("?")[0].rstrip("/")
+        status, _ = request(base + "/")
+        check("pinned token page rejects missing", status == 403, status)
+        status, _ = request(base + "/?token=" + PINNED)
+        check("pinned token page opens", status == 200, status)
+        status, _ = request(base + "/?token=wrong-token-x")
+        check("other token rejected", status == 403, status)
+finally:
+    stop(proc)
+
+# 重启后同一个值还管用（这就是“固定”的意义）
+proc, url2 = start(["--web-token=" + PINNED], home_pin)
+try:
+    check("pinned token survives a restart",
+          bool(url2) and url2.endswith("token=" + PINNED), url2 or "(no url line)")
+finally:
+    stop(proc)
+
+# 不给值就是随机（和固定值无关）
+home_rand = tempfile.mkdtemp(prefix="web-token-random-")
+os.makedirs(os.path.join(home_rand, ".benben-agent"), exist_ok=True)
+proc, url3 = start(["--web-token"], home_rand)
+try:
+    check("bare --web-token still generates a random token",
+          bool(url3) and "token=" in url3 and not url3.endswith("token=" + PINNED),
+          url3 or "(no url line)")
+finally:
+    stop(proc)
+
+# 配置里写字符串 = 固定；命令行 --no-web-token 仍能覆盖它
+home_cfg_pin = tempfile.mkdtemp(prefix="web-token-cfg-pin-")
+cfgdir_pin = os.path.join(home_cfg_pin, ".benben-agent")
+os.makedirs(cfgdir_pin, exist_ok=True)
+json.dump(
+    {"version": 3, "defaults": {"web": {"host": "127.0.0.1", "port": 0,
+                                        "token": "config-pinned-token"}}},
+    open(os.path.join(cfgdir_pin, "config.json"), "w", encoding="utf-8"),
+)
+proc, url4 = start([], home_cfg_pin)
+try:
+    check("config string token is used as a pinned token",
+          bool(url4) and url4.endswith("token=config-pinned-token"), url4 or "(no url line)")
+finally:
+    stop(proc)
+proc, url5 = start(["--no-web-token"], home_cfg_pin)
+try:
+    check("--no-web-token still overrides a pinned config token",
+          bool(url5) and "token=" not in url5, url5 or "(none)")
+finally:
+    stop(proc)
+
+# 不合格的固定值直接拒（太短会被穷举，带空白会破坏 URL）
+short = subprocess.run(
+    [sys.executable, AGENT, "--web", "--no-env", "--port", "0",
+     "--base-url", "http://127.0.0.1:1/v1", "--api-key", "k", "-m", "m",
+     "--web-token=abc"],
+    cwd=os.path.dirname(AGENT),
+    capture_output=True, text=True, encoding="utf-8", errors="replace",
+    env=dict(os.environ, HOME=home_rand,
+             BENBEN_CONFIG=os.path.join(home_rand, ".benben-agent", "config.json")),
+    timeout=60,
+)
+check("too short pinned token is refused", short.returncode == 2, short.returncode)
+check("refusal explains the minimum length",
+      "at least 8" in (short.stdout + short.stderr), (short.stdout + short.stderr)[-300:])
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))

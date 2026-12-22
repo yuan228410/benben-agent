@@ -327,7 +327,7 @@ Windows 乱码处理：
 | `--web` | 关 | 启动浏览器界面；默认免确认，加 `--confirm` 后启用审批弹窗 |
 | `--host` | `127.0.0.1` | 网页监听地址 |
 | `--port` | `8765` | 网页端口，`0` 表示由系统分配 |
-| `--web-token` / `--no-web-token` | 开 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。默认开启并打印带 token 的 URL；只有可信环境才建议 `--no-web-token`，关闭后非回环地址也会放行，只打印警告 |
+| `--web-token[=TOKEN]` / `--no-web-token` | 开 | 是否要求 token：开启后页面要 `?token=`、API 要 `X-Token`，缺了或不对都是 403。不带值时每次启动随机生成（重启即失效）；**带值时用你钉死的固定 token**（至少 8 个字符、不能带空白），重启/换端口都一样。也可在配置里写 `defaults.web.token`（`true`/`false` 或固定 token 字符串）。只有可信环境才建议 `--no-web-token`，关闭后非回环地址也会放行，只打印警告 |
 | `--connect` | 关 | 打开连接配置向导；没有 prompt/`--web` 时配置完退出 |
 | `--profile NAME` | 无 | 使用指定保存连接，不修改配置里的 active |
 | `--config PATH` | `$BENBEN_CONFIG` 或 `~/.benben-agent/config.json` | 配置文件路径；文件不存在时写入完整默认值 |
@@ -367,6 +367,7 @@ Windows 乱码处理：
 | `ssh_allow_insecure` | `false` | 允许主机配置 `strict_host_key_checking=no` |
 | `ssh_multiplex` | `true` | 用 ControlMaster 复用 SSH 连接 |
 | `ssh_control_persist` | `60` | 空闲 SSH 控制连接保留秒数 |
+| `web` | `{host:"127.0.0.1", port:8765, token:true}` | 网页监听地址 / 端口 / 鉴权：`token` 为 `true` 时每次启动随机生成（重启即失效）、`false` 关闭鉴权、字符串则是固定 token（至少 8 个字符、不带空白，重启后不变）；`host`/`port`/`token` 都是下次启动生效，Web 设置页只能改 host/port（token 请改配置或命令行） |
 | `memory_daily` | `false` | 启动时补写昨天的自动情景记忆 |
 | `memory_daily_time` | `null` | 配合 `schedule`：每天到这个本地时间生成情景记忆 |
 | `auto_compact` | `{enabled:false, level:"normal"}` | 上下文达到阈值时自动压缩；可带 `threshold` / `target_ratio` / `keep` |
@@ -2401,7 +2402,7 @@ python3 benben-agent.py --web --no-web-token
 ```
 
 - 默认只监听 `127.0.0.1`，`--host` / `--port` 可改，`--port 0` 由系统分配；
-- **token 默认启用**：启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。显式加 `--no-web-token` 才关闭，适合可信环境；关闭后绑到非回环 `--host`（例如 `0.0.0.0`）也会正常启动，只打印无鉴权警告；
+- **token 默认启用**：启动时生成随机 token（重启后失效），页面要 `?token=`、所有 API 要 `X-Token`，缺了或不对都是 403；也可以在配置里写 `defaults.web.token`。**想让它跨重启不变**，就钉死一个值：`--web-token=TOKEN` 或配置 `defaults.web.token: "TOKEN"`（≥ 8 个字符、不带空白；不合格直接报错退出）；命令行 `--web-token`（不带值）仍是随机，且 `--no-web-token` 优先于配置里的固定值。显式加 `--no-web-token` 才关闭，适合可信环境；关闭后绑到非回环 `--host`（例如 `0.0.0.0`）也会正常启动，只打印无鉴权警告；
 - 页面读到 `?token=` 就立刻把它从地址栏抹掉（防复制/收藏/Referer 泄露），同时下发一个 `HttpOnly; SameSite=Strict` 的 `benben_web_token_<监听端口>` cookie，所以**刷新/后退还能用**：`GET /` 和 API 都接受 `X-Token` 头或这个 cookie，两者都缺才 403。名字带端口是为了同一台机器开两个 `--web` 时互不覆盖；cookie 本身仍按 host 隔离，同主机其它端口的服务也能收到它。`--no-web-token` 时不下发 cookie；
 - **Host 头白名单**（挡 DNS rebinding）：`Host` 只认回环、本机名及其解析结果、实际监听地址；监听非回环地址（`--host 0.0.0.0` 或指定网卡）时额外放行任意 **IP 字面量**（网卡 IP 枚举不完），域名始终拒绝。反向代理（nginx/caddy 默认把 `Host` 原样转发成域名）或自定义域名部署用环境变量 `BENBEN_WEB_ALLOWED_HOSTS=agent.example.com,proxy.internal` 声明放行的域名（逗号分隔，端口大小写都不敏感），没声明的域名照旧 403；
 - `GET /healthz` 始终免 token，返回 `ok`；`GET /api/health` 返回版本、运行时间和状态；
