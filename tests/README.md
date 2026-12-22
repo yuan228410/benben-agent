@@ -189,7 +189,7 @@ python3 tests/test_bots.py
 | `test_config_defaults.py` | 配置默认值、全部 defaults 优先级、首次创建、CLI 优先级、`/config save`、`--no-config` |
 | `test_model_info.py` | 模型能力目录、fallback、模态、上下文用量、远程解析、图片预检、模型能力向导、`/model info` |
 | `test_auto_compact.py` | 8 档自动压缩、自定义覆盖、空闲压缩、配置持久化、`/compact auto|idle` |
-| `test_command_timeout.py` | 超时必填、超时提示、部分输出、子进程树清理 |
+| `test_command_timeout.py` | 超时必填、超时提示、部分输出、子进程树清理（含 shell 已退出、孙进程留在同一进程组里的孤儿组，`_kill_process_tree` 不看 `poll()` 也能清掉） |
 | `test_session_repair.py` | 未完成 tool_call 修复、半行修复、修复幂等 |
 | `test_model_switch.py` | `/model list all`、跨连接切换、`--save` 持久化 |
 | `test_streaming.py` | OpenAI/Anthropic/Responses 流式组装、UTF-8、降级、重试、流式和非流式取消、CLI `/stream`、Web 事件 |
@@ -201,7 +201,7 @@ python3 tests/test_bots.py
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
 | `test_memory_cleanup.py` | 长期记忆去重、按数量/时间清理、情景记忆清理 |
-| `test_mcp.py` | MCP stdio/HTTP 握手、工具注入、增删改、启停、资源/提示词、只读过滤、计划门控、配置持久化、CLI 向导、端到端调用 |
+| `test_mcp.py` | MCP stdio/HTTP 握手、工具注入、增删改、启停、资源/提示词、只读过滤、计划门控、配置持久化、CLI 向导、端到端调用；握手/列工具失败不留子进程、close() 清孙进程、OAuth token store 的 delete 也是原子写 |
 | `test_outline.py` | `read_file_outline` 多语言解析：Python `ast` 嵌套、Go/Rust/TS/JS 等括号计数、通用回退、截断 |
 | `test_outline_cache.py` | outline 解析缓存：命中后结果一致、不同 `max_items` 不串、文件改动失效、LRU 上限、并发安全、二进制拒绝 |
 | `test_read_files_diff.py` | `read_files` 多文件读取（共享行预算、单文件出错不中断、数量上限）与 `edit_file`/`multi_edit` 的默认摘要及显式 unified diff 回显 |

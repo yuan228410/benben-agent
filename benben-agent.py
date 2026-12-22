@@ -23775,10 +23775,39 @@ def is_read_only_command(
     return False
 
 
-def _kill_process_tree(process: "subprocess.Popen[Any]") -> None:
-    """Kill a process and its children after timeout or Ctrl+C."""
-    if process.poll() is not None:
-        return
+def _process_group_alive(pgid: int) -> bool:
+    """Whether any process of that group is still around (POSIX)."""
+    if os.name == "nt" or not pgid:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_process_tree(
+    process: "subprocess.Popen[Any]", *, own_group: bool = True
+) -> None:
+    """Kill a process and its process-group children after timeout or Ctrl+C.
+
+    ``own_group`` (default; every caller starts its process with
+    ``start_new_session=True`` on POSIX / ``CREATE_NEW_PROCESS_GROUP`` on
+    Windows) means the child leads a fresh group: its pgid is its pid, and
+    killing the group also reaches grandchildren that outlived the shell.
+
+    Deliberately NOT checking ``process.poll()`` first: with
+    ``sh -c "server & echo started"`` the shell exits immediately, so poll()
+    is already non-None while the grandchild keeps running -- the old early
+    return made the group leak forever after a timeout/stop. And pgid is
+    taken as ``process.pid`` instead of ``os.getpgid(process.pid)``: once the
+    leader is reaped getpgid raises ProcessLookupError, while the pid-as-pgid
+    stays valid for whatever is left in the group.
+    """
     if os.name == "nt":
         try:
             subprocess.run(
@@ -23790,13 +23819,15 @@ def _kill_process_tree(process: "subprocess.Popen[Any]") -> None:
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        if own_group:
             try:
-                process.kill()
-            except OSError:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
+        try:
+            process.kill()
+        except OSError:
+            pass
     try:
         process.wait(timeout=5)
     except (subprocess.TimeoutExpired, OSError):
@@ -23910,6 +23941,14 @@ class BackgroundJobManager:
                 continue
             code = process.poll()
             if code is not None:
+                # shell 退了不等于岗位空了：`sh -c "server &"` 留下的是同一进程组
+                # 里的孙进程，超时了照样要清，否则那个组永远留着。
+                if (
+                    _process_group_alive(process.pid)
+                    and now - job.started_at > BACKGROUND_JOB_TIMEOUT
+                ):
+                    job.timed_out = True
+                    _kill_process_tree(process)
                 job.returncode = code
                 job.finished_at = now
                 continue
@@ -24022,24 +24061,31 @@ class BackgroundJobManager:
 
     def stop(self, job_id: str, owner: str | None = None) -> _BackgroundJob:
         job = self.get(job_id, owner)
-        if job.running() and job.process is not None:
+        # 不光看 running()：shell 可能早就退了（`sh -c "server &"`），但组里
+        # 的孙进程还在，用户点停止时照样要把它清掉。
+        if job.process is not None and (
+            job.running() or _process_group_alive(job.process.pid)
+        ):
             job.killed = True
             _kill_process_tree(job.process)
             job.returncode = job.process.poll()
-            job.finished_at = time.monotonic()
+            job.finished_at = job.finished_at or time.monotonic()
         return job
 
     def stop_all(self) -> None:
         with self._lock:
             jobs = list(self._jobs.values())
         for job in jobs:
-            if job.running() and job.process is not None:
-                job.killed = True
-                _kill_process_tree(job.process)
-                # 记录退出状态，否则 status() 会一直报 running，
-                # job_list 看上去像没杀掉。
-                job.returncode = job.process.poll()
-                job.finished_at = time.monotonic()
+            if job.process is None:
+                continue
+            if not (job.running() or _process_group_alive(job.process.pid)):
+                continue
+            job.killed = True
+            _kill_process_tree(job.process)
+            # 记录退出状态，否则 status() 会一直报 running，
+            # job_list 看上去像没杀掉。
+            job.returncode = job.process.poll()
+            job.finished_at = job.finished_at or time.monotonic()
 
     def activity(self, owner):
         # Never include raw commands in the context inspector.
@@ -26352,10 +26398,14 @@ class McpStdioTransport:
             process.terminate()
             process.wait(timeout=2)
         except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
+            pass
+        # 光 terminate 只打到直接子进程：MCP server 是包装器（npx / uvx 之类）
+        # 时它会再起孙进程，那些会留在同一进程组里继续跑。这里按组清一次
+        # （start_new_session=True 保证 pgid == 子进程 pid）。
+        try:
+            _kill_process_tree(process)
+        except Exception:  # noqa: BLE001 - closing must never raise
+            pass
 
 
 
@@ -26426,23 +26476,33 @@ class McpOAuthTokenStore:
             value = self._load().get(key)
             return dict(value) if isinstance(value, dict) else None
 
+    def _save(self, payload: dict[str, Any]) -> None:
+        """Atomically replace the token file (temp + os.replace).
+
+        Both set() and delete() go through here: an in-place truncating write
+        leaves half a JSON file if the process dies mid-write, and _load()
+        treats a broken file as {} -- every server's refresh_token silently
+        gone (the user would have to redo OAuth for all of them).
+        """
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=".benben-mcp-token-", dir=os.path.dirname(self.path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.chmod(temp, 0o600)
+            os.replace(temp, self.path)
+        finally:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+
     def set(self, key: str, token: dict[str, Any]) -> None:
         with self._lock:
             payload = self._load()
             payload[key] = token
             try:
-                os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-                fd, temp = tempfile.mkstemp(prefix=".benben-mcp-token-", dir=os.path.dirname(self.path))
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                        json.dump(payload, handle, ensure_ascii=False, indent=2)
-                    os.chmod(temp, 0o600)
-                    os.replace(temp, self.path)
-                finally:
-                    try:
-                        os.unlink(temp)
-                    except OSError:
-                        pass
+                self._save(payload)
             except OSError as exc:
                 raise McpError(f"cannot save MCP OAuth token: {exc}") from exc
 
@@ -26451,9 +26511,7 @@ class McpOAuthTokenStore:
             payload = self._load()
             payload.pop(key, None)
             try:
-                with open(self.path, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, ensure_ascii=False, indent=2)
-                os.chmod(self.path, 0o600)
+                self._save(payload)
             except OSError:
                 return
 
@@ -26931,22 +26989,33 @@ class McpManager:
         transport.on_notification = (
             lambda message, server=name: self._notification(server, message)
         )
-        result = transport.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"roots": {"listChanged": False}},
-                "clientInfo": {"name": "benben-agent", "version": AGENT_VERSION},
-            },
-        )
-        negotiated = result.get("protocolVersion")
-        if isinstance(negotiated, str) and negotiated:
-            transport.protocol_version = negotiated
-        transport.notify("notifications/initialized", {})
-        capabilities = result.get("capabilities")
-        if not isinstance(capabilities, dict):
-            capabilities = {}
-        return transport, self._list_tools(transport), capabilities
+        # 握手/列工具失败时 transport 已经起来了（stdio 的 Popen + 两个读线程），
+        # 没人接手它就会一直在后台跑着。这里兜住：失败先关掉再往外抛，
+        # _start_server / test_server 都不需要知道 transport 存在过。
+        try:
+            result = transport.request(
+                "initialize",
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"roots": {"listChanged": False}},
+                    "clientInfo": {"name": "benben-agent", "version": AGENT_VERSION},
+                },
+            )
+            negotiated = result.get("protocolVersion")
+            if isinstance(negotiated, str) and negotiated:
+                transport.protocol_version = negotiated
+            transport.notify("notifications/initialized", {})
+            capabilities = result.get("capabilities")
+            if not isinstance(capabilities, dict):
+                capabilities = {}
+            tools = self._list_tools(transport)
+        except BaseException:
+            try:
+                transport.close()
+            except Exception:  # noqa: BLE001 - closing must not mask the original error
+                pass
+            raise
+        return transport, tools, capabilities
 
     def _start_server(self, name: str) -> None:
         config = self.configs.get(name) or {}
@@ -28967,7 +29036,8 @@ class TerminalSession:
             win.terminate()
             self._finish(win.exit_code())
             return
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
+            # 不只判 poll()：终端 shell 退了，但里面起的后台进程还在同一组里。
             _kill_process_tree(proc)
         if fd is not None:
             try:

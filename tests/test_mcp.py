@@ -513,6 +513,105 @@ check("bad server failed", bad_manager.states["bad"]["status"] == "failed", bad_
 check("bad server no tools", not bad_manager.tools, bad_manager.tools)
 bad_manager.close()
 
+print("== 握手/列工具失败不留子进程 ==")
+# 假 server：initialize 正常、tools/list 报错，正是以前会泄漏的那条路径
+# （_connect 抛 McpError 时 transport 没人 close，stdio 的 Popen 会一直跑着）。
+tmpdir = tempfile.mkdtemp(prefix="mcp-leak-")
+bad_server = os.path.join(tmpdir, "bad_tools_server.py")
+with open(bad_server, "w", encoding="utf-8") as handle:
+    handle.write(
+        "import json, sys\n"
+        "def send(p): sys.stdout.write(json.dumps(p)+'\\n'); sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    try: m = json.loads(raw)\n"
+        "    except Exception: continue\n"
+        "    method, rid = m.get('method'), m.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2025-06-18',"
+        "'capabilities':{'tools':{}},'serverInfo':{'name':'bad','version':'1'}}})\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc':'2.0','id':rid,'error':{'code':-32603,'message':'boom'}})\n"
+    )
+leak_manager = agent.McpManager({
+    "bad": {"command": sys.executable, "args": [bad_server]},
+}, timeout=10)
+check("tools/list 报错 → failed", leak_manager.states["bad"]["status"] == "failed", leak_manager.states)
+alive = []
+for _ in range(30):
+    listing = subprocess.run(
+        ["ps", "-eo", "pid,cmd"], capture_output=True, text=True
+    ).stdout if os.name != "nt" else ""
+    alive = [line for line in listing.splitlines() if bad_server in line]
+    if not alive:
+        break
+    time.sleep(0.1)
+    if os.name == "nt":
+        break
+if os.name != "nt":
+    check("失败后没有遗留 server 进程", not alive, alive)
+    for line in alive:   # 清理，别把测试自己留的进程带出去
+        try:
+            os.kill(int(line.split()[0]), 9)
+        except Exception:
+            pass
+leak_manager.close()
+
+print("== close() 也清掉 server 起的孙进程 ==")
+# 包装器型 server（npx/uvx 之类）：自己再起一个长期子进程。只 terminate 直接
+# 子进程时孙进程会留在原进程组里继续跑；close() 现在按组清。
+wrapper = os.path.join(tmpdir, "wrapper_server.py")
+with open(wrapper, "w", encoding="utf-8") as handle:
+    handle.write(
+        "import json, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        "def send(p): sys.stdout.write(json.dumps(p)+'\\n'); sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    try: m = json.loads(raw)\n"
+        "    except Exception: continue\n"
+        "    method, rid = m.get('method'), m.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2025-06-18',"
+        "'capabilities':{'tools':{}},'serverInfo':{'name':'w','version':'1'}}})\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc':'2.0','id':rid,'result':{'tools':[]}})\n"
+    )
+wrap_manager = agent.McpManager({
+    "wrap": {"command": sys.executable, "args": [wrapper]},
+}, timeout=10)
+check("wrapper 连上", wrap_manager.states["wrap"]["status"] == "connected", wrap_manager.states)
+wrap_manager.close()
+if os.name != "nt":
+    grand = []
+    for _ in range(30):
+        listing = subprocess.run(
+            ["ps", "-eo", "pid,cmd"], capture_output=True, text=True
+        ).stdout
+        grand = [line for line in listing.splitlines() if "time.sleep(300)" in line]
+        if not grand:
+            break
+        time.sleep(0.1)
+    check("close() 之后孙进程也没了", not grand, grand)
+    for line in grand:
+        try:
+            os.kill(int(line.split()[0]), 9)
+        except Exception:
+            pass
+
+print("== OAuth token store 的 delete 也是原子写 ==")
+tokens_path = os.path.join(tmpdir, "mcp_tokens.json")
+store = agent.McpOAuthTokenStore(tokens_path)
+store.set("a", {"refresh_token": "RA"})
+store.set("b", {"refresh_token": "RB"})
+store.delete("a")
+saved = json.load(open(tokens_path, encoding="utf-8"))
+check("delete 后只剩另一条", saved == {"b": {"refresh_token": "RB"}}, saved)
+check("delete 后文件仍是合法 JSON 且 0600",
+      (os.stat(tokens_path).st_mode & 0o777) == 0o600, oct(os.stat(tokens_path).st_mode & 0o777))
+check("delete 不留临时文件",
+      not [n for n in os.listdir(tmpdir) if n.startswith(".benben-mcp-token-")],
+      os.listdir(tmpdir))
+check("删完还能读回另一条", store.get("b") == {"refresh_token": "RB"}, store.get("b"))
+
 if failures:
     print("\nFAILURES:", ", ".join(failures))
     raise SystemExit(1)

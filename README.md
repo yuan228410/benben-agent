@@ -1121,7 +1121,8 @@ CLI 命令：
 - TUI 支持鼠标左键拖选正文或输入框文本，松开后复制到系统剪贴板（Linux 依次尝试 xclip/xsel/wl-copy、Tk，最后 OSC52；Windows 用 Win32 剪贴板）。拖选期间有反色高亮。单击仍是展开/折叠。也可按住 Shift 拖选使用终端原生复制。Windows 下 Ctrl+V 若没有产生终端粘贴，TUI 会直接读取系统剪贴板插入。
 - CLI/TUI 不显示消息时间或工具耗时；这些只在 Web 显示。`_ts` / `_duration_ms` 仍会落盘，但不会发给模型。
 - `--acp` 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/load`。每个 prompt 仍走 `run_turn`，工具、审批、预算与 CLI/Web 共用。
-- MCP HTTP 服务可用 `oauth` 配置启用 OAuth 2.1：优先发现 protected-resource / authorization-server 元数据，支持 RFC 7591 动态客户端注册、PKCE + localhost 回调、refresh token 和 device code 兜底；`/mcp auth <服务>` 手动触发。Token 存在 `~/.benben-agent/mcp_tokens.json`（0600，不进日志/trace）。
+- MCP HTTP 服务可用 `oauth` 配置启用 OAuth 2.1：优先发现 protected-resource / authorization-server 元数据，支持 RFC 7591 动态客户端注册、PKCE + localhost 回调、refresh token 和 device code 兜底；`/mcp auth <服务>` 手动触发。Token 存在 `~/.benben-agent/mcp_tokens.json`（0600，不进日志/trace）；`set` 和 `delete` 都走「临时文件 + `os.replace`」的原子写（原地截断写中途被杀会留下半个 JSON，而 `_load` 把坏文件当 `{}`，会把**所有**服务的 refresh_token 一起丢掉）。
+- MCP 连接失败不留子进程：`initialize` 或 `tools/list` 抛错时 `_connect` 会先 `transport.close()` 再往外抛（stdio 的 Popen 和两个读线程不会在后台挂着）；`close()` 除了 `terminate()` 直接子进程，还按进程组清一次（`start_new_session=True` 保证 pgid == 子进程 pid），包装器型 server（`npx` / `uvx` 之类）起的孙进程也会被清掉。
 
 ## 架构与事件协议
 
@@ -2265,7 +2266,7 @@ BENBEN_DEBUG_STREAM=1 python3 benben-agent.py --stream ...
 ```
 
 - 必须传 `timeout_seconds`，上限由配置项 `max_command_timeout`（默认 600 秒）决定
-- 超时后杀掉整个进程树，并返回已经捕获的部分输出
+- 超时后杀掉整个进程树（按进程组，`start_new_session=True` 新起一组），并返回已经捕获的部分输出；**shell 先退出、孙进程留在同一组里时也照杀**（以前 `_kill_process_tree` 先看 `poll()`，shell 退了就提前 return，`killpg` 不执行，`sh -c "server &"` 这类命令超时/停止后孤儿进程组会一直留着）；正常结束（没超时也没取消）不清理遗留组，`nohup server &` 这种用法不受影响
 - 输出每路最多保留 20000 字符，超出会截断
 - 当前 shell 不认识命令时，会自动尝试其他已安装的 shell（`--no-shell-fallback` 关闭）
 - Ctrl+C 或网页「停止」会杀掉整个进程树，返回 `[cancelled]` 和已捕获的部分输出

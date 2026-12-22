@@ -106,6 +106,39 @@ if os.name != "nt":
             time.sleep(0.1)
         check("child process killed", alive is False, child_pid)
 
+    # shell 先退、孙进程还在同一进程组里：以前 _kill_process_tree 第一句
+    # `if process.poll() is not None: return` 直接返回，os.killpg 永远不执行
+    # → 超时/停止后这个组就稳定泄漏。去掉早退后要能清掉。
+    orphan_pid_path = os.path.join(workspace_dir, "orphan.pid")
+    shell = agent.subprocess.Popen(
+        ["bash", "-c", f"sleep 30 & echo $! > {orphan_pid_path}; echo started"],
+        start_new_session=True,
+        stdout=agent.subprocess.PIPE,
+        stderr=agent.subprocess.STDOUT,
+        text=True,
+    )
+    shell.stdout.readline()  # 等 "started"
+    for _ in range(100):
+        if shell.poll() is not None:
+            break
+        time.sleep(0.05)
+    check("shell exited early", shell.poll() is not None, shell.poll())
+    orphan = int(open(orphan_pid_path, encoding="utf-8").read().strip())
+    agent._kill_process_tree(shell)
+    alive = True
+    for _ in range(20):
+        try:
+            os.kill(orphan, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        except PermissionError:
+            break
+        time.sleep(0.1)
+    check("orphan grandchild killed after shell exited", alive is False, orphan)
+    check("_process_group_alive false after kill",
+          agent._process_group_alive(shell.pid) is False, shell.pid)
+
 # ---------- cancel_event kills a running command ----------
 import threading
 
