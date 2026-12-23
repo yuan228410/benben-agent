@@ -13806,13 +13806,22 @@ def _message_text(content: Any) -> str:
     return "[图片]" if isinstance(content, list) else ""
 
 
+# 历史分页每页的消息数（当前区与压缩前的归档区共用）。
+HISTORY_PAGE_SIZE = 150
+# 归档页的图片 id 前缀：见 history_view 的 id_prefix。
+ARCHIVE_IMAGE_PREFIX = "a"
+
+
 def history_view(
     messages: list[dict[str, Any]],
     lazy_images: bool = False,
     include_tools: bool = False,
     include_thinking: bool = False,
     start_index: int = 0,
+    id_prefix: str = "",
 ) -> list[dict[str, Any]]:
+    # id_prefix 给「压缩前的归档」消息用：它的下标和内存里的列表不同源，
+    # 不加前缀的话 /api/image 会按同一组下标去取当前区里的另一条消息。
     view = []
     for message_index, message in enumerate(messages, start_index):
         if message.get("_compact"):
@@ -13898,7 +13907,7 @@ def history_view(
                             continue
                         continue
                     images.append({
-                        "id": f"{message_index}:{image_index}",
+                        "id": f"{id_prefix}{message_index}:{image_index}",
                         "name": name,
                         "ref": ref,
                         "missing": not image_ref_exists(ref),
@@ -13915,7 +13924,7 @@ def history_view(
                             )
                             if not isinstance(name, str) or not name:
                                 name = f"图片 {image_index + 1}"
-                            images.append({"id": f"{message_index}:{image_index}", "name": name})
+                            images.append({"id": f"{id_prefix}{message_index}:{image_index}", "name": name})
                         else:
                             images.append(url)
         for part in generated:
@@ -13934,7 +13943,7 @@ def history_view(
                 if not isinstance(name, str) or not name.strip():
                     name = f"生成的图片 {image_index + 1}"
                 images.append({
-                    "id": f"{message_index}:{image_index}",
+                    "id": f"{id_prefix}{message_index}:{image_index}",
                     "name": name,
                     "ref": ref,
                     "missing": not image_ref_exists(ref),
@@ -13949,7 +13958,7 @@ def history_view(
                 name = part.get("name") if isinstance(part.get("name"), str) else ""
                 if not name.strip():
                     name = f"生成的图片 {image_index + 1}"
-                images.append({"id": f"{message_index}:{image_index}", "name": name})
+                images.append({"id": f"{id_prefix}{message_index}:{image_index}", "name": name})
             else:
                 images.append(url)
         text = "\n".join(texts).strip("\n")
@@ -14789,7 +14798,7 @@ def _reattach_images(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _replay_session_records(
-    records: Any, expand_compact: bool = False
+    records: Any, expand_compact: bool = False, reattach_images: bool = True
 ) -> list[dict[str, Any]]:
     """Rebuild messages, resetting at every compact marker (the last one wins).
 
@@ -14797,6 +14806,10 @@ def _replay_session_records(
     instead of resetting the list, so the full transcript survives. That is
     what exporting wants; resuming a conversation into a model must not do it,
     otherwise compaction would stop shrinking the context.
+
+    ``reattach_images=False`` leaves stored picture references alone: the
+    archive reader only lists history, and putting the pixels back would load
+    every image of a long conversation into memory.
     """
     loaded: list[dict[str, Any]] = []
     for record in records:
@@ -14816,8 +14829,53 @@ def _replay_session_records(
                 loaded[-1].setdefault('_execution', {})[record['call_id']] = record['status']
             continue
         if record.get("role"):
-            loaded.append(_reattach_images(Message.from_wire(record).to_wire()))
+            message = Message.from_wire(record).to_wire()
+            loaded.append(_reattach_images(message) if reattach_images else message)
     return loaded
+
+
+def _session_archive(path: str) -> tuple[list[dict[str, Any]], str]:
+    """The part of a transcript that its last compaction hides.
+
+    The file is append-only: everything before the last compact marker is the
+    pre-compaction history, and the marker's ``tail_count`` messages were
+    written a second time after it (that is the retained tail the loaded
+    list keeps). Cut those duplicates off so the archive ends exactly where
+    the summary block begins. Earlier compactions stay in place as summary
+    messages, so the archive reads in the original order.
+
+    Returns ``(messages, version)``. The version only moves when the
+    compaction boundary is rewritten, never when a message is appended.
+    """
+    last_compact: "dict[str, Any] | None" = None
+    prefix: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    with open(path, "rb") as handle:
+        for record in _iter_session_records(handle):
+            if record.get("_type") == "compact":
+                # 最后一次压缩之前的全部记录（包括更早的压缩标记，重放时它们
+                # 原位变成摘要块）：要快照一份，不然后面 append 会把 prefix 改掉。
+                last_compact = record
+                prefix = list(pending)
+            pending.append(record)
+    if last_compact is None:
+        return [], ""
+    messages = _replay_session_records(
+        prefix, expand_compact=True, reattach_images=False
+    )
+    tail_count = last_compact.get("tail_count")
+    if not isinstance(tail_count, int) or isinstance(tail_count, bool):
+        tail_count = 0
+    if tail_count > 0:
+        messages = messages[:max(0, len(messages) - tail_count)]
+    signature = "|".join((
+        str(len(prefix)),
+        str(tail_count),
+        str(last_compact.get("created") or ""),
+        str(last_compact.get("tail_hash") or ""),
+        str(last_compact.get("summary") or ""),
+    ))
+    return messages, "archive:" + hashlib.sha256(signature.encode("utf-8")).hexdigest()
 
 
 def _last_compact_offset(path: str) -> int | None:
@@ -58984,6 +59042,10 @@ function appendCompactBlock(message, parent) {
 function renderHistory(messages, inplaceCompact = false, planRecord = null, page = null) {
   if (typeof logEl._pages?.disconnect === 'function') logEl._pages.disconnect();
   logEl._pages = null;
+  if (typeof logEl._pagesScroll === 'function') {
+    logEl.removeEventListener('scroll', logEl._pagesScroll);
+    logEl._pagesScroll = null;
+  }
   logEl._turnStart = null;
   // 只清「某一格会话」的容器，绝不清根容器 #log。
   // #log 装着所有会话格子，一旦被清空，sessionPanes 里的条目还在，paneFor
@@ -59016,7 +59078,7 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null, page
   // 先在一张离屏 fragment 上把整个历史建完，最后一次性挂载。逐条 append 到
   // 已经挂在文档里的 logEl 会让每次插入都触发一次样式重算和排版，几百条下来
   // 就是几百次完整的重排。
-  if (page?.start && typeof IntersectionObserver === 'function') {
+  if (page && (page.start || page.archive) && typeof IntersectionObserver === 'function') {
     mountHistoryPages(logEl, {messages, page, plan:planRecord});
   } else {
     logEl.appendChild(historyChunk(messages, inplaceCompact, planRecord));
@@ -59099,15 +59161,61 @@ function mountHistoryPages(root, latest, tail = null) {
   const {version, end:latestEnd} = latest.page;
   let before = latest.page.start;
   let loading = false;
+  // 压缩前的历史（归档区）是另外一段：只有走到当前区最前面、服务端报了
+  // archive 之后才有，坐标和版本也都是归档自己的。
+  let archive = latest.page.archive || null;
+  let archiveMode = false;
+  let activeVersion = version;
   const pages = [];
   const current = () => root._pages === observer && top.parentNode === root && sessionPanes.get(key)?.el === root;
-  async function request(end) {
+  function syncMore() {
+    if (before) {
+      top.hidden = false;
+      top.textContent = '加载更早的消息 · 剩余 ' + before;
+    } else if (!archiveMode && archive && archive.total) {
+      top.hidden = false;
+      top.textContent = '加载压缩前的消息 · 剩余 ' + archive.total;
+    } else {
+      top.hidden = true;
+    }
+  }
+  function detach() {
+    observer.disconnect();
+    root._pages = null;
+    if (root._pagesScroll === onScroll) {
+      root.removeEventListener('scroll', onScroll);
+      root._pagesScroll = null;
+    }
+  }
+  function remount(data, keepTail) {
+    const last = pages[pages.length - 1];
+    const oldTop = root.scrollTop;
+    // 只有系统提示的会话连一个分页节点都没有（insert 会跳过空页），
+    // 这时页高按 0 处理，不能读 undefined.offsetTop。
+    const oldHeight = keepTail ? keepTail.offsetTop : (last ? last.offsetTop + last.offsetHeight : 0);
+    detach();
+    while (root.firstChild && root.firstChild !== keepTail) root.firstChild.remove();
+    mountHistoryPages(root, data, keepTail);
+    const newHeight = keepTail ? keepTail.offsetTop : root.scrollHeight;
+    root.scrollTop = oldTop >= oldHeight ? newHeight + oldTop - oldHeight : Math.min(oldTop, Math.max(0, newHeight - root.clientHeight));
+  }
+  async function request(end, inArchive = false) {
     const pane = sessionPanes.get(key);
     const controller = pane?.controller;
-    const live = !!controller && root._turnStart?.parentNode === root;
+    const live = !inArchive && !!controller && root._turnStart?.parentNode === root;
     const versionAtRequest = pane.turnVersion;
-    const data = await api('/api/open', {session:key, before:end, version, live_tail:live});
+    const data = await api('/api/open', inArchive
+      ? {session:key, archive:true, before:end, version:activeVersion}
+      : {session:key, before:end, version, live_tail:live});
     if (!current() || !data.page.reset) return data;
+    const liveTail = root._turnStart?.parentNode === root ? root._turnStart : null;
+    if (inArchive) {
+      // 归档区被重写了（又压缩了一次）：旧坐标作废，从最新页整段重建。
+      const fresh = await api('/api/open', {session:key});
+      if (!current() || !fresh.page) return null;
+      remount(fresh, liveTail);
+      return null;
+    }
     if (versionAtRequest !== pane.turnVersion || controller !== pane.controller || pane.attached) {
       // 请求期间已进入另一轮，不能用旧响应覆盖它的内容。挂接流结束时会重载历史。
       if (pane.attached) return null;
@@ -59117,24 +59225,13 @@ function mountHistoryPages(root, latest, tail = null) {
       return request(end);
     }
     // 多个离屏页可能同时回填。只允许首个有效响应更换观察器；旧响应自动失效。
-    const last = pages[pages.length - 1];
-    const tail = live ? root._turnStart : null;
-    const oldTop = root.scrollTop;
-    // 只有系统提示的会话连一个分页节点都没有（insert 会跳过空页），
-    // 这时页高按 0 处理，不能读 undefined.offsetTop。
-    const oldHeight = tail ? tail.offsetTop : (last ? last.offsetTop + last.offsetHeight : 0);
-    observer.disconnect();
-    root._pages = null;
-    while (root.firstChild && root.firstChild !== tail) root.firstChild.remove();
-    mountHistoryPages(root, data, tail);
-    const newHeight = tail ? tail.offsetTop : root.scrollHeight;
-    root.scrollTop = oldTop >= oldHeight ? newHeight + oldTop - oldHeight : Math.min(oldTop, Math.max(0, newHeight - root.clientHeight));
+    remount(data, live ? liveTail : null);
     return data;
   }
-  function fill(slot, data) {
+  function fill(slot, data, inArchive = false) {
     const {page, plan} = data;
     const anchor = Number(plan?.anchor) || 0;
-    const showPlan = plan && anchor >= page.start && (anchor < page.end || page.end === latestEnd);
+    const showPlan = !inArchive && plan && anchor >= page.start && (anchor < page.end || page.end === latestEnd);
     // 分页回放不能污染当前流的工具索引和实时输出。
     const prev = [toolDetailIndex, lastToolDetail, liveOut, logEl];
     try {
@@ -59160,12 +59257,13 @@ function mountHistoryPages(root, latest, tail = null) {
     if (!current() || slot._busy || slot.dataset.loaded) return;
     slot._busy = true;
     try {
-      const data = await request(Number(slot.dataset.end));
+      const fromArchive = slot.dataset.archive === '1';
+      const data = await request(Number(slot.dataset.end), fromArchive);
       if (!data || !current() || !slot._near) return;
       const next = slot.nextElementSibling;
       if (next && slot.getBoundingClientRect().bottom <= root.getBoundingClientRect().top) {
-        keepPosition(next, () => fill(slot, data));
-      } else fill(slot, data);
+        keepPosition(next, () => fill(slot, data, fromArchive));
+      } else fill(slot, data, fromArchive);
     } catch (err) {
       if (!current()) return;
       slot.textContent = '历史读取失败，点击重试：' + err;
@@ -59187,34 +59285,56 @@ function mountHistoryPages(root, latest, tail = null) {
     }
   }, {root, rootMargin:'700px 0px'});
   root._pages = observer;
-  function insert(data) {
+  function insert(data, inArchive = false) {
     // 只剩系统提示的最后一页没有可展示的消息，不为它建空的分页节点。
     if (data.messages.length) {
       const slot = document.createElement('section');
       slot.className = 'history-page';
       slot.dataset.end = data.page.end;
-      fill(slot, data);
+      if (inArchive) slot.dataset.archive = '1';
+      fill(slot, data, inArchive);
       pages.unshift(slot);
       top.after(slot);
       observer.observe(slot);
     }
+    if (data.page.archive) archive = data.page.archive;
     before = data.page.start;
-    top.hidden = !before;
-    top.textContent = '加载更早的消息 · 剩余 ' + before;
+    syncMore();
   }
   async function earlier() {
-    if (!before || loading || !current()) return;
+    if (loading || !current()) return;
+    if (!before) {
+      // 当前区到头了：压缩之前的历史还在磁盘里，翻过去接着看。
+      if (archiveMode || !archive || !archive.total) return;
+      archiveMode = true;
+      activeVersion = archive.version;
+      before = archive.total;
+      syncMore();
+    }
     loading = top.disabled = true;
     try {
-      const data = await request(before);
+      const data = await request(before, archiveMode);
       if (!data || !current() || data.page.end !== before) return;
       // 空会话还没有任何分页节点时 top 后面是空的，没有可用的定位锚点。
       const anchor = top.nextElementSibling;
-      if (anchor) keepPosition(anchor, () => insert(data));
-      else insert(data);
+      if (anchor) keepPosition(anchor, () => insert(data, archiveMode));
+      else insert(data, archiveMode);
     } catch (err) { top.textContent = '加载失败，点击重试：' + err; }
     finally { loading = top.disabled = false; }
   }
+  let lastScrollTop = root.scrollTop;
+  // 归档区只按需加载：按钮点击，或者用户自己往上滚到了顶。程序性滚动
+  // （scrollLog / keepPosition）不算，否则打开会话就顺手把归档拉了。
+  function onScroll() {
+    const now = root.scrollTop;
+    const movedUp = now < lastScrollTop;
+    lastScrollTop = now;
+    if (!movedUp || now > 0) return;
+    if (archiveMode || before || !archive || !archive.total) return;
+    if (current()) earlier();
+  }
+  root._pagesScroll = onScroll;
+  root.addEventListener('scroll', onScroll, {passive: true});
   top.onclick = earlier;
   insert(latest);
   observer.observe(top);
@@ -68138,7 +68258,9 @@ async function compactContext(keep) {
     tcLoad(key);
     if (sessionPanes.get(key) !== pane || (data.session && data.session !== key)) return;
     inStreamPane(pane, () => {
-    renderHistory(data.messages, false, sessionPlans.get(key) || null);
+    // 带上 page：压缩服务端顺带把归档信息给回来了，刚压完就能往上翻到
+    // 压缩前的历史（page.start 为 0 时也能靠 page.archive 进入分页模式）。
+    renderHistory(data.messages, false, sessionPlans.get(key) || null, data.page || null);
     // 摘要默认折叠在 <details> 里，压缩完直接展开，否则点完按钮只看得到
     // 状态栏那行统计，看不到压缩出来的摘要本身。
     const blocks = logEl.querySelectorAll("details.compact");
@@ -72361,6 +72483,7 @@ class WebSession:
         # history_view 的缓存键/值：轮询时不要每次重算整段历史。
         "_history_cache_key",
         "_history_cache_value",
+        "_archive_cache",
         "_messages_revision",
     )
 
@@ -72409,6 +72532,8 @@ class WebSession:
         self._live_stats = None
         self._history_cache_key: Any = None
         self._history_cache_value: list[dict[str, Any]] | None = None
+        # (path, 已扫字节数, version, messages)：压缩前历史的缓存。
+        self._archive_cache: Any = None
         self._messages_revision = 0
         # Empty connection name means "follow the global default", which is
         # what a brand new session does.
@@ -72671,7 +72796,7 @@ class WebSession:
                         if msg.get('role') == 'user' and not msg.get('_compact') and not msg.get('_tool_image'):
                             end = i
                             break
-            start = max(0, end - 150)
+            start = max(0, end - HISTORY_PAGE_SIZE)
             # 保留同组工具调用及其结果，图片引用使用原消息下标。
             while start and (source[start].get('role') == 'tool' or source[start].get('_tool_image')):
                 start -= 1
@@ -72679,6 +72804,92 @@ class WebSession:
         return {'messages': history_view(batch, lazy_images=True, include_tools=True,
                                          include_thinking=True, start_index=start),
                 'page': {'start': start, 'end': end, 'total': total, 'version': revision, 'reset': reset}}
+
+    def history_archive(self) -> tuple[list[dict[str, Any]], str]:
+        """（压缩前的消息, 版本）：内存列表里已经没有这一段，只能从磁盘重放。
+
+        按文件大小缓存：追加消息不会改变「最后一次压缩」之前的内容，所以文件
+        长大时只扫新增的尾巴，冒出新的 compact 记录才重放整份文件。
+        """
+        with self._lock:
+            disk = self._disk_session
+            path = disk.path if disk is not None else None
+        if path is None:
+            try:
+                found = _find_session_paths(self.uuid)
+            except SessionError:
+                found = []
+            if len(found) != 1:
+                return [], ""
+            path = found[0]
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            return [], ""
+        cache = getattr(self, "_archive_cache", None)
+        if cache is not None and cache[0] == path:
+            scanned, cached_version, cached_messages = cache[1], cache[2], cache[3]
+            if scanned == size:
+                return cached_messages, cached_version
+            if scanned < size:
+                try:
+                    with open(path, "rb") as handle:
+                        handle.seek(scanned)
+                        grown = handle.read(size - scanned)
+                except OSError:
+                    grown = b""
+                cut = grown.rfind(b"\n")
+                if cut >= 0:
+                    complete = grown[:cut + 1]
+                    if b'"compact"' not in complete:
+                        self._archive_cache = (
+                            path, scanned + len(complete), cached_version, cached_messages,
+                        )
+                        return cached_messages, cached_version
+        try:
+            messages, version = _session_archive(path)
+        except OSError:
+            return [], ""
+        self._archive_cache = (path, size, version, messages)
+        return messages, version
+
+    def archive_info(self) -> tuple[int, str]:
+        """归档区总条数与版本；没有压缩过的会话返回 (0, "")。"""
+        messages, version = self.history_archive()
+        return len(messages), version
+
+    def archive_messages(self) -> list[dict[str, Any]]:
+        """/api/image 取归档图片像素时用的消息列表（保留 ref，不读字节）。"""
+        return self.history_archive()[0]
+
+    def archive_page(self, before=None, version=None):
+        """压缩前历史的一页，形状和 history_page 一样，前端直接复用分页。
+
+        版本只在压缩边界被重写时变化，追加消息不会让它失效。
+        """
+        source, archive_version = self.history_archive()
+        total = len(source)
+        end = total if before is None else before
+        if type(end) is not int or end < 0:
+            raise ValueError('无效的历史位置')
+        reset = end > total or (version is not None and version != archive_version)
+        if reset:
+            end = total
+        start = max(0, end - HISTORY_PAGE_SIZE)
+        # 和当前区同一根线：不把一组工具调用拆到两页。
+        while start and (source[start].get('role') == 'tool' or source[start].get('_tool_image')):
+            start -= 1
+        return {
+            'messages': history_view(
+                source[start:end], lazy_images=True, include_tools=True,
+                include_thinking=True, start_index=start,
+                id_prefix=ARCHIVE_IMAGE_PREFIX,
+            ),
+            'page': {
+                'start': start, 'end': end, 'total': total,
+                'version': archive_version, 'reset': reset,
+            },
+        }
 
     def history(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -75879,11 +76090,15 @@ def route_get_api_image(self, request):
     parsed = request.parsed
     payload = request.body
     raw_id = (parse_qs(parsed.query).get("id") or [""])[0]
-    match = re.fullmatch(r"(\d+):(\d+)", raw_id)
+    # 压缩前的归档消息用同一个 "a" 前缀（见 history_view 的 id_prefix）：
+    # 它的下标属于归档列表，不能拿去找内存里那同一条。
+    match = re.fullmatch(r"(a?)(\d+):(\d+)", raw_id)
     if not match:
         self._error(400, "invalid image id")
         return
-    message_index, image_index = int(match.group(1)), int(match.group(2))
+    from_archive = match.group(1) == ARCHIVE_IMAGE_PREFIX
+    message_index = int(match.group(2))
+    image_index = int(match.group(3))
     data_url = None
     image_ref = ""
     image_session = (parse_qs(parsed.query).get("session") or [""])[0].strip()
@@ -75891,7 +76106,7 @@ def route_get_api_image(self, request):
     if image_state is None:
         self._error(404, "session is not open")
         return
-    messages = image_state.message_list()
+    messages = image_state.archive_messages() if from_archive else image_state.message_list()
     if message_index < len(messages):
         message = messages[message_index]
         content = message.get("content")
@@ -76510,6 +76725,18 @@ def route_get_api_state(self, request):
     if True:
         snapshot = session.snapshot()
         context_state = session.context_state(current_info, active_client)
+        history_payload = (
+            {'messages': []} if 'history=skip' in parsed.query.split('&') else
+            session.history_page() if 'history=page' in parsed.query.split('&') else
+            {'messages': session.history()}
+        )
+        # 和 /api/open 一样：只有走到当前区最前面才报归档信息。
+        if history_payload.get('page', {}).get('start') == 0:
+            archive_total, archive_version = session.archive_info()
+            if archive_total:
+                history_payload['page']['archive'] = {
+                    'total': archive_total, 'version': archive_version,
+                }
         self._json(200, {
             "session": snapshot["session"],
             "model": active_client.model,
@@ -76550,9 +76777,7 @@ def route_get_api_state(self, request):
                 "auto": dict(compact_raw["auto"]),
                 "idle": dict(compact_raw["idle"]),
             },
-            **({'messages': []} if 'history=skip' in parsed.query.split('&') else
-               session.history_page() if 'history=page' in parsed.query.split('&') else
-               {'messages': session.history()}),
+            **history_payload,
         })
     return
 
@@ -78439,11 +78664,24 @@ def route_post_api_open(self, request):
             self._json(200, {'patch': patch})
         return
     try:
-        page = session.history_page(payload.get('before'), payload.get('version'),
-                                    live_tail=payload.get('live_tail') is True) if payload.get('paged') else None
+        if payload.get('archive'):
+            # 压缩前的历史：内存里已经没有这一段，从磁盘重放。分页形状一样，
+            # 前端用同一套滚动加载。
+            page = session.archive_page(payload.get('before'), payload.get('version'))
+        elif payload.get('paged'):
+            page = session.history_page(payload.get('before'), payload.get('version'),
+                                        live_tail=payload.get('live_tail') is True)
+        else:
+            page = None
     except ValueError as exc:
         self._error(409, str(exc))
         return
+    # 只有走到当前区最前面（start == 0）才告诉前端压缩前还有多少可翻：其它页
+    # 还不到边界，提前报的话每次打开都要把整份 JSONL 重放一遍去数条数。
+    if page is not None and not payload.get('archive') and page['page'].get('start') == 0:
+        archive_total, archive_version = session.archive_info()
+        if archive_total:
+            page['page']['archive'] = {'total': archive_total, 'version': archive_version}
     snapshot = session.snapshot(include_turn=payload.get('include_turn') is True)
     # 返回请求里的 id，而不是磁盘上的 uuid：新建但还没发过消息的
     # 会话没有磁盘 uuid，前端只有一个占位 id，必须能对得上。
@@ -78460,7 +78698,9 @@ def route_post_api_open(self, request):
         "connection": snapshot["connection"] or defaults["connection"].name,
         "plan_mode": snapshot["plan_mode"],
         "plan_pending": snapshot["plan_pending"],
-        "plan": copy.deepcopy(snapshot.get("plan")),
+        # 归档页的 plan 锚点是内存列表下标，和归档的下标不同源，给了会被插错
+        # 位置；归档页不展示 plan 块。
+        "plan": None if payload.get('archive') else copy.deepcopy(snapshot.get("plan")),
         "goal_status": snapshot.get("goal_status", ""),
         "goal": copy.deepcopy(snapshot.get("goal")),
         # 和 /api/sessions 一样用状态字符串，别一个布尔一个字符串，
@@ -79855,7 +80095,7 @@ def route_post_api_compact(self, request):
         return
     current_info, _conn, active_client = session.model_info(model_registry)
     try:
-        stats, messages = session.compact(
+        stats, _messages = session.compact(
             active_client, keep, int(current_info.context_window)
         )
     except CompactError as exc:
@@ -79869,9 +80109,15 @@ def route_post_api_compact(self, request):
         return
     # 前端要拿这几个数才算得出「已压缩：N 条 → M 条，约 X → Y tokens」。
     # 只回 messages 的话每个字段都是 undefined。
+    # messages/page 走分页那套：压缩完就能往上翻到压缩前的历史（归档区）。
+    page = session.history_page()
+    archive_total, archive_version = session.archive_info()
+    if archive_total:
+        page['page']['archive'] = {'total': archive_total, 'version': archive_version}
     self._json(200, {
         "session": session.snapshot()["session"],
-        "messages": messages,
+        "messages": page['messages'],
+        "page": page['page'],
         "before_total": stats.get("before_total", 0),
         "after_messages": stats.get("after_messages", 0),
         "before_messages": stats.get("before_messages", 0),

@@ -720,6 +720,61 @@ CHECK = r'''
   moreEmpty.click(); await tick();
   check(logEl.querySelectorAll('.history-page').length===1 && moreEmpty.hidden,'空的最早页不应建分页节点');
   check(!logEl.textContent.includes('加载失败'),'空页加载不应报错');
+  // 压缩前的历史（归档区）：当前区翻到最前面之后，按钮变成「加载压缩前的
+  // 消息」，点击后按时间顺序接在摘要块之前，且带自己的 version。
+  visit('archive-paging');
+  const archiveCalls = [];
+  const currentArea = {page:{start:0,end:3,total:3,version:'base',archive:{total:4,version:'archive:0'}},
+    messages:[
+      {role:'notice',text:'上下文已压缩',summary:'摘要正文',message_index:1},
+      {role:'user',text:'保留的问题',message_index:2},
+      {role:'assistant',text:'保留的回答',message_index:3},
+    ]};
+  api = async (_,args) => {
+    archiveCalls.push(args);
+    return {page:{start:0,end:args.before,version:'archive:0',reset:false},
+      messages:[
+        {role:'user',text:'压缩前的问题',message_index:1},
+        {role:'assistant',text:'压缩前的回答',message_index:2},
+      ]};
+  };
+  renderHistory(currentArea.messages,true,null,currentArea.page);
+  const archiveMore = logEl.querySelector('.history-more');
+  check(!archiveMore.hidden && archiveMore.textContent.includes('压缩前'),'归档入口应出现');
+  check(archiveCalls.length===0,'打开会话不应自动拉归档');
+  archiveMore.click(); await tick();
+  check(archiveCalls.length===1 && archiveCalls[0].archive===true && archiveCalls[0].version==='archive:0' && archiveCalls[0].before===4,
+    '归档请求参数 '+JSON.stringify(archiveCalls[0]));
+  const archiveOrder = logEl.textContent;
+  check(archiveOrder.includes('压缩前的问题') && archiveOrder.indexOf('压缩前的问题')<archiveOrder.indexOf('上下文已压缩'),
+    '归档消息应排在摘要块之前');
+  check(logEl.querySelectorAll('.history-page').length===2 && archiveMore.hidden,'归档加载完按钮隐藏');
+  const archiveSlot = logEl.querySelector('.history-page');
+  check(archiveSlot.dataset.archive==='1','归档页应带标记');
+  visibility([{target:archiveSlot,isIntersecting:false}]);
+  check(archiveSlot.childElementCount===0 && !archiveSlot.dataset.loaded,'归档页离屏卸载');
+  visibility([{target:archiveSlot,isIntersecting:true}]); await tick();
+  check(archiveCalls.length===2 && archiveCalls[1].archive===true && archiveCalls[1].before===4,
+    '归档页回填仍带 archive 标记 '+JSON.stringify(archiveCalls[1]));
+  // 用户自己往上滚到顶时自动加载归档（程序性滚动不算）。
+  visit('archive-scroll');
+  const scrollCalls = [];
+  api = async (_,args) => {
+    scrollCalls.push(args);
+    return {page:{start:0,end:args.before,version:'archive:1',reset:false},
+      messages:[{role:'user',text:'滚到顶才加载的消息',message_index:1}]};
+  };
+  const tallArea = {page:{start:0,end:2,total:2,version:'base',archive:{total:1,version:'archive:1'}},
+    messages:[
+      {role:'notice',text:'上下文已压缩',summary:'摘要',message_index:1},
+      {role:'user',text:('很长的问题内容\n\n').repeat(120),message_index:2},
+    ]};
+  renderHistory(tallArea.messages,true,null,tallArea.page);
+  await tick(); await tick();
+  check(scrollCalls.length===0 && logEl.scrollTop>0,'挂载后不应自动拉归档');
+  logEl.scrollTop = 0;
+  await tick(); await tick();
+  check(scrollCalls.length===1 && scrollCalls[0].archive===true,'滚到顶自动加载归档 '+JSON.stringify(scrollCalls));
   window.IntersectionObserver = nativeObserver;
   // 固定帧顺序：上次贴底的 scroll 事件在最后一大块 Markdown 写入后才送达。
   const nativeFrame = window.requestAnimationFrame, nativeCancel = window.cancelAnimationFrame;

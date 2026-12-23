@@ -114,6 +114,110 @@ assert '-old\n+new' in patch and '尾部' in patch and '+++ b/b' in patch
 assert ba.remove_session_checkpoints(Disk.uuid) == 1
 print('分页全量拼接、过期游标、完整多文件补丁和清理通过')
 
+# ---------------------------------------------------------------------------
+# 压缩前的历史（归档区）：内存列表里已经没有那一段，从 JSONL 重放出来。
+# 顺序接在摘要之前，被保留的尾部不能在归档里重复一遍。
+archive_ws = tempfile.mkdtemp(prefix='archive-ws-')
+writer = ba.create_session('m', archive_ws, uuid='aaaabbbb')
+original = [{'role': 'system', 'content': 'sys'}]
+for i in range(4):
+    original.append({'role': 'user', 'content': f'旧问题{i}'})
+    original.append({'role': 'assistant', 'content': f'旧回答{i}'})
+writer.log(original)
+split = len(original) - 2
+tail = original[split:]
+compact_record = {
+    '_type': 'compact', 'version': 1, 'created': '2026-01-01T00:00:00',
+    'keep': 1, 'tail_count': len(tail), 'tail_hash': ba._compact_tail_hash(tail),
+    'before_messages': split - 1, 'summary': '最近摘要',
+}
+writer.append_compact(compact_record, tail)
+
+loaded = []
+archive_disk = ba.load_session('aaaabbbb', loaded)
+web = ba.WebSession('aaaabbbb', {'role': 'system', 'content': 'sys'},
+                    conn_resolver=None, client_factory=None, timeout_applier=None)
+web._messages = [web._system_message, *loaded]
+web._disk_session = archive_disk
+web._loaded = True
+
+archive = web.archive_page()
+assert archive['page']['total'] == 6, archive['page']
+assert [m['text'] for m in archive['messages'] if m['role'] == 'user'] == ['旧问题0', '旧问题1', '旧问题2']
+assert [m['text'] for m in archive['messages'] if m['role'] == 'assistant'] == ['旧回答0', '旧回答1', '旧回答2']
+assert archive['page']['start'] == 0 and archive['page']['end'] == 6
+archive_version = archive['page']['version']
+assert archive_version.startswith('archive:')
+# 追加消息不使归档游标失效（归档区内容根本没变）。
+ba._append_records(archive_disk.path, [ba._session_message_record(
+    {'role': 'user', 'content': '新追加'}, session_uuid='aaaabbbb', message_index=99)])
+again = web.archive_page(6, archive_version)
+assert not again['page']['reset'] and again['page']['total'] == 6
+# 又压缩一次：归档区被重写，旧游标作废，且更早的摘要保留在它原来位置上。
+writer.append_compact(
+    {**compact_record, 'created': '2026-01-02T00:00:00',
+     'summary': '第二次摘要', 'tail_count': 1},
+    [{'role': 'user', 'content': '新追加'}],
+)
+repeated = web.archive_page(6, archive_version)
+assert repeated['page']['reset'], repeated['page']
+assert repeated['page']['total'] == 11, repeated['page']
+roles = [m['role'] for m in repeated['messages']]
+assert 'notice' in roles and roles.index('notice') > roles.index('assistant'), roles
+
+# /api/open：archive 参数返回归档页；当前区走到最前面才带 archive 信息。
+archive_replies = []
+archive_app = SimpleNamespace(
+    client=None, connection=None, workspace=None,
+    registry=SimpleNamespace(open=lambda key: web),
+    defaults={'client': SimpleNamespace(model='offline'),
+              'connection': SimpleNamespace(name='test')},
+)
+archive_handler = SimpleNamespace(
+    app=archive_app,
+    _json=lambda status, data: archive_replies.append((status, data)),
+    _error=lambda code, message: archive_replies.append((code, message)),
+)
+ba.route_post_api_open(archive_handler, SimpleNamespace(
+    parsed=None, body={'session': 'aaaabbbb', 'archive': True, 'paged': True}))
+status, opened_archive = archive_replies[-1]
+assert status == 200 and opened_archive['page']['version'].startswith('archive:'), opened_archive
+assert opened_archive['plan'] is None, '归档页的 plan 锚点是另一套下标，不能给'
+ba.route_post_api_open(archive_handler, SimpleNamespace(
+    parsed=None, body={'session': 'aaaabbbb', 'paged': True}))
+status, opened_current = archive_replies[-1]
+assert status == 200 and opened_current['page']['start'] == 0
+assert opened_current['page']['archive']['total'] == 11, opened_current['page']
+
+# 归档图片 id 带前缀，/api/image 按前缀去归档列表里找。
+view = ba.history_view([{'role': 'user', 'content': [
+    {'type': 'image_ref', 'ref': 'nonexistent.png'}], '_images': ['图.png']}],
+    lazy_images=True, id_prefix=ba.ARCHIVE_IMAGE_PREFIX)
+assert view[0]['images'][0]['id'] == 'a0:0', view
+
+tiny_png = 'data:image/png;base64,iVBORw0KGgo='
+image_seen = []
+class _ArchiveImageState:
+    def message_list(self):
+        return []
+    def archive_messages(self):
+        return [{'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': tiny_png}}]}]
+image_handler = SimpleNamespace(
+    app=SimpleNamespace(registry=SimpleNamespace(ensure=lambda key: _ArchiveImageState())),
+    _error=lambda code, message: image_seen.append(('error', code)),
+    _send_bytes=lambda status, data, mime, cache: image_seen.append(('ok', mime)),
+)
+ba.route_get_api_image(image_handler, SimpleNamespace(
+    parsed=SimpleNamespace(query='id=a0:0&session=aaaabbbb'), body=None))
+assert image_seen and image_seen[-1] == ('ok', 'image/png'), image_seen
+image_seen.clear()
+# 同一个下标不带前缀是内存列表的命名空间，不应拿到归档里那条。
+ba.route_get_api_image(image_handler, SimpleNamespace(
+    parsed=SimpleNamespace(query='id=0:0&session=aaaabbbb'), body=None))
+assert image_seen and image_seen[-1] == ('error', 404), image_seen
+print('压缩前归档：顺序、去重、游标、/api/open 与图片命名空间通过')
+
 # 刷新页面取得已有输出后，只有订阅前又发生变化才重发快照。
 opened = ba.WebSession('test', {'role':'system','content':'sys'}, conn_resolver=None, client_factory=None, timeout_applier=None)
 opened._messages.append({'role':'user','content':'用户提问'})
