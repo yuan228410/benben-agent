@@ -20,8 +20,8 @@ def check(name, cond, detail=""):
 text = AGENT.read_text(encoding="utf-8")
 check("latency meter removed from composer", 'id="latency-meter"' not in text)
 check("latency meter css removed", ".latency-meter" not in text)
-check("thinking label is active", "thinking…" in text)
-check("thinking label is complete", "thinking done" in text)
+check("thinking label is active", "思考中…" in text)
+check("thinking label is complete", "已思考" in text)
 check("history thinking branch exists", 'message.role === "thinking"' in text)
 
 node = shutil.which("node")
@@ -139,6 +139,11 @@ const block = logEl.children[logEl.children.length - 1];
 out.historySummary = block.children[0].textContent;
 out.historyTitle = block.children[0].title;
 out.historyBody = block.children[1].textContent;
+// 时长分档：一分钟以内写秒，再往上一律换 分/秒、小时/分
+// （以前 68.4 秒 writable 成 `68.4s`、一小时写成 `3725.0s`）。
+out.spans = [
+  999, 1400, 59600, 60000, 68400, 120000, 125000, 3725000,
+].map(ms => formatLatencyValue(ms));
 console.log(JSON.stringify(out));
 """
 
@@ -161,25 +166,27 @@ console.log(JSON.stringify(out));
     else:
         out = json.loads(result.stdout)
         check("latency meter starts hidden", out["initiallyHidden"] is True, out)
-        check("latency shows thinking ttft", "think first 120ms" in out["activeText1"], out)
+        check("latency shows thinking ttft", "思考首字 120ms" in out["activeText1"], out)
         check("latency is active", out["activeClass"] is True, out)
-        check("latency live duration updates", "thinking active" in out["activeText2"] and "400ms" in out["activeText2"], out)
-        check("latency shows thinking done", "thinking done 900ms" in out["doneText"], out)
-        check("latency shows content ttft", "ttft 1.1s" in out["doneText"], out)
+        check("latency live duration updates", "思考中" in out["activeText2"] and "400ms" in out["activeText2"], out)
+        check("latency shows thinking done", "已思考 900ms" in out["doneText"], out)
+        check("latency shows content ttft", "首字 1.1s" in out["doneText"], out)
         check("latency stops active class", out["doneActive"] is False, out)
         check("latency timer cleared", out["timerCleared"] is True, out)
-        check("thinking starts active", out["thinkingStart"].startswith("thinking…"), out)
-        check("thinking live duration updates", "thinking… 500ms" in out["thinkingLive"], out)
-        check("thinking finish shows duration and chars", out["thinkingDone"] == "thinking done · 1.2s · 1 chars", out)
+        check("thinking starts active", out["thinkingStart"].startswith("思考中…"), out)
+        check("thinking live duration updates", "思考中… 500ms" in out["thinkingLive"], out)
+        check("thinking finish shows duration and chars", out["thinkingDone"] == "已思考 1.2s · 1 字", out)
         check("thinking timer cleared", out["thinkingTimerCleared"] is True, out)
-        check("finished duration is not recomputed", out["thinkingDoneStable"] == "thinking done · 1.2s · 1 chars", out)
-        check("thinking can resume", out["thinkingResumed"].startswith("thinking…"), out)
+        check("finished duration is not recomputed", out["thinkingDoneStable"] == "已思考 1.2s · 1 字", out)
+        check("thinking can resume", out["thinkingResumed"].startswith("思考中…"), out)
         check("resume reuses the same block", out["thinkingSameBlock"] is True, out)
-        check("resumed thinking completes", out["thinkingResumeDone"] == "thinking done · 1.8s · 3 chars", out)
+        check("resumed thinking completes", out["thinkingResumeDone"] == "已思考 1.8s · 3 字", out)
         check("thinking block cleared", out["thinkingCleared"] is True, out)
-        check("history thinking summary", out["historySummary"] == "thinking done · 1.5s · 3 chars", out)
-        check("history thinking ttft title", out["historyTitle"] == "thinking first 250ms", out)
+        check("history thinking summary", out["historySummary"] == "已思考 1.5s · 3 字", out)
+        check("history thinking ttft title", out["historyTitle"] == "思考首字 250ms", out)
         check("history thinking body", out["historyBody"] == "旧思考", out)
+        want_spans = ["999ms", "1.4s", "59.6s", "1 分钟", "1 分 8 秒", "2 分钟", "2 分 5 秒", "1 小时 2 分"]
+        check("duration spans are human friendly", out["spans"] == want_spans, out["spans"])
 
 print()
 if failures:

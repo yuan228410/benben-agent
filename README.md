@@ -1385,7 +1385,7 @@ Web 端这行落在对话流里时降级成一行小字（`.usage-line`）：最
 - 数值均为精确 token 数（不压缩成 `k`/`M`）；
 - `/context` 命令同样优先用真实值推算；压缩会重置基线并回退到估算；
 - 首字延迟和思考耗时按每次模型调用统计，重试和建连计入，工具执行不计入；
-- assistant 消息会持久化私有字段 `_latency`（`thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`），重开会话后 TUI/Web 历史仍显示 `thinking done · 耗时`。
+- assistant 消息会持久化私有字段 `_latency`（`thinking_ttft_ms`、`thinking_duration_ms`、`content_ttft_ms`、`request_ms`），重开会话后 TUI/Web 历史仍显示思考耗时（TUI `thinking · done · 耗时`，Web `已思考 耗时 · N 字`）。时长不到一分钟写 `12.3s`（毫秒级写 `350ms`），再往上一律换成人读的 `1 分 8 秒` / `1 小时 2 分`；紧凑的 `think:1.4s/68.4s` 机器可读格式不变。
 
 ### 压缩上下文
 
@@ -2409,7 +2409,7 @@ python3 benben-agent.py --web --no-web-token
 - **纵深防御**（token 关着时也在）：`POST` 会校验 `Origin`/`Sec-Fetch-Site`，跨站的浏览器请求直接 403（不带 `Origin` 的 curl/脚本照旧放行）；HTML 响应带 `Content-Security-Policy`（`default-src 'self'`，内联脚本/样式与 xterm 的 `blob:` 脚本仍允许，页面没有任何外链资源）与 `frame-ancestors 'none'`；未预期的 500 只回 `internal error (id xxxx)`，异常原文与 traceback 进服务端 stderr（用同一 id 对得上）；4xx/5xx 请求各打一行 `[web] 500 GET /api/x 12ms` 到 stderr（2xx 不打、查询串不打，不会把 `?token=` 写进日志）；
 - `--version` 输出当前版本；`--check` / `--doctor` 用于部署前后自检；
 - 输入框上方有一行上下文指示器，显示 `in:267k cache:262k new:5k·hit:98%·ctx:26%(267k/1.0M)`：灰段是输入构成、青绿是缓存命中率、蓝段是上下文占用（≥70% 转橙、≥90% 转红加粗）。它跟着每次模型调用的 `usage_live` 事件实时刷新，不用等整轮结束；窗口宽度小于 900px 时自动隐去灰段，只留 `hit` 和 `ctx`；
-- Web 的思考块标题显示 `thinking… 0.8s` 或 `thinking done · 1.4s`，重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；
+- Web 的思考块标题显示 `思考中… 0.8s · 12 字` 或 `已思考 1.4s · 12 字`（展开看全文；耗时超过一分钟换成 `已思考 1 分 8 秒 · 12 字`，与任务中心耗时一个口径），重开会话时从 `_latency` 回放完成态和耗时；输入框上方不再显示 `think first` / `ttft` 延迟行；
 - 页面支持对话、新建/切换/移入回收站历史会话（新建时可选择工作空间）、上传图片；侧边栏会话区占据主要高度，底部是一行按钮：终端 / 设置 / MCP / 技能；会话列表下方固定「添加工作区 / 显示归档 / 回收站」；
 - 侧边栏「终端」打开主区底部抽屉，可新建本地终端或 WebSSH，多标签切换、拖动调高度、`Ctrl/Cmd + 反引号` 开关；xterm.js 5.5.0 + FitAddon 0.10.0（MIT）压缩后内嵌在单文件里，离线可用；
 - WebSSH 标签顶部有「SFTP」：右侧打开远端文件面板，可输入路径、进入目录、上传/下载、新建目录和删除；面板宽度可拖动调整。上传按 8MB 分片、下载走二进制流，不设文件大小上限（实际受磁盘和网络限制）；只读主机只能浏览，不能写；

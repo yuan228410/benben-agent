@@ -9750,6 +9750,36 @@ def _format_latency_ms(value: Any) -> str:
     return f"{int(round(number))}ms"
 
 
+def _format_span_ms(value: Any) -> str:
+    """人读的时长：`350ms`、`12.3s`、`1 分 8 秒`、`1 小时 2 分`。
+
+    一分钟以内保留一位小数秒（实时跳动的计时才看得见变化），超过一分钟
+    换成 分/秒、小时/分——以前 68.4 秒写 `68.4s`、一小时写 `3725.0s`，读
+    起来得心算。口径和任务中心的 fmtSpan、Web 的 formatLatencyValue 一致。
+    紧凑的机器可读格式（`_latency_text` 里的 `think:1.4s/68.4s`）仍走
+    `_format_latency_ms`，不跟着变。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    number = max(0.0, float(value))
+    if number < 1000:
+        return f"{int(round(number))}ms"
+    if number < 60000:
+        text = f"{number / 1000:.1f}s"
+        if text != "60.0s":
+            return text
+    total = int(round(number / 1000))
+    if total < 3600:
+        minutes, seconds = divmod(total, 60)
+        return f"{minutes} 分 {seconds} 秒" if seconds else f"{minutes} 分钟"
+    hours, rest = divmod(total, 3600)
+    minutes = int(round(rest / 60))
+    if minutes == 60:
+        hours += 1
+        minutes = 0
+    return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+
+
 def _latency_text(latency: Any) -> str:
     if not isinstance(latency, dict):
         return ""
@@ -9782,7 +9812,7 @@ def _thinking_latency_label(
 ) -> str:
     state = "active" if active else "done"
     bits = [f"thinking · {state}"]
-    duration = _format_latency_ms(duration_ms)
+    duration = _format_span_ms(duration_ms)
     if duration:
         bits.append(duration)
     ttft = _format_latency_ms(ttft_ms)
@@ -47049,7 +47079,7 @@ class _CliStreamPrinter:
         else:
             self.flush()
         if self.thinking_started_at is not None:
-            duration = _format_latency_ms(
+            duration = _format_span_ms(
                 (time.monotonic() - self.thinking_started_at) * 1000
             )
             suffix = f" {duration}" if duration else ""
@@ -56725,7 +56755,7 @@ function tcAgentTrace(parent, a, prefix='') {
     if (item.kind === 'thinking') {
       const thinkChars = thinkingChars(item.text);
       const block = tcFold(box, `思考${item.step ? ' · 第 ' + item.step + ' 步' : ''}`
-        + (thinkChars ? ' · ' + thinkChars + ' chars' : ''));
+        + (thinkChars ? ' · ' + thinkChars + ' 字' : ''));
       block.dataset.fold = prefix + `t:${a.id}:${item.step || ''}:${item.at || ''}`;
       tcNode(block, 'div', item.text || '', 'tc-trace-text');
       continue;
@@ -58396,11 +58426,11 @@ function updateThinkingSummary(durationMs) {
   }
   const value = formatLatencyValue(duration);
   const chars = streamThinkingBody ? thinkingChars(streamThinkingBody.textContent) : 0;
-  const tail = chars ? " · " + chars + " chars" : "";
+  const tail = chars ? " · " + chars + " 字" : "";
   if (streamThinkingActive) {
-    streamThinkingSummary.textContent = "thinking… " + (value || "0ms") + tail;
+    streamThinkingSummary.textContent = "思考中… " + (value || "0ms") + tail;
   } else {
-    streamThinkingSummary.textContent = "thinking done" + (value ? " · " + value : "") + tail;
+    streamThinkingSummary.textContent = "已思考" + (value ? " " + value : "") + tail;
   }
 }
 
@@ -58446,7 +58476,7 @@ function beginStreamThinking() {
   const details = document.createElement("details");
   details.className = "thinking-block";
   const summary = document.createElement("summary");
-  summary.textContent = "thinking… 0ms";
+  summary.textContent = "思考中… 0ms";
   details.appendChild(summary);
   const body = document.createElement("div");
   body.className = "thinking-body";
@@ -58511,10 +58541,10 @@ function addThinkingBlock(text, durationMs, ttftMs) {
   const summary = document.createElement("summary");
   const duration = formatLatencyValue(durationMs);
   const chars = thinkingChars(text);
-  summary.textContent = "thinking done" + (duration ? " · " + duration : "")
-    + (chars ? " · " + chars + " chars" : "");
+  summary.textContent = "已思考" + (duration ? " " + duration : "")
+    + (chars ? " · " + chars + " 字" : "");
   const ttft = formatLatencyValue(ttftMs);
-  if (ttft) summary.title = "thinking first " + ttft;
+  if (ttft) summary.title = "思考首字 " + ttft;
   details.appendChild(summary);
   const body = document.createElement("div");
   body.className = "thinking-body";
@@ -63192,8 +63222,23 @@ function appendMessageTime(container, value) {
 function formatLatencyValue(value) {
   const number = Number(value);
   if (!isFinite(number) || number < 0) return "";
-  if (number >= 1000) return (number / 1000).toFixed(1) + "s";
-  return Math.round(number) + "ms";
+  if (number < 1000) return Math.round(number) + "ms";
+  if (number < 60000) {
+    const text = (number / 1000).toFixed(1);
+    if (text !== "60.0") return text + "s";
+  }
+  // 一分钟以上换成 分/秒、小时/分：以前 68.4 秒写 `68.4s`、一小时写
+  // `3725.0s`，读起来还得心算。口径跟任务中心的 fmtSpan 一致。
+  const total = Math.round(number / 1000);
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return seconds ? minutes + " 分 " + seconds + " 秒" : minutes + " 分钟";
+  }
+  let hours = Math.floor(total / 3600);
+  let minutes = Math.round((total % 3600) / 60);
+  if (minutes === 60) { hours += 1; minutes = 0; }
+  return minutes ? hours + " 小时 " + minutes + " 分" : hours + " 小时";
 }
 
 function stopLatencyTimer() {
@@ -63222,19 +63267,19 @@ function renderLatencyMeter() {
   if (!latencyMeterEl) return;
   const bits = [];
   const thinkingTtft = formatLatencyValue(latencyState.thinking_ttft_ms);
-  if (thinkingTtft) bits.push("think first " + thinkingTtft);
+  if (thinkingTtft) bits.push("思考首字 " + thinkingTtft);
   let thinkingDuration = latencyState.thinking_duration_ms;
   if (latencyThinkingActive && latencyThinkingStartedAt !== null) {
     thinkingDuration = Date.now() - latencyThinkingStartedAt;
   }
   const thinkingText = formatLatencyValue(thinkingDuration);
   if (thinkingText) {
-    bits.push((latencyThinkingActive ? "thinking active " : "thinking done ") + thinkingText);
+    bits.push((latencyThinkingActive ? "思考中 " : "已思考 ") + thinkingText);
   }
   const contentTtft = formatLatencyValue(latencyState.content_ttft_ms);
-  if (contentTtft) bits.push("ttft " + contentTtft);
+  if (contentTtft) bits.push("首字 " + contentTtft);
   const request = formatLatencyValue(latencyState.request_ms);
-  if (!bits.length && request) bits.push("request " + request);
+  if (!bits.length && request) bits.push("请求 " + request);
   latencyMeterEl.hidden = bits.length === 0;
   latencyMeterEl.textContent = bits.join(" · ");
   latencyMeterEl.classList.toggle("active", latencyThinkingActive);
@@ -82956,11 +83001,11 @@ def run_tui(
                     if thinking_ttft:
                         latency_bits.append(f"think first {thinking_ttft}")
                     if turn.get("thinking_active") and turn.get("thinking_started"):
-                        thinking_duration = _format_latency_ms(
+                        thinking_duration = _format_span_ms(
                             (time.monotonic() - float(turn["thinking_started"])) * 1000
                         )
                     else:
-                        thinking_duration = _format_latency_ms(
+                        thinking_duration = _format_span_ms(
                             latency.get("thinking_duration_ms")
                         )
                     if thinking_duration:

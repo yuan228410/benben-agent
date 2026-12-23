@@ -148,6 +148,17 @@ check("clean keeps timestamp",
           "role": "assistant", "content": "x", "_ts": "2026-12-14T10:00:00",
       }).get("_ts") == "2026-12-14T10:00:00")
 check("latency label formats", agent._thinking_latency_label(False, 1200, 200, 5) == "thinking · done · 1.2s · first 200ms · 5 chars", agent._thinking_latency_label(False, 1200, 200, 5))
+# 一分钟以上的时长要转成 分/秒、小时/分，不能再写 68.4s / 3725.0s
+check("long thinking label humanized",
+      agent._thinking_latency_label(False, 68400, 200, 5).endswith("· 1 分 8 秒 · first 200ms · 5 chars"),
+      agent._thinking_latency_label(False, 68400, 200, 5))
+check("span formatting tiers",
+      [agent._format_span_ms(ms) for ms in (999, 1400, 59600, 60000, 68400, 120000, 125000, 3725000)]
+      == ["999ms", "1.4s", "59.6s", "1 分钟", "1 分 8 秒", "2 分钟", "2 分 5 秒", "1 小时 2 分"],
+      [agent._format_span_ms(ms) for ms in (999, 1400, 59600, 60000, 68400, 120000, 125000, 3725000)])
+check("compact latency text keeps machine format",
+      agent._latency_text({"thinking_duration_ms": 68400, "content_ttft_ms": 1400}) == "think:68.4s ttft:1.4s",
+      agent._latency_text({"thinking_duration_ms": 68400, "content_ttft_ms": 1400}))
 check("message time old day",
       agent._format_message_time("2020-01-02T03:04:05") == "01-02 03:04",
       agent._format_message_time("2020-01-02T03:04:05"))
