@@ -85,6 +85,26 @@ assert not paged.history_page(10, changed['page']['version'])['page']['reset']
 assert paged.history_page(121, version, live_tail=True)['page']['end'] == len(paged._messages)-2
 assert len(changed['messages']) == 150
 assert paged.history_page(371, changed['page']['version'])['page']['reset']
+# 两次压缩摘要正文相同、保留的尾部不同：分页游标必须分得开。只看摘要正文
+# 时旧游标会被当成有效，客户端按旧下标继续翻页就会整页错位。
+def _version_with_tail(tail):
+    probe = make_session(False)
+    probe._messages_revision = 1
+    probe._messages = [
+        {'role': 'system', 'content': 'sys'},
+        ba._summary_message({'keep': 1, 'summary': '同一段摘要',
+                             'tail_hash': ba._compact_tail_hash(tail)}),
+        *tail,
+    ]
+    return probe.history_page()['page']['version']
+tail_a = [{'role': 'user', 'content': '保留的尾 A'}]
+tail_b = [{'role': 'user', 'content': '保留的尾 B'}]
+assert _version_with_tail(tail_a) == _version_with_tail(tail_a)
+assert _version_with_tail(tail_a) != _version_with_tail(tail_b)
+# 指纹随摘要消息落盘，重放 compact 记录后仍在，版本才复现得出来。
+assert ba._summary_message({'summary': '同', 'keep': 1, 'tail_hash': 'abc'})['_compact_tail'] == 'abc'
+assert [m['_compact_tail'] for m in ba._replay_session_records(
+    [{'_type': 'compact', 'summary': '同', 'keep': 1, 'tail_hash': 'abc'}])] == ['abc']
 class Disk:
     uuid = '12345678-1234-4234-9234-123456789abc'
     path = os.path.join(_tmp_home, 'demo.jsonl')

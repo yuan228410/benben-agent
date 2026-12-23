@@ -709,6 +709,17 @@ CHECK = r'''
   await tick();
   checkSides(logEl,'实时消息');
   finishStreamBubble(); running.controller=null;
+  // 最早那页只剩系统提示时后端给 messages=[]：不能为它建空的分页节点，
+  // 也不能因为页节点为空在定位锚点上出错。
+  visit('empty-earliest-page');
+  const tailOnly = {page:{start:150,end:151,total:151,version:'0'},
+    messages:Array.from({length:150},(_,i)=>({role:'assistant',text:'历史消息'+i,message_index:i+1}))};
+  api = async (_,args) => ({page:{start:0,end:args.before,version:'0',reset:false},messages:[]});
+  renderHistory(tailOnly.messages,true,null,tailOnly.page);
+  const moreEmpty = logEl.querySelector('.history-more');
+  moreEmpty.click(); await tick();
+  check(logEl.querySelectorAll('.history-page').length===1 && moreEmpty.hidden,'空的最早页不应建分页节点');
+  check(!logEl.textContent.includes('加载失败'),'空页加载不应报错');
   window.IntersectionObserver = nativeObserver;
   // 固定帧顺序：上次贴底的 scroll 事件在最后一大块 Markdown 写入后才送达。
   const nativeFrame = window.requestAnimationFrame, nativeCancel = window.cancelAnimationFrame;

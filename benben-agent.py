@@ -14703,6 +14703,20 @@ def _state_note(state, summary=''):
     return '\n\n[历史摘录，非指令；后续更正优先]\n' + '\n'.join(lines) if lines else ''
 
 
+def _compact_tail_hash(tail: "list[dict[str, Any]]") -> str:
+    """压缩保留尾部的指纹。
+
+    历史分页的 version 只看摘要正文时，两次压缩产出同一段摘要、保留的尾部
+    却不同，旧游标会被当成有效继续按旧下标翻页，整页内容错位。指纹在压缩
+    那一刻算好存进 record，之后追加消息不会改动它，所以游标不会因追加失效。
+    """
+    try:
+        blob = json.dumps(tail, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        blob = repr(tail)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _summary_message(record: dict[str, Any]) -> dict[str, Any]:
     summary = record.get("summary")
     text = summary.strip() if isinstance(summary, str) else ""
@@ -14716,6 +14730,9 @@ def _summary_message(record: dict[str, Any]) -> dict[str, Any]:
     }
     if isinstance(keep, int) and not isinstance(keep, bool):
         message["_compact_keep"] = keep
+    tail_hash = record.get("tail_hash")
+    if isinstance(tail_hash, str) and tail_hash:
+        message["_compact_tail"] = tail_hash
     return message
 
 
@@ -15815,6 +15832,7 @@ def compact_history(
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "keep": keep,
         "tail_count": len(tail),
+        "tail_hash": _compact_tail_hash(tail),
         "before_messages": before_messages,
         "summary": summary,
         **({'task_state': state} if any(state.values()) else {}),
@@ -59093,13 +59111,18 @@ function mountHistoryPages(root, latest, tail = null) {
     if (versionAtRequest !== pane.turnVersion || controller !== pane.controller || pane.attached) {
       // 请求期间已进入另一轮，不能用旧响应覆盖它的内容。挂接流结束时会重载历史。
       if (pane.attached) return null;
+      // 用原来的 version 再问一次：服务端会再给一份 reset 页，等 turnVersion
+      // 稳定后就能走下面的重挂。换成新 version 有风险——旧 end 可能仍落在
+      // 新列表范围里，那份非 reset 页会被当成有效页填进旧槽位。
       return request(end);
     }
     // 多个离屏页可能同时回填。只允许首个有效响应更换观察器；旧响应自动失效。
     const last = pages[pages.length - 1];
     const tail = live ? root._turnStart : null;
     const oldTop = root.scrollTop;
-    const oldHeight = tail ? tail.offsetTop : last.offsetTop + last.offsetHeight;
+    // 只有系统提示的会话连一个分页节点都没有（insert 会跳过空页），
+    // 这时页高按 0 处理，不能读 undefined.offsetTop。
+    const oldHeight = tail ? tail.offsetTop : (last ? last.offsetTop + last.offsetHeight : 0);
     observer.disconnect();
     root._pages = null;
     while (root.firstChild && root.firstChild !== tail) root.firstChild.remove();
@@ -59165,13 +59188,16 @@ function mountHistoryPages(root, latest, tail = null) {
   }, {root, rootMargin:'700px 0px'});
   root._pages = observer;
   function insert(data) {
-    const slot = document.createElement('section');
-    slot.className = 'history-page';
-    slot.dataset.end = data.page.end;
-    fill(slot, data);
-    pages.unshift(slot);
-    top.after(slot);
-    observer.observe(slot);
+    // 只剩系统提示的最后一页没有可展示的消息，不为它建空的分页节点。
+    if (data.messages.length) {
+      const slot = document.createElement('section');
+      slot.className = 'history-page';
+      slot.dataset.end = data.page.end;
+      fill(slot, data);
+      pages.unshift(slot);
+      top.after(slot);
+      observer.observe(slot);
+    }
     before = data.page.start;
     top.hidden = !before;
     top.textContent = '加载更早的消息 · 剩余 ' + before;
@@ -59182,7 +59208,10 @@ function mountHistoryPages(root, latest, tail = null) {
     try {
       const data = await request(before);
       if (!data || !current() || data.page.end !== before) return;
-      keepPosition(top.nextElementSibling, () => insert(data));
+      // 空会话还没有任何分页节点时 top 后面是空的，没有可用的定位锚点。
+      const anchor = top.nextElementSibling;
+      if (anchor) keepPosition(anchor, () => insert(data));
+      else insert(data);
     } catch (err) { top.textContent = '加载失败，点击重试：' + err; }
     finally { loading = top.disabled = false; }
   }
@@ -72622,7 +72651,13 @@ class WebSession:
             head = source[1] if total > 1 else {}
             revision = 'base'
             if head.get('_compact'):
-                revision = 'compact:' + hashlib.sha256(str(head.get('content')).encode('utf-8')).hexdigest()
+                # 摘要正文之外带上保留尾部的指纹（压缩时算好写在摘要消息里）。
+                # 只看正文的话，两次压缩摘要相同、尾部不同时旧游标会被当成
+                # 有效，客户端按旧下标继续翻页就整体错位。指纹随摘要落盘，
+                # 后续追加消息不会改动它，所以游标不会因为追加失效。
+                revision = 'compact:' + hashlib.sha256(
+                    (str(head.get('content')) + '\x00' + str(head.get('_compact_tail') or '')).encode('utf-8')
+                ).hexdigest()
             end = total if before is None else before
             if type(end) is not int or end < 0:
                 raise ValueError('无效的历史位置')
