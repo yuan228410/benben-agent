@@ -50423,9 +50423,13 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .composer-more > summary:hover { background: var(--hover-2); color: var(--text-body); }
 .composer-more[open] > summary { background: var(--hover-2); color: var(--text-strong); }
 .composer-more-body {
-  position: absolute;
-  bottom: calc(100% + 8px);
+  /* 浮层要用 fixed 定位：挂在 .composer-left 里、而它是可横滑的容器
+     （overflow-x:auto —— 窄屏和主区被挤窄时都命中），overflow 会把
+     absolute 的子层裁掉，展开只看到一条横向滚动条。fixed 跳过了
+     裁剪，坐标由 placeComposerPopover() 按锚点算。 */
+  position: fixed;
   left: 0;
+  bottom: 0;
   z-index: 40;
   min-width: 230px;
   display: flex;
@@ -50448,7 +50452,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .goal-inline.active { color: var(--ok-2); background: var(--accent-bg); }
 .goal-inline.reviewing { color: var(--warn); background: var(--warn-bg); }
 .goal-inline.blocked { color: var(--danger); background: var(--danger-bg); }
-.goal-popover { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 50; width: min(340px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); box-shadow: 0 8px 28px -8px rgba(0,0,0,0.28), 0 2px 6px -2px rgba(0,0,0,0.16); }
+.goal-popover { position: fixed; left: 0; bottom: 0; z-index: 50; width: min(340px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); box-shadow: 0 8px 28px -8px rgba(0,0,0,0.28), 0 2px 6px -2px rgba(0,0,0,0.16); }
 .goal-popover h4 { margin: 0 0 8px; font-size: var(--fs-sm); color: var(--text-strong); }
 .goal-popover textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 58px; margin: 0 0 8px; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
 .goal-popover textarea[hidden] { display: none; }
@@ -55798,6 +55802,42 @@ const goalStartEl = document.getElementById("goal-start");
 const goalCancelEl = document.getElementById("goal-cancel");
 const goalDockEl = document.getElementById("goal-dock");
 let currentGoal = null;
+
+// 底部那两个向上展开的浮层（“高级”和“目标”）用 fixed 定位：它们挂在
+// .composer-left 里，而后者在窄屏、主区被任务中心挤窄时是可横滑的容器
+// （overflow-x:auto 会把 absolute 子层一起裁掉 —— 展开后什么都看不到，
+// 只剩一条横向滚动条）。fixed 跳出裁剪，坐标按锚点现算。
+function placeComposerPopover(pop, anchor) {
+  if (!pop || !anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  const width = pop.offsetWidth || 0;
+  const height = pop.offsetHeight || 0;
+  const gap = 8;
+  // 先按「贴锚点左缘」算，右边放不下就左移，再夹到视口里。
+  const left = Math.max(gap, Math.min(rect.left, innerWidth - width - gap));
+  // 默认贴在锚点上方；上方放不下（窗口很矮）就贴视口顶。
+  let bottom = innerHeight - rect.top + gap;
+  if (height > rect.top - gap) bottom = Math.max(gap, innerHeight - height - gap);
+  pop.style.left = left + "px";
+  pop.style.top = "auto";
+  pop.style.bottom = bottom + "px";
+}
+
+function repositionComposerPopovers() {
+  if (composerMoreEl && composerMoreEl.open) {
+    placeComposerPopover(composerMoreEl.querySelector(".composer-more-body"), composerMoreEl.querySelector("summary"));
+  }
+  if (goalPopoverEl && !goalPopoverEl.hidden) placeComposerPopover(goalPopoverEl, goalQuickEl);
+}
+
+window.addEventListener("resize", repositionComposerPopovers);
+// 打开那一瞬布局还可能变：手机上点主区会自动收起侧栏（aside 宽度走 180ms
+// 过渡，期间主区只剩几十像素、底栏拔高），于是坐标算错、浮层跑到屏幕外。
+// 主区尺寸一变就重新摆一次，过渡结束后的那一帧就能回正。
+if (typeof ResizeObserver === "function") {
+  const chatMain = document.querySelector("main");
+  if (chatMain) new ResizeObserver(repositionComposerPopovers).observe(chatMain);
+}
 
 // Only the visible session owns panel DOM. Every action carries its original
 // session, run id and checklist version, including after an async confirmation.
@@ -66190,8 +66230,17 @@ async function loadNotifyToggles() {
   } catch (err) { /* 读不到就保持现状 */ }
 }
 if (composerMoreEl) composerMoreEl.addEventListener("toggle", () => {
-  if (composerMoreEl.open) loadNotifyToggles();
+  if (!composerMoreEl.open) return;
+  loadNotifyToggles();
+  repositionComposerPopovers();
+  // 下一帧再算一次：details 刚展开时内容宽度/行高可能还会变一下。
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(repositionComposerPopovers);
 });
+// 横滑那一条（窄屏/主区被挤窄）时锚点会跑，浮层跟着走。
+{
+  const strip = document.querySelector(".composer-left");
+  if (strip) strip.addEventListener("scroll", repositionComposerPopovers, { passive: true });
+}
 if (notifyDesktopToggleEl) notifyDesktopToggleEl.onchange = async () => {
   const want = notifyDesktopToggleEl.checked;
   notifyDesktopToggleEl.disabled = true;
@@ -66513,6 +66562,8 @@ function openGoalPopover() {
     goalObjectiveEl.value = inputEl ? inputEl.value.trim() : "";
   }
   goalPopoverEl.hidden = false;
+  placeComposerPopover(goalPopoverEl, goalQuickEl);
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(repositionComposerPopovers);
   if (goalObjectiveEl) goalObjectiveEl.focus();
 }
 

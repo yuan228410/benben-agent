@@ -932,6 +932,64 @@ CHECK = r'''
       tcPanel.style.setProperty('--tc-width',saved);
     }
   }
+  // 底部「高级 / 目标」两个向上展开的浮层挂在 .composer-left 里，而它在窄屏
+  // 和主区被任务中心挤窄时会变成可横滑容器（overflow-x:auto 连 overflow-y
+  // 一起算成 auto）——以前浮层是 absolute，被裁得干干净净，点开只看到一条
+  // 横向滚动条。现在改成 fixed 由 JS 按锚点摆位。
+  {
+    // 前提：.composer-left 是可横滑容器（≤760 由媒体查询，宽屏由下面把任务
+    // 中心拉宽、主区挤到 <900 触发 container query）。
+    const strip = document.querySelector('.composer-left');
+    // 上面那段把任务中心留在了打开状态；窄屏（≤1020）它是盖住主区的浮层，
+    // 不先收起来的话下面 elementFromPoint 命中到的是它。
+    const tcWasOpen = !tcPanel.hidden;
+    if (tcWasOpen) { document.getElementById('tc-open').click(); await tick(); }
+    let savedTcW = null;
+    if (getComputedStyle(strip).overflowX !== 'auto') {
+      savedTcW = tcPanel.style.getPropertyValue('--tc-width');
+      document.getElementById('tc-open').click();
+      tcPanel.style.setProperty('--tc-width', '5000px');
+      await tick();
+    }
+    check(getComputedStyle(strip).overflowX === 'auto',
+      '前提没成立：.composer-left 应该可横滑，实际 ' + getComputedStyle(strip).overflowX
+      + ' iw=' + innerWidth + ' leftW=' + Math.round(strip.getBoundingClientRect().width)
+      + ' scrollW=' + strip.scrollWidth);
+    document.querySelector('#composer-more > summary').click();
+    await tick();
+    const pop = document.querySelector('.composer-more-body');
+    const anchor = document.querySelector('#composer-more > summary');
+    check(el('composer-more').open, '高级浮层没展开');
+    const pr = pop.getBoundingClientRect(), ar = anchor.getBoundingClientRect();
+    const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + 12);
+    check(pr.width > 0 && pr.height > 0 && pr.top >= 0 && pr.bottom <= innerHeight + 1
+      && pr.left >= 0 && pr.right <= innerWidth + 1,
+      '高级浮层不在视口里：' + JSON.stringify({t: Math.round(pr.top), b: Math.round(pr.bottom),
+        l: Math.round(pr.left), r: Math.round(pr.right), ih: innerHeight, iw: innerWidth}));
+    check(!!(hit && hit.closest('.composer-more-body')),
+      '高级浮层被裁掉了（命中不到内容）：hit=' + (hit ? hit.tagName + '#' + hit.id + '.' + hit.className : 'null')
+      + ' iw=' + innerWidth
+      + ' stack=' + JSON.stringify(document.elementsFromPoint(pr.left + pr.width / 2, pr.top + 12).slice(0, 5).map(
+          e => e.tagName + '#' + e.id + '.' + e.className + ':' + getComputedStyle(e).position + ':' + getComputedStyle(e).zIndex)));
+    check(pr.bottom <= ar.top + 1, '高级浮层没在按钮上方');
+    el('composer-more').open = false;
+    await tick();
+    // 「目标」浮层同一个坑
+    el('goal-quick').click();
+    await tick();
+    const gp = el('goal-popover');
+    const gr = gp.getBoundingClientRect();
+    const ghit = document.elementFromPoint(gr.left + gr.width / 2, gr.top + 12);
+    check(!gp.hidden && gr.top >= 0 && gr.bottom <= innerHeight + 1 && gr.left >= 0 && gr.right <= innerWidth + 1,
+      '目标浮层不在视口里：' + JSON.stringify({t: Math.round(gr.top), b: Math.round(gr.bottom),
+        l: Math.round(gr.left), r: Math.round(gr.right)}));
+    check(!!(ghit && ghit.closest('.goal-popover')), '目标浮层被裁掉了');
+    el('goal-cancel')?.click();
+    await tick();
+    if (savedTcW !== null) { document.getElementById('tc-open').click(); tcPanel.style.setProperty('--tc-width', savedTcW); }
+    if (tcWasOpen) { document.getElementById('tc-open').click(); }
+    await tick();
+  }
   }
   // 任务中心有三个标签页（待办/计划/代理），待批准的计划会把面板自动
   // 切到「计划」（索引 1），所以这里先回「待办」（索引 0）再校对清单。
@@ -3863,6 +3921,23 @@ MOBILE_CHECK = r'''
     check(new Set(shown.map(b => Math.round(b.getBoundingClientRect().top))).size === 1,
       '宽屏忙时按钮换行了');
     pane.busy = false; pane.controller = null; syncSessionControls();
+  }
+  // 底部「高级」浮层：窄屏 / 平板竖屏时 .composer-left 是可横滑容器
+  // （overflow-x:auto 会连 overflow-y 一起变成 auto），absolute 的浮层会被
+  // 裁得只剩一条横向滚动条。现在 fixed + 按锚点摆位，必须真能看到。
+  {
+    document.querySelector('#composer-more > summary').click();
+    await new Promise(r => setTimeout(r, 80));
+    const pop = document.querySelector('.composer-more-body');
+    const r = pop.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + 12);
+    check(r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1
+      && r.left >= 0 && r.right <= innerWidth + 1,
+      '高级浮层跑到视口外：' + JSON.stringify({t: Math.round(r.top), b: Math.round(r.bottom),
+        l: Math.round(r.left), r: Math.round(r.right), iw: innerWidth, ih: innerHeight}));
+    check(!!(hit && hit.closest('.composer-more-body')),
+      '高级浮层被裁掉了（命中 ' + (hit ? hit.tagName + '#' + hit.id : 'null') + '） iw=' + innerWidth);
+    el('composer-more').open = false;
   }
   console.log('BENBEN_UI_OK');
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
