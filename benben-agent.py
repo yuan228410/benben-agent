@@ -49883,7 +49883,10 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 }
 .session .title { display: block; font-weight: 500; font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-/* main 是阅读列的尺寸容器：里面用 cqw 算列宽（46rem ~ 62rem 之间跟主区走）。 */
+/* main 是阅读列的尺寸容器：里面用 cqw 算列宽（46rem ~ 62rem 之间跟主区走）。
+   桌面宽屏下给它一条保底宽度（见 1021 那条媒体查询）：任务中心是 flex
+   子项，不挡住它收缩的话会把 main 挤到几十像素，底部那排控件只能一个
+   一个竖着折行（实测 1440 + 任务中心 1200 时 main 182px、底栏 266px 高）。 */
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; container-type: inline-size; container-name: chatcol; }
 /* 消息区布局两选一（设置 → 主题 → 消息区布局），默认铺满：
    · 铺满（默认，没这个属性）—— 消息占满主区（95%）、左对齐、输入区贴边 4px；
@@ -52333,6 +52336,36 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
   textarea,
   select { font-size:16px; }
 }
+/* 任务中心挤窄了 main 之后，底部那排控件不能逐个折行（每折一行，底栏就
+   拔高一大截，压掉消息区）。两条线：
+   · main < 900：两侧都变成不换行 + 可横滑；不挤时就还是原来那一行（不无
+     故变高）。
+   · main < 620：左侧控件自己占一行（480 的 main 下它 523px，只需滑 43px），
+     右下角按钮仍单独一行 —— 比全挤成一行好点。
+   main 有 480 保底，这两条只会在“主区真的不够宽”时命中。 */
+@container chatcol (max-width: 900px) {
+  .composer-left { flex-wrap: nowrap; overflow-x: auto; }
+  .composer-left > * { flex-shrink: 0; }
+  .composer-right { flex-wrap: nowrap; flex: none; }
+  .composer-right > * { flex-shrink: 0; }
+}
+@container chatcol (max-width: 620px) {
+  .composer-left { flex-basis: 100%; }
+  /* 主区 480 时左侧控件共 523px，就差 40 多像素：把模型下拉框收窄一点，
+     于是一行放得下，不用横滑（横滑会把「高级」遮在可视区外）。 */
+  #session-model { max-width: 120px; }
+}
+/* 极端窄（手机上 main 就是屏宽，480 保底不生效）：右侧按钮也横滑并换短文案。 */
+@container chatcol (max-width: 430px) {
+  .composer-right { overflow-x: auto; min-width: 0; }
+  .composer-right .lbl-full { display: none; }
+  .composer-right .lbl-short { display: inline; }
+}
+@media (min-width: 1021px) {
+  /* 任务中心在这个宽度以上是 flex 子项（以下是 position:fixed 的浮层，不
+     占位）。这里 main 保底 480px：再窄的话消息区和输入框都没法用了。 */
+  main { min-width: 480px; }
+}
 @media(max-width:760px) {
   #app, #app aside { height:100dvh; }
   .composer-bar { flex-wrap:wrap; gap:6px; }
@@ -52438,7 +52471,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 /* 面板宽度：夹在 300px 与 70vw 之间，默认 350px。以前上限是 42vw，在 1280 宽
    的窗口上只能拖到 537px，父/子代理的用量与工具输出挤得没法看；45vw 的余量
    留给对话区，再窄的对话也还能读。 */
-#task-center { position:relative; flex:none; box-sizing:border-box; width:clamp(300px,var(--tc-width,350px),70vw); display:flex; flex-direction:column; background:var(--surface); color:var(--text-body); border-left:1px solid var(--border); padding:12px; font-size:var(--fs-sm); overflow-wrap:anywhere; }
+#task-center { position:relative; flex:0 1 auto; min-width:300px; box-sizing:border-box; width:clamp(300px,var(--tc-width,350px),70vw); display:flex; flex-direction:column; background:var(--surface); color:var(--text-body); border-left:1px solid var(--border); padding:12px; font-size:var(--fs-sm); overflow-wrap:anywhere; }
 #task-center [hidden], #task-center[hidden] { display:none!important }
 #tc-grip { position:absolute; left:-4px; top:0; height:100%; width:8px; cursor:ew-resize; touch-action:none }
 #tc-open,#task-center button,#task-center select { padding:4px 7px; font:inherit; color:var(--text-body); border:1px solid var(--border); background:var(--surface-2); border-radius:var(--r-sm); cursor:pointer; margin:2px }

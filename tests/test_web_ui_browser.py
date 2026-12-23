@@ -897,13 +897,36 @@ CHECK = r'''
   toggle.click();await tick();
   // 面板能拖多宽：上限放宽到 70vw（以前 42vw 在 1280 上只到 537px，代理用量挤爆），
   // 下限仍是 300px，且拖宽后不许把整页撑出横向滚动条。
+  // 再宽也不能把主区挤没：现在主区有 480px 保底，任务中心参与收缩
+  // （以前它 flex:none，1440 下拖到 1200 时主区只剩 182px，底栏 266px 高）。
   {
     const saved=innerWidth>1020?tcPanel.style.getPropertyValue('--tc-width'):'';
     if(innerWidth>1020){
       tcPanel.style.setProperty('--tc-width','5000px');
       const wide=tcPanel.getBoundingClientRect().width;
-      check(Math.abs(wide-innerWidth*0.7)<2,'面板最大宽度应是 70vw：'+wide+' / '+innerWidth);
+      const mainEl=document.querySelector('main');
+      const mainW=mainEl.getBoundingClientRect().width;
+      check(wide<=innerWidth*0.7+1,'面板最大宽度不应超过 70vw：'+wide+' / '+innerWidth);
+      check(mainW>=479,'任务中心把主区挤到了 '+mainW+'px（保底 480）');
+      check(wide+mainW<=innerWidth-document.querySelector('aside').getBoundingClientRect().width+1,
+        '主区 + 任务中心超出了视口：'+wide+'+'+mainW);
       check(document.documentElement.scrollWidth<=innerWidth+1,'面板拖到最宽把页面撑出了横向滚动条');
+      // 挤窄后底栏不能每个控件各占一行：忙态五个按钮一组、左侧控件一组，各自一行。
+      const pane=paneFor(curPaneKey);
+      pane.busy=true;pane.controller=new AbortController();syncSessionControls();
+      const bar=document.querySelector('.composer-bar');
+      // 用垂直中点判断同一行：各控件高度不同，top 本身会差几像素。
+      const rowsOf=node=>new Set([...node.children]
+        .filter(k=>k.getBoundingClientRect().height>0)
+        .map(k=>{const r=k.getBoundingClientRect();return Math.round((r.top+r.height/2)/6);})).size;
+      check(rowsOf(document.querySelector('.composer-left'))===1,
+        '主区变窄后左侧控件折成了多行：'+rowsOf(document.querySelector('.composer-left')));
+      check(rowsOf(document.querySelector('.composer-right'))===1,
+        '主区变窄后右侧按钮折成了多行：'+rowsOf(document.querySelector('.composer-right')));
+      // 以前这里能到 266px。现在最多两行（实测 75px；测试页控件文案不同，留点余量）。
+      check(bar.getBoundingClientRect().height<=100,
+        '底栏被挤到 '+bar.getBoundingClientRect().height+'px 高');
+      pane.busy=false;pane.controller=null;syncSessionControls();
       tcPanel.style.setProperty('--tc-width','100px');
       check(Math.abs(tcPanel.getBoundingClientRect().width-300)<2,'面板最小宽度应仍是 300px');
       tcPanel.style.setProperty('--tc-width',saved);
