@@ -2855,8 +2855,10 @@ CHECK = r'''
     const subbar=document.querySelector('.side-subbar');
     const parts=[...subbar.querySelectorAll('button, label')];
     const heights=parts.map(n=>Math.round(n.getBoundingClientRect().height));
-    check(heights.length===3 && heights.every(h=>h===26),
-      '底部第一行三个控件高度不一致：'+JSON.stringify(heights));
+    // 桌面 26px；窄屏抬到 36px 做触控目标（手指点 26px 高会点错）。
+    const subbarH = innerWidth <= 760 ? 36 : 26;
+    check(heights.length===3 && heights.every(h=>h===subbarH),
+      '底部第一行三个控件高度不一致（期望 '+subbarH+'）：'+JSON.stringify(heights));
     const rows=new Set(parts.map(n=>Math.round(n.getBoundingClientRect().top)));
     check(rows.size===1,'底部第一行折行了（按钮不在同一水平线上）：'
       +JSON.stringify(parts.map(n=>[n.textContent.trim(),Math.round(n.getBoundingClientRect().top),Math.round(n.getBoundingClientRect().width)]))
@@ -3634,6 +3636,113 @@ CHECK = r'''
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
 '''
 
+# 手机/平板专项：390 和 820/1024 各跑一遍（上一条 CHECK 只跑 1280/390）。
+MOBILE_CHECK = r'''
+(async () => {
+  const check = (ok, name) => { if (!ok) throw Error(name); };
+  const el = id => document.getElementById(id);
+  const size = sel => { const n = document.querySelector(sel); if (!n) throw Error('找不到 ' + sel); return parseFloat(getComputedStyle(n).fontSize); };
+  // 分页的会话格子是懒建的：先把当前这一格建出来，不然 .session-log 不存在。
+  if (!document.querySelector('.session-log')) { currentSession = 't-mobile'; switchToPane('t-mobile'); }
+  // 1) 输入框字号：iOS Safari 聚焦 <16px 会放大页面。768/820 的 iPad 竖屏
+  //    以前在 760 断点之外，仍然是 14px。
+  const fs = size('#input');
+  check(fs >= 16, '输入框字号 ' + fs + 'px < 16px（iOS 会放大页面），innerWidth=' + innerWidth);
+  check(size('#prefs-search') >= 16, '设置搜索框字号小于 16px');
+  // 2) 消息区双击是「看大图」，不能被浏览器抢去当成双击缩放。
+  const log = document.querySelector('.session-log');
+  check(getComputedStyle(log).touchAction === 'manipulation',
+    '会话区 touch-action 不是 manipulation：' + getComputedStyle(log).touchAction);
+  if (innerWidth <= 760) {
+    // 3) 触控目标：侧栏那排按钮以前 26px 高（HIV 建议 44，材料 48）。
+    const small = [];
+    for (const sel of ['#new', '#trash-open', '#sidebar-collapse', '#workspace-new', '#tc-open']) {
+      const node = el(sel.replace('#', ''));
+      if (!node) continue;
+      const r = node.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (r.height < 36 || r.width < 32) small.push(sel + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+    }
+    check(!small.length, '触控目标小于 36px：' + small.join(', '));
+    // 4) 会话行：触屏上没有右键，行尾「⋯」和长按都要能弹出同一张菜单。
+    const priorRows = sessionRows;
+    sessionRows = [{uuid: 't1', title: '触屏会话', pinned: true}];
+    renderSessionRows();
+    const row = sessionsEl.querySelector('.session-row .session');
+    check(row && row.getBoundingClientRect().height >= 36,
+      '会话行太矮：' + (row ? row.getBoundingClientRect().height : 'null'));
+    const kebab = sessionsEl.querySelector('.session-kebab');
+    check(kebab && getComputedStyle(kebab).display !== 'none', '触屏上看不到会话「⋯」入口');
+    kebab.click();
+    check(!el('session-menu').hidden, '点「⋯」没弹出会话菜单');
+    hideSessionMenu();
+    // 长按 500ms 弹出同一张菜单，松手那一次 click 不能把会话打开。
+    const priorSession = currentSession;
+    row.dispatchEvent(new PointerEvent('pointerdown',
+      {pointerType: 'touch', clientX: 40, clientY: 60, bubbles: true}));
+    await new Promise(r => setTimeout(r, 620));
+    check(!el('session-menu').hidden, '长按会话没弹出操作菜单');
+    row.dispatchEvent(new PointerEvent('pointerup', {pointerType: 'touch', bubbles: true}));
+    row.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    check(currentSession === priorSession, '长按松手仍把会话打开了');
+    hideSessionMenu();
+    // 手指滑动（滚动列表）不算长按。
+    row.dispatchEvent(new PointerEvent('pointerdown',
+      {pointerType: 'touch', clientX: 40, clientY: 60, bubbles: true}));
+    row.dispatchEvent(new PointerEvent('pointermove',
+      {pointerType: 'touch', clientX: 40, clientY: 120, bubbles: true}));
+    await new Promise(r => setTimeout(r, 620));
+    check(el('session-menu').hidden, '滑动列表时不应弹出会话菜单');
+    // 多选状态下长按进批量菜单，和右键一致。
+    selectSession('t1', 'toggle');
+    row.dispatchEvent(new PointerEvent('pointerdown',
+      {pointerType: 'touch', clientX: 40, clientY: 60, bubbles: true}));
+    await new Promise(r => setTimeout(r, 620));
+    check(!el('session-menu-multi').hidden, '多选时长按没进批量菜单');
+    hideMultiMenu();
+    clearSelection();
+    sessionRows = priorRows;
+    renderSessionRows();
+    // 5) 忙时底部一排五个按钮：窄屏用短文案、不换行、不贴屏幕右缘。
+    //    以前 360 宽放不下，把「停止」挤到第二行，底栏拔高 43px 压掉消息区。
+    const pane = sessionPanes.get(curPaneKey) || paneFor(curPaneKey);
+    pane.busy = true; pane.controller = new AbortController();
+    syncSessionControls();
+    const right = document.querySelector('.composer-right');
+    const shown = ['queue-send','guide-send','guide-interrupt','pause','stop']
+      .map(id => el(id)).filter(b => !b.hidden && getComputedStyle(b).display !== 'none');
+    const rowTops = new Set(shown.map(b => Math.round(b.getBoundingClientRect().top)));
+    check(shown.length >= 4 && rowTops.size === 1,
+      '忙时按钮换行了：' + JSON.stringify(shown.map(b => b.id + '@' + Math.round(b.getBoundingClientRect().top))));
+    // innerText 只看得到显示出来的那个 span（长短两版都在 DOM 里）。
+    const labels = shown.map(b => b.innerText.trim());
+    check(labels.every(t => t.length >= 1 && t.length <= 2), '窄屏应显示短文案：' + JSON.stringify(labels));
+    const rightEdge = right.getBoundingClientRect().right;
+    check(rightEdge <= innerWidth - 4, '按钮组贴到屏幕右缘：right=' + Math.round(rightEdge));
+    const last = shown[shown.length - 1].getBoundingClientRect();
+    check(last.right <= innerWidth, '「停止」被裁到屏幕外：' + Math.round(last.right));
+    // 放不下时是横滑兜底，不是撑破整页。
+    check(document.documentElement.scrollWidth <= innerWidth + 1,
+      '忙碌按钮撑出横向滚动：' + document.documentElement.scrollWidth + '>' + innerWidth);
+    pane.busy = false; pane.controller = null; syncSessionControls();
+  } else {
+    // 宽屏仍然是完整文案，且不换行。
+    const right = document.querySelector('.composer-right');
+    const pane = sessionPanes.get(curPaneKey) || paneFor(curPaneKey);
+    pane.busy = true; pane.controller = new AbortController();
+    syncSessionControls();
+    const shown = ['queue-send','guide-send','guide-interrupt','pause','stop']
+      .map(id => el(id)).filter(b => !b.hidden && getComputedStyle(b).display !== 'none');
+    check(shown.length >= 4 && shown.every(b => b.innerText.trim().length >= 2),
+      '宽屏文案被截短了：' + JSON.stringify(shown.map(b => b.innerText.trim())));
+    check(new Set(shown.map(b => Math.round(b.getBoundingClientRect().top))).size === 1,
+      '宽屏忙时按钮换行了');
+    pane.busy = false; pane.controller = null; syncSessionControls();
+  }
+  console.log('BENBEN_UI_OK');
+})().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
+'''
+
 
 def find_chrome():
     """找可用的 Chrome/Chromium 可执行文件，找不到返回 None。
@@ -3692,32 +3801,46 @@ def main():
     script, suffix = script.split('\n</script>', 1)
     assert 'function restoreComposer(' in script and 'function switchToPane(' in script
     html = prefix + '\n<script>\n' + script + '\n</script><script src="check.js"></script>' + suffix
+    def run_page(tmp, page, width, height, profile):
+        """开一个 Chrome 跑 page 里的 check.js，等它自己报 OK/FAIL。"""
+        # 等待页面主动报告结果，不用虚拟时间跳过动画帧。
+        args = [chrome, '--headless', '--disable-background-networking', '--no-first-run',
+                '--user-data-dir='+profile, '--window-size=%s,%s'%(width,height),
+                '--enable-logging=stderr', page.as_uri()]
+        env = dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, LANG='C.UTF-8')
+        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, text=True, errors='replace') as browser:
+            timer = threading.Timer(20, browser.kill)
+            timer.start()
+            try:
+                for line in browser.stderr:
+                    if 'BENBEN_UI_FAIL' in line:
+                        raise AssertionError(line)
+                    if 'BENBEN_UI_OK' in line:
+                        break
+                else:
+                    raise AssertionError('Chrome exited or timed out before UI checks completed')
+            finally:
+                timer.cancel()
+                browser.terminate()
+                browser.communicate(timeout=5)
+
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
         page = Path(tmp)/'ui.html'
         (Path(tmp)/'check.js').write_text(CHECK)
         page.write_text(html)
         for width in (1280, 390):
-            # 等待页面主动报告结果，不用虚拟时间跳过动画帧。
-            args = [chrome, '--headless', '--disable-background-networking', '--no-first-run',
-                    '--user-data-dir='+tmp+'/profile', '--window-size=%s,850'%width,
-                    '--enable-logging=stderr', page.as_uri()]
-            env = dict(PATH=os.environ['PATH'], HOME=tmp, TMPDIR=tmp, LANG='C.UTF-8')
-            with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, text=True, errors='replace') as browser:
-                timer = threading.Timer(20, browser.kill)
-                timer.start()
-                try:
-                    for line in browser.stderr:
-                        if 'BENBEN_UI_FAIL' in line:
-                            raise AssertionError(line)
-                        if 'BENBEN_UI_OK' in line:
-                            break
-                    else:
-                        raise AssertionError('Chrome exited or timed out before UI checks completed')
-                finally:
-                    timer.cancel()
-                    browser.terminate()
-                    browser.communicate(timeout=5)
+            run_page(tmp, page, width, 850, tmp+'/profile-'+str(width))
             print(width, 'UI_OK')
+        # 手机/平板专项：390 与 iPad 竖/横（768/820/1024）。768、820 以前落在
+        # 760 断点之外，输入框还是 14px，会触发 iOS 聚焦放大。
+        mobile_dir = Path(tmp)/'mobile'
+        mobile_dir.mkdir()
+        mobile_page = mobile_dir/'ui.html'
+        (mobile_dir/'check.js').write_text(MOBILE_CHECK)
+        mobile_page.write_text(html)
+        for width, height in ((390, 844), (768, 1024), (820, 1180), (1024, 768)):
+            run_page(tmp, mobile_page, width, height, tmp+'/mprofile-'+str(width))
+            print('mobile', width, 'UI_OK')
 
 
 if __name__ == '__main__':

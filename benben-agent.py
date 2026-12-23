@@ -49842,6 +49842,11 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
    border-left 画在 margin 内侧、padding 外侧，所以这里用 padding-left
    给虚线到文字的距离，margin-left 控制整块相对组头的缩进。 */
 .session-row { display: flex; gap: var(--sp-1); margin-bottom: 1px; margin-left: var(--sp-2); padding-left: var(--sp-2); border-left: 1px solid var(--divider-soft); }
+/* 行尾的「⋯」：触屏上没有右键，用它打开和右键同一张操作菜单。
+   桌面隐藏（@media 里再放出来），鼠标用户用右键就行。 */
+.session-kebab { display: none; flex: none; align-items: center; justify-content: center; width: 36px; padding: 0; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--fs-lg); line-height: 1; }
+.session-kebab:hover { background: var(--hover); color: var(--text-strong); }
+.session-kebab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* 会话项：上下 padding 从 5px 收到 4px（行高 46 -> 44），一屏多放一行。
    标题/元信息两行的行高不动，字也没变小 —— 只是把上下空气各让出 1px。 */
 .session { display: block; flex: 1; min-width: 0; text-align: left; padding: 4px var(--sp-2); border: 1px solid transparent; background: transparent; border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-md); line-height: 1.4; color: var(--text-body); }
@@ -49896,7 +49901,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 }
 /* #log 只做容器；每个会话一格 .session-log，各自独立滚动，切换时只切显示。 */
 #log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px var(--sp-3) 4px; display: flex; flex-direction: column; gap: var(--msg-gap); }
+.session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px var(--sp-3) 4px; display: flex; flex-direction: column; gap: var(--msg-gap); /* 双击图片看大图是灯箱，不让浏览器把它当双击缩放手势。 */ touch-action: manipulation; }
 /* 居中阅读：左右 padding 用同一个式子算出，列就落在正中间；列装不下时
    （任务中心开着 + 窗口窄）退到 --read-gap + --read-inset 这条最小边距。
 
@@ -50448,6 +50453,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 排队发送（预留位）：和"发送"同一行的次要操作。样式沿用 #compact 的
    灰字基调，hover 时才带上一点强调色，避免和实心主按钮抢视觉。
    默认 hidden，主代理需要时去掉 hidden 即可，这里只做视觉兜底。 */
+/* 按钮文案长短两版：窄屏用短版（“排队发送”→“排队”），不然忙时五个按钮
+   在 360–390 宽的手机上排不下，会把「停止」挤到第二行。 */
+.composer-right .lbl-short { display:none; }
 #pause, #queue-send, #guide-send, #guide-interrupt {
   padding: 7px 12px;
   border: 1px solid var(--border-strong);
@@ -52316,14 +52324,40 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
   #side-grip:hover { background:var(--accent-bg); }
   #app.resizing aside { transition:none; }
 }
+/* iOS Safari 聚焦字号 <16px 的输入框会自动放大页面，打字时视野被顶走。
+   这条不能挂在 760 那条上：768/820 的 iPad 竖屏在 760 之外，拿到的还是
+   14px。窄屏（≤1024）和触屏设备（pointer: coarse）一律 16px。 */
+@media (max-width:1024px), (pointer: coarse) {
+  #input,
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]),
+  textarea,
+  select { font-size:16px; }
+}
 @media(max-width:760px) {
   #app, #app aside { height:100dvh; }
   .composer-bar { flex-wrap:wrap; gap:6px; }
   .composer-left { flex-basis:100%; flex-wrap:nowrap; overflow-x:auto; padding:3px; }
   .composer-left > * { flex-shrink:0; }
-  .composer-right { margin-right:0; gap:5px; flex-wrap:wrap; }
+  /* 忙时五个按钮要在一行里：文案用短的、不再换行，放不下就横滑，
+     不要把「停止」挤到第二行（底栏一拔高就压掉消息区）。 */
+  .composer-right { margin-right:6px; gap:5px; flex-wrap:nowrap; overflow-x:auto; min-width:0; }
+  .composer-right > * { flex-shrink:0; }
+  .composer-right .lbl-full { display:none; }
+  .composer-right .lbl-short { display:inline; }
   .composer-right button { min-height:36px; padding:5px 9px; }
-  #input { font-size:16px; }
+}
+/* 触控目标：26px 高的小按钮手指容易点错（侧栏那排 26px 控件、会话行、
+   菜单项都一样）。窄屏和触屏统一抬到 36px。 */
+@media (max-width:760px), (pointer: coarse) {
+  #new, #trash-open, .subbar-button, .side-subbar #trash-open,
+  .side-subbar .archived-toggle, .session-more, .session,
+  .session-menu button, #tc-open { min-height:36px; }
+  .side-icon-button, .side-expand { width:36px; height:36px; }
+  .session { padding-top:8px; padding-bottom:8px; }
+  /* 行尾的「⋯」只在触屏出现：桌面有右键，不用多一个按钮。 */
+  .session-kebab { display:inline-flex; }
+  .session-menu button { padding:8px 10px; }
+  .session-menu { padding:6px; }
 }
 @media(max-width:560px) {
   #app:not(.sidebar-collapsed) aside { position:absolute; inset:0 auto 0 0; width:min(78vw,300px); z-index:10; box-shadow:4px 0 20px #0002; }
@@ -52607,9 +52641,9 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
           </details>
         </div>
         <div class="composer-right">
-          <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停">排队发送</button>
-          <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束">立即引导</button>
-          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改">中断引导</button>
+          <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停"><span class="lbl-full">排队发送</span><span class="lbl-short">排队</span></button>
+          <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束"><span class="lbl-full">立即引导</span><span class="lbl-short">引导</span></button>
+          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改"><span class="lbl-full">中断引导</span><span class="lbl-short">中断</span></button>
           <button id="pause" type="button" hidden
                   title="暂停当前回合：在下一个模型请求或工具调用前停住，等「恢复」继续；不取消已发出的请求">暂停</button>
           <button id="send">发送</button>
@@ -62540,6 +62574,13 @@ function sessionRowEl(s, groupBranch) {
   // 一旦有选中项，普通点击不再跳转会话——否则用户想「点空白取消选择」时
   // 会被带走另一个会话，多选状态也会莫名其妙地清掉。
   button.onclick = (event) => {
+    if (suppressClick) {
+      // 长按弹出了菜单，松手后那一次 click 不能再把会话打开。
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (event.ctrlKey || event.metaKey) {
       event.preventDefault();
       selectSession(s.uuid, "toggle");
@@ -62577,7 +62618,71 @@ function sessionRowEl(s, groupBranch) {
     }
     showMultiMenu(event);
   };
+  // 触屏没有右键：长按会话 500ms、或点行尾的「⋯」，打开和右键同一张菜单。
+  // 置顶/归档/改名/导出/删除在手机上只有这一个入口。
+  const openMenuAt = (x, y) => {
+    // 菜单只需要 clientX/clientY，给个形同鼠标事件的转接对象。
+    const anchor = { clientX: x, clientY: y, preventDefault() {}, stopPropagation() {} };
+    if (chosenSessions.size === 0) {
+      openSessionMenu(anchor, s);
+      return;
+    }
+    if (!chosenSessions.has(s.uuid)) {
+      selectSession(s.uuid, "toggle");
+    }
+    showMultiMenu(anchor);
+  };
+  let pressTimer = null;
+  let pressFrom = null;
+  let suppressClick = false;
+  const cancelPress = () => {
+    if (pressTimer !== null) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+    pressFrom = null;
+  };
+  button.addEventListener("pointerdown", (event) => {
+    // 鼠标走右键（oncontextmenu），只有手指/笔才需要长按。
+    if (event.pointerType === "mouse") return;
+    cancelPress();
+    pressFrom = { x: event.clientX, y: event.clientY };
+    suppressClick = false;
+    pressTimer = setTimeout(() => {
+      pressTimer = null;
+      const point = pressFrom;
+      pressFrom = null;
+      if (!point) return;
+      suppressClick = true;
+      openMenuAt(point.x, point.y);
+    }, 500);
+  });
+  button.addEventListener("pointermove", (event) => {
+    // 手指在滑（滚动列表）就取消：那是滚动，不是长按。
+    if (pressTimer === null || !pressFrom) return;
+    if (Math.abs(event.clientX - pressFrom.x) > 10 || Math.abs(event.clientY - pressFrom.y) > 10) {
+      cancelPress();
+    }
+  });
+  button.addEventListener("pointerup", cancelPress);
+  button.addEventListener("pointercancel", cancelPress);
+  button.addEventListener("pointerleave", cancelPress);
   row.appendChild(button);
+  // 行尾常驻的「⋯」（只在触屏上显示）：点它也是同一张菜单，比长按好发现。
+  const kebab = document.createElement("button");
+  kebab.type = "button";
+  kebab.className = "session-kebab";
+  kebab.textContent = "⋯";
+  kebab.title = "会话操作";
+  kebab.setAttribute("aria-label", "会话操作");
+  kebab.onclick = (event) => {
+    event.preventDefault();
+    // 不拦住会冒泡到 document 的 click 监听，菜单一开就被关掉。
+    event.stopPropagation();
+    const rect = kebab.getBoundingClientRect();
+    openMenuAt(rect.left + rect.width / 2, rect.bottom);
+  };
+  row.appendChild(kebab);
   return row;
 }
 
