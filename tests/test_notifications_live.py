@@ -118,6 +118,16 @@ def lines_of(path):
     return sum(1 for line in open(path, encoding="utf-8") if line.strip())
 
 
+def wait_until(predicate, timeout=3.0, interval=0.05):
+    """等条件成立；桌面通知是异步子进程，桩脚本写日志晚于 /api/chat 返回。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
 try:
     if url:
         token = url.rsplit("token=", 1)[1]
@@ -141,17 +151,18 @@ try:
         check("第一步不需要重启", "notifications" not in res.get("restart_required", []), res.get("restart_required"))
         check("第一轮完成", api("/api/chat", {"session": session, "message": "hi"}).get("ok") is True)
         check("enabled 时写了通知日志", lines_of(notes_file) == 1, lines_of(notes_file))
-        check("desktop=false 时没调 notify-send", lines_of(notify_log) == 0, lines_of(notify_log))
+        # 反面断言也要等一小段时间：上一轮的截获进程可能还没落完盘。
+        check("desktop=false 时没调 notify-send", not wait_until(lambda: lines_of(notify_log) > 0, 0.4), lines_of(notify_log))
 
         # 2) 只把 desktop 改成 true：下一轮立刻走桌面通知
         res = api("/api/settings", {"defaults": {"notifications": {"desktop": True}}})
         check("第二步 applied 含 notifications", "notifications" in res.get("applied", []), res.get("applied"))
         check("第二轮完成", api("/api/chat", {"session": session, "message": "hi again"}).get("ok") is True)
-        check("desktop=true 立刻就调了 notify-send", lines_of(notify_log) >= 1, lines_of(notify_log))
+        check("desktop=true 立刻就调了 notify-send", wait_until(lambda: lines_of(notify_log) >= 1), lines_of(notify_log))
         check("日志也继续写", lines_of(notes_file) == 2, lines_of(notes_file))
         # 提示音默认开：Linux 上会另起一个播放器子进程
         if sys.platform.startswith("linux"):
-            check("sound 默认开时响了提示音", lines_of(sound_log) >= 1, lines_of(sound_log))
+            check("sound 默认开时响了提示音", wait_until(lambda: lines_of(sound_log) >= 1), lines_of(sound_log))
 
         # 2b) 关提示音（只改 sound）：下一轮只发通知、不响
         before_sound = lines_of(sound_log)
@@ -160,12 +171,12 @@ try:
         check("2b 不需要重启", "notifications" not in res.get("restart_required", []), res.get("restart_required"))
         check("2b 轮完成", api("/api/chat", {"session": session, "message": "quiet"}).get("ok") is True)
         if sys.platform.startswith("linux"):
-            check("sound=false 后不再响", lines_of(sound_log) == before_sound, lines_of(sound_log))
-        check("sound=false 仍然发通知", lines_of(notify_log) >= 2, lines_of(notify_log))
+            check("sound=false 后不再响", not wait_until(lambda: lines_of(sound_log) > before_sound, 0.4), lines_of(sound_log))
+        check("sound=false 仍然发通知", wait_until(lambda: lines_of(notify_log) >= 2), lines_of(notify_log))
         api("/api/settings", {"defaults": {"notifications": {"sound": True}}})
         api("/api/chat", {"session": session, "message": "loud again"})
         if sys.platform.startswith("linux"):
-            check("重新开提示音又响了", lines_of(sound_log) > before_sound, lines_of(sound_log))
+            check("重新开提示音又响了", wait_until(lambda: lines_of(sound_log) > before_sound), lines_of(sound_log))
 
         # 3) 关 enabled：不再写、不再弹；再开立刻恢复
         before_notes, before_desktop = lines_of(notes_file), lines_of(notify_log)
@@ -173,10 +184,10 @@ try:
         check("第三步 applied 含 notifications", "notifications" in res.get("applied", []), res.get("applied"))
         check("第三轮完成", api("/api/chat", {"session": session, "message": "hi third"}).get("ok") is True)
         check("enabled=false 后不再写日志", lines_of(notes_file) == before_notes, lines_of(notes_file))
-        check("enabled=false 后不再弹桌面通知", lines_of(notify_log) == before_desktop, lines_of(notify_log))
+        check("enabled=false 后不再弹桌面通知", not wait_until(lambda: lines_of(notify_log) > before_desktop, 0.4), lines_of(notify_log))
         api("/api/settings", {"defaults": {"notifications": {"enabled": True}}})
         api("/api/chat", {"session": session, "message": "hi fourth"})
-        check("重新打开后立刻恢复写日志", lines_of(notes_file) == before_notes + 1, lines_of(notes_file))
+        check("重新打开后立刻恢复写日志", wait_until(lambda: lines_of(notes_file) == before_notes + 1), lines_of(notes_file))
 finally:
     process.terminate()
     try:

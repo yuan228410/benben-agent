@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -244,7 +245,29 @@ process = subprocess.Popen(
     text=True,
     env=env,
 )
-time.sleep(0.8)
+# 等交互提示出来再发 SIGTERM：import 3.8MB 的源文件要半秒以上，并行跑
+# 测试时更慢，固定 sleep 会让信号落在 main() 装处理器之前，进程被默认
+# 动作杀掉（returncode -15），测的就不是处理器了。
+
+def _wait_prompt(child, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    seen = ""
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([child.stdout], [], [], 0.1)
+        if ready:
+            # os.read 直接读 fd：TextIOWrapper.read 会一次缓存整块，select
+            # 之后再去读它可能拿不到「刚到的」那几个字节而空转。
+            char = os.read(child.stdout.fileno(), 1).decode("utf-8", "replace")
+            if not char:
+                break
+            seen += char
+            if seen.endswith("you> "):
+                return True
+        elif child.poll() is not None:
+            break
+    return False
+
+check("interactive prompt shown", _wait_prompt(process))
 process.terminate()
 try:
     process.communicate(timeout=10)

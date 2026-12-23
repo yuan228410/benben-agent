@@ -102,18 +102,23 @@ for _ in range(25):
 import importlib.util, sys, time
 spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+# 先报「已加载」，让父进程从这一刻起算持锁时长——import 要半秒以上，
+# 拿它去喂 0.8s 的固定等待会把阻塞时间吃掉，断言变成看机器快慢。
+print("ready", flush=True)
 started = time.monotonic()
 rows = a.load_schedule_tasks(sys.argv[2])
 print(f"{time.monotonic() - started:.2f} {len(rows)}", flush=True)
 """
     with agent._path_lock(tasks_path):
         # 从另一个进程跑 load_schedule_tasks，它必须先等这把锁
-        started = time.monotonic()
         child = subprocess.Popen(
             [sys.executable, "-c", load_script, AGENT, sched_dir],
             env=env, stdout=subprocess.PIPE, text=True,
         )
-        time.sleep(0.8)
+        ready = child.stdout.readline().strip()
+        check("child loaded before it hits the lock", ready == "ready", ready)
+        started = time.monotonic()
+        time.sleep(0.6)
         check("load_schedule_tasks blocked while locked", child.poll() is None)
     out = child.stdout.readline().split()
     child.wait(timeout=30)
@@ -121,7 +126,7 @@ print(f"{time.monotonic() - started:.2f} {len(rows)}", flush=True)
     total = time.monotonic() - started
     check(
         "load_schedule_tasks waited for the lock",
-        total >= 0.8 and took >= 0.4,
+        total >= 0.6 and took >= 0.4,
         f"child={took}s total={total:.2f}s",
     )
     check("load_schedule_tasks still returned the task", out[1] == "1", out)
