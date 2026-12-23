@@ -40958,6 +40958,56 @@ class SchedulerService:
         self._wake.set()
         return f"定时任务 {'已启用' if enabled else '已暂停'}：{task['id']} ({task.get('name')})"
 
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        name: str | None = None,
+        prompt: str | None = None,
+        when: str | None = None,
+        read_only: bool | None = None,
+    ) -> str:
+        """Edit a task in place. Only the fields passed in are touched.
+
+        The web panel needs this: without it, fixing a typo in a prompt or
+        moving a schedule means deleting the task (and losing its run log)
+        and letting the model create a new one.
+        """
+        task = self._find_task(task_id)
+        fields: dict[str, Any] = {}
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise ToolError("name must be a non-empty string")
+            fields["name"] = name.strip()[:100]
+        if prompt is not None:
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ToolError("prompt must be a non-empty string")
+            fields["prompt"] = prompt.strip()
+        if read_only is not None:
+            if not isinstance(read_only, bool):
+                raise ToolError("read_only must be a boolean")
+            fields["read_only"] = read_only
+        if when is not None:
+            try:
+                parsed = parse_schedule_when(when)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            fields["when"] = parsed["when"]
+            fields["type"] = parsed["type"]
+            fields["next_run"] = parsed.get("next")
+        if not fields:
+            raise ToolError("nothing to update")
+        with self._lock:
+            task.update(fields)
+            self._save()
+        self._wake.set()
+        return (
+            f"定时任务已更新：{task['id']} ({task.get('name')})\n"
+            f"计划：{task.get('when')}\n"
+            f"下次运行：{str(task.get('next_run') or '无').replace('T', ' ')}\n"
+            f"模式：{'只读' if task.get('read_only') else '完整权限（定时触发时无人审批）'}"
+        )
+
     def trigger(self, task_id: str) -> str:
         task = self._find_task(task_id)
         if not self._enqueue(task["id"], "manual"):
@@ -50905,6 +50955,67 @@ option { background: var(--surface); color: var(--text); }
 .trash-item .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .trash-item .actions button { padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); cursor: pointer; font-size: var(--fs-sm); }
 .trash-item .actions button.danger { color: var(--danger); }
+/* 定时任务面板（设置 → 定时任务）：一张卡片一条任务，上面是名字+状态标签，
+   下面三行是元信息、提示词、操作按钮。以前这里没有任何样式，两条任务
+   直接贴在一起，按钮行紧挨着下一条的标题。 */
+.schedule-card { padding-bottom: 6px; }
+.schedule-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.schedule-head-text { min-width: 0; }
+.schedule-head-text h3 { margin: 0 0 4px; color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
+.schedule-head-text code { font-family: var(--font-mono); font-size: var(--fs-xs); }
+.schedule-add { flex: none; padding: 7px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-sm); background: var(--accent-bg); color: var(--accent-on-bg); cursor: pointer; font: inherit; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; }
+.schedule-add:hover { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.schedule-add:disabled { opacity: .45; cursor: default; background: var(--surface-2); border-color: var(--border); color: var(--text-dim); }
+.schedule-disabled { margin-bottom: 10px; padding: 8px 10px; border: 1px solid var(--warn); border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-sm); line-height: 1.5; }
+.schedule-disabled code { font-family: var(--font-mono); font-size: var(--fs-xs); }
+.schedule-item { padding: 12px 14px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+.schedule-item:hover { border-color: var(--border-strong); }
+.schedule-item.is-off { background: var(--surface-2); }
+.schedule-item.is-off .schedule-name { color: var(--text-dim); }
+.schedule-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.schedule-name { min-width: 0; color: var(--text-strong); font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }
+.schedule-meta { margin-top: 5px; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; overflow-wrap: anywhere; }
+.schedule-prompt { margin-top: 6px; color: var(--text-body); font-size: var(--fs-sm); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.schedule-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.schedule-actions button { padding: 4px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.schedule-actions button:hover { background: var(--hover); color: var(--text-strong); border-color: var(--accent-border); }
+.schedule-actions button.danger { color: var(--danger); }
+.schedule-actions button.danger:hover { background: var(--danger-bg); border-color: var(--danger); }
+.schedule-empty { padding: 22px 12px; border: 1px dashed var(--border-strong); border-radius: var(--r-md); color: var(--text-muted); font-size: var(--fs-sm); text-align: center; }
+/* 状态标签：运行中=绿、已暂停=灰、完整权限=橙（定时触发无人审批，值得注意）。 */
+.schedule-item .tag, .schedule .tag { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-2xs); line-height: 1; white-space: nowrap; }
+.schedule-item .tag.ok { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok-text, var(--ok)); }
+.schedule-item .tag.warn { border-color: var(--warn); background: var(--warn-bg); color: var(--warn-text); }
+.schedule-item .tag.danger { border-color: var(--danger); background: var(--danger-bg); color: var(--danger); }
+.schedule-item .tag.off { opacity: .8; }
+/* 新建/编辑表单（内联在面板里，不弹对话框） */
+.schedule-form { margin-bottom: 12px; padding: 12px 14px; border: 1px solid var(--accent-border); border-radius: var(--r-md); background: var(--accent-bg-3); }
+.schedule-form-title { margin-bottom: 8px; color: var(--text-strong); font-size: var(--fs-sm); font-weight: 700; }
+.schedule-form-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.schedule-form-row > label { color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
+.schedule-form-row input, .schedule-form-row select, .schedule-form-row textarea { padding: 6px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); font: inherit; font-size: var(--fs-sm); }
+.schedule-form-row textarea { min-height: 66px; line-height: 1.5; resize: vertical; }
+.schedule-form-row input:focus, .schedule-form-row select:focus, .schedule-form-row textarea:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-bg); }
+.schedule-form-when { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.schedule-form-when [hidden] { display: none; }
+.schedule-when-part { display: inline-flex; align-items: center; gap: 6px; }
+.schedule-when-part input[type="number"] { width: 84px; }
+.schedule-form-check { margin-bottom: 4px; font-size: var(--fs-sm); }
+.schedule-form-error { min-height: 16px; color: var(--danger); font-size: var(--fs-xs); line-height: 1.4; }
+.schedule-form-actions { display: flex; gap: 8px; margin-top: 4px; }
+.schedule-form-actions button { padding: 6px 14px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); }
+.schedule-form-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); font-weight: 600; }
+.schedule-form-actions button.primary:disabled { opacity: .55; cursor: default; }
+.schedule-history { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+.schedule-history-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.schedule-history-head .close { border: 0; background: transparent; font-size: 20px; line-height: 1; color: var(--text-dim); cursor: pointer; }
+.schedule-history pre { margin: 0; max-height: 300px; overflow: auto; font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-body); }
+@media (max-width: 560px) {
+  .schedule-head { flex-direction: column; align-items: stretch; }
+  .schedule-add { width: 100%; min-height: 36px; }
+  .schedule-actions button { min-height: 36px; padding: 4px 12px; }
+  .schedule-form-actions button { min-height: 36px; }
+}
 .skill-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .skill-toolbar input[type="search"] { flex: 1; min-width: 180px; }
 
@@ -53400,6 +53511,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <button class="settings-tab" type="button" role="tab" data-tab="bots">机器人</button>
         <button class="settings-tab" type="button" role="tab" data-tab="image-tools">图片工具</button>
         <button class="settings-tab" type="button" role="tab" data-tab="tasks">子代理</button>
+        <button class="settings-tab" type="button" role="tab" data-tab="schedule">定时任务</button>
         <button class="settings-tab" type="button" role="tab" data-tab="ssh">SSH/SFTP</button>
         <div class="settings-tab-group" role="presentation">其他</div>
         <button class="settings-tab" type="button" role="tab" data-tab="theme">主题</button>
@@ -53952,13 +54064,73 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
       </div>
     </details>
 
-    <details class="settings-section" id="schedule-section" open hidden>
-      <summary>定时任务</summary>
-      <div class="settings-hint">任务列表、启停、立即运行和运行记录。</div>
-      <div class="modal-actions" style="justify-content: flex-start;">
-        <button id="schedules-open-panel" type="button">打开定时任务</button>
-      </div>
-    </details>
+          </div>
+        </section>
+        <section class="settings-panel" data-panel="schedule" hidden>
+          <div class="settings-page schedule-page">
+            <div class="settings-panel-card schedule-card">
+              <div class="schedule-head">
+                <div class="schedule-head-text">
+                  <h3>定时任务</h3>
+                  <div class="modal-note">到点自动跑一轮模型。任务保存在 <code>~/.benben-agent/schedules/tasks.json</code>。</div>
+                </div>
+                <button id="schedule-new" class="schedule-add" type="button">＋ 新建任务</button>
+              </div>
+              <div id="schedule-disabled" class="schedule-disabled" hidden>
+                定时任务未启用：用 <code>--schedule</code> 启动，或在「默认设置 → 技能、定时、记忆」勾上「启用定时任务」并重启。
+              </div>
+              <form id="schedule-form" class="schedule-form" hidden autocomplete="off">
+                <div class="schedule-form-title" id="schedule-form-title">新建定时任务</div>
+                <div class="schedule-form-row">
+                  <label for="schedule-form-name">名称</label>
+                  <input id="schedule-form-name" autocomplete="off" placeholder="例如：每天早上检查磁盘">
+                </div>
+                <div class="schedule-form-row">
+                  <label for="schedule-form-mode">频率</label>
+                  <div class="schedule-form-when">
+                    <select id="schedule-form-mode">
+                      <option value="daily">每天</option>
+                      <option value="every">每隔</option>
+                      <option value="once">只跑一次</option>
+                    </select>
+                    <span id="schedule-form-daily" class="schedule-when-part">
+                      <input id="schedule-form-time" type="time" value="09:00" aria-label="每天几点">
+                    </span>
+                    <span id="schedule-form-every" class="schedule-when-part" hidden>
+                      <input id="schedule-form-count" type="number" min="1" step="1" value="30" aria-label="间隔数量">
+                      <select id="schedule-form-unit" aria-label="间隔单位">
+                        <option value="m">分钟</option>
+                        <option value="h">小时</option>
+                        <option value="d">天</option>
+                        <option value="s">秒</option>
+                      </select>
+                    </span>
+                    <span id="schedule-form-once" class="schedule-when-part" hidden>
+                      <input id="schedule-form-at" type="datetime-local" aria-label="什么时候跑">
+                    </span>
+                  </div>
+                </div>
+                <div class="schedule-form-row">
+                  <label for="schedule-form-prompt">提示词（到点时发给模型的话）</label>
+                  <textarea id="schedule-form-prompt" rows="3" placeholder="例如：检查磁盘使用率，超过 85% 时列出占得最多的目录"></textarea>
+                </div>
+                <label class="toggle schedule-form-check"><input id="schedule-form-readonly" type="checkbox"> 只读运行（只能看文件，不能改）</label>
+                <div id="schedule-form-error" class="schedule-form-error" role="alert"></div>
+                <div class="schedule-form-actions">
+                  <button id="schedule-form-save" class="primary" type="button">保存</button>
+                  <button id="schedule-form-cancel" type="button">取消</button>
+                </div>
+              </form>
+              <div id="schedule-status" class="modal-status"></div>
+              <div id="schedule-list"></div>
+            </div>
+            <div id="schedule-history" class="schedule-history" hidden>
+              <div class="schedule-history-head">
+                <strong id="schedule-history-title">运行记录</strong>
+                <button id="schedule-history-close" class="close" type="button" title="关闭">×</button>
+              </div>
+              <pre id="schedule-history-text"></pre>
+            </div>
           </div>
         </section>
         <section class="settings-panel" data-panel="ssh" hidden>
@@ -54280,27 +54452,6 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div class="modal-actions">
       <button id="model-info-save" class="primary" type="button">保存到 models.json</button>
       <button id="model-info-cancel" type="button">取消</button>
-    </div>
-  </div>
-</div>
-<div id="schedule-modal" class="modal" hidden>
-  <div class="modal-card" style="width: 760px;">
-    <div class="modal-head">
-      <strong>定时任务</strong>
-      <button id="schedule-close" class="close" type="button" title="关闭">×</button>
-    </div>
-    <div id="schedule-status" class="modal-status"></div>
-    <div id="schedule-list"></div>
-    <div id="schedule-history" class="schedule-history" hidden>
-      <div class="modal-head">
-        <strong id="schedule-history-title">运行记录</strong>
-        <button id="schedule-history-close" class="close" type="button" title="关闭">×</button>
-      </div>
-      <pre id="schedule-history-text"></pre>
-    </div>
-    <div class="modal-actions">
-      <button id="schedule-refresh" class="primary" type="button">刷新</button>
-      <button id="schedule-close-bottom" type="button">关闭</button>
     </div>
   </div>
 </div>
@@ -57056,12 +57207,24 @@ const exportToolsEl = document.getElementById("export-tools");
 const exportStartEl = document.getElementById("export-start");
 const exportCancelEl = document.getElementById("export-cancel");
 const exportStatusEl = document.getElementById("export-status");
-const schedulesOpenPanelEl = document.getElementById("schedules-open-panel");
-const scheduleSectionEl = document.getElementById("schedule-section");
-const scheduleModalEl = document.getElementById("schedule-modal");
-const scheduleCloseEl = document.getElementById("schedule-close");
-const scheduleCloseBottomEl = document.getElementById("schedule-close-bottom");
-const scheduleRefreshEl = document.getElementById("schedule-refresh");
+const scheduleDisabledEl = document.getElementById("schedule-disabled");
+const scheduleNewEl = document.getElementById("schedule-new");
+const scheduleFormEl = document.getElementById("schedule-form");
+const scheduleFormTitleEl = document.getElementById("schedule-form-title");
+const scheduleFormNameEl = document.getElementById("schedule-form-name");
+const scheduleFormModeEl = document.getElementById("schedule-form-mode");
+const scheduleFormDailyEl = document.getElementById("schedule-form-daily");
+const scheduleFormEveryEl = document.getElementById("schedule-form-every");
+const scheduleFormOnceEl = document.getElementById("schedule-form-once");
+const scheduleFormTimeEl = document.getElementById("schedule-form-time");
+const scheduleFormCountEl = document.getElementById("schedule-form-count");
+const scheduleFormUnitEl = document.getElementById("schedule-form-unit");
+const scheduleFormAtEl = document.getElementById("schedule-form-at");
+const scheduleFormPromptEl = document.getElementById("schedule-form-prompt");
+const scheduleFormReadOnlyEl = document.getElementById("schedule-form-readonly");
+const scheduleFormErrorEl = document.getElementById("schedule-form-error");
+const scheduleFormSaveEl = document.getElementById("schedule-form-save");
+const scheduleFormCancelEl = document.getElementById("schedule-form-cancel");
 const scheduleListEl = document.getElementById("schedule-list");
 const scheduleStatusEl = document.getElementById("schedule-status");
 const scheduleHistoryEl = document.getElementById("schedule-history");
@@ -57335,8 +57498,6 @@ document.addEventListener("keydown", (event) => {
     closeSettingsModal();
   } else if (!modelInfoModalEl.hidden) {
     closeModelInfoModal();
-  } else if (!scheduleModalEl.hidden) {
-    closeScheduleModal();
   } else if (!exportModalEl.hidden) {
     closeExportModal();
   } else if (!connectModalEl.hidden) {
@@ -61392,64 +61553,96 @@ let scheduleTasks = [];
 let scheduleHistoryTask = null;
 
 function formatScheduleTime(value) {
-  return value ? String(value).replace("T", " ") : "无";
+  // 精确到分钟就够了（秒永远是 00，写出来反而冗长）。
+  return value ? String(value).replace("T", " ").slice(0, 16) : "无";
+}
+
+// 后端存的是 every 30m / daily 09:00 / once 2026-11-12T15:00，界面上写中文。
+function formatScheduleWhen(when) {
+  const text = String(when || "").trim();
+  let m = /^daily\s+(\d{1,2}):(\d{2})$/i.exec(text);
+  if (m) return "每天 " + m[1].padStart(2, "0") + ":" + m[2];
+  m = /^every\s+(\d+)\s*([smhd])$/i.exec(text);
+  if (m) return "每 " + m[1] + ({ s: " 秒", m: " 分钟", h: " 小时", d: " 天" }[m[2].toLowerCase()] || "");
+  m = /^once\s+(.+)$/i.exec(text);
+  if (m) return "只跑一次 · " + String(m[1]).replace("T", " ").slice(0, 16);
+  return text;
+}
+
+function scheduleTag(text, cls) {
+  const span = document.createElement("span");
+  span.className = "tag" + (cls ? " " + cls : "");
+  span.textContent = text;
+  return span;
 }
 
 function renderSchedules(tasks) {
   scheduleListEl.textContent = "";
   if (!tasks.length) {
     const empty = document.createElement("div");
-    empty.className = "modal-status";
-    empty.textContent = "还没有定时任务。在聊天中描述时间和任务即可创建，例如：每天早上 9 点检查磁盘。";
+    empty.className = "schedule-empty";
+    empty.textContent = "还没有定时任务。点右上角「＋ 新建任务」，或者在聊天里让助手创建（比如：每天早上 9 点检查磁盘）。";
     scheduleListEl.appendChild(empty);
     return;
   }
   for (const task of tasks) {
     const item = document.createElement("div");
-    item.className = "schedule-item";
+    item.className = "schedule-item" + (task.enabled ? "" : " is-off");
     const head = document.createElement("div");
-    head.className = "head";
+    head.className = "schedule-row";
     const name = document.createElement("span");
-    name.className = "name";
+    name.className = "schedule-name";
     name.textContent = task.name || task.id;
-    const state = document.createElement("span");
-    state.className = "tag" + (task.enabled ? "" : " off");
-    state.textContent = task.enabled ? "运行中" : "已暂停";
-    const mode = document.createElement("span");
-    mode.className = "tag";
-    mode.textContent = task.read_only ? "只读" : "完整权限";
     head.appendChild(name);
-    head.appendChild(state);
-    head.appendChild(mode);
+    head.appendChild(scheduleTag(task.enabled ? "运行中" : "已暂停", task.enabled ? "ok" : "off"));
+    head.appendChild(scheduleTag(task.read_only ? "只读" : "完整权限", task.read_only ? "" : "warn"));
+    if (task.last_status === "failed") head.appendChild(scheduleTag("上次失败", "danger"));
+    item.appendChild(head);
+
     const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent = "ID " + task.id + " · 下次 " + formatScheduleTime(task.next_run) +
-      " · 上次 " + (task.last_status || "-") + " · 已运行 " + (task.run_count || 0) + " 次" +
-      " · " + (task.when || "");
+    meta.className = "schedule-meta";
+    // 暂停时不写「下次 …」：不然看着像还会触发。失败在标题那行已有红标签，
+    // 这里不再重复一遍。
+    meta.textContent = [
+      formatScheduleWhen(task.when),
+      task.enabled ? "下次 " + formatScheduleTime(task.next_run) : "",
+      "已运行 " + (task.run_count || 0) + " 次",
+      task.last_status === "ok" ? "上次成功" : "",
+    ].filter(Boolean).join(" · ");
+    item.appendChild(meta);
+
     const prompt = document.createElement("div");
-    prompt.className = "prompt";
+    prompt.className = "schedule-prompt";
     prompt.textContent = task.prompt || "";
+    prompt.title = task.prompt || "";
+    item.appendChild(prompt);
+
     const actions = document.createElement("div");
-    actions.className = "actions";
-    const make = (label, action, danger) => {
+    actions.className = "schedule-actions";
+    const make = (label, action, cls) => {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = label;
       button.dataset.action = action;
       button.dataset.id = task.id;
-      if (danger) button.className = "danger";
+      if (cls) button.className = cls;
       actions.appendChild(button);
     };
-    make("运行", "run", false);
-    make(task.enabled ? "暂停" : "启用", "toggle", false);
-    make("记录", "history", false);
-    make("删除", "delete", true);
-    item.appendChild(head);
-    item.appendChild(meta);
-    item.appendChild(prompt);
+    make("运行", "run");
+    make("编辑", "edit");
+    make(task.enabled ? "暂停" : "启用", "toggle");
+    make("记录", "history");
+    make("删除", "delete", "danger");
     item.appendChild(actions);
+
     scheduleListEl.appendChild(item);
   }
+}
+
+// 面板在「设置 → 定时任务」那一页里，所以“是否显示”看当前设置页，
+// 不再是一个独立弹窗。
+function schedulePanelVisible() {
+  return !settingsModalEl.hidden && prefsPage === "schedule";
 }
 
 async function refreshSchedules(showNotifications) {
@@ -61457,10 +61650,13 @@ async function refreshSchedules(showNotifications) {
     const data = await api("/api/schedules" + (showNotifications ? "" : "?notifications=0"));
     scheduleEnabled = Boolean(data.enabled);
     scheduleTasks = data.tasks || [];
-    // 定时任务的入口在「默认设置」里，未开启 --schedule 时整段藏起来。
-    if (scheduleSectionEl) scheduleSectionEl.hidden = !scheduleEnabled;
-    if (!scheduleEnabled) return;
-    if (!scheduleModalEl.hidden) renderSchedules(scheduleTasks);
+    scheduleDisabledEl.hidden = scheduleEnabled;
+    scheduleNewEl.disabled = !scheduleEnabled;
+    if (!scheduleEnabled) {
+      scheduleListEl.textContent = "";
+      return;
+    }
+    if (schedulePanelVisible()) renderSchedules(scheduleTasks);
     if (showNotifications && data.notifications && data.notifications.length) {
       for (const note of data.notifications) {
         let text = "[schedule] " + (note.name || note.id) + " 已完成（" + note.status + "）";
@@ -61471,29 +61667,113 @@ async function refreshSchedules(showNotifications) {
     }
   } catch (err) {
     // Polling errors stay silent unless the panel is open.
-    if (!scheduleModalEl.hidden) scheduleStatusEl.textContent = "刷新失败: " + String(err);
+    if (schedulePanelVisible()) scheduleStatusEl.textContent = "刷新失败: " + String(err);
   }
 }
 
-function openScheduleModal() {
-  if (!scheduleEnabled) {
-    statusEl.textContent = "定时任务未启用（使用 --schedule 启动）";
+let scheduleEditingId = null;
+
+function setScheduleFormMode(mode) {
+  scheduleFormModeEl.value = mode;
+  scheduleFormDailyEl.hidden = mode !== "daily";
+  scheduleFormEveryEl.hidden = mode !== "every";
+  scheduleFormOnceEl.hidden = mode !== "once";
+}
+
+function fillScheduleFormWhen(when) {
+  const text = String(when || "").trim();
+  let m = /^daily\s+(\d{1,2}):(\d{2})$/i.exec(text);
+  if (m) {
+    setScheduleFormMode("daily");
+    scheduleFormTimeEl.value = m[1].padStart(2, "0") + ":" + m[2];
     return;
   }
-  scheduleModalEl.hidden = false;
-  scheduleStatusEl.textContent = "";
-  scheduleHistoryEl.hidden = true;
-  refreshSchedules(false);
+  m = /^every\s+(\d+)\s*([smhd])$/i.exec(text);
+  if (m) {
+    setScheduleFormMode("every");
+    scheduleFormCountEl.value = m[1];
+    scheduleFormUnitEl.value = m[2].toLowerCase();
+    return;
+  }
+  m = /^once\s+(.+)$/i.exec(text);
+  if (m) {
+    setScheduleFormMode("once");
+    scheduleFormAtEl.value = m[1].replace(" ", "T").slice(0, 16);
+    return;
+  }
+  setScheduleFormMode("daily");
 }
 
-function closeScheduleModal() {
-  scheduleModalEl.hidden = true;
-  scheduleHistoryEl.hidden = true;
-  scheduleHistoryTask = null;
+function scheduleFormWhen() {
+  const mode = scheduleFormModeEl.value;
+  if (mode === "daily") {
+    const value = scheduleFormTimeEl.value;
+    return /^\d{2}:\d{2}$/.test(value) ? "daily " + value : "";
+  }
+  if (mode === "every") {
+    const count = Number(scheduleFormCountEl.value);
+    if (!Number.isInteger(count) || count <= 0) return "";
+    return "every " + count + scheduleFormUnitEl.value;
+  }
+  const at = scheduleFormAtEl.value;
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(at) ? "once " + at.slice(0, 16) : "";
+}
+
+function openScheduleForm(task) {
+  if (!scheduleEnabled) return;
+  scheduleEditingId = task ? task.id : null;
+  scheduleFormTitleEl.textContent = task ? "编辑定时任务" : "新建定时任务";
+  scheduleFormNameEl.value = task ? (task.name || "") : "";
+  scheduleFormPromptEl.value = task ? (task.prompt || "") : "";
+  scheduleFormReadOnlyEl.checked = !!(task && task.read_only);
+  scheduleFormErrorEl.textContent = "";
+  fillScheduleFormWhen(task ? task.when : "daily 09:00");
+  scheduleFormEl.hidden = false;
+  // 表单开着时别再点一次新建（可能以为是另一个）。
+  scheduleNewEl.disabled = true;
+  scheduleFormNameEl.focus();
+  if (scheduleFormEl.scrollIntoView) scheduleFormEl.scrollIntoView({block: "nearest"});
+}
+
+function closeScheduleForm() {
+  scheduleFormEl.hidden = true;
+  scheduleEditingId = null;
+  scheduleFormErrorEl.textContent = "";
+  scheduleNewEl.disabled = !scheduleEnabled;
+}
+
+async function saveScheduleForm() {
+  const name = scheduleFormNameEl.value.trim();
+  const prompt = scheduleFormPromptEl.value.trim();
+  const when = scheduleFormWhen();
+  const fail = message => { scheduleFormErrorEl.textContent = message; };
+  if (!name) return fail("请填写任务名称");
+  if (!when) return fail(scheduleFormModeEl.value === "once" ? "请选择运行时间（要在未来）" : "请填写运行时间");
+  if (!prompt) return fail("请填写提示词");
+  const editing = scheduleEditingId;
+  scheduleFormSaveEl.disabled = true;
+  try {
+    const body = { name, prompt, when, read_only: scheduleFormReadOnlyEl.checked };
+    if (editing) body.id = editing;
+    const data = await api(editing ? "/api/schedules/update" : "/api/schedules/create", body);
+    if (Array.isArray(data.tasks)) scheduleTasks = data.tasks;
+    closeScheduleForm();
+    scheduleStatusEl.textContent = editing ? "已保存修改" : "已新建任务";
+    renderSchedules(scheduleTasks);
+  } catch (err) {
+    fail(err && err.message ? err.message : String(err));
+  } finally {
+    scheduleFormSaveEl.disabled = false;
+  }
 }
 
 async function scheduleAction(action, id) {
   try {
+    if (action === "edit") {
+      const task = scheduleTasks.find(item => item.id === id);
+      if (task) openScheduleForm(task);
+      return;
+    }
     if (action === "delete") {
       if (!(await askConfirm({
         title: "删除定时任务",
@@ -61519,18 +61799,18 @@ async function scheduleAction(action, id) {
     }
     await refreshSchedules(false);
   } catch (err) {
-    scheduleStatusEl.textContent = String(err);
+    scheduleStatusEl.textContent = err && err.message ? err.message : String(err);
   }
 }
 
-if (schedulesOpenPanelEl) {
-  schedulesOpenPanelEl.onclick = () => {
-    closeSettingsModal(openScheduleModal);
-  };
-}
-scheduleCloseEl.onclick = closeScheduleModal;
-scheduleCloseBottomEl.onclick = closeScheduleModal;
-scheduleRefreshEl.onclick = () => refreshSchedules(false);
+scheduleNewEl.onclick = () => openScheduleForm(null);
+scheduleFormSaveEl.onclick = saveScheduleForm;
+scheduleFormCancelEl.onclick = closeScheduleForm;
+scheduleFormModeEl.onchange = () => setScheduleFormMode(scheduleFormModeEl.value);
+scheduleFormEl.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveScheduleForm();
+});
 scheduleHistoryCloseEl.onclick = () => {
   scheduleHistoryEl.hidden = true;
   scheduleHistoryTask = null;
@@ -61539,9 +61819,6 @@ scheduleListEl.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   scheduleAction(button.dataset.action, button.dataset.id);
-});
-scheduleModalEl.addEventListener("click", (event) => {
-  if (event.target === scheduleModalEl) closeScheduleModal();
 });
 
 async function toggleSessionFlag(flag) {
@@ -65188,7 +65465,7 @@ function prefsIcons(){
     bots:'M4 7h16v13H4zM12 7V3m-2 0h4M9 12v2m6-2v2',
     'image-tools':'M3 4h18v16H3zM3 17l6-6 4 4 3-3 5 5M16 8h1',
     tasks:'M9 3h6v6H9zM3 16h6v5H3zM15 16h6v5h-6zM12 9v4m-6 3v-3h12v3',
-    ssh:'M4 6l6 6-6 6m8 0h8',theme:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 3v18'
+    ssh:'M4 6l6 6-6 6m8 0h8',schedule:'M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',theme:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 3v18'
   };
   function icon(key){
     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -65381,6 +65658,7 @@ function switchSettingsTab(name) {
   if(name==='model'&&!capsReady&&!modelCapBusy)loadModelCapabilities();
   if(name==='models-raw')loadRawModels();
   if(name==='image-tools')prefsImages();
+  if(name==='schedule')refreshSchedules(false);
   if(name==='bots'&&!prefsBase.has('guides'))fillBotEditor(botEditingId);
   prefsRefresh();
 }
@@ -78584,6 +78862,55 @@ def route_post_api_schedules_history(self, request):
         self._error(404, str(exc))
     return
 
+def route_post_api_schedules_edit(self, request):
+    """新建 / 修改定时任务（Web 面板的表单走这里）。
+
+    未启用调度（没带 --schedule 启动）时直接 404：`app.scheduler` 是 None，
+    任务写得进去也不会有人跑，不如说清楚。
+    """
+    app = self.app
+    scheduler = app.scheduler
+    parsed = request.parsed
+    payload = request.body
+    if scheduler is None:
+        self._error(404, "scheduled tasks are disabled (start with --schedule)")
+        return
+    creating = parsed.path == "/api/schedules/create"
+    task_id = payload.get("id")
+    if not creating and (not isinstance(task_id, str) or not task_id.strip()):
+        self._error(400, "id must be a non-empty string")
+        return
+    read_only = payload.get("read_only")
+    if read_only is not None and not isinstance(read_only, bool):
+        self._error(400, "read_only must be a boolean")
+        return
+    try:
+        if creating:
+            for key in ("name", "prompt", "when"):
+                if not isinstance(payload.get(key), str) or not payload[key].strip():
+                    self._error(400, f"{key} must be a non-empty string")
+                    return
+            scheduler.create_task(
+                payload["name"], payload["prompt"], payload["when"],
+                read_only=bool(read_only),
+            )
+        else:
+            scheduler.update_task(
+                task_id,
+                name=payload.get("name"),
+                prompt=payload.get("prompt"),
+                when=payload.get("when"),
+                read_only=read_only,
+            )
+    except ToolError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {
+        "ok": True,
+        "tasks": [public_schedule_task(task) for task in scheduler.list_tasks()],
+    })
+    return
+
 def route_post_api_schedules_run(self, request):
     app = self.app
     scheduler = app.scheduler
@@ -84467,6 +84794,8 @@ def run_web(
     router.add("POST", "/api/schedules/run", route_post_api_schedules_run, auth="header", body=True)
     router.add("POST", "/api/schedules/delete", route_post_api_schedules_run, auth="header", body=True)
     router.add("POST", "/api/schedules/enable", route_post_api_schedules_run, auth="header", body=True)
+    router.add("POST", "/api/schedules/create", route_post_api_schedules_edit, auth="header", body=True)
+    router.add("POST", "/api/schedules/update", route_post_api_schedules_edit, auth="header", body=True)
     router.add("POST", "/api/delete", route_post_api_delete, auth="header", body=True)
     router.add("POST", "/api/session/restore", route_post_api_session_restore, auth="header", body=True)
     router.add("POST", "/api/session/trash/delete", route_post_api_session_trash_delete, auth="header", body=True)

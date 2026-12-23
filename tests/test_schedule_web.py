@@ -163,14 +163,47 @@ try:
 
     with urllib.request.urlopen(base + "/?token=" + token, timeout=30) as response:
         html = response.read().decode("utf-8")
-    # 定时任务的入口现在在「设置 → 默认设置」里，不再是侧栏独立按钮。
+    # 定时任务现在是设置里独立的 tab（以前藏在「默认设置」最底部的 details 里，
+    # 还要再点一个按钮才开弹窗，用户找不到）。列表和表单就长在这一页里。
     check(
-        "html schedule entry",
-        'id="schedules-open-panel"' in html
-        and 'id="schedule-section"' in html
-        and "scheduleSectionEl" in html,
+        "html schedule tab",
+        'data-tab="schedule"' in html and 'data-panel="schedule"' in html,
     )
-    check("html schedule modal", 'id="schedule-modal"' in html and "refreshSchedules" in html)
+    check(
+        "html schedule panel",
+        'id="schedule-list"' in html
+        and 'id="schedule-new"' in html
+        and 'id="schedule-form"' in html
+        and "refreshSchedules" in html,
+    )
+    check("html schedule entry removed from defaults", 'id="schedules-open-panel"' not in html)
+
+    # ---- 新建 / 编辑（以前只能让模型调 create_schedule）--------------------
+    created = api("/api/schedules/create", {
+        "name": "新建的", "prompt": "每晚汇总日志", "when": "daily 22:30",
+        "read_only": True,
+    })
+    new_task = next((t for t in created["tasks"] if t["name"] == "新建的"), None)
+    check("api create", new_task is not None and new_task["when"] == "daily 22:30", created)
+    check("api create read_only", new_task and new_task["read_only"] is True, new_task)
+    check("api create next_run", new_task and new_task["next_run"].endswith("22:30:00"), new_task)
+
+    updated = api("/api/schedules/update", {
+        "id": new_task["id"], "name": "改建后", "when": "every 2h",
+        "prompt": "改成每两小时", "read_only": False,
+    })
+    edited = next(t for t in updated["tasks"] if t["id"] == new_task["id"])
+    check("api update", edited["name"] == "改建后" and edited["when"] == "every 2h", edited)
+    check("api update read_only", edited["read_only"] is False, edited)
+    check("api update next_run", edited["next_run"] is not None, edited)
+
+    code, _ = api("/api/schedules/create", {"name": "x", "prompt": "y", "when": "nonsense"}, expect_error=True)
+    check("api create rejects bad when", code == 400, code)
+    code, _ = api("/api/schedules/create", {"name": "", "prompt": "y", "when": "daily 09:00"}, expect_error=True)
+    check("api create rejects empty name", code == 400, code)
+    code, _ = api("/api/schedules/update", {"id": "ffff0000", "name": "x"}, expect_error=True)
+    check("api update rejects unknown id", code == 400, code)
+    api("/api/schedules/delete", {"id": new_task["id"]})
 
     disabled = api("/api/schedules/enable", {"id": "aaaa1111", "enabled": False})
     check("api pause", "暂停" in disabled["message"], disabled)
@@ -224,6 +257,12 @@ try:
     check("disabled api", data == {"enabled": False, "tasks": [], "notifications": []}, data)
     code, _ = api("/api/schedules/run", {"id": "x"}, expect_error=True)
     check("disabled run rejected", code == 404, code)
+    # 没带 --schedule 时调度器根本没起来：新建/修改也要拒（写进去也没人跑）。
+    code, body = api("/api/schedules/create",
+                     {"name": "x", "prompt": "y", "when": "daily 09:00"}, expect_error=True)
+    check("disabled create rejected", code == 404, (code, body))
+    code, body = api("/api/schedules/update", {"id": "x", "name": "y"}, expect_error=True)
+    check("disabled update rejected", code == 404, (code, body))
 finally:
     process.terminate()
     try:

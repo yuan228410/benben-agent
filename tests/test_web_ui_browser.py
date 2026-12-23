@@ -3655,6 +3655,108 @@ CHECK = r'''
       else delete navigator.platform;
     }
   }
+  // ══ 定时任务面板：设置里的独立 tab，任务卡片 + 内联新建/编辑表单 ══
+  // 以前入口藏在「默认设置」最底部的 details 里（要滚 3700px 再点一个按钮），
+  // 面板本身没有任何样式（.schedule-item 没规则），而且只能看不能建。
+  if (innerWidth > 760) {
+    const priorApi = api;
+    const calls = [];
+    let tasks = [
+      {id:'sch1', name:'每天早上检查磁盘', prompt:'检查磁盘使用率', when:'daily 09:00', type:'daily',
+       enabled:true, read_only:true, next_run:'2026-12-24T09:00:00', last_status:'ok', run_count:3},
+      {id:'sch2', name:'每 30 分钟跑回归', prompt:'跑 tests/run_all.py', when:'every 30m', type:'every',
+       enabled:false, read_only:false, next_run:'2026-12-23T12:00:00', last_status:'failed', run_count:17},
+    ];
+    api = async (path, body) => {
+      calls.push([path, body]);
+      if (path.startsWith('/api/schedules?')) return {enabled:true, tasks, notifications:[]};
+      if (path === '/api/schedules/create') {
+        tasks = tasks.concat([{id:'sch3', name:body.name, prompt:body.prompt, when:body.when,
+          type:'daily', enabled:true, read_only:body.read_only, next_run:'2026-12-24T07:30:00',
+          last_status:null, run_count:0}]);
+        return {ok:true, tasks};
+      }
+      if (path === '/api/schedules/update') {
+        tasks = tasks.map(t => t.id === body.id ? Object.assign({}, t, body) : t);
+        return {ok:true, tasks};
+      }
+      return priorApi(path, body);
+    };
+    await openSettingsModal('schedule');
+    await tick();
+    check(!!document.querySelector('.settings-tab[data-tab="schedule"]'), '设置里没有「定时任务」tab');
+    check(!!document.querySelector('.settings-panel[data-panel="schedule"]'), '没有定时任务面板');
+    check(!document.getElementById('schedules-open-panel'), '默认设置里还留着旧入口');
+    const items0 = document.querySelectorAll('.schedule-item');
+    check(items0.length === 2, '任务卡片数量不对：' + items0.length);
+    const cardCS = getComputedStyle(items0[0]);
+    check(parseFloat(cardCS.borderTopWidth) > 0 && parseFloat(cardCS.paddingTop) > 0,
+      '任务卡片没样式（border=' + cardCS.borderTopWidth + ' padding=' + cardCS.paddingTop + '）');
+    check(items0[0].textContent.includes('每天 09:00') && items0[0].textContent.includes('下次 2026-12-24 09:00'),
+      '元信息没写中文频率/下次时间：' + items0[0].textContent.slice(0, 80));
+    check(!items0[1].textContent.includes('下次'), '已暂停的任务还显示「下次」时间');
+    check(!!items0[0].querySelector('.tag.ok'), '缺「运行中」状态标签');
+    check(!!items0[1].querySelector('.tag.danger'), '缺「上次失败」标签');
+    const labels = [...items0[0].querySelectorAll('button[data-action]')].map(b=>b.textContent);
+    check(labels.join(',') === '运行,编辑,暂停,记录,删除', '操作按钮不对：' + labels.join(','));
+    // 新建
+    document.getElementById('schedule-new').click();
+    await tick();
+    check(!document.getElementById('schedule-form').hidden, '点「＋ 新建任务」没展开表单');
+    check(document.getElementById('schedule-new').disabled, '表单开着时新建按钮没禁用');
+    document.getElementById('schedule-form-name').value = '每天备份配置';
+    document.getElementById('schedule-form-time').value = '07:30';
+    document.getElementById('schedule-form-prompt').value = '备份 config.json';
+    document.getElementById('schedule-form-readonly').checked = true;
+    document.getElementById('schedule-form-save').click();
+    await tick(); await tick();
+    const createCall = calls.find(c => c[0] === '/api/schedules/create');
+    check(createCall && createCall[1].when === 'daily 07:30' && createCall[1].name === '每天备份配置'
+      && createCall[1].read_only === true, '新建请求体不对：' + JSON.stringify(createCall));
+    check(document.querySelectorAll('.schedule-item').length === 3, '新建后列表没刷新');
+    check(document.getElementById('schedule-form').hidden, '保存后表单没关');
+    // 校验：空名字不提交、不关表单
+    document.getElementById('schedule-new').click();
+    await tick();
+    document.getElementById('schedule-form-name').value = '';
+    document.getElementById('schedule-form-prompt').value = 'x';
+    const before = calls.length;
+    document.getElementById('schedule-form-save').click();
+    await tick();
+    check(calls.length === before && !document.getElementById('schedule-form').hidden
+      && document.getElementById('schedule-form-error').textContent.includes('名称'), '空名字没拦住');
+    document.getElementById('schedule-form-cancel').click();
+    check(document.getElementById('schedule-form').hidden && !document.getElementById('schedule-new').disabled,
+      '取消后表单没关/新建按钮没恢复');
+    // 编辑：回填 + 改频率
+    document.querySelector('.schedule-item button[data-action="edit"]').click();
+    await tick();
+    check(document.getElementById('schedule-form-title').textContent.includes('编辑')
+      && document.getElementById('schedule-form-name').value === '每天早上检查磁盘'
+      && document.getElementById('schedule-form-mode').value === 'daily'
+      && document.getElementById('schedule-form-time').value === '09:00', '编辑表单没回填');
+    document.getElementById('schedule-form-mode').value = 'every';
+    setScheduleFormMode('every');
+    document.getElementById('schedule-form-count').value = '2';
+    document.getElementById('schedule-form-unit').value = 'h';
+    document.getElementById('schedule-form-name').value = '改成每两小时检查';
+    document.getElementById('schedule-form-save').click();
+    await tick(); await tick();
+    const updateCall = calls.find(c => c[0] === '/api/schedules/update');
+    check(updateCall && updateCall[1].id === 'sch1' && updateCall[1].when === 'every 2h',
+      '编辑请求体不对：' + JSON.stringify(updateCall));
+    check(document.body.textContent.includes('改成每两小时检查'), '编辑后列表没更新');
+    // 未启用时：显示提示，新建按钮禁用
+    api = async (path) => path.startsWith('/api/schedules?')
+      ? {enabled:false, tasks:[], notifications:[]} : priorApi(path);
+    await refreshSchedules(false);
+    await tick();
+    check(!document.getElementById('schedule-disabled').hidden, '未启用时没显示提示');
+    check(document.getElementById('schedule-new').disabled, '未启用时新建按钮没禁用');
+    check(document.querySelectorAll('.schedule-item').length === 0, '未启用时不该渲染任务列表');
+    api = priorApi;
+    closeScheduleForm?.();
+  }
   console.log('BENBEN_UI_OK');
 })().catch(e=>console.error('BENBEN_UI_FAIL '+e.stack));
 '''

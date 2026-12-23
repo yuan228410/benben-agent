@@ -88,7 +88,8 @@ post_count = sum(1 for method, _path in keys if method == "POST")
 # 这两个数字是故意的：增删路由时在这里停下来确认一次。上次 `1d02e0a` 加了
 # POST /api/checkpoints（撤销快照）却没同步，这条测试白挂了一整批提交。
 check("GET routes present", get_count == 40, get_count)
-check("POST routes present", post_count == 81, post_count)
+# 81 → 83：定时任务面板的「新建 / 修改」（POST /api/schedules/create、/update）。
+check("POST routes present", post_count == 83, post_count)
 
 samples = {
     ('POST', '/api/workspace/mkdir'),
