@@ -22679,6 +22679,9 @@ def _register_code_tools():
     props('read_file_outline').update(query=dict(string, description='Qualified name substring'), prefix=string, kind=dict(string, enum=['all','class','function','method']), class_name=string, line=dict(integer, description='1-based enclosing declarations'))
     for tool in ('edit_file','multi_edit'):
         props(tool)['output'] = dict(string, enum=['summary','auto','compact','full'], description='Default summary: counts and hunk ranges. compact adds preview; auto shortens large diffs; full returns all hunks.')
+    # 行模式行锚点：行号是人数的，错了就写错位置，而且写完才看得见。
+    props('edit_file')['expect_first_line'] = dict(string, description='Line mode only: the current text of start_line. If it does not match (after rstrip), refuse without writing and show the actual line. Prevents off-by-one line numbers from silently corrupting the block.')
+    props('edit_file')['normalize_ws'] = dict({'type': 'boolean'}, description='Allow old_string to match when only trailing whitespace differs per line. Match must still be unique. Default true; pass false for byte-exact matching.')
     props('read_file')['ranges'] = ranges
     props('read_files')['ranges_by_path'] = {'type':'array','items':ranges,'description':'One range list per path; [] uses offset.'}
     props('http_request')['select'] = {'type':'string','description':'JSON field path, e.g. data[*].id'}
@@ -22694,27 +22697,35 @@ def _register_code_tools():
 
     functions['read_files']['description'] = 'Read up to 20 files together, sharing 3000 lines. Errors inline.'
     functions['read_file']['description'] = 'Pick ONE mode, never mix: line paging (offset/limit), line ranges, or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines per call; for several files use read_files.'
-    props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix a version for edit_file line replacement. Hashes the whole file; default false.'}
+    props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix the file version (content hash) for edit_file line/symbol edits. Combine with offset/limit (e.g. offset=1, limit=1) to refresh a stale version in two lines instead of re-reading the whole file. Hashes the whole file; default false.'}
     functions['edit_file']['parameters']['required'] = ['path', 'new_string']
     props('edit_file').update(version=string, start_line=integer, end_line=integer,
-        symbol=dict(string, description='Unique Python name or Class.method + version from read_symbol(with_version=true) instead of line range. Replace whole definition including decorators and indentation.'))
-    functions['edit_file']['description'] = ('Replace exact old_string OR supply version and either Python symbol OR inclusive start_line/end_line (1-based). '
-                                             'Line mode replaces whole lines, keeps the final line ending, empty new_string deletes lines. Never mix modes.')
+        symbol=dict(string, description='Unique symbol name (or Class.method / Object.method) instead of a line range: replaces the whole definition/block. Python via AST; JS/TS/Go/Bash/C#/Java/C++/Rust/PHP/Lua/Ruby/PowerShell via the same index read_symbol prints. Do not mix with start_line/end_line or old_string.'))
+    functions['edit_file']['description'] = ('Replace exact old_string OR supply a symbol OR inclusive start_line/end_line (1-based). '
+                                             'Line mode replaces whole lines, keeps the final line ending, empty new_string deletes lines. Never mix modes. '
+                                             'old_string must match the current file exactly (unique unless replace_all); trailing-whitespace '
+                                             'differences are tolerated only when the match stays unique. You do NOT need to read the file first: '
+                                             'the file is re-read on every call, and version is optional — pass it (from read_file/read_symbol '
+                                             'with_version=true) to fail fast if it changed, or omit it to edit whatever is on disk now. '
+                                             'A stale version is reported with the current one.')
     functions['read_file_outline']['description'] = 'List nested declarations with line numbers. Python AST, heuristics elsewhere. Use read_symbol for Python bodies.'
     functions['multi_edit']['description'] = ('Atomic exact replacements, in order. Use unique text unless replace_all=true. '
-                                              'Each edit uses old_string (exact) OR symbol+version (Python definition); never both. '
+                                              'Each edit uses old_string (exact) OR symbol (definition by name); never both. '
+                                              'version is optional — when given it is checked, omit it to edit the current file. '
                                               'On mismatch use returned batch_id with only corrected edits; files must be unchanged. '
                                               'A retry can fix old_string only (new_string comes from the original batch); '
                                               'to change new content, drop batch_id and send a fresh multi_edit.')
     props('multi_edit')['batch_id'] = dict(string, description='Retry only. Omit path. Each correction needs index (1-based) and old_string only — new_string, path and replace_all are reused from the saved batch; to change new_string, drop batch_id and send a fresh multi_edit.')
     batch = props('multi_edit')['edits']
-    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,version,new_string}] (Python, original file version, sequential targets; never mix both in one edit). Retry: [{index,old_string}] — old_string only, new_string stays as saved.'
-    batch['items']['properties'].update(index=integer, symbol=string, version=string)
+    batch['description'] = 'Fresh: [{old_string,new_string}] or [{symbol,new_string}] (symbol = definition by name; version optional for both; sequential targets; never mix forms in one edit). Retry: [{index,old_string}] — old_string only, new_string stays as saved.'
+    batch['items']['properties'].update(index=integer, symbol=dict(string, description='Replace a definition by name (any indexed language). version optional.'),
+                                        version=dict(string, description='Optional: check against this file version (from read_file/read_symbol with_version=true). Omit to edit the current file.'))
     batch['items']['required'] = []
     batch['items']['properties']['path']['description'] = 'Overrides default path.'
     props('multi_edit')['path']['description'] = 'Default file for edits without a path.'
     props('undo')['batch'] = {'type':'boolean','description':'Restore entire multi-file batch; default false (one file).'}
-    functions['undo']['description'] = 'Restore and consume one pre-edit checkpoint. Only file tools, not shell edits.'
+    functions['undo']['description'] = ('Restore and consume one pre-edit checkpoint: write_file / edit_file / multi_edit, plus run_command edits to files listed in observe_paths. '
+                                       'Shell edits that were not observed have no snapshot and cannot be undone.')
     props('undo')['stamp']['description'] = 'Checkpoint id; omit for latest.'
     functions['job_output']['description'] = 'Read recent background output and status. Omit id to list this session\'s background jobs with status and elapsed time. Use wait_seconds for completion instead of polling.'
     functions['http_request']['description'] = 'HTTP request with status, selected headers and body. Non-2xx returned normally. Redirect cookies last one call.'
@@ -29839,6 +29850,7 @@ class SessionWorkspace:
 _SOURCE_LANGS = {
     'python':'py pyw pyi', 'js':'js mjs cjs jsx', 'ts':'ts tsx', 'csharp':'cs csx',
     'java':'java', 'cpp':'c cc cpp cxx h hpp', 'rust':'rs', 'go':'go', 'php':'php',
+    'glsl':'glsl frag vert wgsl',
     'bash':'bash sh', 'zsh':'zsh', 'pwsh':'ps1 psm1 psd1', 'batch':'cmd bat',
     'lua':'lua', 'ruby':'rb', 'html':'html htm', 'xml':'xml csproj', 'json':'json', 'sln':'sln',
 }
@@ -29909,9 +29921,54 @@ def _mask_source(source, lang):
     return re.sub('|'.join(tokens), lambda m: re.sub(r'[^\n]', ' ', m[0]), source, flags=re.M)
 
 
+def _blank_preserving_lines(text: str) -> str:
+    return re.sub(r'[^\n]', ' ', text)
+
+
+_HTML_SCRIPT_RE = re.compile(r'<script(?=\s|>)([^>]*)>(.*?)</script\s*>', re.I | re.S)
+
+
+def _inline_script_js(attrs: str) -> bool:
+    """内联脚本标签是否装的是 JS：外链 src= 和非 JS 的 type= 都跳过。"""
+    attrs = attrs.lower()
+    return 'src=' not in attrs and (
+        'type=' not in attrs
+        or any(k in attrs for k in ('javascript', 'module', 'ecmascript'))
+    )
+
+
+def _html_script_source(text: str) -> str:
+    """HTML 里内联 JS 的视图：非 script 部分换成等长空白，行号与原文一致。
+
+    单文件页面（three.js 演示最常见）JS 全写在 script 标签里，按 html 索引
+    否则一个符号都找不到。
+
+    注意别在本函数的注释/文档字符串里写完整的 script 开标签 —— 诊断工具的
+    embedded_js 会把 benben-agent.py 自己当真 HTML 去找内联脚本。
+    """
+    out = []
+    pos = 0
+    for m in _HTML_SCRIPT_RE.finditer(text):
+        out.append(_blank_preserving_lines(text[pos:m.start(2)]))
+        body = m.group(2)
+        out.append(body if _inline_script_js(m.group(1)) else _blank_preserving_lines(body))
+        pos = m.end(2)
+    out.append(_blank_preserving_lines(text[pos:]))
+    return ''.join(out)
+
+
 def _source_index(path, source, lang, mode=''):
     """启发式声明索引。mode 记录 Node 模块模式（module/commonjs），只影响
     导出形式的识别，不改变索引结构，因此并入缓存键。"""
+    if lang == 'html':
+        # 单文件页面的 JS 写在 script 标签里：挖出来按 js 索引，行号照旧。
+        # 大文件不做提取（与 _mask_source 同样理由：避免正则在大输入上退化）。
+        if len(source) > 2_000_000:
+            return [], ['html too large for inline script indexing; pass language="js"']
+        script = _html_script_source(source)
+        if not script.strip():
+            return [], []
+        return _source_index(path, script, 'js', mode)
     key = ('symbols', lang, mode, _digest_text(source))
     hit = _outline_cache_get(key)
     if hit is not None:
@@ -29938,9 +29995,10 @@ def _source_index(path, source, lang, mode=''):
                     name,start = stack.pop()
                     if name:
                         add('.'.join([n for n,_ in stack if n]+[name]),start,i,lines[start-1])
-    elif lang in ('bash','sh','zsh','pwsh','csharp','java','js','ts','cpp','rust','php','go'):
+    elif lang in ('bash','sh','zsh','pwsh','csharp','java','js','ts','cpp','rust','php','go','glsl'):
         pending = ''
         start = 1
+        param_depth = 0
         # Node CommonJS 特征：检测到 require/module.exports 后，把 `const x =`
         # 形式的赋值也当作可导出声明；ESM（或模式未知）保持原行为。
         cjs = mode == 'commonjs' or (not mode and re.search(r'\brequire\s*\(|\bmodule\.exports\b', source[:8192]))
@@ -29960,6 +30018,15 @@ def _source_index(path, source, lang, mode=''):
                 # 装饰器（@...）在 C#/Java/TS 中都属于声明头的一部分。
                 line = re.sub(r'<[^<>()]*>\s*\(', '(', line)
             for part in re.split(r'([{};])', line):
+                if param_depth:
+                    # 还在形参里（JS 解构对象 / TS 内联类型字面量）：花括号、分号
+                    # 都只是参数内容，不能当函数体结束或声明结束。
+                    if part == '{':
+                        param_depth += 1
+                    elif part == '}':
+                        param_depth -= 1
+                    pending = (pending + part)[-1600:]
+                    continue
                 if part == '}':
                     if stack:
                         name,first,label = stack.pop()
@@ -29969,6 +30036,13 @@ def _source_index(path, source, lang, mode=''):
                         issues.append(f'{i}: unmatched closing brace')
                     pending = ''
                     start = i
+                elif part == '{' and pending.count('(') > pending.count(')'):
+                    # `function makeRidge({ z, height, ... }) {`：参数解构的花括号不是
+                    # 函数体。当成函数体弹出的话，声明的行范围就只剩签名两三行，
+                    # 按符号替换会把函数体留在原地、直接语法错。
+                    param_depth += 1
+                    pending = (pending + '{')[-1600:]
+                    continue
                 elif part in ('{',';'):
                     head = re.sub(r'^(?:\[[^\]]+\]\s*)+', '', pending.strip())
                     parent = next((n for n,_,_ in reversed(stack) if n),namespace)
@@ -30024,6 +30098,10 @@ def _source_index(path, source, lang, mode=''):
                 pending = ''
             if lang in ('js','ts','go','rust') and not re.search(r'\b(class|function|func|fn|impl|interface|type|struct|enum)\b|[,(]$|=>',pending):
                 pending = ''
+        if param_depth:
+            # 参数里的花括号没闭合：后面的行会被当成参数内容吞掉。
+            # 与其静默返回空索引，不如让工具层拒绝按符号编辑。
+            issues.append(f'{start}: unclosed parameter list (heuristic)')
     if stack:
         issues.append(f'{stack[-1][1]}: unclosed block (heuristic)')
     symbols.sort(key=lambda x:x[1])
@@ -30320,9 +30398,9 @@ def _syntax_probe(lang, text, label, line_offset=0, node_mode=''):
 
 def _embedded_js(text, path):
     out = []
-    for m in re.finditer(r'<script(?=\s|>)([^>]*)>(.*?)</script\s*>',text,re.I|re.S):
+    for m in _HTML_SCRIPT_RE.finditer(text):
         attrs = m[1].lower()
-        if 'src=' in attrs or ('type=' in attrs and not any(k in attrs for k in ('javascript','module','ecmascript'))):
+        if not _inline_script_js(attrs):
             continue
         if m[2].strip():
             mode = 'module' if 'module' in attrs else 'commonjs'
@@ -30672,6 +30750,97 @@ def _filtered_outline(full, language, root, query, prefix, kind, class_name, lin
             break
         out.append(f'{start}-{end} | {k} {name} | {label[:180]}')
     return '\n'.join(issues + (out or ['no matching declarations']))
+
+
+def _check_first_line(original, start_line, expect, shown):
+    """行号模式的锚点护栏：行号是人数出来的，错了会静静地写错位置。"""
+    if type(start_line) is not int or start_line < 1:
+        raise ToolError('expect_first_line needs a 1-based start_line')
+    lines = list(io.StringIO(original, newline=''))
+    if start_line > len(lines):
+        raise ToolError(f'{shown}: start_line {start_line} is past end of file ({len(lines)} lines)')
+    actual = lines[start_line - 1].rstrip('\r\n')
+    if actual.rstrip() != expect.rstrip():
+        raise ToolError(
+            f'{shown} line {start_line} is not what you expected; nothing was written. '
+            f'Actual line {start_line}: {actual.strip()[:180]!r}'
+        )
+
+
+def _duplicate_object_keys(text: str, path: str) -> list[str]:
+    """同一层对象字面量里重复的键：`{a: 1, a: 2}`。
+
+    这是静默错误：键重复不报错，后一个覆盖前一个，而且值正好是颜色常量
+    这类字面量时（改了一个漏改一个）很难一眼看出来。只在引号被遮掉的
+    源文上找，跳过字符串/注释（`_mask_source` 保持行号不变）。
+    """
+    masked = _mask_source(text, 'js')
+    stack: list[dict[str, int] | None] = []  # None = 不是对象字面量（函数的 {）
+    out: list[str] = []
+    for token in re.finditer(r'([{}])|([\w$]+)["\']?\s*:', masked):
+        if token[1] == '{':
+            # 只有 `= {` / `return {` / `: {` 这类才算对象字面量；`function f() {`、
+            # `if (x) {`、`=> {` 是块，压 None（不参与查重）。
+            before = masked[:token.start()].rstrip()
+            # `= {` / `: {` / `, {` / `return {` 是对象字面量；`({` 是包了一层的
+            # 返回对象（`() => ({...})`）。`function f() {`、`if (x) {`、`=> {`
+            # 这些以 `)` 或 `>` 结尾的都是块，不算。
+            is_object = bool(re.search(r'(?:=|:|,|\(|\breturn)\s*$', before))
+            stack.append({} if is_object else None)
+            continue
+        if token[1] == '}':
+            if stack:
+                stack.pop()
+            continue
+        frame = stack[-1] if stack else None
+        if frame is None:
+            continue
+        key = token[2]
+        if key in ('case', 'default', 'return', 'else', 'finally'):
+            continue
+        # 键只能在条目开头：前面不是 `{` 就是 `,`。`cond ? a : b` 里的 `a:`、
+        # 三元、类型注解都排除掉，免得两个三元用同一个分支名就误报重键。
+        prev = masked[:token.start()].rstrip()
+        if prev and prev[-1] not in '{,':
+            continue
+        lineno = masked.count('\n', 0, token.start(2)) + 1
+        seen = frame.get(key)
+        if seen is not None:
+            out.append(f'{path}:{lineno}: duplicate object key {key} (first at line {seen})')
+        else:
+            frame[key] = lineno
+    return out
+
+
+def _replace_symbol(full, original, symbol, replacement, root=''):
+    """Replace one symbol definition (or top-level block) by name.
+
+    Python goes through the AST (compiled before writing). Every other
+    language the outline index already understands (js/ts/html-inline-script/
+    go/bash/c-sharp/java/cpp/rust/php/lua/ruby/pwsh/glsl) uses the same
+    heuristic index that ``read_symbol`` prints, so the range the model saw is
+    exactly the range replaced. Ambiguous or missing symbols are refused; an
+    index that reported any issue refuses to guess.
+    """
+    if full.lower().endswith(_PY_SUFFIXES):
+        return _replace_python_symbol(full, original, symbol, replacement)
+    if len(original.encode('utf-8')) > 10 * 1024 * 1024:
+        raise ToolError('symbol editing supports files up to 10 MiB; use line range')
+    lang = _source_language(full, original)
+    if not lang:
+        raise ToolError(f'{full}: unknown language for symbol editing; use exact old_string or line range')
+    entries, issues = _source_index(full, original, lang, _node_mode(full, root or os.path.dirname(full)) if lang == 'js' else '')
+    if issues:
+        raise ToolError('symbol index is uncertain (' + '; '.join(issues[:3]) + '); use exact old_string or a line range')
+    hits = [(key, start, end) for key, start, end, _label in entries
+            if key == symbol or key.endswith('.' + symbol)]
+    if not hits:
+        raise ToolError('symbol not found: ' + symbol)
+    if len(hits) > 1:
+        raise ToolError('ambiguous symbol; use a qualified name or line range: '
+                        + ', '.join(f'{k}:{s}-{e}' for k, s, e in hits[:6]))
+    key, start, end = hits[0]
+    return _replace_lines(original, start, end, replacement)
 
 
 def _replace_python_symbol(full, original, symbol, replacement):
@@ -31110,6 +31279,10 @@ class FileToolsMixin:
                             if name in names:
                                 out.append(f'{path}:{start}: possible duplicate or overload {name}')
                             names.add(name)
+                if 'duplicate_definitions' in checks and lang in ('js','ts'):
+                    # JS 允许重复对象键（后一个静默覆盖前一个），node --check 不报：
+                    # 木写错成 hazeCol: …, hazeCol: … 只能靠这条。
+                    out.extend(_duplicate_object_keys(text, path))
                 if 'syntax' in checks:
                     if lang == 'python':
                         compile(text, path, 'exec', dont_inherit=True)
@@ -31762,7 +31935,44 @@ class FileToolsMixin:
         for stamp in stamps:
             self.checkpoint_store.discard(namespace, stamp)
 
-    def _commit_edits(self, pending, *, snapshot=True):
+    def _conflict_text(self, path, detail=''):
+        """冲突时报给模型的话：带当前大小，并写明怎样廉价刷新。
+
+        只说 “read again” 时，模型会去读整个文件（4000 行一次就是几万
+        token），而 read_file(offset=1, limit=1) 只输出两行就会记下当前版本，
+        足够让下一次编辑通过。写盘前拿不到旧内容（只记了 stat），所以这里
+        只报大小变化，不报 diff。
+        """
+        shown = self._display(path)
+        size = None
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            pass
+        tail = f'; {detail}' if detail else ''
+        where = f'now {size} bytes' if size is not None else 'missing or unreadable'
+        return (
+            f'conflict: {shown} changed on disk since you last read it ({where}{tail}). '
+            f'Refresh without re-reading the whole file: read_file(path="{shown}", offset=1, limit=1) '
+            'records the current version, then retry. For versioned line/symbol edits take a fresh '
+            'version from read_file(..., offset=1, limit=1, with_version=true) or read_symbol(..., with_version=true). '
+            'undo covers file-tool edits; run_command edits only when observe_paths included the file.'
+        )
+
+    def _commit_edits(self, pending, *, snapshot=True, assume_current=False):
+        """Write a batch of edits under the file locks.
+
+        ``assume_current`` says the caller has already proved it knows the
+        current content: an exact old_string that matched (the edit itself
+        proves it) or a version hash that equals the file on disk. In that
+        case the extra "did you read this file recently" stat check is
+        skipped: a shell command or formatter touching another part of the
+        file must not force a full re-read. The digest check stays either
+        way — it is what catches a write landing between read and commit.
+
+        write_file (whole-file overwrite) keeps the stat check: without a
+        recent read it would clobber changes it never saw.
+        """
         scope = _TASK_SCOPE.get()
         if scope is not None and any(self._resolve(p) not in scope.targets or self._resolve(p) != p for p, _, _ in pending):
             raise ToolError('write target changed or outside delegated scope')
@@ -31775,8 +31985,10 @@ class FileToolsMixin:
                 key = self._version_key(p)
                 with _READ_VERSION_LOCK:
                     previous = _READ_VERSIONS.get(key)
-                if (previous is not None and previous != _file_version(p)) or _disk_digest(p) != versions[p]:
-                    raise ToolError(f'conflict: {self._display(p)} changed; read again before editing')
+                if _disk_digest(p) != versions[p]:
+                    raise ToolError(self._conflict_text(p, 'content changed while writing'))
+                if not assume_current and previous is not None and previous != _file_version(p):
+                    raise ToolError(self._conflict_text(p))
             # 写前快照在写盘**之前**存：先写后存的话，两步之间进程被杀（或机器
             # 断电）就留下「文件已经改了、却没有可撤销的快照」。写盘 / 校验失败时
             # 下面会把这一批已存的快照丢掉，所以不会留下孤儿。
@@ -32104,12 +32316,15 @@ class FileToolsMixin:
         new_string: str | None = None,
         replace_all: bool = False,
         *, version=None, start_line=None, end_line=None, symbol='', output='summary',
+        expect_first_line=None, normalize_ws=True,
     ) -> str:
         _edit_output_mode(output)
         if not isinstance(symbol, str):
             raise ToolError('symbol must be a string')
         if symbol and any(v is not None and (type(v) is not int or v != 0) for v in (start_line, end_line)):
             raise ToolError('choose symbol or line range, not both')
+        if expect_first_line is not None and not isinstance(expect_first_line, str):
+            raise ToolError('expect_first_line must be a string')
         full = self._resolve(path)
         if not os.path.isfile(full):
             raise ToolError(f'not a file: {path}')
@@ -32129,15 +32344,27 @@ class FileToolsMixin:
             raise ToolError(str(exc)) from exc
 
         if by_line:
-            if version != _edit_version(full, _digest_text(original)):
-                raise ToolError('conflict: missing or stale version; read_file with with_version=true again')
+            # version 可选：给了就校验（防并发/防陈旧），不给就直接用磁盘上的
+            # 当前内容——行/符号两种模式都会重新读盘，不需要模型先读一遍。
+            current_version = _edit_version(full, _digest_text(original))
+            if version and version != current_version:
+                raise ToolError(
+                    f'conflict: stale version for {self._display(full)} '
+                    f'(you sent {version}, current is {current_version}). '
+                    'Omit version to edit the current file, or refresh it cheaply: '
+                    'read_file(path=..., offset=1, limit=1, with_version=true).'
+                )
+            if expect_first_line is not None:
+                _check_first_line(original, start_line, expect_first_line, self._display(full))
             if symbol:
-                updated, replaced, applied_old, applied_new = _replace_python_symbol(full, original, symbol, new_string)
+                updated, replaced, applied_old, applied_new = _replace_symbol(
+                    full, original, symbol, new_string, self.root)
             else:
                 updated, replaced, applied_old, applied_new = _replace_lines(original, start_line, end_line, new_string)
         else:
             updated, replaced, applied_old, applied_new = _apply_edit(
-                original, old_string, new_string, replace_all, label='edit', source_path=full
+                original, old_string, new_string, replace_all, label='edit', source_path=full,
+                normalize_ws=bool(normalize_ws),
             )
         suffix = "s" if replaced > 1 else ""
         pending = [(full, original, updated)]
@@ -32151,7 +32378,9 @@ class FileToolsMixin:
         if not self._approve("edit_file", detail, read_only=skipped, path=full):
             raise ToolError("permission denied by user")
         # original 已经在上面读出来了，直接复用它做快照，不用再读一遍。
-        self._commit_edits(pending)
+        # old_string 已精确匹配 / version 已被比对过：内容本身就是证明，
+        # 不需要再考一次“最近读过没有”（shell 改别处后也不会再拦）。
+        self._commit_edits(pending, assume_current=True)
         summary = f"edited {self._display(full)} ({replaced} replacement{suffix})"
         return _edit_report(summary, patches, stats, output)
 
@@ -32227,7 +32456,7 @@ class FileToolsMixin:
                     f"edit {index}: needs a file path "
                     "(set 'path' on the edit, or pass the tool-level 'path')"
                 )
-            if set(edit) - {'path', 'old_string', 'new_string', 'replace_all', 'version', 'symbol'}:
+            if set(edit) - {'path', 'old_string', 'new_string', 'replace_all', 'version', 'symbol', 'normalize_ws'}:
                 raise ToolError(f'unexpected fields in edit {index}; for a fresh batch omit index or use {index}; retry needs batch_id')
             if type(edit.get('replace_all', False)) is not bool:
                 raise ToolError(f'edit {index}: replace_all must be a boolean')
@@ -32257,7 +32486,10 @@ class FileToolsMixin:
                 raise ToolError(str(exc)) from exc
 
             if expected is not None and hashes[full] != _digest_text(original):
-                raise ToolError(f'conflict: {target} changed since preflight; read again')
+                raise ToolError(
+                    f'conflict: {target} changed since that batch failed; send a fresh multi_edit '
+                    '(without batch_id) against the current file — the saved batch\'s hashes are stale'
+                )
             working = original
             shown = self._display(full)
             file_total = 0
@@ -32268,11 +32500,21 @@ class FileToolsMixin:
                 symbol = edit.get('symbol', '')
                 if not isinstance(symbol, str) or not isinstance(edit.get('version', ''), str):
                     raise ToolError(f'edit {index}: symbol and version must be strings')
-                if symbol or edit.get('version'):
-                    if not symbol or old_string not in (None, '') or edit.get('replace_all'):
-                        raise ToolError(f'conflicting arguments: edit {index} needs symbol + version instead of old_string')
-                    if edit.get('version') != _edit_version(full, _digest_text(original)):
-                        raise ToolError(f'conflict: edit {index} missing or stale version; read_symbol again')
+                if edit.get('version') and not symbol:
+                    raise ToolError(
+                        f'conflicting arguments: edit {index} has version but no symbol; '
+                        'version only applies to symbol mode — drop it for old_string edits')
+                if symbol:
+                    if old_string not in (None, '') or edit.get('replace_all'):
+                        raise ToolError(f'conflicting arguments: edit {index} needs symbol instead of old_string')
+                    # version 可选：给了就校验，不给就直接改当前文件。
+                    current_version = _edit_version(full, _digest_text(original))
+                    if edit.get('version') and edit.get('version') != current_version:
+                        raise ToolError(
+                            f'conflict: edit {index} has a stale version for {shown} (current is {current_version}); '
+                            'omit version to edit the current file, or refresh with '
+                            'read_file(..., offset=1, limit=1, with_version=true)'
+                        )
                 elif not isinstance(old_string, str) or not old_string:
                     raise ToolError(
                         f"{shown} edit {index}: old_string must be a non-empty string"
@@ -32283,12 +32525,14 @@ class FileToolsMixin:
                     blocked.append(index)
                     continue
                 if symbol:
-                    working, replaced, applied_old, applied_new = _replace_python_symbol(full, working, symbol, new_string)
+                    working, replaced, applied_old, applied_new = _replace_symbol(
+                        full, working, symbol, new_string, self.root)
                 else:
                     try:
                         working, replaced, applied_old, applied_new = _apply_edit(
                             working, old_string, new_string, edit.get('replace_all', False),
                             label=f'{shown} edit {index}/{len(edits)}', hints=len(errors) < 3, source_path=full,
+                            normalize_ws=bool(edit.get('normalize_ws', True)),
                         )
                     except ToolError as exc:
                         note = ' Compared against earlier edits in this file.' if file_total else ''
@@ -32303,7 +32547,7 @@ class FileToolsMixin:
                     f"{shown} [{index}] ({replaced} replacement{suffix}) "
                     f"- {applied_old[:100]} + {applied_new[:100]}"
                 )
-            if not failed and any(e.get('symbol') for _, e in file_edits):
+            if not failed and any(e.get('symbol') for _, e in file_edits) and full.lower().endswith(_PY_SUFFIXES):
                 try:
                     compile(working.lstrip('\ufeff'), full, 'exec', dont_inherit=True)
                 except (SyntaxError, ValueError, RecursionError) as exc:
@@ -32347,7 +32591,7 @@ class FileToolsMixin:
             path=pending[0][0], paths=[p for p, _, _ in pending],
         ):
             raise ToolError("permission denied by user")
-        recorded = self._commit_edits(pending)
+        recorded = self._commit_edits(pending, assume_current=True)
         head = (
             f"edited {self._display(pending[0][0])} "
             f"({len(edits)} edits, {total} replacements)"
@@ -45185,13 +45429,64 @@ def _closest_line_hint(text: str, old_string: str, limit: int = 3) -> str:
     )
 
 
+def _rstrip_index(text: str) -> tuple[str, list[int]]:
+    """每行去行尾空白后的文本，以及每个字符到原文位置的映射。
+
+    用于“只有行尾空白不同”时的宽容匹配：索引里的字符位置仍能映回原文。
+    缩进（行首）不动——它在那类语言里有语义，忽略会匹配到错块。
+    """
+    chunks: list[str] = []
+    index: list[int] = []
+    start = 0
+    length = len(text)
+    while start < length:
+        end = text.find('\n', start)
+        if end < 0:
+            line = text[start:]
+            kept = len(line.rstrip(' \t\r'))
+            chunks.append(line[:kept])
+            index.extend(range(start, start + kept))
+            break
+        line = text[start:end]
+        kept = len(line.rstrip(' \t\r'))
+        chunks.append(line[:kept])
+        index.extend(range(start, start + kept))
+        chunks.append('\n')
+        index.append(end)
+        start = end + 1
+    return ''.join(chunks), index
+
+
+def _ws_tolerant_match(text: str, old: str):
+    """行尾空白不敏感地找 old 在 text 里的所有位置（返回原文字符区间）。"""
+    if '\n' not in old and ' ' not in old and '\t' not in old:
+        return []
+    flat, index = _rstrip_index(text)
+    needle = '\n'.join(line.rstrip(' \t\r') for line in old.split('\n'))
+    if not needle:
+        return []
+    spans = []
+    start = 0
+    while True:
+        found = flat.find(needle, start)
+        if found < 0:
+            break
+        last = found + len(needle) - 1
+        if last < len(index):
+            spans.append((index[found], index[last] + 1))
+        start = found + 1
+        if len(spans) > 8:
+            break
+    return spans
+
+
 def _apply_edit(
     text: str,
     old_string: str,
     new_string: str,
     replace_all: bool,
     label: str = "edit",
-    *, hints: bool = True, source_path='',
+    *, hints: bool = True, source_path='', normalize_ws: bool = True,
 ) -> tuple[str, int, str, str]:
     """Apply one exact-text edit, tolerating CRLF files.
 
@@ -45220,6 +45515,28 @@ def _apply_edit(
         first = text.find(old)
         if text.find(old, first + 1) >= 0:
             raise ToolError(f'{label}: old_string occurs at overlapping positions; add unique context')
+    if count == 0 and normalize_ws:
+        # 行尾空白差异（拷/贴/编辑器自动清理造成的）不应该让一次唯一的
+        # 匹配失败：多重试一轮，仍要求唯一命中，命中就用原文的真实区间替换。
+        spans = _ws_tolerant_match(text, old)
+        if spans and (len(spans) == 1 or replace_all):
+            parts = []
+            cursor = 0
+            replaced = 0
+            for start, end in spans:
+                parts.append(text[cursor:start]); parts.append(new)
+                cursor = end
+                replaced += 1
+                if not replace_all:
+                    break
+            parts.append(text[cursor:])
+            return ''.join(parts), replaced, text[spans[0][0]:spans[0][1]], new
+        if len(spans) > 1:
+            where = ', '.join(str(text.count('\n', 0, start) + 1) for start, _end in spans[:5])
+            raise ToolError(
+                f'{label}: old_string matches {len(spans)} places when ignoring trailing '
+                f'whitespace (around line {where}); add more context or set replace_all'
+            )
     if count == 0:
         raise ToolError(
             f"{label}: old_string not found in the file"

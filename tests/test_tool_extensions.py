@@ -359,11 +359,18 @@ class Extensions(unittest.TestCase):
         log=self.call('get_changes',scope='activity')
         self.assertIn(' direct ',log)
         self.assertIn(' observed ',log)
-        with self.assertRaisesRegex(self.a.ToolError,'conflict'):
-            self.call('edit_file',path='a.txt',old_string='c',new_string='d')
-        self.assertIn('c',self.call('read_file',path='a.txt'))
+        # 精确 old_string 能匹配上就说明内容已知：shell 改了文件也不会
+        # 再要求重读（以前这里必须报 conflict）。
+        self.call('edit_file',path='a.txt',old_string='c',new_string='d')
+        self.assertIn('d',self.call('read_file',path='a.txt'))
+        # 匹配不上时仍然是自然失败（不是 conflict）。
+        with self.assertRaisesRegex(self.a.ToolError,'old_string not found'):
+            self.call('edit_file',path='a.txt',old_string='gone',new_string='e')
+        # 整文件覆盖（write_file）仍要求最近读过：重新读一次再写。
+        self.call('read_file',path='a.txt')
+        self.call('write_file',path='a.txt',content='w')
         with self.a._CHANGE_JOURNAL.watch(self.ws._checkpoint_namespace(),[str(self.root/'a.txt')],'observed'):
-            self.call('edit_file',path='a.txt',old_string='c',new_string='d')
+            self.call('edit_file',path='a.txt',old_string='w',new_string='d')
         self.assertIn(' concurrent ',self.call('get_changes',scope='activity'))
         self.ws.session_uuid='abcd1234'
         self.assertNotIn('a.txt',self.call('get_changes',scope='activity'))

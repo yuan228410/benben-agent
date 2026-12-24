@@ -2534,13 +2534,13 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 
 - `search` 可传 `literal`、`whole_word`、`start_line`、`end_line`、`exclude`。`mode="definition"` 在扫描范围内按声明名定位，Python 复用内容校验的 AST；`mode="reference"` 是整词文本候选，可能包含声明和注释。支持按文件名或目录名排除。
 - `read_file` 支持 `ranges: [[3,9],[24,32]]`；超长单行可用从零开始的 `char_offset` 和 `char_limit` 分页，字符页不带行号。`job_output(cursor=0)` 从最早保留的字符读取，按 `next_cursor` 续读；`dropped` 表示该游标之前未读但已被淘汰的字符数。
-- 同一进程中的编辑按路径加锁，检查近期读取版本和审批前后的内容，出现 `conflict` 请先重新读取再决定是否修改。多文件失败会尝试回滚；外部程序不共享锁，不保证跨进程事务隔离。撤销校验写后摘要，缺少摘要的旧快照或不匹配的文件不会被直接覆盖。
+- 同一进程中的编辑按路径加锁，并在写盘前重算内容摘要，对不上就报 `conflict`：`write_file`（整文件覆盖）还要求“最近读过”（没有就从 `read_file(offset=1, limit=1)` 起，两行即可刷新）；`edit_file`/`multi_edit` 的 `old_string` 精确匹配本身就是内容证据，行/符号模式已对过 `version` 或现读磁盘，**都不再要求重读**。冲突消息带当前大小与刷新办法。多文件失败会尝试回滚；外部程序不共享锁，不保证跨进程事务隔离。撤销校验写后摘要，缺少摘要的旧快照或不匹配的文件不会被直接覆盖。
 - 含重复、分组或转义的非字面量正则由隔离 Python 子进程分批匹配，进程内并发最多 4 个，超出搜索时间预算或取消时终止匹配。隔离匹配单行上限 200 万字符。`mode="definition"` 的声明列表仅驻留内存，按路径及文件版本复用，最多 4096 项、估算权重 16 MB；仍需遍历目录确认文件变化。
 - 可运行 `python3 -B tests/test_agent_reliability.py` 检查并发提交、回滚、索引和输出策略；`python3 -B tests/test_job_cursor.py` 验证后台增量读取。
 
 - `search` 传 `patterns: ["class Api", "def run"]` 替代 `pattern`，单次扫描，`group_by` 为 `pattern` 或 `file`，`max_per_pattern` 默认 10。最多 16 个模式，受总匹配和扫描预算约束。
 - `read_file_outline` 可组合 `query`（限定名子串，不区分大小写）、`prefix`（短名前缀）、`kind`（`class/function/method/all`，function 包含方法）、`class_name`（直接方法）、`line`（所属作用域）。Python 按 AST 定位；其他语言仅提供启发式候选。
-- `read_symbol(path="a.py", symbols=["A.run"], calls_only=true)` 列出定义体中的调用点，不解析动态分派，也不遍历内嵌函数体。`with_version=true` 可取得文件版本。`edit_file` 使用 `path + version + symbol + new_string` 替换唯一的 Python 定义，含装饰器和缩进；不混用行范围或原文。仅限 `.py/.pyi`、10 MiB 以内，写入前编译校验，重名或过期版本拒绝。
+- `read_symbol(path="a.py", symbols=["A.run"], calls_only=true)` 列出定义体中的调用点，不解析动态分派，也不遍历内嵌函数体。`with_version=true` 可取得文件版本。`edit_file` 使用 `path + symbol + new_string` 按名字替换唯一一个定义（含装饰器和缩进），不混用行范围或原文；`version` 可选（给了就校验，过期就拒并回显当前版本）。Python 走 AST 并在写盘前编译校验；其余已索引语言（JS/TS/Go/Bash/C#/Java/C++/Rust/PHP/Lua/Ruby/PowerShell/GLSL）走 `read_symbol` 同一份启发式索引，索引有告警或重名时拒而不猜。文件上限 10 MiB。
 - `edit_file` 和 `multi_edit` 的 `output` 默认是 `summary`：只返回修改统计、各文件增删行数和最多 6 个变更区间，不回传 diff 正文。需要复查时可调用 `get_changes(output="diff")` 查看有检查点的文件，或在编辑时显式选择 `compact`（附首个文件最多 700 字符预览）、`auto`（差异合计不超过 1600 字符时完整返回，超出后单文件附预览、多文件仅摘要）或 `full`（全部差异，仍受会话输出预算限制）。批次纠错重试也默认用摘要。输出模式不改变审批内容、Web 历史差异和撤销机制。Python 原文多处匹配时提示所属定义；同轮重复的确定性编辑参数错误可在执行前拦截。
 - `multi_edit` 每项可选原文模式或 `symbol + version + new_string`。同一文件的多个符号共用修改前的版本，按顺序在中间结果中定位。包含符号的文件最终还会编译检查；符号错误需重新提交，原文匹配失败仍可局部重试。
 - 多文件批次写入成功后，`undo(batch=true)` 撤回最新检查点所属整批，或用 `stamp` 选择该批中的一份检查点。默认仍逐文件撤销。检查点缺失、被消费、文件与提交后版本不符或权限被拒绝时不执行整批恢复。逐路径检查权限，统一展示差异；写入失败尝试回滚，不提供跨文件断电事务保证。
@@ -2550,7 +2550,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 - `job_output` 的 `wait_for=exit` 忽略未读输出，`output` 有未读数据就返回，`either` 无游标时等新输出、有游标时等未读数据。任务退出、取消或等待超时均结束等待。默认 `auto` 无游标等退出、有游标等未读数据。省略 `id` 列出当前会话的后台任务（`job_list` 已并入，旧名字 dispatch 仍可用）。
 - 同一用户回合内重复读取仍执行磁盘读取；仅在本次请求内存在相同参数、相同完整结果（至少 512 字符）时缩短出站副本。会话仍保存原结果，压缩边界后不沿用旧引用。
 - `/context` 和 Web 上下文汇总按模型、协议、工具展示当前上下文最近 1000 条带统计的工具结果。首次成功按工具是否正常返回统计，不代表命令退出码为零或任务完成；重试识别限显式批次重试及同轮近期相同失败参数。结果 Token 是保留文本的估算，不是接口计费。统计不跨已压缩丢弃的历史。
-- `read_symbol`、`read_file_outline` 可指定 `language`。Python 使用 AST；Node.js、JS/TS、C#、Java、Go、C/C++、Rust、Bash、PowerShell、Batch、Lua、Ruby、PHP 等返回词法候选，需核对边界。Node.js 支持 `.js/.mjs/.cjs`、Node Shebang、常见 CommonJS 导出及 ESM 声明。
+- `read_symbol`、`read_file_outline` 可指定 `language`。Python 使用 AST；Node.js、JS/TS、C#、Java、Go、C/C++、Rust、Bash、PowerShell、Batch、Lua、Ruby、PHP、GLSL（`.glsl/.frag/.vert/.wgsl`）等返回词法候选，需核对边界。Node.js 支持 `.js/.mjs/.cjs`、Node Shebang、常见 CommonJS 导出及 ESM 声明。单文件 `.html` 按内联 script 标签里的 JS 索引（外链 `src=` 和非 JS `type=` 跳过），行号与原文一致，所以 `read_symbol` / `edit_file(symbol=…)` 对单文件页面同样可用。参数解构（`function f({ a, b }) { … }`）里的花括号不算函数体，符号范围覆盖整个函数；以前会被当成函数体结束，范围只剩签名两三行。
 - `diagnostics` 的 `checks` 可选 `syntax`、`whitespace`、`embedded_js`、`duplicate_definitions`。Node.js 使用宿主机 `node --check`，`.js` 在工作区内查找最近的 `package.json` 的 `type`。没有对应检查器时提示跳过；结构检查不能替代编译或类型检查。无需安装新依赖。
 - 主回合与子代理的工具文本在启用压缩时共享批次预算，通常为单工具上限的两倍；主回合还参考剩余上下文。过长正文保留摘录与本地文件引用，可用 `read_file` 按范围读回，已截断的上游输出不可复原。
 - `run_command` 可指定 `observe_paths`，对比至多 20 个前台命令相关路径（除指纹外还会在命令前记下原文，命令改动过的文件因此可以被 `undo` 撤回去）。`get_changes(scope="activity")` 查看当前会话的操作记录，进程内最多保留 512 条。`direct` 为内置写入，`observed` 只说明期间有变化，`concurrent` 表示观测区间重叠。大于 2 MB 的文件只比较元数据；不自动扫描工作区，不监控后台进程。
@@ -2570,7 +2570,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `search` | 按正则搜索文件内容，支持工作区外路径（`输出=content` 返回 `文件:行号: 内容`；`输出=lines` 只返回 `文件:行号`；`context=N` 附带匹配行前后 N 行，上限 20） | 无 |
 | `glob` | 按通配符查找文件，支持 `**` 递归 | 无 |
 | `write_file` | 创建或覆盖文件 | `--confirm` 时询问 |
-| `edit_file` | 使用唯一 `old_string` 精确替换，或先用 `read_file(with_version=true)` 取得版本，再传 `version`、`start_line`、`end_line` 和 `new_string` 替换整行。行号从 1 开始、包含两端；空串删除整行。版本绑定路径和文件内容，过期必须重读。两种模式不可混用 | `--confirm` 时询问 |
+| `edit_file` | 三选一：`old_string`/`new_string` 精确替换（必须唯一，除非 `replace_all`；行尾空白不同时仅当唯一命中才宽容）；`symbol` 按名字换整段（不用先读）；或 `start_line`/`end_line`/`new_string` 换整行（1 起、含两端，空串删除），可配 `expect_first_line` 作行号锚点（不符就拒、不写盘）。`version` 可选：给了就校验，过期会报出当前版本并提示用 `read_file(offset=1, limit=1, with_version=true)` 廉价刷新。三种模式不可混用。文件每次调用现读，不需要先 `read_file` | `--confirm` 时询问 |
 | `multi_edit` | 按顺序跨文件原子替换。每项使用自己的 `path` 或工具级默认路径。匹配失败时列出各文件首个失败序号和依赖项；若返回 `batch_id`，可用该 ID 和 `edits: [{"index":3,"old_string":"修正后的原文"}]` 一次修正所有失败项，不重发其他编辑。**重试只能改 `old_string`**：`new_string` / `path` / `replace_all` 都沿用保存的那一批（重试不能再带 `path`），要改新内容就放弃这个 batch 另发一次新的 `multi_edit`——描述与报错都写明了这点（`retry edits accept only index and old_string — new_string is reused from the saved batch; to change it, drop batch_id and send a fresh multi_edit`）。重试重新校验所有文件和审批。批次限当前工作区及会话，内存最多 16 批，10 分钟失效，仅可领取一次；超过 256 项或序列化超过 512 KiB 时不缓存 | `--confirm` 时询问 |
 | `undo` | 把文件恢复到上一次 write_file / edit_file / multi_edit 之前的内容。这三个工具覆盖已有文件后尽力保存原文快照，所以改错了不必靠 git 回滚。`run_command` 改的文件没有快照，撤不了；快照被撤销消耗，同一个 id 不能要两次 | `--confirm` 时询问 |
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |

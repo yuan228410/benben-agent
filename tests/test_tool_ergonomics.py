@@ -183,6 +183,179 @@ check(
     schema["glob"]["parameters"]["properties"]["path"]["description"],
 )
 
+# ---------- 5. 编辑不用先读文件、不用背版本号 ----------
+# 以前：读过之后 shell 改一下别处，edit_file 就报 "conflict: … read again"，
+# 模型只好重读整个文件（4000 行一次几万 token）才能继续；行/符号模式还
+# 强制要 version（必须先 read_file/read_symbol）。
+import shutil  # noqa: E402
+
+W = agent.Workspace(tempfile.mkdtemp(prefix="tool-ease-"), confirm=False)
+
+
+def write(name, text):
+    path = os.path.join(W.root, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
+# 5a. old_string 精确匹配本身就是内容证明：shell 改了别处也不拦
+p = write("a.txt", "one\ntwo\nthree\n")
+W.read_file("a.txt")
+with open(p, "a") as fh:
+    fh.write("four\n")
+out = W.edit_file("a.txt", old_string="two", new_string="TWO")
+check("edit_file: shell edit elsewhere does not force a re-read",
+      "1 replacement" in out and open(p).read() == "one\nTWO\nthree\nfour\n", out)
+
+# 5b. shell 改掉了要匹配的那段 → 自然失败（不是 conflict 让你重读）
+with open(p, "w") as fh:
+    fh.write("one\nTWO-CHANGED\nthree\n")
+try:
+    W.edit_file("a.txt", old_string="two", new_string="TWO")
+    check("edit_file: changed target text fails cleanly", False, "no error")
+except agent.ToolError as exc:
+    check("edit_file: changed target text fails cleanly",
+          "old_string not found" in str(exc), str(exc)[:120])
+
+# 5c. write_file（整文件覆盖）仍然要求最近读过，并告诉怎么廉价刷新
+p3 = write("c.txt", "one\ntwo\n")
+W.read_file("c.txt")
+with open(p3, "a") as fh:
+    fh.write("three\n")
+try:
+    W.write_file("c.txt", "overwrite\n")
+    check("write_file: still guarded after external change", False, "no error")
+except agent.ToolError as exc:
+    text = str(exc)
+    check("write_file: still guarded after external change",
+          "conflict" in text and "offset=1, limit=1" in text, text[:200])
+check("write_file: conflict left the file alone", open(p3).read() == "one\ntwo\nthree\n")
+
+# 5d. 行/符号模式：version 可选，不给就直接改当前文件
+p4 = write("d.txt", "a\nb\nc\n")
+out = W.edit_file("d.txt", start_line=2, end_line=2, new_string="B")
+check("edit_file: line mode works without version", open(p4).read() == "a\nB\nc\n", out)
+# 给了旧 version 仍然拦，且消息里带当前 version
+stale = agent._edit_version(p4, agent._digest_text(open(p4).read()))
+W.edit_file("d.txt", version=stale, start_line=3, end_line=3, new_string="C")
+try:
+    W.edit_file("d.txt", version=stale, start_line=1, end_line=1, new_string="A")
+    check("edit_file: stale version rejected with the current one", False, "no error")
+except agent.ToolError as exc:
+    check("edit_file: stale version rejected with the current one",
+          "stale version" in str(exc) and "current is" in str(exc), str(exc)[:160])
+
+# 5e. symbol 模式：Python 与非 Python 都不用 version；JS 按函数名换整段
+p5 = write("m.py", "def f():\n    return 1\n\ndef g():\n    return 2\n")
+W.edit_file("m.py", symbol="f", new_string="def f():\n    return 9\n")
+check("edit_file: python symbol without version", "return 9" in open(p5).read())
+p6 = write("app.js", "function makeRidge(x, z) {\n  return 1;\n}\n\nconst haze = 0;\n")
+out = W.edit_file("app.js", symbol="makeRidge", new_string="function makeRidge(x, z) {\n  return 2;\n}\n")
+check("edit_file: js symbol without version",
+      "return 2;" in open(p6).read() and "const haze = 0;" in open(p6).read(), out)
+
+# 5f. expect_first_line：行号错了拒绝且不写盘
+p7 = write("e.txt", "alpha\nbeta\ngamma\n")
+try:
+    W.edit_file("e.txt", start_line=3, end_line=3, expect_first_line="not-gamma", new_string="X")
+    check("edit_file: expect_first_line guards a wrong line number", False, "no error")
+except agent.ToolError as exc:
+    check("edit_file: expect_first_line guards a wrong line number",
+          "nothing was written" in str(exc) and "gamma" in str(exc), str(exc)[:160])
+check("edit_file: wrong line number left the file alone", open(p7).read() == "alpha\nbeta\ngamma\n")
+W.edit_file("e.txt", start_line=3, end_line=3, expect_first_line="gamma", new_string="G")
+check("edit_file: expect_first_line accepts the right line", open(p7).read() == "alpha\nbeta\nG\n")
+
+# 5g. 行尾空白不同也能匹配（唯一命中时）
+p8 = write("w.js", "function f() {\n  const a = 1;   \n  return a;\n}\n")
+W.edit_file("w.js", old_string="  const a = 1;\n  return a;", new_string="  const a = 2;\n  return a;")
+check("edit_file: trailing whitespace difference tolerated",
+      "const a = 2;" in open(p8).read(), open(p8).read())
+try:
+    # old_string 行尾带空格、文件里没有 → 关掉容错就应该匹配不上
+    W.edit_file("w.js", old_string="  return a;  ", new_string="  return a + 1;", normalize_ws=False)
+    check("edit_file: normalize_ws=false keeps it exact", False, "no error")
+except agent.ToolError as exc:
+    check("edit_file: normalize_ws=false keeps it exact", "not found" in str(exc), str(exc)[:100])
+
+# 5h. diagnostics 查得到 JS 重复对象键（node --check 不报）
+write("dup.js", "const c = {\n  hazeCol: 1,\n  hazeCol: 2,\n};\n")
+out = W.diagnostics(["dup.js"], checks=["duplicate_definitions"])
+check("diagnostics: duplicate object key reported",
+      "duplicate object key hazeCol" in out and "line 2" in out, out)
+
+# 5h2. 三元里的分支名不算重复键（误报比漏报更糟：模型会去改对的代码）
+write("tern.js", "const c = {\n  v1: ok ? x : y,\n  v2: ok2 ? x : z,\n};\n")
+out = W.diagnostics(["tern.js"], checks=["duplicate_definitions"])
+check("diagnostics: ternary branches are not duplicate keys", "duplicate object key" not in out, out)
+write("same.js", "const d = { a: 1, a: 2 };\n")
+out = W.diagnostics(["same.js"], checks=["duplicate_definitions"])
+check("diagnostics: same-line duplicate key reported", "duplicate object key a" in out, out)
+
+# 5i. GLSL 片段着色器：read_symbol / symbol 编辑可用（shader 就是这类文件）
+write("shader.frag", "uniform vec2 uRes;\n\nfloat hash(vec2 p) {\n  return 0.5;\n}\n\nvoid main() {\n}\n")
+out = W.read_symbol("shader.frag", ["hash"], signatures_only=True)
+check("read_symbol: glsl function found", "=== hash" in out, out)
+W.edit_file("shader.frag", symbol="hash", new_string="float hash(vec2 p) {\n  return 0.25;\n}\n")
+check("edit_file: glsl symbol edit", "0.25" in open(os.path.join(W.root, "shader.frag")).read())
+
+# 5j. 参数解构的 JS 函数：符号范围必须包含函数体（以前只到签名那两行）
+write("ridge.js", """function makeRidge({
+  z, height = 168, width = 3400,
+  seed = 0.4, freq = 0.55, depth = 420,
+}) {
+  const g = new THREE.Group();
+  for (let i = 0; i < 10; i++) {
+    g.add(new THREE.Mesh());
+  }
+  return g;
+}
+
+const after = 1;
+""")
+out = W.read_symbol("ridge.js", ["makeRidge"], signatures_only=True)
+check("read_symbol: destructured params keep the whole body", "=== makeRidge [1-10] ===" in out, out)
+W.edit_file("ridge.js", symbol="makeRidge", new_string="function makeRidge(opts) {\n  return new THREE.Group();\n}\n")
+ridge_after = open(os.path.join(W.root, "ridge.js")).read()
+check("edit_file: js symbol with destructured params replaces the whole function",
+      "return new THREE.Group();" in ridge_after and "g.add(new THREE.Mesh())" not in ridge_after
+      and "const after = 1;" in ridge_after, ridge_after)
+
+# 5k. 单文件 HTML：内联 <script> 里的 JS 也能按符号定位 / 替换
+write("page.html", """<!doctype html>
+<html><body>
+<script type="module">
+function buildRidge({ z, height = 10 }) {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh());
+  return g;
+}
+const x = buildRidge({ z: 1 });
+</script>
+</body></html>
+""")
+out = W.read_symbol("page.html", ["buildRidge"], signatures_only=True)
+check("read_symbol: html inline script symbol found", "=== buildRidge [4-8] ===" in out, out)
+W.edit_file("page.html", symbol="buildRidge", new_string="function buildRidge(o) {\n  return o;\n}\n")
+page_after = open(os.path.join(W.root, "page.html")).read()
+check("edit_file: html symbol edit replaces the whole function",
+      "return o;" in page_after and "new THREE.Mesh()" not in page_after
+      and "<script" in page_after and "</script>" in page_after, page_after)
+
+# 5k2. 外链 / 非 JS 的 script 不当 JS 索引（免得改错模板文案）
+write("ext.html", "<html><body>\n<script src=\"app.js\"></script>\n"
+      "<script type=\"text/template\">\nfunction ghost() {}\n</script>\n</body></html>\n")
+out = W.read_symbol("ext.html", ["ghost"], signatures_only=True)
+check("read_symbol: external and template scripts are skipped", "not found" in out, out)
+
+# 5l. TS 内联类型字面量参数（带分号）不能把声明截断在签名那一行
+write("typed.ts", "function f(opts: { a: number; b: string }) {\n  const x = 1;\n  return x;\n}\n\n"
+      "const g = (o: { k: number; v: number }) => {\n  return o.k;\n};\n")
+out = W.read_symbol("typed.ts", ["f", "g"], signatures_only=True)
+check("read_symbol: ts inline type literal params keep the body",
+      "=== f [1-4] ===" in out and "=== g [6-8] ===" in out, out)
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))
