@@ -53082,7 +53082,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <button type="button" data-prompt="检查磁盘使用率和内存占用，有没有异常">检查系统状态</button>
         <button type="button" data-prompt="帮我看看这个报错是什么原因：">排查一个报错</button>
       </div>
-      <div class="empty-tip">Enter 发送 · Shift+Enter 换行 · 左侧可切换模型和会话</div>
+      <div class="empty-tip">Enter 发送 · Shift+Enter 换行 · 回合中 Enter 引导 / Alt+Enter 中断引导 / Esc 停止 · 左侧可切换模型和会话</div>
     </div>
     <div id="status" role="status" aria-live="polite"></div>
     <div id="turn-notice" hidden><span id="turn-label"></span> <button type="button" id="retry-now" hidden>立即重试</button></div>
@@ -53094,7 +53094,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         <span id="ctx-meter" class="ctx-meter" hidden></span>
       </div>
       <div class="composer-box">
-        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行；回合进行中 Enter 立即引导、Alt+Enter 中断引导、Esc 停止"></textarea>
         <ul id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令候选" hidden></ul>
         <div id="previews" class="previews"></div>
       </div>
@@ -53159,8 +53159,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
         </div>
         <div class="composer-right">
           <button id="queue-send" type="button" hidden title="当前会话正常结束后发送；切到后台将暂停"><span class="lbl-full">排队发送</span><span class="lbl-short">排队</span></button>
-          <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束"><span class="lbl-full">立即引导</span><span class="lbl-short">引导</span></button>
-          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改"><span class="lbl-full">中断引导</span><span class="lbl-short">中断</span></button>
+          <button id="guide-send" type="button" hidden title="等当前模型请求或工具结束后，在下一次模型请求中发送，不等整轮结束 (Enter)"><span class="lbl-full">立即引导</span><span class="lbl-short">引导</span></button>
+          <button id="guide-interrupt" type="button" hidden title="请求取消当前操作，收尾后用新指令继续；不会撤销已有修改 (Alt+Enter)"><span class="lbl-full">中断引导</span><span class="lbl-short">中断</span></button>
           <button id="pause" type="button" hidden
                   title="暂停当前回合：在下一个模型请求或工具调用前停住，等「恢复」继续；不取消已发出的请求">暂停</button>
           <button id="send">发送</button>
@@ -59716,7 +59716,7 @@ function renderHistory(messages, inplaceCompact = false, planRecord = null, page
   // 已经挂在文档里的 logEl 会让每次插入都触发一次样式重算和排版，几百条下来
   // 就是几百次完整的重排。
   if (page && (page.start || page.archive) && typeof IntersectionObserver === 'function') {
-    mountHistoryPages(logEl, {messages, page, plan:planRecord});
+    mountHistoryPages(logEl, {messages, page, plan:planRecord}, null, inplaceCompact);
   } else {
     logEl.appendChild(historyChunk(messages, inplaceCompact, planRecord));
   }
@@ -59789,7 +59789,7 @@ function historyChunk(messages, inplaceCompact, planRecord) {
 }
 
 // 页外只留实测高度。重新进入窗口时用同一游标取回，不缓存整段历史。
-function mountHistoryPages(root, latest, tail = null) {
+function mountHistoryPages(root, latest, tail = null, inplaceCompact = true) {
   const key = root.dataset.session;
   const top = document.createElement('button');
   top.type = 'button';
@@ -59832,7 +59832,7 @@ function mountHistoryPages(root, latest, tail = null) {
     const oldHeight = keepTail ? keepTail.offsetTop : (last ? last.offsetTop + last.offsetHeight : 0);
     detach();
     while (root.firstChild && root.firstChild !== keepTail) root.firstChild.remove();
-    mountHistoryPages(root, data, keepTail);
+    mountHistoryPages(root, data, keepTail, inplaceCompact);
     const newHeight = keepTail ? keepTail.offsetTop : root.scrollHeight;
     root.scrollTop = oldTop >= oldHeight ? newHeight + oldTop - oldHeight : Math.min(oldTop, Math.max(0, newHeight - root.clientHeight));
   }
@@ -59865,7 +59865,7 @@ function mountHistoryPages(root, latest, tail = null) {
     remount(data, live ? liveTail : null);
     return data;
   }
-  function fill(slot, data, inArchive = false) {
+  function fill(slot, data, inArchive = false, inPlace = true) {
     const {page, plan} = data;
     const anchor = Number(plan?.anchor) || 0;
     const showPlan = !inArchive && plan && anchor >= page.start && (anchor < page.end || page.end === latestEnd);
@@ -59877,7 +59877,10 @@ function mountHistoryPages(root, latest, tail = null) {
       liveOut = {};
       logEl = root;
       slot.style.height = '';
-      slot.replaceChildren(historyChunk(data.messages, true, showPlan ? plan : null));
+      // inPlace=false 只用于「刚压缩完」那一次：把摘要块移到页尾当边界提示，
+      // 和 renderHistory 不分页时的行为保持一致，不能因为走了分页
+      // 路径（压缩后 archive 非空）就把摘要抛回顶部（那样和加载历史没区别）。
+      slot.replaceChildren(historyChunk(data.messages, inPlace, showPlan ? plan : null));
       slot.dataset.loaded = '1';
     } finally {
       [toolDetailIndex, lastToolDetail, liveOut, logEl] = prev;
@@ -59922,14 +59925,14 @@ function mountHistoryPages(root, latest, tail = null) {
     }
   }, {root, rootMargin:'700px 0px'});
   root._pages = observer;
-  function insert(data, inArchive = false) {
+  function insert(data, inArchive = false, inPlace = true) {
     // 只剩系统提示的最后一页没有可展示的消息，不为它建空的分页节点。
     if (data.messages.length) {
       const slot = document.createElement('section');
       slot.className = 'history-page';
       slot.dataset.end = data.page.end;
       if (inArchive) slot.dataset.archive = '1';
-      fill(slot, data, inArchive);
+      fill(slot, data, inArchive, inPlace);
       pages.unshift(slot);
       top.after(slot);
       observer.observe(slot);
@@ -59973,7 +59976,9 @@ function mountHistoryPages(root, latest, tail = null) {
   root._pagesScroll = onScroll;
   root.addEventListener('scroll', onScroll, {passive: true});
   top.onclick = earlier;
-  insert(latest);
+  // 最新页用调用方的 inplaceCompact（刚压缩完为 false）；后续翻出来的
+  // 更早页一律就地按真实位置显示。
+  insert(latest, false, inplaceCompact);
   observer.observe(top);
 }
 
@@ -71964,7 +71969,8 @@ if (undoLastEl) undoLastEl.onclick = () => {
   handleUndoCommand("");
 };
 sendEl.onclick = send;
-stopEl.onclick = async () => {
+// 「停止」按钮和输入框里的 Esc 走同一条路。
+async function stopCurrentTurn() {
   const key = activeSessionId();
   const pane = sessionPanes.get(key);
   if (!pane?.busy || pane.stopping) return;
@@ -71993,7 +71999,8 @@ stopEl.onclick = async () => {
     pane.stopping = false;
     syncSessionControls();
   }
-};
+}
+stopEl.onclick = stopCurrentTurn;
 inputEl.addEventListener("keydown", (event) => {
   if (event.isComposing || event.keyCode === 229) return;
   // 候选浮层打开时先接管导航键，避免和发送、换行抢按键。
@@ -72019,7 +72026,7 @@ inputEl.addEventListener("keydown", (event) => {
       slashClose();
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
       // Enter 在这里有两种含义，按「用户到底想干什么」来分：
       //
       // * 输入已经是一条完整命令（例如 /session），并且用户没动过方向键
@@ -72068,8 +72075,32 @@ inputEl.addEventListener("keydown", (event) => {
       }
     }
   }
+  if (event.key === "Escape") {
+    // 回合进行中 Esc = 停止，等同点「停止」按钮。
+    // 有弹窗 / 浮层开着时 Esc 归它自己关（document 上另有一份监听），别抢。
+    if (shortcutBlocked(event)) return;
+    if (composerMoreEl && composerMoreEl.open) return;
+    const escKey = activeSessionId();
+    const escPane = escKey ? sessionPanes.get(escKey) : null;
+    if (!escPane?.busy || escPane.stopping) return;
+    event.preventDefault();
+    stopCurrentTurn();
+    return;
+  }
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
+    // 回合进行中，Enter = 立即引导、Alt+Enter = 中断引导，对应两个引导按钮。
+    // 以前这两个键在回合中落到 send()，被 send 按钮的 disabled 挡掉，什么都不发生。
+    // 斜杠命令、附件和读图仍走 send()，引导只收普通文字。
+    const guideKey = activeSessionId();
+    const guidePane = guideKey ? sessionPanes.get(guideKey) : null;
+    const guideDraft = inputEl.value.trim();
+    if (guidePane?.busy && !guidePane.guiding && guideDraft && !guideDraft.startsWith("/")
+        && uploads.length === 0 && reading === 0) {
+      event.preventDefault();
+      guideCurrentTurn(!!event.altKey);
+      return;
+    }
     send();
   }
 });
