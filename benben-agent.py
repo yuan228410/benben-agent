@@ -19436,7 +19436,8 @@ class TurnBudget:
 
         Called only by the main turn right before a model request so the text
         rides along with that request instead of interrupting tool execution.
-        Subagents share the hard limit but never consume reminders.
+        Each subagent has independent call counters; only the main turn sends
+        reminders.
         """
         now = self.elapsed()
         proportional = now >= self._remind_at
@@ -34938,26 +34939,35 @@ class _TaskRun:
             name = entry.get('name') or 'tool'
         self.event('tool_result', f'[{name}] ' + ('完成' if status == 'ok' else '失败'))
 
-    def boundary(self, cancel, model=False):
+    def boundary(self, cancel, model=False, budget=None):
+        """Check shared controls against the parent or a subtask's own budget.
+
+        Pause, cancellation and the parent's wall-clock deadline still apply to
+        every child. Tool/model counters are isolated when ``budget`` is given.
+        """
+        active_budget = budget if budget is not None else self.budget
         if not self.gate.is_set():
             self.event('paused')
         while not self.gate.wait(.15):
-            if (cancel and cancel.is_set()) or self.budget.expired():
+            if (cancel and cancel.is_set()) or self.budget.expired() or active_budget.expired():
                 break
         if cancel and cancel.is_set():
             return 'cancelled'
+        expired = self.budget.expired() or active_budget.expired()
+        if expired:
+            return expired
         with self.lock:
             if model:
-                return self.budget.check_model()
+                return active_budget.check_model()
             # `pending`（立即引导）不拦工具：模型这一批调用是它自己规划好的，
             # 工具本身没错，全部跑完、下一轮请求再带上新消息。只有中断引导
             # 会通过 cancel（上面 cancel.is_set() 分支）当场停。
             if self.reconsider:
                 return ('user changed the checklist mid-turn: the updated list arrives on the '
                         'next request — stop calling tools and re-read it there')
-            error = self.budget.check_tools()
+            error = active_budget.check_tools()
             if not error:
-                self.budget.consume_tools()
+                active_budget.consume_tools()
             return error
 
     def message(self, conversation):
@@ -44318,34 +44328,25 @@ TASK_SUBAGENT_SYSTEM_PROMPT = """你是任务子代理，负责完成一个独�
 
 
 def _subagent_runtime_notes(
-    workspace: "Workspace", *, read_only: bool, steps_limit: int
+    workspace: "Workspace", *, read_only: bool, steps_limit: int, tool_limit: int = 0
 ) -> str:
     """Facts only known at run time, appended to the base prompt.
 
-    The base prompt states the invariants; these three change per call and
-    only the caller knows them.
-
-    * The workspace root: the tool descriptions talk about "the workspace
-      root" without naming it, so a subtask that starts in some other cwd has
-      to discover the directory by guessing with ``list_dir('.')``.
-
-    * The step budget: without it the subtask cannot pace itself and only
-      finds out when the loop cuts it off, mid-investigation, with nothing to
-      show for the last steps.
-
-    * The read-only restriction: the write tools are filtered out of the tool
-      list, but a model that never learned it is read-only will ask for one
-      anyway, burn a round trip, and get a bare "cannot run write_file". The
-      note says what to do instead, or the model still has nowhere to put the
-      result it was asked to produce.
+    The base prompt states the invariants; these values change per call and
+    only the caller knows them: workspace root, model-step and tool-call
+    budgets, and the read-only restriction.
     """
+    # 步数预算按「轮模型调用」计，不是按工具次数。工具调用另有独立配额，
+    # 不扣主会话的额度；写明这一点，免得子代理把一次工具调用当成扣一格步数。
+    tool_note = (
+        f"本任务最多 {tool_limit} 次工具调用（与主会话分开计数）；"
+        if tool_limit else "工具次数本身不限；"
+    )
     lines = [
         "运行信息：",
         f"- 工作目录：{workspace.root}",
-        # 步数预算按「轮模型调用」计，不是按工具次数：一轮里可以发多个工具调用，
-        # 工具次数本身不限。写明这一点，免得子代理把一次工具调用当成扣一格预算。
         f"- 步数预算：最多 {steps_limit} 轮模型调用（含本轮）；"
-        "每轮可以发多个工具调用，工具次数本身不限；"
+        "每轮可以发多个工具调用；" + tool_note +
         "剩 2 轮时会提醒你收尾，最后一轮不再给工具、只要求给出结论",
     ]
     if read_only:
@@ -44531,7 +44532,7 @@ class TaskSubagentRunner:
     def _build_tools(self, read_only: bool, allowed=None) -> list[dict[str, Any]]:
         return _subagent_tools(self._workspace, read_only, allowed)
 
-    def _filter_dispatch(self, read_only: bool, tools=None, scope=None) -> "Callable[[str, dict[str, Any]], Any]":
+    def _filter_dispatch(self, read_only: bool, tools=None, scope=None, budget=None) -> "Callable[[str, dict[str, Any]], Any]":
         """Wrap workspace.dispatch with read-only enforcement for the subtask."""
         workspace = self._workspace
         allowed = frozenset(_context_tool_names(self._build_tools(read_only) if tools is None else tools))
@@ -44559,8 +44560,13 @@ class TaskSubagentRunner:
                     )
             center = _CENTER.get()
             if not center or not _CHILD.get():
+                if budget is not None:
+                    error = budget.check_tools()
+                    if error:
+                        raise ToolError(error)
+                    budget.consume_tools()
                 return workspace.dispatch(name, arguments)
-            error = center.boundary(workspace.cancel_event)
+            error = center.boundary(workspace.cancel_event, budget=budget)
             if error:
                 raise ToolError(error)
             edits, checks = [], {}
@@ -44679,7 +44685,18 @@ class TaskSubagentRunner:
         client = self._resolve_client(model, connection_name)
         tools = self._build_tools(read_only, preset.get('tools') if preset else None)
         tools = [tool for tool in tools if scope.permits(tool['function']['name'])]
-        dispatch = self._filter_dispatch(read_only, tools, scope)
+
+        # 每个子代理有自己的工具/模型计数，不消耗父回合额度。父回合的墙钟
+        # 截止时间仍然共享，避免子代理绕过整回合的时间限制。
+        center = _CENTER.get() if _CHILD.get() else None
+        cfg = self._workspace.budget_config if isinstance(self._workspace.budget_config, dict) else {}
+        task_budget = TurnBudget(
+            max_seconds=center.budget.max_seconds if center else cfg.get("max_seconds", 0),
+            max_tool_calls=center.budget.max_tool_calls if center else cfg.get("max_tool_calls", 0),
+        )
+        if center:
+            task_budget.started = center.budget.started
+        dispatch = self._filter_dispatch(read_only, tools, scope, budget=task_budget)
 
         # Build the sub-session's message list. The preset's instructions
         # (if any) are appended to the base prompt so the subtask knows
@@ -44689,6 +44706,7 @@ class TaskSubagentRunner:
             workspace=self._workspace,
             read_only=read_only,
             steps_limit=steps_limit,
+            tool_limit=task_budget.max_tool_calls,
         )
         if not tools:
             system_content += '\n本任务无可用工具，只依据给定材料回答，缺少证据时明确说明。'
@@ -44710,9 +44728,9 @@ class TaskSubagentRunner:
         # 子任务只读父回合的停止信号，不为每个任务创建轮询线程。
         cancel = parent_cancel if parent_cancel is not None else threading.Event()
 
-        center = _CENTER.get() if _CHILD.get() else None
         if center:
-            center.event('agent_ready',model=str(getattr(client,'model',model)),read_only=bool(read_only),limit=steps_limit)
+            center.event('agent_ready',model=str(getattr(client,'model',model)),read_only=bool(read_only),limit=steps_limit,
+                         budget=task_budget.snapshot())
             if center.rules:
                 messages[-1]['content'] += '\nUser constraints: '+json.dumps(center.rules,ensure_ascii=False)
         # The loop is a reduced copy of run_turn's core: it calls the filtered
@@ -44734,12 +44752,16 @@ class TaskSubagentRunner:
                     cancelled = True
                     break
                 if center:
-                    limit = center.boundary(cancel,model=True)
+                    limit = center.boundary(cancel,model=True,budget=task_budget)
                     if cancel.is_set():
                         raise ChatCancelled()
                     if limit or center.reconsider:
                         return TaskSubagentResult(False,'[budget] '+limit if limit else '用户更新了任务清单',steps,usage_total)
-                    center.event('request',steps=steps+1)
+                    center.event('request',steps=steps+1,budget=task_budget.snapshot())
+                else:
+                    limit = task_budget.check_model()
+                    if limit:
+                        return TaskSubagentResult(False,'[budget] '+limit,steps,usage_total)
                 steps += 1
                 if steps == steps_limit and steps > 1 and not finish_reason:
                     finish_reason = '步数即将达到上限'
@@ -44768,7 +44790,7 @@ class TaskSubagentRunner:
                 merge_usage(usage_total, client.last_usage)
                 reasoning = reply.get("reasoning_content") or reply.get("reasoning") or ""
                 if center:
-                    center.event('response',usage=dict(usage_total))
+                    center.event('response',usage=dict(usage_total),budget=task_budget.snapshot())
                     if isinstance(reasoning, str) and reasoning.strip():
                         center.trace_thinking(reasoning, steps)
 

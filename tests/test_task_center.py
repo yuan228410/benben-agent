@@ -189,8 +189,122 @@ class Tasks(unittest.TestCase):
             self.assertTrue(self.run_script([call('spawn_tasks',tasks=[dict(task='A'),dict(task='B')]),dict(role='assistant',content='ok')]))
         run=a._last_run(self.ws,self.ws.session_uuid)
         self.assertEqual([r['status'] for r in run['agents']],['completed','completed'],run)
-        self.assertEqual(run['budget']['model_calls'],4)
+        # 子代理各自消耗自己的模型额度；父回合只统计自己的两次请求。
+        self.assertEqual(run['budget']['model_calls'],2)
+        self.assertEqual([r['budget']['model_calls'] for r in run['agents']],[1,1])
         self.assertEqual(run['agents'][0]['usage']['total_tokens'],10)
+
+    def test_subagent_call_budget_isolated_from_parent(self):
+        a=self.a
+        self.ws.config_loader=lambda: dict(active='mock')
+        (self.root/'sample.txt').write_text('hello budget', encoding='utf8')
+        agent=a.ChatClient('https://mock.invalid/v1','','mock',max_retries=0)
+        prompts=[]
+        def respond(messages,tools,**kwargs):
+            prompts.append(messages[0]['content'])
+            agent.last_usage=dict(prompt_tokens=3,completion_tokens=2)
+            if messages[-1]['role']=='tool':
+                return dict(role='assistant',content='子任务完成')
+            return call('read_file',path='sample.txt')
+        # 父回合只够调用 spawn_task 一次工具；子代理仍应能独立读文件。
+        budget=a.TurnBudget(max_model_calls=3,max_tool_calls=1)
+        with patch.object(a.TaskSubagentRunner,'_resolve_client',return_value=agent),patch.object(agent,'chat',side_effect=respond):
+            ok=self.run_script([call('spawn_task',task='读取文件'),dict(role='assistant',content='主任务完成')],budget=budget)
+        self.assertTrue(ok)
+        self.assertEqual((budget.model_calls,budget.tool_calls),(2,1))
+        run=a._last_run(self.ws,self.ws.session_uuid)
+        self.assertEqual(run['budget']['model_calls'],2)
+        child=run['agents'][0]
+        self.assertEqual(child['status'],'completed',child)
+        self.assertEqual((child['budget']['model_calls'],child['budget']['tool_calls']),(2,1))
+        tool=next(e for e in child['trace'] if e['kind']=='tool')
+        self.assertEqual(tool['status'],'ok')
+        self.assertIn('hello budget',tool['result'])
+        self.assertIn('本任务最多 1 次工具调用',prompts[0])
+
+    def test_parallel_subagent_budgets_are_independent(self):
+        a=self.a
+        self.ws.config_loader=lambda: dict(active='mock')
+        (self.root/'sample.txt').write_text('parallel evidence', encoding='utf8')
+        agent=a.ChatClient('https://mock.invalid/v1','','mock',max_retries=0)
+        barrier=threading.Barrier(2)
+        def respond(messages,tools,**kwargs):
+            agent.last_usage=dict(prompt_tokens=3,completion_tokens=2)
+            if messages[-1]['role']=='tool':
+                return dict(role='assistant',content='完成 '+messages[1]['content'].split()[0])
+            # 两个子代理都进入第一轮后再分派工具，确保它们真的并行竞争。
+            barrier.wait(timeout=3)
+            return call('read_file',path='sample.txt')
+        budget=a.TurnBudget(max_model_calls=3,max_tool_calls=1)
+        script=[call('spawn_tasks',tasks=[dict(task='A'),dict(task='B')],max_parallel=2),
+                dict(role='assistant',content='主任务完成')]
+        with patch.object(a.TaskSubagentRunner,'_resolve_client',return_value=agent),patch.object(agent,'chat',side_effect=respond):
+            ok=self.run_script(script,budget=budget)
+        self.assertTrue(ok)
+        self.assertEqual((budget.model_calls,budget.tool_calls),(2,1))
+        rows=a._last_run(self.ws,self.ws.session_uuid)['agents']
+        self.assertEqual([r['status'] for r in rows],['completed','completed'],rows)
+        for row in rows:
+            self.assertEqual((row['budget']['model_calls'],row['budget']['tool_calls']),(2,1))
+            tool=next(e for e in row['trace'] if e['kind']=='tool')
+            self.assertEqual(tool['status'],'ok')
+            self.assertIn('parallel evidence',tool['result'])
+
+    def test_subagent_local_tool_limit_is_enforced(self):
+        a=self.a
+        self.ws.config_loader=lambda: dict(active='mock')
+        (self.root/'sample.txt').write_text('local limit', encoding='utf8')
+        agent=a.ChatClient('https://mock.invalid/v1','','mock',max_retries=0)
+        def respond(messages,tools,**kwargs):
+            agent.last_usage=dict(prompt_tokens=3,completion_tokens=2)
+            if messages[-1]['role']=='tool':
+                return dict(role='assistant',content='子任务完成')
+            reply=call('list_dir',path='.')
+            reply['tool_calls'].append(call('read_file',path='sample.txt')['tool_calls'][0])
+            return reply
+        budget=a.TurnBudget(max_model_calls=3,max_tool_calls=1)
+        with patch.object(a.TaskSubagentRunner,'_resolve_client',return_value=agent),patch.object(agent,'chat',side_effect=respond):
+            ok=self.run_script([call('spawn_task',task='检查目录'),dict(role='assistant',content='主任务完成')],budget=budget)
+        self.assertTrue(ok)
+        self.assertEqual((budget.model_calls,budget.tool_calls),(2,1))
+        child=a._last_run(self.ws,self.ws.session_uuid)['agents'][0]
+        self.assertEqual(child['budget']['tool_calls'],1)
+        tools=[e for e in child['trace'] if e['kind']=='tool']
+        self.assertEqual([e['status'] for e in tools],['ok','error'],tools)
+        self.assertIn('tool-call budget of 1 exceeded',tools[1]['result'])
+
+    def test_subagent_budget_keeps_shared_controls(self):
+        a=self.a
+        stop=threading.Event()
+        parent=a.TurnBudget(max_seconds=60,max_tool_calls=1,max_model_calls=1)
+        parent.consume_tools(1)
+        parent.check_model()
+        child=a.TurnBudget(max_tool_calls=1,max_model_calls=1)
+        run=a._TaskRun(self.ws,'abc12345','t',parent,stop,None)
+        # 父计数耗尽不阻止子代理使用自己的额度。
+        self.assertIsNone(run.boundary(stop,budget=child))
+        self.assertEqual((parent.tool_calls,child.tool_calls),(1,1))
+        self.assertIn('tool-call',run.boundary(stop,budget=child))
+        self.assertIsNone(run.boundary(stop,model=True,budget=child))
+        self.assertEqual((parent.model_calls,child.model_calls),(1,1))
+        self.assertIn('model-call',run.boundary(stop,model=True,budget=child))
+        run.reconsider=True
+        self.assertIn('checklist',run.boundary(stop,budget=a.TurnBudget()))
+        run.reconsider=False
+        # 暂停仍然等待人工恢复，即使子代理自己的工具额度已经用完。
+        run.control('pause',None)
+        with ThreadPoolExecutor(1) as pool:
+            pending=pool.submit(run.boundary,stop,False,child)
+            try:
+                with self.assertRaises(FutureTimeout): pending.result(.1)
+            finally:
+                run.control('resume',None)
+            self.assertIn('tool-call',pending.result(2))
+        # 整回合时间截止和取消仍然对子代理生效。
+        parent.started-=61
+        self.assertIn('time budget',run.boundary(stop,budget=a.TurnBudget()))
+        stop.set()
+        self.assertEqual(run.boundary(stop,budget=a.TurnBudget()),'cancelled')
 
     def test_agent_trace_tools_thinking(self):
         a=self.a

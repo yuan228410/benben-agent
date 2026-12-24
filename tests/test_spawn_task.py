@@ -411,9 +411,10 @@ runner.run("看看结构", read_only=True, max_steps=5)
 sysm = model.calls[0]["messages"][0]["content"]
 check("提示词含工作目录", ws.root in sysm, sysm[:200])
 check("提示词含步数预算", "5 轮模型调用" in sysm, sysm[-200:])
-# 预算按「轮模型调用」计，工具次数不限；得写清楚，否则子代理会把一次
-# 工具调用当成扣一格预算。
-check("预算说明工具次数不限", "工具次数本身不限" in sysm, sysm[-300:])
+# 预算按「轮模型调用」计，工具调用使用独立配额；得写清楚，否则子代理会把
+# 一次工具调用当成扣一格模型步数，或误以为在消耗主会话的额度。
+check("预算说明工具独立配额", "与主会话分开计数" in sysm, sysm[-300:])
+check("预算说明工具上限", "1000 次工具调用" in sysm, sysm[-300:])
 check("预算说明会提醒收尾", "提醒你收尾" in sysm, sysm[-300:])
 check("只读子代理被告知只能读", "只读" in sysm, sysm[-200:])
 check("只读子代理拿到替代方案", "写进你的最终结论" in sysm, sysm[-200:])
