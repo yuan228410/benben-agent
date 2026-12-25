@@ -10617,6 +10617,10 @@ def prune_data_retention(
         "trace_full": prune_trace_full_files(
             retention.get("trace_days", 30), now
         ),
+        # 子代理失败后续跑用的上下文，同样按 trace_days 清。
+        "subagent_ctx": prune_subagent_context_files(
+            retention.get("trace_days", 30), now
+        ),
     }
 
 
@@ -14566,6 +14570,7 @@ def _fork_session(
     _copy_goal_file(source_uuid, session.uuid)
     _copy_todos(source_uuid, session.uuid)
     _copy_agents_history(source_uuid, session.uuid)
+    _copy_subagent_contexts(source_uuid, session.uuid)
     return session
 
 def create_session(
@@ -22745,12 +22750,23 @@ def _register_code_tools():
     props('spawn_task')['max_parallel'] = dict(
         integer, description='Workers for a tasks batch (default 4, max 8).'
     )
+    props('spawn_task')['resume_agent'] = dict(
+        type='string',
+        description=(
+            'Id of a subtask that ended without finishing (failed / step limit / '
+            'cancelled). Its saved message history is continued instead of starting '
+            'over; task may be omitted (reuses the previous one) and max_steps / '
+            'profile / model apply to this run. Cannot be combined with tasks.'
+        ),
+    )
     functions['spawn_task']['parameters']['required'] = []
     functions['spawn_task']['description'] = (
         'Run one subtask (task) or several (tasks, up to 8 in parallel), each '
         'in its own isolated context; only the final text comes back. Use for '
         'exploration, review or summarization that would otherwise consume the '
-        'main context window. Subtasks cannot spawn further subtasks.'
+        'main context window. Subtasks cannot spawn further subtasks. A subtask '
+        'that stopped without finishing prints its id: pass it back as '
+        'resume_agent to continue from where it stopped (e.g. with more max_steps).'
     )
     for spec in (props('spawn_task'), props('spawn_tasks')['tasks']['items']['properties'],
                  props('spawn_task')['tasks']['items']['properties']):
@@ -33821,6 +33837,8 @@ def remove_session_goal(session_uuid: str | None) -> None:
     if path and os.path.exists(path):
         with _todo_lock(path), contextlib.suppress(FileNotFoundError):
             os.unlink(path)
+    # 这个会话名下的子代理续跑上下文也一起清掉（否则删了会话还留着对话内容）。
+    _remove_subagent_contexts(session_uuid)
 
 
 def _state_session_uuid(workspace) -> str | None:
@@ -34528,6 +34546,213 @@ _AGENT_HISTORY_AGENTS_LIMIT = 200
 _AGENT_HISTORY_BATCHES_LIMIT = 40
 _AGENT_HISTORY_CHARS_LIMIT = 1048576
 
+# ---- 子代理上下文（失败后续跑）------------------------------------------ #
+# 子代理没跑完（超步数/失败/取消）时把它的消息历史落盘，之后
+# spawn_task(resume_agent=<id>, max_steps=…) 能接着这份历史继续，而不是
+# 从头重跑一遍已有的证据。键是 (会话, 子代理 id)，两者都只允许
+# [0-9a-zA-Z_-]（id 由 enqueue 生成：'a' + 8 位 hex）。
+_TASK_CTX_DIR = os.path.join(SESSION_DIR, 'runs', 'ctx')
+_TASK_CTX_VERSION = 1
+_TASK_CTX_MAX_CHARS = 1_500_000     # 单份上下文上限，超了先把老的巨大工具输出压小
+_TASK_CTX_SAFE_RE = re.compile(r'[0-9a-zA-Z_-]{1,64}')
+
+
+def _task_ctx_path(sid, ident) -> str:
+    """(会话, 子代理 id) → 上下文文件路径；非法的返回空串。"""
+    safe_sid = str(sid or '').strip().lower()
+    safe_ident = str(ident or '').strip()
+    if not _TASK_CTX_SAFE_RE.fullmatch(safe_sid) or not _TASK_CTX_SAFE_RE.fullmatch(safe_ident):
+        return ''
+    return os.path.join(_TASK_CTX_DIR, safe_sid, safe_ident + '.json')
+
+
+def _compact_subagent_messages(messages):
+    """落盘前压缩：老的巨大工具输出换成摘要，保住最近几条的原文。
+
+    子代理在跑的时候本来就压过一次（estimate_tokens > 24000），这里再兜一层：
+    落盘的文件不该因为一条几万字的输出就长到几 MB。
+    """
+    rows = []
+    for message in messages:
+        rows.append(dict(message) if isinstance(message, dict) else message)
+    keep_tail = 6
+    for index in range(0, max(0, len(rows) - keep_tail)):
+        message = rows[index]
+        if (isinstance(message, dict) and message.get('role') == 'tool'
+                and isinstance(message.get('content'), str) and len(message['content']) > 2400):
+            message['content'] = _compact_excerpt(message['content'], 500)
+    if len(json.dumps(rows, ensure_ascii=False)) <= _TASK_CTX_MAX_CHARS:
+        return rows
+    for index in range(0, len(rows)):
+        message = rows[index]
+        if (isinstance(message, dict) and message.get('role') == 'tool'
+                and isinstance(message.get('content'), str) and len(message['content']) > 500):
+            message['content'] = _compact_excerpt(message['content'], 200)
+        if len(json.dumps(rows, ensure_ascii=False)) <= _TASK_CTX_MAX_CHARS:
+            break
+    return rows
+
+
+def _save_subagent_context(sid, ident, messages, meta) -> bool:
+    """把子代理的消息历史落盘，供 resume_agent 续跑。写不了就返回 False。"""
+    path = _task_ctx_path(sid, ident)
+    if not path or not messages:
+        return False
+    payload = {
+        'version': _TASK_CTX_VERSION,
+        'agent': str(ident),
+        'meta': dict(meta or {}),
+        'messages': _compact_subagent_messages(messages),
+    }
+    temp = path + '.tmp'
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(temp, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.replace(temp, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _load_subagent_context(sid, ident):
+    """取回子代理的上下文；不存在/损坏返回 None。"""
+    path = _task_ctx_path(sid, ident)
+    if not path:
+        return None
+    try:
+        with open(path, encoding='utf-8') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or not isinstance(data.get('messages'), list)
+            or data.get('version') != _TASK_CTX_VERSION):
+        return None
+    return data
+
+
+def prune_subagent_context_files(days, now: float | None = None) -> int:
+    """按保留期清理 runs/ctx（和 traces 同一个天数）。"""
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    removed = 0
+    try:
+        sessions = os.listdir(_TASK_CTX_DIR)
+    except OSError:
+        return 0
+    for name in sessions:
+        directory = os.path.join(_TASK_CTX_DIR, name)
+        try:
+            files = os.listdir(directory)
+        except OSError:
+            continue
+        for filename in files:
+            if not filename.endswith('.json'):
+                continue
+            path = os.path.join(directory, filename)
+            try:
+                if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+        try:
+            if not os.listdir(directory):
+                os.rmdir(directory)
+        except OSError:
+            continue
+    return removed
+
+
+def _rebuild_subagent_context(row) -> "dict[str, Any] | None":
+    """从已结束子代理的记录重建一份可续跑的上下文。
+
+    保存的完整消息历史丢了（清理、旧会话、重启）时用这个兜底：记录里本来就有
+    task、trace（每一步的参数/结果/思考，截断过）和 result，够模型知道「上次做到
+    哪、已经确认了什么」。不是逐字的历史，所以 digest 里明说是重建的。
+    """
+    if not isinstance(row, dict) or not row.get('id'):
+        return None
+    trace = [item for item in (row.get('trace') or []) if isinstance(item, dict)]
+    lines: list[str] = []
+    for item in trace[-32:]:
+        if item.get('kind') == 'thinking':
+            text = str(item.get('text') or '').strip()
+            if text:
+                lines.append('· 思考：' + _compact_excerpt(text, 400))
+            continue
+        if item.get('kind') != 'tool':
+            continue
+        head = '· 调用 ' + str(item.get('name') or '工具')
+        if item.get('args'):
+            head += '(' + _compact_excerpt(str(item['args']), 300) + ')'
+        lines.append(head)
+        if item.get('result'):
+            lines.append('  结果：' + _compact_excerpt(str(item['result']), 500))
+    result = str(row.get('result') or '').strip()
+    if result:
+        lines.append('· 上次停在：' + _compact_excerpt(result, 600))
+    if not lines:
+        return None
+    digest = '\n'.join(lines)
+    task = str(row.get('task') or '').strip()
+    return {
+        'rebuilt': True,
+        'messages': [
+            {'role': 'system', 'content': ''},
+            {'role': 'user', 'content': task},
+            {
+                'role': 'assistant',
+                'content': (
+                    '【这是上一次执行的进展记录，从面板记录重建，不是逐字的完整历史】\n'
+                    + digest
+                ),
+            },
+        ],
+        'meta': {
+            'task': task,
+            'profile': str(row.get('profile') or ''),
+            'steps': row.get('steps'),
+            'status': str(row.get('status') or '未完成'),
+        },
+    }
+
+
+def _copy_subagent_contexts(source: str, target: str) -> None:
+    """fork 会话时把续跑上下文也带过去（否则新会话续不了老会话的子代理）。"""
+    src = str(source or '').strip().lower()
+    dest = str(target or '').strip().lower()
+    if not (_TASK_CTX_SAFE_RE.fullmatch(src) and _TASK_CTX_SAFE_RE.fullmatch(dest)):
+        return
+    if src == dest:
+        return
+    source_dir = os.path.join(_TASK_CTX_DIR, src)
+    target_dir = os.path.join(_TASK_CTX_DIR, dest)
+    if not os.path.isdir(source_dir):
+        return
+    try:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        for name in os.listdir(source_dir):
+            if not name.endswith('.json'):
+                continue
+            shutil.copyfile(os.path.join(source_dir, name), os.path.join(target_dir, name))
+    except OSError:
+        pass
+
+
+def _remove_subagent_contexts(sid: str) -> None:
+    """会话删除/清空时把它名下的续跑上下文一并删掉。"""
+    safe = str(sid or '').strip().lower()
+    if not _TASK_CTX_SAFE_RE.fullmatch(safe):
+        return
+    directory = os.path.join(_TASK_CTX_DIR, safe)
+    shutil.rmtree(directory, ignore_errors=True)
+
 
 def _agents_path(sid):
     return os.path.join(SESSION_DIR, 'runs', sid.lower() + '.agents.json') if _todo_path(sid) else ''
@@ -35198,6 +35423,9 @@ class _TaskRun:
                 ids.append(ident)
                 row = dict(id=ident,batch=batch,status='queued',todo=todo,task=_todo_text(str(spec.get('task',''))),
                            profile=_todo_text(str(spec.get('profile',''))), steps=0,usage={})
+                resumed_from = str(spec.get('resumed_from') or '')
+                if resumed_from:
+                    row['resumed_from'] = resumed_from
                 self.children[ident] = (row,_ChildCancel(self.operation))
                 self.state['agents'].append(row)
             del self.state['agents'][:-48]
@@ -37986,18 +38214,40 @@ class SubagentToolsMixin:
         allowed_paths=None, allowed_symbols=None, allowed_commands=None,
         tasks: list[dict[str, Any]] | None = None,
         max_parallel: int = 4,
+        resume_agent: str = "",
     ) -> str:
         """Spawn a subtask (or a batch of them) in isolated context(s).
 
         Single: ``task``. Batch: ``tasks`` (up to 8 specs, run in parallel,
         delegated to spawn_tasks). The subtask runs with its own message
         history and tool set; the main conversation sees only the final text.
+
+        ``resume_agent`` 填一个已经结束、没跑完的子代理 id：接着它保存下来的
+        消息历史继续（task 可以省略，默认沿用上次的任务描述），这一次的
+        ``max_steps`` / ``profile`` / ``model`` 等参数按新值算。
         """
         if tasks is not None:
             # spawn_tasks 已并入这个工具：同一个入口，单任务 / 批量二选一。
             if task:
                 raise ToolError("give either task or tasks, not both")
+            if resume_agent:
+                raise ToolError("resume_agent only works with a single task")
             return self.spawn_tasks(tasks=tasks, max_parallel=max_parallel)
+        resume: dict[str, Any] | None = None
+        if resume_agent:
+            resume_agent = str(resume_agent).strip()
+            resume = self._resume_context(resume_agent)
+            meta = resume.get('meta') or {}
+            # 没显式给的就沿用上次的：续跑通常只是"多给点步数"，不该因为少写
+            # 一个 profile 就悄悄换了工具集/只读模式。显式传的参数说话。
+            if not task.strip():
+                task = str(meta.get('task') or '')
+            if not profile:
+                profile = str(meta.get('profile') or '')
+            if not model:
+                model = str(meta.get('model') or '')
+            if read_only is None and isinstance(meta.get('read_only'), bool):
+                read_only = meta['read_only']
         if not isinstance(task, str) or not task.strip():
             raise ToolError("task must be a non-empty string (or pass tasks=[...])")
         if self.config_loader is None:
@@ -38015,16 +38265,67 @@ class SubagentToolsMixin:
             return runner.run(task, profile=profile, model=model, read_only=read_only,
                               allowed_paths=allowed_paths, allowed_symbols=allowed_symbols,
                               allowed_commands=allowed_commands, max_steps=max_steps, parent_cancel=stop,
-                              parent_connection=self._active_connection_name())
+                              parent_connection=self._active_connection_name(),
+                              resume=resume)
         center = _CENTER.get()
+        key = ''
         if center:
-            key, = center.enqueue([dict(task=task,profile=profile)])
+            key, = center.enqueue([dict(task=task,profile=profile,
+                                        resumed_from=resume_agent)])
             result = center.child(key,invoke)
         else:
             result = invoke(self.cancel_event)
         # Failed/cancelled/stepped-out all return their reason as text too, so
         # the main model can decide whether to retry or change approach.
-        return result.text + self._spawn_task_usage_note(result)
+        text = result.text + self._spawn_task_usage_note(result)
+        if not result.ok:
+            text += self._subagent_resume_hint(key)
+        return text
+
+    def _subagent_resume_hint(self, ident: str) -> str:
+        """没跑完的子代理把 id 交给调用方，让它知道能续而不是重新开始。"""
+        if not ident:
+            return ''
+        return (
+            f'\n\n[可续跑] 历史已保存。spawn_task(resume_agent="{ident}", max_steps=…)'
+            ' 会带着已有上下文接着做（已完成的步骤不用重做）；也能顺带换 profile/model。'
+            '完整历史丢了也能从这次记录重建。'
+        )
+
+    def _resume_context(self, ident: str) -> dict[str, Any]:
+        """取回一个已结束子代理的上下文（spawn_task 的 resume_agent 用）。
+
+        优先用落盘的完整消息历史；那份没了（保留期清理、旧会话、换机器）就从
+        已结束子代理的记录（task + trace + result）重建一份摘要上下文，照样能续。
+        只认本会话里确实存在、且已经结束的子代理：正在跑的不能续（两处同时写
+        同一份历史会打架），不存在的 id 要报出原因而不是静默从头跑。
+        """
+        sid = _state_session_uuid(self) or ''
+        rows: list[Any] = []
+        with _CENTER_LOCK:
+            run = _RUNNING.get(_center_key(self, sid))
+        if run is not None:
+            rows.extend(run.snapshot().get('agents') or [])
+        previous = _last_run(self, sid)
+        if isinstance(previous, dict):
+            rows.extend(previous.get('agents') or [])
+        try:
+            rows.extend(_read_agent_history(self, sid).get('agents') or [])
+        except (OSError, ValueError, TypeError):
+            pass
+        row = next((r for r in rows if isinstance(r, dict) and r.get('id') == ident), None)
+        if row is not None and not row.get('end') and row.get('status') in ('running', 'queued'):
+            raise ToolError(f"subtask {ident} is still running; wait for it to end before resuming")
+        context = _load_subagent_context(sid, ident) if sid else None
+        if context is not None:
+            return context
+        rebuilt = _rebuild_subagent_context(row)
+        if rebuilt is not None:
+            return rebuilt
+        raise ToolError(
+            f"no saved context for subtask {ident!r}; it must have ended without "
+            "completing in this session (the id is printed with its result)"
+        )
 
     def spawn_tasks(
         self,
@@ -38122,9 +38423,14 @@ class SubagentToolsMixin:
             )
             total_tokens += tokens
             status = "ok" if item.ok else ("cancelled" if item.cancelled else "failed")
-            parts.append(
-                f"## Task {index} ({status}, {item.steps} steps)\n{item.text}"
-            )
+            ident = keys[index - 1] if keys else ''
+            head = f"## Task {index} ({status}, {item.steps} steps)"
+            if ident:
+                head += f" id={ident}"
+            body = item.text
+            if not item.ok:
+                body += self._subagent_resume_hint(ident)
+            parts.append(f"{head}\n{body}")
         if total_tokens:
             parts.append(
                 f"[parallel subtask usage] input {total_prompt} / "
@@ -44656,6 +44962,20 @@ class TaskSubagentResult(NamedTuple):
     cancelled: bool = False
 
 
+def _subagent_stop_reason(result: "TaskSubagentResult") -> str:
+    """一句话说明这次为什么停：写进续跑上下文，续跑时告诉模型从哪接。"""
+    if result.cancelled:
+        return '被取消'
+    text = str(result.text or '').strip()
+    if text.startswith('[budget]'):
+        return text.split('\n', 1)[0][:120]
+    if '达到步数上限' in text:
+        return text.split('，', 1)[0][:120]
+    if text.startswith('子任务模型调用失败'):
+        return text.split('\n', 1)[0][:120]
+    return (text.split('\n', 1)[0] or '未完成')[:120]
+
+
 class TaskSubagentRunner:
     """Run a spawned subtask to completion.
 
@@ -44789,9 +45109,45 @@ class TaskSubagentRunner:
             raise ToolError("max_steps must be an integer between 1 and 500") from None
         return max(TASK_PROFILE_STEPS_MIN, min(value, TASK_PROFILE_STEPS_MAX))
 
-    def run(
+    def run(self, task: str, **kwargs: Any) -> TaskSubagentResult:
+        """Run one subtask; if it stops without finishing, keep its context.
+
+        这是唯一的「保存上下文」出口：`_run_attempt` 只管跑，跑完不管从哪个
+        分支退出（超步数 / 预算 / 模型失败 / 用户取消）都在这里统一落盘，
+        下次 spawn_task(resume_agent=<id>) 就能接着这份历史继续。以前那种
+        在每个 return 前各写一遍的做法，新加一条失败分支就会漏。
+        """
+        messages: list[dict[str, Any]] = []
+        result = self._run_attempt(task, messages, **kwargs)
+        if not result.ok and result.steps:
+            self._store_context(messages, task, result, **kwargs)
+        return result
+
+    def _store_context(self, messages, task, result, **kwargs) -> None:
+        """把这次没跑完的历史落盘（失败不该影响子代理本身的返回）。"""
+        ident = _CHILD.get()
+        center = _CENTER.get() if ident else None
+        sid = center.sid if center else ''
+        if not ident or not sid or not messages:
+            return
+        meta = {
+            'task': task,
+            'profile': kwargs.get('profile') or '',
+            'model': kwargs.get('model') or '',
+            'read_only': bool(kwargs.get('read_only')),
+            'steps': result.steps,
+            'steps_limit': kwargs.get('max_steps'),
+            'status': _subagent_stop_reason(result),
+        }
+        try:
+            _save_subagent_context(sid, ident, messages, meta)
+        except Exception:  # noqa: BLE001 - 落盘失败不能让子代理本身挂掉
+            pass
+
+    def _run_attempt(
         self,
         task: str,
+        messages: "list[dict[str, Any]]",
         *,
         profile: str = "",
         model: str = "",
@@ -44800,12 +45156,20 @@ class TaskSubagentRunner:
         allowed_paths=None, allowed_symbols=None, allowed_commands=None,
         parent_cancel: "threading.Event | None" = None,
         parent_connection: str = "",
+        resume: "dict[str, Any] | None" = None,
     ) -> TaskSubagentResult:
         """Run one subtask and return its result.
+
+        ``messages`` 是调用方给的空列表，本函数往里填这次的消息历史 —— 这样
+        ``run`` 在收尾时能拿到它（不管从哪个分支退出）并决定要不要存下来。
 
         ``profile`` supplies defaults for model and steps. Explicit
         ``read_only`` may tighten but never relax a preset. ``parent_cancel``
         is chained so stopping the parent stops this subtask.
+
+        ``resume`` is a saved context (a previous run of the same subtask that
+        stopped before finishing): its message history is continued instead of
+        starting over.
         """
         if not isinstance(task, str) or not task.strip():
             raise ToolError("task must be a non-empty string")
@@ -44894,7 +45258,25 @@ class TaskSubagentRunner:
             cache_scope = system_content + '\n' + ','.join(_context_tool_names(tools))
             client.cache_key = 'sub-' + hashlib.sha256(cache_scope.encode('utf-8')).hexdigest()[:24]
         user_msg = {"role": "user", "content": task.strip() + scope.note()}
-        messages: list[dict[str, Any]] = [system_msg, user_msg]
+        messages[:] = [system_msg, user_msg]
+        # 续跑（spawn_task 的 resume_agent）：接着上次被中断的那份历史继续，而不是
+        # 从头重来。系统提示用这次的（步数/只读设置可能变了），其余历史原样带上，
+        # 末尾补一句说明这是续跑、还剩多少步。
+        if isinstance(resume, dict):
+            history = [m for m in (resume.get("messages") or [])[1:]
+                       if isinstance(m, dict)]
+            if history:
+                messages[:] = [system_msg] + history
+            previous = resume.get("meta") or {}
+            stopped = str(previous.get("status") or '未完成')
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"续跑：上一次这个子任务在「{stopped}」处停下（已走 {previous.get('steps', '?')} 步）。"
+                    f"这次最多还有 {steps_limit} 步。请从上面的上下文接着做，"
+                    "已经确认的结论不要重做，只补还没完成的部分。"
+                ),
+            })
 
         # 子任务只读父回合的停止信号，不为每个任务创建轮询线程。
         cancel = parent_cancel if parent_cancel is not None else threading.Event()
@@ -44927,7 +45309,8 @@ class TaskSubagentRunner:
                     if cancel.is_set():
                         raise ChatCancelled()
                     if limit or center.reconsider:
-                        return TaskSubagentResult(False,'[budget] '+limit if limit else '用户更新了任务清单',steps,usage_total)
+                        stop_text = '[budget] '+limit if limit else '用户更新了任务清单'
+                        return TaskSubagentResult(False,stop_text,steps,usage_total)
                     center.event('request',steps=steps+1,budget=task_budget.snapshot())
                 else:
                     limit = task_budget.check_model()
@@ -44980,9 +45363,9 @@ class TaskSubagentRunner:
                     break
                 tool_calls = reply.get("tool_calls") or []
                 if not tool_calls:
-                    completed = getattr(client, 'last_finish_reason', None) not in ('length', 'pause', 'refusal', 'content_filter')
+                    completed = getattr(client, 'last_finish_reason', None) not in ('length', 'pause', 'refusal', 'content_filter') and not getattr(client, 'last_stream_incomplete', False)
                     return TaskSubagentResult(
-                        ok=completed and not getattr(client, 'last_stream_incomplete', False),
+                        ok=completed,
                         text=final_text or "(子任务完成但无文本输出)",
                         steps=steps,
                         usage=usage_total,
@@ -45057,9 +45440,10 @@ class TaskSubagentRunner:
                 cancelled=True,
             )
 
+        stop_text = finish_reason or f'达到步数上限（{steps_limit} 步）'
         return TaskSubagentResult(
             ok=False,
-            text=(finish_reason or f'达到步数上限（{steps_limit} 步）') + '，未完成。已有进展：' + (final_text[:500] or last_evidence or '无'),
+            text=stop_text + '，未完成。已有进展：' + (final_text[:500] or last_evidence or '无'),
             steps=steps,
             usage=usage_total,
         )
@@ -57896,7 +58280,7 @@ function tcAgentSpent(a,r) {
 function tcAgentsSig(r,sid) {
   const agents=(r.agents||[]).map(a=>[
     a.id,a.batch,a.task,a.status,a.end||0,a.steps||0,a.limit||0,
-    a.todo||'',a.profile||'',a.model||'',String(a.read_only),
+    a.resumed_from||'',a.todo||'',a.profile||'',a.model||'',String(a.read_only),
     a.usage?.total_tokens??null,a.start||0,(a.result||'').length,
     (a.trace||[]).map(t=>t.kind==='thinking'
       ? 't'+[t.step||'',t.at||'',(t.text||'').length].join('/')
@@ -57924,7 +58308,7 @@ function tcAgentCard(parent, a, sid, r, opts={}) {
   d.dataset.id = key;
   d.dataset.tone = tcTone(a.status);
   tcBadge(d.firstElementChild, a.status);
-  const meta=tcNode(d,'div',`${a.id} · ${a.todo||'独立'} · ${a.profile||'自定义'} · ${a.model||'—'} · ${a.read_only==null?'待定':a.read_only?'只读':'可写（受审批限制）'}\n${a.steps}/${a.limit||'?'} 步 · ${a.usage?.total_tokens??'未知'} tokens · `);
+  const meta=tcNode(d,'div',`${a.id}${a.resumed_from?'·续跑自 '+a.resumed_from:''} · ${a.todo||'独立'} · ${a.profile||'自定义'} · ${a.model||'—'} · ${a.read_only==null?'待定':a.read_only?'只读':'可写（受审批限制）'}\n${a.steps}/${a.limit||'?'} 步 · ${a.usage?.total_tokens??'未知'} tokens · `);
   const clock=tcNode(meta,'span',fmtSpan(tcAgentSpent(a,r)));
   clock.dataset.clock=a.id;
   if (!archived && r.live && !a.end) tcButton(d,'停止',()=>tcAction('stop_agent',a.id,sid,r.turn));

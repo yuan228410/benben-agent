@@ -409,6 +409,101 @@ class Tasks(unittest.TestCase):
         self.assertIsNone(a._read_trace_full('0' * 32))
         self.assertTrue(a._trace_full_path('0' * 32))
 
+    def test_subagent_resume_after_limit(self):
+        """子代理超步数停下后，调用方可以改 max_steps 续跑，接着已有历史继续。
+
+        以前只能重新 spawn 一个：(a) 上下文从零，前面几十步白跑；(b) 没有
+        改动参数的余地。现在失败的结果里给出 id，spawn_task(resume_agent=…)
+        带着历史继续，max_steps / profile 可以按新值算。
+        """
+        a = self.a
+        self.ws.config_loader = lambda: dict(active='mock')
+        (self.root / 'note.txt').write_text('hello resume', encoding='utf8')
+        sub = a.ChatClient('https://mock.invalid/v1', '', 'mock', max_retries=0)
+        seen = []
+        tool_rounds = {'n': 0}     # 本轮子代理已经发起过几次工具调用
+
+        def sub_chat(messages, tools, **kw):
+            seen.append(json.dumps(messages, ensure_ascii=False))
+            if tool_rounds['n'] >= 1:
+                return dict(role='assistant', content=f'第 {len(seen)} 轮拿到结论')
+            tool_rounds['n'] += 1
+            return dict(role='assistant', content='', tool_calls=[dict(
+                id='c1', type='function',
+                function=dict(name='read_file', arguments=json.dumps({'path': 'note.txt'})))])
+
+        def parent_turn(tool_call):
+            """父回合：第一步发 spawn_task，然后把工具结果交给模型收尾。"""
+            sent = []
+            script = iter([tool_call, dict(role='assistant', content='ok')])
+
+            def respond(messages, tools, **kw):
+                sent.append(json.dumps(messages, ensure_ascii=False))
+                return next(script)
+
+            with patch.object(a.TaskSubagentRunner, '_resolve_client', return_value=sub), \
+                    patch.object(sub, 'chat', side_effect=sub_chat), \
+                    patch.object(self.client, 'chat', side_effect=respond):
+                self.assertTrue(self.run_script(respond))
+            return sent
+
+        sent = parent_turn(call('spawn_task', task='调研一下', profile='explore',
+                                max_steps=1, read_only=True))
+        blob = sent[-1]
+        self.assertIn('达到步数上限', blob)
+        self.assertIn('resume_agent', blob)
+        ident = re.search(r'resume_agent=\\?"([^"\\]+)', blob).group(1)
+        saved = a._load_subagent_context(self.ws.session_uuid, ident)
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved['meta']['steps'], 1)
+        self.assertIn('调研一下', json.dumps(saved['messages'], ensure_ascii=False))
+
+        seen.clear()
+        tool_rounds['n'] = 0
+        sent2 = parent_turn(call('spawn_task', resume_agent=ident, max_steps=4))
+        # 续跑的那一轮：上下文里带着上次的历史，并且明说是续跑、还剩几步。
+        payload = seen[0]
+        self.assertIn('调研一下', payload)
+        self.assertIn('续跑', payload)
+        # 上次那一轮的工具调用与结果都在（不是从头重来）。
+        self.assertIn('read_file', payload)
+        self.assertIn('hello resume', payload)
+        # 续跑这一轮真的跑起来了并给出了结论。
+        self.assertIn('拿到结论', sent2[-1])
+        rows = a._last_run(self.ws, self.ws.session_uuid)['agents']
+        resumed = next(r for r in rows if r.get('id') != ident)
+        self.assertEqual(resumed.get('resumed_from'), ident)
+        # 续跑没改 profile → 沿用上次的（不让续跑悄悄放宽/收紧权限）。
+        self.assertEqual(resumed.get('profile'), 'explore')
+        self.assertTrue(resumed.get('read_only'))
+
+    def test_subagent_resume_rebuilds_without_saved_context(self):
+        """完整上下文丢了也能续：从已结束子代理的记录（trace + result）重建。"""
+        a = self.a
+        run = a._TaskRun(self.ws, 'abc12345', 't', a.TurnBudget(), threading.Event(), None)
+        ident, = run.enqueue([dict(task='重建测试')])
+        token = a._CHILD.set(ident)
+        try:
+            run.trace_thinking('我看到 utils.py 里有个 bug', 1)
+            run.trace_tool_start('read_file', 'c1', {'path': 'utils.py'}, 1)
+            run.trace_tool_end('c1', 'def f(): pass', 'ok')
+        finally:
+            a._CHILD.reset(token)
+        row = run.snapshot()['agents'][0]
+        row.update(status='failed', steps=7, end=1.0, result='模型调用失败: HTTP 500')
+        rebuilt = a._rebuild_subagent_context(row)
+        self.assertIsNotNone(rebuilt)
+        self.assertTrue(rebuilt['rebuilt'])
+        blob = json.dumps(rebuilt['messages'], ensure_ascii=False)
+        self.assertIn('utils.py', blob)
+        self.assertIn('def f(): pass', blob)
+        self.assertIn('HTTP 500', blob)
+        self.assertEqual(rebuilt['meta']['task'], '重建测试')
+        self.assertIsNone(a._rebuild_subagent_context({'id': 'x'}))
+        # 没有可重建的记录 → 明确报错（不能静默从头跑一遍）。
+        with self.assertRaises(a.ToolError):
+            self.ws._resume_context('adeadbeef')
+
     def test_agent_trace_bounded(self):
         a=self.a
         run=a._TaskRun(self.ws,'abc12345','t',a.TurnBudget(),threading.Event(),None)

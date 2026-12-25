@@ -782,6 +782,7 @@ notes
 - 设置 → 任务子代理 → **工具权限**：逐项勾选，自动保存。Markdown 的 frontmatter 也可写 `tools: ["search", "read_file"]`，`tools: []` 表示不给任何工具。未指定时同名覆盖继承内置清单，自定义预设默认仅 5 个本地读取工具（已有未指定清单的自定义预设也适用，需要执行命令或编辑文件请明确勾选）。复制预设保留所选工具。禁用后仍可在设置中重新启用。
 - 内置 `summarize` 仅有 `list_dir`、`glob`、`search`、`read_file`、`read_files`；`explore` 再加 `read_file_outline`、`read_symbol`；`review` 在探索基础上增加 `get_changes` 和 `diagnostics`。默认均不含命令和网络请求。审查外部 diff 时请传入差异或提供可读文件。
 - `spawn_task` 取预设清单、父会话可用工具、子代理权限的交集。请求和执行共用这份清单，传 `read_only=false` 不能放宽只读预设。未选预设的临时任务仍按会话权限与只读规则过滤，不套用上述角色清单。工具选择不是操作系统沙箱，开放命令工具不等于限制了命令内部可做的事。批量（旧的 `spawn_tasks`）已并入同一个工具：给 `tasks` 列表即可（最多 8 个并行，`max_parallel` 默认 4）；旧名 `spawn_tasks` 仍可 dispatch，只是不再单独暴露给模型。
+- **子代理没跑完可以续跑**：超步数、预算用尽、模型调用失败或被取消时，它那次的消息历史落盘（`runs/ctx/<会话>/<子代理 id>.json`，落盘前把老的大段工具输出压小，单份上限约 1.5M 字符），结果文本里带 `[可续跑] spawn_task(resume_agent="<id>", max_steps=…)`。`resume_agent` 用那份历史接着做而不是从头重来；`task` 可省略（沿用上次的），`max_steps`/`profile`/`model`/`read_only` 显式给了就按新的算、没给就沿用上次的（不让续跑悄悄换工具集或放宽只读）。续跑产生一条新的子代理记录，标 `resumed_from`。完整历史丢了（保留期清理、旧会话、换机器）也能从那次的记录（trace + result）重建一份摘要上下文，照样能续；正在跑的子代理不能续（会报错），找不到 id 也会报错而不是静默从头跑。批量派发的每个失败项同样给 id。fork 会话会带上续跑上下文；删除会话/保留期（与 traces 同一个天数）会清掉它们。
 - 文件名必须全小写：`AA.md` 和 `aa.md` 会归一到同一个名字，后读到的那个随机覆盖另一个、而磁盘上留两份。不规范的文件名在读取时跳过并打警告，改个名就能用。
 - 覆盖是**按字段**的：只写 `enabled: false` 不会抹掉 `description` 和 `instructions`。
 - `spawn_task` 的 `profile` 参数描述里会列出可用预设的名字和用途。只列这一句，`instructions` 不进主模型上下文——那是子代理自己的提示词。超过约 1200 字符时折成「… and N more」而不是丢掉，模型得知道还有别的才会去问。
