@@ -1907,7 +1907,7 @@ class BaseChatClient:
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 5,
+        max_retries: int = 10,
         temperature: float | None = None,
         reasoning: ReasoningConfig | None = None,
         max_tokens: int | None = None,
@@ -2138,8 +2138,8 @@ class BaseChatClient:
                 self._check_cache_rejection(exc.code, detail, payload)
                 retry_after = exc.headers.get("Retry-After")
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                if exc.code not in (408, 409, 429) and exc.code < 500:
-                    raise error from exc
+                # 不再按状态码过滤：只要还能重试就重试到次数用完（含 4xx）。
+                # _check_cache_rejection 的字段级自愈在它前面，仍然优先。
                 last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, HTTPException) as exc:
                 if cancel_event is not None and cancel_event.is_set():
@@ -2361,8 +2361,8 @@ class BaseChatClient:
                         f"HTTP {exc.code} from {url}: {detail}"
                     ) from exc
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                if exc.code not in (408, 409, 429) and exc.code < 500:
-                    raise error from exc
+                # 同 _request：不再按状态码过滤，重试到次数用完。
+                # （上面的 StreamNotSupported 降级是流式专属的结构判断，保留。）
                 last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 error = ChatError(
@@ -3263,7 +3263,7 @@ class AnthropicClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 5,
+        max_retries: int = 10,
         temperature: float | None = None,
         max_tokens: int | None = None,
         anthropic_version: str = "2023-06-01",
@@ -3861,7 +3861,7 @@ class ResponsesClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 5,
+        max_retries: int = 10,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning: ReasoningConfig | None = None,
@@ -4617,7 +4617,7 @@ class GeminiClient(BaseChatClient):
         api_key: str,
         model: str,
         timeout: float = 120.0,
-        max_retries: int = 5,
+        max_retries: int = 10,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning: ReasoningConfig | None = None,
@@ -4912,6 +4912,9 @@ def _default_skip_paths() -> tuple[str, ...]:
 
 CONFIRM_SKIP_PATH_DEFAULTS = _default_skip_paths()
 
+# 模型请求的重试次数（不含首次尝试）；设置页改的就是这个键。
+DEFAULT_MAX_RETRIES = 10
+
 
 def default_settings() -> dict[str, Any]:
     return {
@@ -4972,7 +4975,8 @@ def default_settings() -> dict[str, Any]:
         "stream_idle_timeout": 60,
         "stream_flush_ms": 40,
         # 模型请求失败时的重试次数（不含首次尝试）；0 = 不重试。
-        "max_retries": 5,
+        # 任何失败都重试到次数用完（不再按状态码过滤），见 _request。
+        "max_retries": DEFAULT_MAX_RETRIES,
         "debug_stream": False,
         "mcp": False,
         "mcp_timeout": 60,
@@ -8363,7 +8367,7 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.stream = bool(pick("stream", True))
     args.stream_idle_timeout = int(pick("stream_idle_timeout", 60))
     args.stream_connect_timeout = int(pick("stream_connect_timeout", 30))
-    args.max_retries = int(pick("max_retries", 5))
+    args.max_retries = int(pick("max_retries", 10))
     args.stream_flush_ms = int(pick("stream_flush_ms", 40))
     args.debug_stream = bool(pick("debug_stream", False))
     args.mcp = bool(pick("mcp", False))
@@ -8714,16 +8718,37 @@ CLIENT_FACTORIES: dict[str, Callable[..., BaseChatClient]] = {
 }
 
 
+# 模型请求的重试次数（不含首次尝试）。和 COMPRESS_SETTINGS 一个套路：放模块级，
+# 由 CLI 参数 / config defaults.max_retries / 设置页 configure_max_retries() 写，
+# 主会话与子代理都在 build_client 里读它 —— 不把参数一路穿下去。
+# （图片工具/模型列表探测仍显式 max_retries=1：它们本来就只该试一次。）
+RETRY_SETTINGS: dict[str, int] = {"max_retries": DEFAULT_MAX_RETRIES}
+
+
+def configure_max_retries(value: Any) -> None:
+    """设置全局重试次数；非整数忽略，越界夹到 0-10（与设置页一致）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return
+    RETRY_SETTINGS["max_retries"] = max(0, min(10, value))
+
+
+def retry_budget() -> int:
+    return int(RETRY_SETTINGS.get("max_retries", DEFAULT_MAX_RETRIES))
+
+
 def build_client(
     connection: Connection,
     *,
     timeout: float = 120.0,
-    max_retries: int = 5,
+    max_retries: int | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
     reasoning: ReasoningConfig | None = None,
 ) -> BaseChatClient:
     effective_reasoning = reasoning
+    # 不给就跟随全局（子代理、图片工具都是这样用的）。
+    if max_retries is None:
+        max_retries = retry_budget()
     factory = CLIENT_FACTORIES.get(
         connection.api_format, CLIENT_FACTORIES[DEFAULT_API_FORMAT]
     )
@@ -38460,10 +38485,9 @@ class SubagentToolsMixin:
         """Build a client for a subtask connection.
 
         Connection has no timeout field; build_client's default (120s) applies.
-        max_retries=1 matches the image-tool pattern: a subtask
-        should not silently retry a failed model call many times.
+        retries 不给 → 跟随全局 RETRY_SETTINGS（和主会话同一个值）。
         """
-        return build_client(connection, timeout=120.0, max_retries=1)
+        return build_client(connection, timeout=120.0)
 
     def _active_connection_name(self) -> str:
         """The connection name the current session is actually using.
@@ -76573,8 +76597,10 @@ class WebApp:
             "connect": int(getattr(client, "stream_connect_timeout", 30)),
         }
         client_retries: dict[str, int] = {
-            "retries": int(getattr(client, "max_retries", 5)),
+            "retries": int(getattr(client, "max_retries", 10)),
         }
+        # 子代理/图片工具建 client 时不传 max_retries，它们读的是模块级的全局值。
+        configure_max_retries(client_retries["retries"])
         config_state: dict[str, Any] = {"config": config}
         # Bots live in ~/.benben-agent/bots/ as Markdown files. One store for the
         # whole server so every request shares the same lock.
@@ -76939,6 +76965,9 @@ class WebApp:
                     applied.append("stream_connect_timeout")
                 if "max_retries" in values:
                     client_retries["retries"] = max(0, min(10, int(values["max_retries"])))
+                    # 已建好的客户端由下面的 apply_stream_timeouts 改；还没建的
+                    # （下一次子代理/图片工具）读全局，一并更新。
+                    configure_max_retries(client_retries["retries"])
                     applied.append("max_retries")
                 apply_stream_timeouts(defaults["client"])
                 for entry in registry.all():
@@ -87816,6 +87845,9 @@ def main(argv: list[str] | None = None) -> int:
         getattr(args, "compress_enabled", True),
         getattr(args, "compress_limit", None),
     )
+    # 重试次数同理：写进全局，build_client 不给 max_retries 时（子代理、图片
+    # 工具）就跟随这个值。
+    configure_max_retries(args.max_retries)
     if raw_memory is False:
         args.memory_daily = False
         args.memory_daily_time = None

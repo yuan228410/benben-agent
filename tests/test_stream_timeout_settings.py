@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -67,10 +68,10 @@ check(
     and "stream_idle_timeout" in agent.LIVE_DEFAULT_KEYS,
     sorted(agent.LIVE_DEFAULT_KEYS),
 )
-# 重试次数也做成可配置：默认 5，客户端默认跟着走，并且是可热更新的键。
+# 重试次数也做成可配置：默认 10，客户端默认跟着走，并且是可热更新的键。
 check(
-    "retry budget default is 5",
-    defaults["max_retries"] == 5 and fresh.max_retries == 5,
+    "retry budget default is 10",
+    defaults["max_retries"] == 10 and fresh.max_retries == 10,
     (defaults["max_retries"], fresh.max_retries),
 )
 check(
@@ -92,6 +93,76 @@ check(
     any("max_retries" in item for item in _bad_retry),
     _bad_retry,
 )
+
+# 重试次数是全局的（RETRY_SETTINGS）：build_client 不给就用它，子代理、
+# 图片工具都走这条路；主会话显式传的优先。
+_conn = agent.Connection(
+    base_url="https://offline.invalid/v1", api_key="", model="m",
+    api_format="openai-chat-completions",
+)
+agent.configure_max_retries(7)
+try:
+    check(
+        "build_client follows the global retry budget",
+        agent.build_client(_conn).max_retries == 7,
+        agent.build_client(_conn).max_retries,
+    )
+    _ws_tmp = tempfile.mkdtemp(prefix="retry-budget-")
+    check(
+        "subtask client follows the same budget",
+        agent.Workspace(_ws_tmp)._make_subagent_client(_conn).max_retries == 7,
+        agent.Workspace(_ws_tmp)._make_subagent_client(_conn).max_retries,
+    )
+    check(
+        "explicit max_retries still wins",
+        agent.build_client(_conn, max_retries=0).max_retries == 0,
+    )
+    agent.configure_max_retries(99)
+    check("out-of-range global budget is clamped", agent.retry_budget() == 10,
+          agent.retry_budget())
+finally:
+    agent.configure_max_retries(agent.DEFAULT_MAX_RETRIES)
+
+# 任何失败都重试到次数用完（不再按状态码过滤）：用本地 400 服务数请求次数。
+import http.server
+import json as _json
+import threading as _threading
+
+_hits = []
+
+
+class _Err(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        _hits.append(1)
+        body = _json.dumps({"error": {"message": "boom", "type": "invalid_request_error",
+                                      "param": "", "code": None}}).encode()
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+_err = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Err)
+_threading.Thread(target=_err.serve_forever, daemon=True).start()
+_retry_delay_was = agent._retry_delay
+agent._retry_delay = lambda retry_after, attempt: 0.0   # 别真等退避
+try:
+    _c = agent.ChatClient(f"http://127.0.0.1:{_err.server_port}/v1", "", "m",
+                          timeout=5, max_retries=2)
+    try:
+        _c.chat([{"role": "user", "content": "hi"}], [])
+    except agent.ChatError:
+        pass
+    check("a 400 is retried up to max_retries",
+          len(_hits) == 3, len(_hits))
+finally:
+    agent._retry_delay = _retry_delay_was
+    _err.shutdown()
 
 # ---------- the live web settings really apply ----------
 
