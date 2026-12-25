@@ -1,6 +1,8 @@
 """任务中心离线集成：真实分派、四协议序列化、运行中干预及磁盘恢复。"""
 import json
+import re
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -361,6 +363,51 @@ class Tasks(unittest.TestCase):
         saved=a._last_run(self.ws,'feed0001')['agents'][0]['trace']
         self.assertEqual(saved[-1]['result'],'实时结果')
         self.assertEqual(saved[0]['text'],'实时思考')
+
+    def test_agent_trace_full_text(self):
+        """被截断的原文落盘、条目带 ref，取回来和原文一致。
+
+        截断是为了 state 大小（推送/落盘频率高），但用户要能看全量。
+        """
+        a = self.a
+        run = a._TaskRun(self.ws, 'abc12345', 't', a.TurnBudget(), threading.Event(), None)
+        ident, = run.enqueue([dict(task='big')])
+        token = a._CHILD.set(ident)
+        try:
+            run.trace_tool_start('read_file', 'c1', {'path': 'x' * 5000}, 1)
+            run.trace_tool_end('c1', 'y' * 9000)
+            run.trace_thinking('z' * 6000, 1)
+        finally:
+            a._CHILD.reset(token)
+        trace = run.snapshot()['agents'][0]['trace']
+        args_entry, result_entry = trace[0], trace[0]
+        think = trace[1]
+        self.assertTrue(args_entry['args_truncated'])
+        self.assertTrue(result_entry['result_truncated'])
+        self.assertTrue(think['truncated'])
+        self.assertLessEqual(len(args_entry['args']), a._TRACE_ARGS_LIMIT)
+        self.assertLessEqual(len(result_entry['result']), a._TRACE_RESULT_LIMIT)
+        # ref 是 32 位 hex，能取回原文（原文长过限制）。
+        for ref, expected in ((args_entry['args_ref'], 'x' * 5000),
+                              (result_entry['result_ref'], 'y' * 9000),
+                              (think['text_ref'], 'z' * 6000)):
+            self.assertRegex(ref, r'^[0-9a-f]{32}$')
+            full = a._read_trace_full(ref)
+            self.assertIsNotNone(full)
+            self.assertIn(expected[:200], full)
+            self.assertGreaterEqual(len(full), len(expected))
+        # 没被截断的不落盘、不挂 ref。
+        token = a._CHILD.set(ident)
+        try:
+            run.trace_tool_start('read_file', 'c2', {'path': 'short'}, 2)
+        finally:
+            a._CHILD.reset(token)
+        self.assertEqual(run.snapshot()['agents'][0]['trace'][-1]['args_ref'], '')
+        # token 是路径：非法形状一律拒（否则 ../../ 能读任意文件）。
+        self.assertFalse(a._trace_full_path('../../etc/passwd'))
+        self.assertFalse(a._trace_full_path('x' * 32))
+        self.assertIsNone(a._read_trace_full('0' * 32))
+        self.assertTrue(a._trace_full_path('0' * 32))
 
     def test_agent_trace_bounded(self):
         a=self.a
@@ -724,6 +771,16 @@ class Tasks(unittest.TestCase):
         self.assertIn(f"version={a._todos(w)['version']}", finished)
         self.assertIn('new batch keeps this version', finished)
         self.assertNotIn('open/blocked', finished)
+        # 那一行只在刚结束那一次说：每轮重复注入会被模型复述到输出里，用户看到
+        # 对话里凭空多出一段英文（真实会话 9363b701）。
+        once = a._todo_note(a._todos(w), finished_notice=False)
+        self.assertNotIn('Checklist finished', once)
+        self.assertNotIn('new batch keeps this version', once)
+        # 用户约束不受这个开关影响，仍要照常给模型。
+        w2 = a.Workspace(tempfile.mkdtemp(prefix="todo-rules-"))
+        a._todos(w2, rules={'no_shell': True}, version=0, user=True)
+        self.assertIn('no_shell', a._todo_note(a._todos(w2), finished_notice=False))
+
         with self.assertRaises(a.ToolError): w.todo([dict(title='TWO')],2)
         self.assertEqual(len(a._todos(w)['items']),2)
         w.todo([dict(title='new')],2)
@@ -747,6 +804,52 @@ class Tasks(unittest.TestCase):
         with self.assertRaises(a.ToolError): w.todo([dict(title='two')],7)
         self.assertIn('t4',a._center_command(w,'/todo add two'))
         w.todo([dict(id='t4',status='in_progress')],8)
+
+    def test_finished_notice_once(self):
+        """「清单已结束」的版本提示只在刚结束那一次注入模型。
+
+        以前每轮都往最后一条用户消息里贴，模型会把它复述到思考/输出里，用户
+        就在对话里多看到一段与上下文无关的英文（真实会话 9363b701）。
+        """
+        a = self.a
+        sent = []
+
+        def chat(messages, tools, **kw):
+            sent.append(json.dumps(messages, ensure_ascii=False))
+            return dict(role='assistant', content='ok')
+
+        self.ws.run_tool('todo', dict(version=0, changes=[dict(title='t1', status='completed')]))
+        self.assertTrue(self.run_script(chat))
+        self.assertIn('Checklist finished', sent[-1])
+        sent.clear()
+        self.assertTrue(self.run_script(chat))
+        self.assertNotIn('Checklist finished', sent[-1])
+        # 新一批再完成（version 变了）要重新提示一次：那才是模型容易搞错 version
+        # 的时刻。
+        state = a._todos(self.ws)
+        self.ws.run_tool('todo', dict(version=state['version'], changes=[dict(title='t2')]))
+        state = a._todos(self.ws)
+        self.ws.run_tool('todo', dict(version=state['version'],
+                                      changes=[dict(id='t2', status='completed')]))
+        sent.clear()
+        self.assertTrue(self.run_script(chat))
+        self.assertIn('Checklist finished', sent[-1])
+
+    def test_agent_card_notes_filter(self):
+        """子代理卡片不列「验证记录/文件修改」。
+
+        checked / changed 是 evidence() 给待办记的账，detail 就是工具名：子代理
+        每次工具调用都会多出一条「验证记录 run_command」「文件修改 write_file」，
+        而参数和结果在卡片的工具轨迹里已经有了。
+        """
+        page = (Path(__file__).resolve().parents[1] / "benben-agent.py").read_text(encoding="utf-8")
+        routine = re.search(r"const TC_AGENT_ROUTINE = \[(.*?)\];", page, re.S)
+        self.assertIsNotNone(routine)
+        self.assertIn("'checked'", routine.group(1))
+        self.assertIn("'changed'", routine.group(1))
+        # 卡片（tcAgentCard）和签名（tcAgentsSig）都用同一份名单过滤，
+        # 两处口径一致才不会 80ms 一次地重建面板。
+        self.assertEqual(page.count("!TC_AGENT_ROUTINE.includes(e.kind)"), 2)
 
     def test_empty_changes_reads(self):
         a,w=self.a,self.ws

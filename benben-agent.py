@@ -10613,6 +10613,10 @@ def prune_data_retention(
         "locks": prune_lock_files(
             retention.get("lock_days", 30), now, lock_dir
         ),
+        # 子代理面板「查看完整」的原文落盘文件，跟 traces 同一个天数。
+        "trace_full": prune_trace_full_files(
+            retention.get("trace_days", 30), now
+        ),
     }
 
 
@@ -34364,20 +34368,30 @@ def _todo_numbers(rows, *, by_batch=False):
     return table
 
 
-def _todo_note(state):
+def _todo_active_rows(state) -> list[dict]:
+    """还没结束的行。``_todo_note`` 和每轮发出去的清单提示共用这一条判据，
+    免得两处对「清单是否已结束」的看法分叉。"""
+    items = state.get('items') if isinstance(state, dict) else None
+    return [r for r in (items or []) if r.get('status') not in ('completed', 'cancelled')]
+
+
+def _todo_note(state, finished_notice=True):
     if not isinstance(state,dict) or 'items' not in state:
         raise ToolError('invalid task state')
     rows = state['items']
     # 序号要按"去掉 source 行之后"的顺序算，和面板 / todo 返回的 number 一致：
     # 计划、目标投影进来的行不算在编号里。
     position = _todo_numbers(rows)
-    active = [r for r in rows if r['status'] not in ('completed','cancelled')]
+    active = _todo_active_rows(state)
     if not active:
         # 全部结束（正等着开新批）时以前什么都不写，模型在这一刻看不到 version，
         # 就按「新批 → 版本归零」去猜 0，被冲突拒一次（真实会话 74524373）。
         # 这里只补一行：版本号是多少、新批不归零。
+        # ``finished_notice=False`` 时不再重复这一行：它只在刚结束那一次有用，
+        # 之后每轮都往用户消息里贴，模型会把它复述到思考和输出里（用户看到的
+        # 就是一堆与对话无关的英文提示）。
         note = ''
-        if rows or int(state.get('version') or 0) > 0:
+        if finished_notice and (rows or int(state.get('version') or 0) > 0):
             note = (f"\nChecklist finished; version={state['version']} — starting a new batch keeps "
                     "this version (send it as-is, not 0; only a new session starts at 0).")
         if state['rules']:
@@ -34471,6 +34485,13 @@ _CENTER = ContextVar('task_center', default=None)
 _CHILD = ContextVar('task_child', default='')
 _CENTER_LOCK = threading.RLock()
 _RUNNING = {}
+# 每个会话已经提示过的「清单已结束」版本号：那一行只在刚结束时说一次，
+# 之后每轮重复注入会被模型复述到思考/输出里（用户看到的是与对话无关的
+# 英文提示）。进程重启丢一次，最多多说一遍，无害。
+# 上限和 _CACHE_REJECTIONS 一样：Web 服务是长进程，按会话 id 一直往里加
+# 会慢慢涨；满了就丢最旧的（丢掉的后果只是那个会话多提示一次）。
+_TODO_FINISHED_NOTIFIED: "OrderedDict[str, int]" = OrderedDict()
+_TODO_FINISHED_NOTIFIED_MAX = 256
 
 
 def _center_path(sid):
@@ -34738,6 +34759,121 @@ _AGENT_TRACE_ENTRIES = 32
 _AGENT_TRACE_CHARS = 32768
 _RUN_TRACE_CHARS = 196608
 
+# 被截掉的原文写到这里，面板上点「查看完整」再取回来。带进 state 的只有
+# token，面板数据仍然是上面那几个上限（那是为了让 state 能被频繁序列化、
+# 推送和落盘）。落盘目录按 quota 和保留期清理，见 _trim_trace_full_dir。
+_TRACE_FULL_DIR = os.path.join(SESSION_DIR, 'runs', 'full')
+_TRACE_FULL_TOKEN_RE = re.compile(r'[0-9a-f]{32}')
+_TRACE_FULL_MAX_CHARS = 4_000_000          # 单条超过这个就不写了（已经不可能是正常输出）
+_TRACE_FULL_QUOTA_BYTES = 64 * 1024 * 1024  # 目录总大小上限
+_TRACE_FULL_SWEEP_EVERY = 16 * 1024 * 1024  # 累计写这么多才扫一次目录
+_TRACE_FULL_WRITTEN = 0
+
+
+def _trace_full_path(token: str) -> str:
+    """token → 文件路径。token 只由 _spill_trace_full 生成（32 位小写 hex），
+    外部传进来的必须过这一关，否则可以靠 ../../ 读任意文件。"""
+    if not isinstance(token, str) or not _TRACE_FULL_TOKEN_RE.fullmatch(token):
+        return ''
+    return os.path.join(_TRACE_FULL_DIR, token + '.txt')
+
+
+def _trim_trace_full_dir() -> None:
+    """按总大小上限清理：从最旧的开始删，直到回到 quota 以内。"""
+    try:
+        names = os.listdir(_TRACE_FULL_DIR)
+    except OSError:
+        return
+    rows = []
+    total = 0
+    for name in names:
+        if not name.endswith('.txt'):
+            continue
+        path = os.path.join(_TRACE_FULL_DIR, name)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        total += stat.st_size
+        rows.append((stat.st_mtime, stat.st_size, path))
+    if total <= _TRACE_FULL_QUOTA_BYTES:
+        return
+    rows.sort()
+    for _mtime, size, path in rows:
+        try:
+            os.remove(path)
+        except OSError:
+            continue
+        total -= size
+        if total <= _TRACE_FULL_QUOTA_BYTES:
+            break
+
+
+def _spill_trace_full(value: Any) -> str:
+    """把被截断的原文写盘，返回取回用的 token；写不了就返回空串。
+
+    失败一律吞掉：这只是面板上「看一眼原文」的便利，不能让磁盘错误打断
+    子代理的运行。
+    """
+    global _TRACE_FULL_WRITTEN
+    text = str(value if value is not None else '')
+    if not text or len(text) > _TRACE_FULL_MAX_CHARS:
+        return ''
+    token = secrets.token_hex(16)
+    path = os.path.join(_TRACE_FULL_DIR, token + '.txt')
+    temp = path + '.tmp'
+    try:
+        os.makedirs(_TRACE_FULL_DIR, exist_ok=True)
+        with open(temp, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return ''
+    _TRACE_FULL_WRITTEN += len(text)
+    if _TRACE_FULL_WRITTEN >= _TRACE_FULL_SWEEP_EVERY:
+        _TRACE_FULL_WRITTEN = 0
+        _trim_trace_full_dir()
+    return token
+
+
+def _read_trace_full(token: str) -> str | None:
+    """取回被截断的原文；不存在/非法 token 返回 None。"""
+    path = _trace_full_path(token)
+    if not path:
+        return None
+    try:
+        with open(path, encoding='utf-8') as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def prune_trace_full_files(days: Any, now: float | None = None) -> int:
+    """按保留期清理 runs/full（和 traces 同一个天数）。"""
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    removed = 0
+    try:
+        names = os.listdir(_TRACE_FULL_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith('.txt'):
+            continue
+        path = os.path.join(_TRACE_FULL_DIR, name)
+        try:
+            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
 
 def _trace_clip(value, limit):
     text = str(value if value is not None else '')
@@ -34745,6 +34881,19 @@ def _trace_clip(value, limit):
         return text, False
     marker = f'\n…（已截断，原 {len(text)} 字符）'
     return text[:max(0, limit - len(marker))].rstrip() + marker, True
+
+
+def _trace_clip_ref(value, limit):
+    """和 _trace_clip 一样，另外把原文落盘、返回取回用的 token。
+
+    面板上截断是为了控制 state 大小，不是为了让人看不到 —— 点「查看完整」
+    就能把这一段原文取回来。
+    """
+    text = str(value if value is not None else '')
+    clipped, cut = _trace_clip(text, limit)
+    if not cut:
+        return clipped, False, ''
+    return clipped, True, _spill_trace_full(text)
 
 
 def _trace_entry_size(entry):
@@ -34873,7 +35022,7 @@ class _TaskRun:
         ident = _CHILD.get()
         if not ident or not isinstance(text, str) or not text.strip():
             return
-        clipped, cut = _trace_clip(text.strip(), _TRACE_THINKING_LIMIT)
+        clipped, cut, ref = _trace_clip_ref(text.strip(), _TRACE_THINKING_LIMIT)
         now = time.time()
         with self.lock:
             pair = self.children.get(ident)
@@ -34882,7 +35031,7 @@ class _TaskRun:
             row = pair[0]
             row.setdefault('trace', []).append({
                 'kind': 'thinking', 'step': step, 'at': now,
-                'text': clipped, 'truncated': cut,
+                'text': clipped, 'truncated': cut, 'text_ref': ref,
             })
             self._trim_trace(row)
             self._trim_all_traces()
@@ -34899,7 +35048,7 @@ class _TaskRun:
                 text = str(raw)
         else:
             text = str(raw) if raw else '{}'
-        clipped, cut = _trace_clip(text, _TRACE_ARGS_LIMIT)
+        clipped, cut, ref = _trace_clip_ref(text, _TRACE_ARGS_LIMIT)
         now = time.time()
         with self.lock:
             pair = self.children.get(ident)
@@ -34908,7 +35057,7 @@ class _TaskRun:
             row = pair[0]
             row.setdefault('trace', []).append({
                 'kind': 'tool', 'id': call_id, 'step': step, 'name': name,
-                'args': clipped, 'args_truncated': cut,
+                'args': clipped, 'args_truncated': cut, 'args_ref': ref,
                 'status': 'running', 'start': now,
             })
             self._trim_trace(row)
@@ -34919,7 +35068,7 @@ class _TaskRun:
         ident = _CHILD.get()
         if not ident:
             return
-        clipped, cut = _trace_clip(result_text, _TRACE_RESULT_LIMIT)
+        clipped, cut, ref = _trace_clip_ref(result_text, _TRACE_RESULT_LIMIT)
         now = time.time()
         with self.lock:
             pair = self.children.get(ident)
@@ -34932,7 +35081,7 @@ class _TaskRun:
                           and item.get('id') == call_id and item.get('status') == 'running'), None)
             if entry is None:
                 return
-            entry.update(result=clipped, result_truncated=cut, status=status, end=now,
+            entry.update(result=clipped, result_truncated=cut, result_ref=ref, status=status, end=now,
                          duration_ms=max(0, round((now - float(entry.get('start') or now)) * 1000)))
             self._trim_trace(row)
             self._trim_all_traces()
@@ -43225,7 +43374,29 @@ def _run_turn_impl(
         nonlocal worked
         wire = _reuse_visible_reads(wire_messages())
         with center.lock:
-            note = _todo_note(center.todos)
+            note = ''
+            if todo_available:
+                # 清单提示只给拿得到 todo 工具的会话：子代理被禁了 todo，拿这份
+                # 提示没有用，模型只会原样复述到输出里。
+                todo_state = center.todos
+                finished = not _todo_active_rows(todo_state)
+                version = todo_state.get('version')
+                first = True
+                if finished:
+                    # 「清单已结束，新批沿用这个 version」只在刚结束那一次说。
+                    first = _TODO_FINISHED_NOTIFIED.get(center.sid) != version
+                    if first:
+                        _TODO_FINISHED_NOTIFIED[center.sid] = version
+                        _TODO_FINISHED_NOTIFIED.move_to_end(center.sid)
+                        while len(_TODO_FINISHED_NOTIFIED) > _TODO_FINISHED_NOTIFIED_MAX:
+                            _TODO_FINISHED_NOTIFIED.popitem(last=False)
+                note = _todo_note(todo_state, finished_notice=first)
+            else:
+                # 没有 todo 工具也用得上用户约束（规则本身由 _subagent_tools 执行，
+                # 这里只是让模型知道约束是什么）；清单数据那几行则不该给。
+                rules = (center.todos or {}).get('rules') if isinstance(center.todos, dict) else None
+                if rules:
+                    note = '\nUser session constraints: ' + json.dumps(rules, ensure_ascii=False)
             if center.cancelled_notice:
                 note += '\n用户取消：' + ', '.join(sorted(center.cancelled_notice)) + '。不要继续或重新创建。'
                 center.cancelled_notice.clear()
@@ -53556,6 +53727,9 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 #tc-body .tc-trace pre { margin: 3px 0 0; padding: 5px 6px; max-height: 30vh; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); font-size: var(--fs-xs); }
 #tc-body .tc-trace-text { white-space: pre-wrap; color: var(--text-muted); }
 #tc-body .tc-trace-empty, #tc-body .tc-trace-note { color: var(--text-dim); font-size: var(--fs-xs); }
+#tc-body .tc-trace-full { margin-top: 3px; padding: 2px 8px; font: inherit; font-size: var(--fs-xs); color: var(--text-muted); background: transparent; border: 1px solid var(--border); border-radius: var(--r-sm); cursor: pointer; }
+#tc-body .tc-trace-full:hover { background: var(--hover-2); }
+#tc-body .tc-trace-full:disabled { opacity: .55; cursor: default; }
 /* 行数固定、每行单行省略：内容变化只换字，不再改变高度，面板不会一秒一跳 */
 #tc-live { font-size:var(--fs-xs); color:var(--text-dim)  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
 .tc-live-row { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:1.45em }
@@ -57635,6 +57809,49 @@ function tcWork(t,sid) {
     tcAuto(0);
   }
 }
+// 面板上的工具参数/结果/思考都是截断过的（为了 state 大小），被截掉的原文
+// 由后端落在 runs/full/ 里、条目上带一个 ref。这里给一个「查看完整」按钮：
+// 点一下把原文取回来替换掉 <pre> 的内容，再点收起。
+// 展开过的 ref 记在这里：面板每 80ms 就可能因为签名变化整棵重建（跑着的子代理
+// trace 一直在长），不记的话刚点开的原文马上又收回去了。和 tcFoldState 一样，
+// 只由用户操作决定。
+const tcTraceFullOpen = new Set();
+
+async function tcTraceShow(pre, button, ref, expand) {
+  if (!expand) {
+    pre.textContent = button.dataset.clip || '';
+    button.dataset.full = '0';
+    button.textContent = '查看完整';
+    tcTraceFullOpen.delete(ref);
+    return;
+  }
+  if (button.dataset.clip === undefined) button.dataset.clip = pre.textContent;
+  button.disabled = true;
+  try {
+    const data = await api('/api/trace_full?ref=' + encodeURIComponent(ref));
+    pre.textContent = data.text || '';
+    button.dataset.full = '1';
+    button.textContent = '收起';
+    tcTraceFullOpen.add(ref);
+  } catch (err) {
+    pre.textContent = (button.dataset.clip || '') + '\n\n（取回原文失败：' + String(err) + '）';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function tcTracePre(parent, text, cls, ref) {
+  const pre = tcNode(parent, 'pre', text, cls);
+  if (!ref) return pre;
+  const button = tcButton(parent, '查看完整', () => {
+    tcTraceShow(pre, button, ref, button.dataset.full !== '1');
+  });
+  button.className = 'tc-trace-full';
+  button.title = '这一段在面板上被截断了；点这里是完整的原文';
+  if (tcTraceFullOpen.has(ref)) tcTraceShow(pre, button, ref, true);
+  return pre;
+}
+
 function tcAgentTrace(parent, a, prefix='') {
   const trace = Array.isArray(a.trace) ? a.trace.slice(-32) : [];
   const box = tcNode(parent, 'div', null, 'tc-trace');
@@ -57645,7 +57862,8 @@ function tcAgentTrace(parent, a, prefix='') {
       const block = tcFold(box, `思考${item.step ? ' · 第 ' + item.step + ' 步' : ''}`
         + (thinkChars ? ' · ' + thinkChars + ' 字' : ''));
       block.dataset.fold = prefix + `t:${a.id}:${item.step || ''}:${item.at || ''}`;
-      tcNode(block, 'div', item.text || '', 'tc-trace-text');
+      if (item.text_ref) tcTracePre(block, item.text || '', 'tc-trace-text', item.text_ref);
+      else tcNode(block, 'div', item.text || '', 'tc-trace-text');
       continue;
     }
     if (item.kind !== 'tool') continue;
@@ -57656,17 +57874,20 @@ function tcAgentTrace(parent, a, prefix='') {
     block.dataset.fold = prefix + `u:${a.id}:${item.id || ''}:${item.step || ''}:${item.start || ''}`;
     block.dataset.tone = tcTone(state);
     tcNode(block, 'div', '参数', 'tc-trace-label');
-    tcNode(block, 'pre', item.args || '{}', 'tc-trace-args');
+    tcTracePre(block, item.args || '{}', 'tc-trace-args', item.args_ref);
     if (item.status !== 'running') {
       tcNode(block, 'div', '结果', 'tc-trace-label');
-      tcNode(block, 'pre', item.result || '(空)', 'tc-trace-result');
+      tcTracePre(block, item.result || '(空)', 'tc-trace-result', item.result_ref);
     }
   }
   if (!box.childElementCount) tcNode(parent, 'div', '暂无工具调用或思考记录', 'tc-trace-empty');
 }
 // 子代理的例行阶段事件不进卡片（只留异常、提示这类）；签名里也要按同样的
 // 口径过滤，否则每个例行事件都会算成"内容变了"，面板照样被反复重建。
-const TC_AGENT_ROUTINE = ['request','response','agent_ready','tool','tool_result','thinking'];
+// checked / changed 是 evidence() 为待办证据记的账（每次工具调用都会发一条，
+// detail 就是工具名）：子代理的工具调用已经在卡片里的工具轨迹中带参数和结果
+// 显示过了，再列成「验证记录 run_command」「文件修改 write_file」只是重复噪音。
+const TC_AGENT_ROUTINE = ['request','response','agent_ready','tool','tool_result','thinking','checked','changed'];
 function tcAgentSpent(a,r) {
   return typeof a.duration==='number'?Math.round(a.duration):(a.start?Math.round((a.end||r.last||a.start)-a.start):0);
 }
@@ -58487,6 +58708,7 @@ const SESSION_SCOPED_PATHS = new Set([
 ]);
 const SESSION_SCOPED_GET = [
   "/api/state", "/api/runtime", "/api/stream", "/api/models", "/api/model/info",
+  "/api/trace_full",
 ];
 
 async function api(path, body) {
@@ -78062,6 +78284,30 @@ def route_get_api_mcp(self, request):
     })
     return
 
+def route_get_api_trace_full(self, request):
+    """取回子代理面板里被截断的原文（token 见 trace 条目的 *_ref）。
+
+    token 由 _spill_trace_full 生成的 32 位 hex，路径拼装前必须过正则校验，
+    否则 ``../../`` 能读任意文件。
+    """
+    registry = self.app.registry
+    params = parse_qs(request.parsed.query)
+    uuid = (params.get("session") or [""])[0].strip()
+    ref = (params.get("ref") or [""])[0].strip()
+    session = registry.ensure(uuid)
+    if session is None:
+        self._error(404, "session not found")
+        return
+        self._error(400, "invalid ref")
+        return
+    text = _read_trace_full(ref)
+    if text is None:
+        self._error(404, "trace text not found or expired")
+        return
+    self._json(200, {"ref": ref, "text": text, "chars": len(text)})
+    return
+
+
 def route_get_api_image(self, request):
     app = self.app
     registry = app.registry
@@ -86285,6 +86531,7 @@ def run_web(
     router.add("GET", "/api/terminal/sftp/download", route_get_api_terminal_sftp_download, auth="header", body=False)
     router.add("GET", "/api/mcp", route_get_api_mcp, auth="header", body=False)
     router.add("GET", "/api/image", route_get_api_image, auth="header", body=False)
+    router.add("GET", "/api/trace_full", route_get_api_trace_full, auth="header", body=False)
     router.add("GET", "/api/sessions", route_get_api_sessions, auth="header", body=False)
     router.add("GET", "/api/workspaces", route_get_api_workspaces, auth="header", body=False)
     router.add("GET", "/api/trash", route_get_api_trash, auth="header", body=False)
