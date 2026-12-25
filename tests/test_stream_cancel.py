@@ -276,17 +276,26 @@ except agent.ChatError as exc:
     check("HTTPError 保留为 __cause__", isinstance(exc.__cause__, Exception), exc.__cause__)
 date_server.shutdown()
 
-check("retry-after numeric", agent._retry_delay("5", 0) == 5.0)
-_dated = agent._retry_delay(_http_date(time.time() + 30, usegmt=True), 0)
+check("retry-after numeric", agent._retry_delay("5") == 5.0)
+_dated = agent._retry_delay(_http_date(time.time() + 30, usegmt=True))
 check("retry-after http-date 生效", 25 <= _dated <= 31, _dated)
 check(
     "retry-after 过去的日期按 0 处理",
-    agent._retry_delay(_http_date(time.time() - 60, usegmt=True), 0) == 0.0,
+    agent._retry_delay(_http_date(time.time() - 60, usegmt=True)) == 0.0,
 )
-check("retry-after 垃圾值回退到固定 1 秒", agent._retry_delay("nope", 2) == 1.0)
-check("默认重试间隔固定 1 秒（不做指数退避）",
-      [agent._retry_delay(None, i) for i in range(10)] == [1.0] * 10,
-      [agent._retry_delay(None, i) for i in range(4)])
+check("retry-after 垃圾值回退到固定 1 秒", agent._retry_delay("nope") == 1.0)
+check("默认重试间隔固定 1 秒（不做指数退避）", agent._retry_delay(None) == 1.0)
+
+# 状态码 → 能不能靠重发同一份请求解决。
+check("408/409/429/5xx 可重试",
+      all(agent._retryable_status(c) for c in (408, 409, 429, 500, 502, 503)))
+check("其余 4xx 不可重试",
+      not any(agent._retryable_status(c) for c in (400, 401, 403, 404, 422)))
+check("ChatError 默认不可重试（重发结果不会变）",
+      agent.ChatError("boom").retryable is False)
+check("ChatError 可声明可重试与 Retry-After",
+      agent.ChatError("boom", retryable=True, retry_after="7").retryable
+      and agent.ChatError("boom", retryable=True, retry_after="7").retry_after == "7")
 
 server.shutdown()
 

@@ -1430,7 +1430,22 @@ Follow remote_shell, not local syntax. If sshpass is missing, stop password retr
 
 
 class ChatError(Exception):
-    """Raised when the chat completions API cannot be used."""
+    """Raised when the chat completions API cannot be used.
+
+    ``retryable`` 表示「同一份请求再发一遍还可能成功」——临时性故障（网络断、
+    5xx 上游过载、429 限流、网关回了 HTML 错误页）。抛出的那一方决定，重试
+    循环只看这个标记，两边不用各写一套 if。默认 False：多数 ChatError 是
+    改请求才能过的（参数错、鉴权、上下文超长），重发结果不会变。
+
+    ``retry_after`` 是服务端要求的等待时间（HTTP ``Retry-After`` 头），没有就
+    None —— 退避时长由 ``_retry_delay`` 决定。
+    """
+
+    def __init__(self, message: Any = "", *, retryable: bool = False,
+                 retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class ChatCancelled(Exception):
@@ -2121,7 +2136,6 @@ class BaseChatClient:
         for attempt in range(self.max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise ChatCancelled()
-            retry_after = None
             try:
                 response = self._open_with_cancel(request, timeout, cancel_event)
                 raw = self._read_response(response, cancel_event).decode(
@@ -2130,33 +2144,39 @@ class BaseChatClient:
                 try:
                     return json.loads(raw)
                 except json.JSONDecodeError as exc:
-                    raise ChatError(f"API returned invalid JSON: {raw[:500]}") from exc
+                    # 网关过载/重启时常常回一个 HTML 错误页（HTTP 200 +
+                    # <html>502 Bad Gateway</html>）。属暂时性故障，可重试。
+                    raise ChatError(
+                        f"API returned invalid JSON: {raw[:500]}", retryable=True
+                    ) from exc
             except ChatCancelled:
                 raise
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:1000]
                 self._check_cache_rejection(exc.code, detail, payload)
-                retry_after = exc.headers.get("Retry-After")
-                error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                # 重发同一份请求还可能成功的才重试：408/409/429 与 5xx。
-                # 其余 4xx（400 参数错、401/403 鉴权、404 模型不存在）重发
-                # 结果不会变，立刻报错 —— 否则 10 次重试白等 10 秒才看到它。
-                # 上下文超长虽然也是 400，它由 compact_history 的缩减循环处理
-                # （它自己 catch ChatError 再缩减重发），这里同样不该空转。
-                if exc.code not in (408, 409, 429) and exc.code < 500:
-                    raise error from exc
+                error = ChatError(
+                    f"HTTP {exc.code} from {url}: {detail}",
+                    retryable=_retryable_status(exc.code),
+                    retry_after=exc.headers.get("Retry-After"),
+                )
                 last_exc = exc
+            except ChatError as exc:
+                error, last_exc = exc, exc.__cause__ or exc
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, HTTPException) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ChatCancelled() from exc
-                error = ChatError(f"Cannot reach {url}: {getattr(exc, 'reason', exc)}")
+                error = ChatError(
+                    f"Cannot reach {url}: {getattr(exc, 'reason', exc)}",
+                    retryable=True,
+                )
                 last_exc = exc
 
-            if attempt == self.max_retries:
-                # 重试耗尽：保留最后一次的真实异常当 __cause__，不然只能看到
-                # 包装后的 ChatError，丢掉原始 errno/HTTPError 类型。
+            if not error.retryable or attempt == self.max_retries:
+                # 不可重试（重发结果不会变）或重试耗尽：都把最后一次的真实异常
+                # 留作 __cause__，不然只能看到包装后的 ChatError，丢掉原始
+                # errno/HTTPError 类型。
                 raise error from last_exc
-            delay = _retry_delay(retry_after, attempt)
+            delay = _retry_delay(error.retry_after)
             _center_event('retry', f'网络重试 {attempt+1} · 等待 {delay:.1f}s')
             print(f"[retry] {error}; retrying in {delay:.1f}s", file=sys.stderr)
             if cancel_event is None:
@@ -2344,7 +2364,6 @@ class BaseChatClient:
         for attempt in range(self.max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise ChatCancelled()
-            retry_after = None
             request = urllib.request.Request(
                 url, data=data, headers=headers, method="POST"
             )
@@ -2356,7 +2375,6 @@ class BaseChatClient:
                 raise
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:1000]
-                retry_after = exc.headers.get("Retry-After")
                 self._check_cache_rejection(exc.code, detail, payload)
                 if exc.code in (404, 405, 501) or (exc.code in (400, 422) and (
                     _unsupported_option(detail, 'stream') or _unsupported_option(detail, 'streaming')
@@ -2365,22 +2383,26 @@ class BaseChatClient:
                     raise StreamNotSupported(
                         f"HTTP {exc.code} from {url}: {detail}"
                     ) from exc
-                error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                # 同 _request：只有 408/409/429 与 5xx 重试，其余 4xx 立刻抛。
-                # （上面的 StreamNotSupported 降级是流式专属的结构判断，保留。）
-                if exc.code not in (408, 409, 429) and exc.code < 500:
-                    raise error from exc
+                error = ChatError(
+                    f"HTTP {exc.code} from {url}: {detail}",
+                    retryable=_retryable_status(exc.code),
+                    retry_after=exc.headers.get("Retry-After"),
+                )
                 last_exc = exc
+            except ChatError as exc:
+                error, last_exc = exc, exc.__cause__ or exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 error = ChatError(
-                    f"Cannot reach {url}: {getattr(exc, 'reason', exc)}"
+                    f"Cannot reach {url}: {getattr(exc, 'reason', exc)}",
+                    retryable=True,
                 )
                 last_exc = exc
 
-            if attempt == self.max_retries:
-                # 重试耗尽：保留最后一次的真实异常当 __cause__。
+            if not error.retryable or attempt == self.max_retries:
+                # 不可重试（重发结果不会变）或重试耗尽：保留最后一次的真实异常
+                # 当 __cause__。
                 raise error from last_exc
-            delay = _retry_delay(retry_after, attempt)
+            delay = _retry_delay(error.retry_after)
             _center_event('retry', f'网络重试 {attempt+1} · 等待 {delay:.1f}s')
             print(f"[retry] {error}; retrying in {delay:.1f}s", file=sys.stderr)
             # Sleep in slices so a stop request during the backoff is honoured
@@ -9676,11 +9698,21 @@ def run_connect_command(
     return client, connection
 
 
-def _retry_delay(retry_after: str | None, attempt: int) -> float:
+# 这几个 HTTP 状态码以外的 4xx 重发同一份请求结果不会变（参数错、鉴权、
+# 模型不存在），立刻报错；408 超时 / 409 冲突 / 429 限流与 5xx 是暂时性的。
+_RETRYABLE_STATUS = frozenset({408, 409, 429})
+
+
+def _retryable_status(code: int) -> bool:
+    """HTTP 状态码决定这个失败能不能靠重发同一份请求解决。"""
+    return code in _RETRYABLE_STATUS or code >= 500
+
+
+def _retry_delay(retry_after: str | None) -> float:
     """两次重试之间等多久：固定 1 秒。
 
     以前是 2**attempt 指数退避（上限 16 秒），重试 10 次光等就要 111 秒，用户
-    盯着一个必然失败的状态两分钟。现在不管第几次都 1 秒 —— 服务端明确给了
+    盯着一个必然失败的状态两分钟。现在每次都是 1 秒 —— 服务端明确给了
     ``Retry-After`` 时仍然听它的（那是 429 限流该等的时间），上限 60 秒。
     """
     if retry_after:

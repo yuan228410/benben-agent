@@ -152,7 +152,7 @@ class _Err(http.server.BaseHTTPRequestHandler):
 _err = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Err)
 _threading.Thread(target=_err.serve_forever, daemon=True).start()
 _retry_delay_was = agent._retry_delay
-agent._retry_delay = lambda retry_after, attempt: 0.0   # 别真等退避
+agent._retry_delay = lambda retry_after: 0.0   # 别真等退避
 try:
     # 400 参数错这类「重发结果不会变」的不该重试：只发一次就抛。
     _c = agent.ChatClient(f"http://127.0.0.1:{_err.server_port}/v1", "", "m",
