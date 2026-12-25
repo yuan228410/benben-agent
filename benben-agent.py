@@ -47212,6 +47212,7 @@ class _StreamMarkdownRenderer:
         self._carry: str | None = None
         self._in_fence = False
         self._table: list[str] = []
+        self._math: list[str] | None = None
         self._started = False
         self._blank_run = 0
 
@@ -47269,6 +47270,10 @@ class _StreamMarkdownRenderer:
         self._pending = ""
         if tail:
             out.append(self._handle_line(tail))
+        if self._math is not None:
+            # 未闭合的块级公式（回复被截断）：把已收到的部分渲染出来。
+            out.append(self._emit_rendered(_render_math_block("\n".join(self._math), self.color)))
+            self._math = None
         if self._table:
             out.append(self._flush_table())
         if self._carry is not None:
@@ -47290,6 +47295,18 @@ class _StreamMarkdownRenderer:
                 self._in_fence = False
                 return ""
             return self._emit_code(line)
+
+        if self._math is not None:
+            # 块级公式在收尾行之前不能定稿（终端不能回退重画），先攒着。
+            if re.search(r"\$\$\s*$", line):
+                tail = re.sub(r"\$\$\s*$", "", line)
+                if tail.strip():
+                    self._math.append(tail)
+                body = "\n".join(self._math)
+                self._math = None
+                return self._emit_rendered(_render_math_block(body, self.color))
+            self._math.append(line)
+            return ""
 
         if self._table:
             if not _ends_table(line):
@@ -47319,6 +47336,17 @@ class _StreamMarkdownRenderer:
             language = re.match(r"^\s*```(.*)$", carry).group(1).strip()
             out = self._emit_rendered(_style(language, DIM, self.color)) if language else ""
             return out + self._handle_line(line)
+
+        math = re.match(r"^\s*\$\$(.*)$", carry)
+        if math:
+            rest = math.group(1)
+            self._carry = None
+            if len(rest.strip()) >= 2 and re.search(r"\$\$\s*$", rest):
+                rendered = _render_math_block(rest.strip()[:-2], self.color)
+                out = self._emit_rendered(rendered) if rendered else ""
+                return out + self._handle_line(line)
+            self._math = [rest] if rest.strip() else []
+            return self._handle_line(line)
 
         self._carry = line
         return self._emit_rendered(_render_line(carry, self.color))
@@ -47666,6 +47694,453 @@ def _restore_escapes(text: str) -> str:
     return _ESCAPE_RE.sub(lambda match: chr(ord(match.group(0)) - _ESCAPE_BASE), text)
 
 
+# ---- 公式：LaTeX → Unicode 近似 ------------------------------------------ #
+# 终端画不出排版公式（分数、根号、矩阵），能给的是「能读」的近似：希腊字母与
+# 常见符号换成 Unicode、上下标尽量用 Unicode 上下标字符、分式写成 a/b、根号
+# 写成 √x。认不出的命令输出它的名字，不让整段公式消失。
+_MATH_UNICODE = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ϵ",
+    "varepsilon": "ε", "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ",
+    "iota": "ι", "kappa": "κ", "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ",
+    "omicron": "ο", "pi": "π", "varpi": "ϖ", "rho": "ρ", "varrho": "ϱ",
+    "sigma": "σ", "varsigma": "ς", "tau": "τ", "upsilon": "υ", "phi": "ϕ",
+    "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ",
+    "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ", "Phi": "Φ", "Psi": "Ψ",
+    "Omega": "Ω",
+    "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠",
+    "approx": "≈", "equiv": "≡", "sim": "∼", "simeq": "≃", "propto": "∝",
+    "ll": "≪", "gg": "≫", "in": "∈", "notin": "∉", "ni": "∋",
+    "subset": "⊂", "subseteq": "⊆", "supset": "⊃", "supseteq": "⊇",
+    "cup": "∪", "cap": "∩", "emptyset": "∅", "varnothing": "∅",
+    "forall": "∀", "exists": "∃", "neg": "¬", "land": "∧", "lor": "∨",
+    "wedge": "∧", "vee": "∨", "times": "×", "cdot": "·", "div": "÷",
+    "pm": "±", "mp": "∓", "ast": "∗",
+    "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
+    "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "mapsto": "↦",
+    "uparrow": "↑", "downarrow": "↓", "partial": "∂", "nabla": "∇",
+    "infty": "∞", "angle": "∠", "perp": "⊥", "parallel": "∥", "circ": "∘",
+    "degree": "°", "oplus": "⊕", "otimes": "⊗", "sum": "∑", "prod": "∏",
+    "int": "∫", "oint": "∮", "ldots": "…", "cdots": "⋯", "vdots": "⋮",
+    "ddots": "⋱", "dots": "…", "lVert": "‖", "rVert": "‖", "lvert": "|",
+    "rvert": "|", "vert": "|", "langle": "⟨", "rangle": "⟩",
+    "lbrace": "{", "rbrace": "}",
+}
+_MATH_DELIMITERS = {
+    "{": "{", "}": "}", "|": "‖", "lVert": "‖", "rVert": "‖",
+    "langle": "⟨", "rangle": "⟩", "lbrace": "{", "rbrace": "}",
+    "vert": "|", "lvert": "|", "rvert": "|",
+}
+_MATH_ACCENTS = {
+    "vec": "\u20d7", "hat": "\u0302", "widehat": "\u0302", "bar": "\u0304",
+    "overline": "\u0305", "tilde": "\u0303", "widetilde": "\u0303",
+    "dot": "\u0307", "ddot": "\u0308", "check": "\u030c", "breve": "\u0306",
+}
+_MATH_ENVIRONMENTS = {
+    "matrix": ("", ""), "pmatrix": ("(", ")"), "bmatrix": ("[", "]"),
+    "Bmatrix": ("{", "}"), "vmatrix": ("|", "|"), "Vmatrix": ("‖", "‖"),
+    "cases": ("{", ""), "aligned": ("", ""), "align": ("", ""),
+    "alignat": ("", ""), "gathered": ("", ""), "array": ("", ""),
+    "split": ("", ""), "eqnarray": ("", ""), "flalign": ("", ""),
+}
+# 按 & 对齐的环境（LaTeX 的对齐点）：列右/左交替对齐，块级时一行一行排。
+_MATH_ALIGNED_ENVIRONMENTS = frozenset({
+    "aligned", "align", "alignat", "split", "eqnarray", "flalign",
+})
+# 终端里运算符两侧留空格才读得下去（LaTeX 数学模式把它们全吐掉）。
+# 一元正负号由 sequence 判断：行首的符号不加空格。
+_MATH_SPACED_SYMBOLS = frozenset({
+    "le", "leq", "ge", "geq", "ne", "neq", "approx", "equiv", "sim",
+    "simeq", "propto", "ll", "gg", "in", "notin", "ni", "subset",
+    "subseteq", "supset", "supseteq", "cup", "cap", "times", "cdot",
+    "div", "pm", "mp", "to", "rightarrow", "leftarrow", "leftrightarrow",
+    "Rightarrow", "Leftarrow", "Leftrightarrow", "mapsto", "oplus", "otimes",
+})
+_MATH_OPERATOR_CHARS = {"-": "−", "*": "∗"}
+_MATH_FUNCTIONS = frozenset({
+    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "log", "ln", "lg", "exp", "lim", "max", "min",
+    "sup", "inf", "det", "dim", "gcd", "arg", "mod", "Pr",
+})
+# Unicode 上下标：只有整段都映射得上时才用，否则退回 ^ / _ 写法。
+_MATH_SUBSCRIPT = {
+    **{str(d): chr(0x2080 + d) for d in range(10)},
+    "+": "\u208a", "-": "\u208b", "=": "\u208c", "(": "\u208d", ")": "\u208e",
+    "a": "\u2090", "e": "\u2091", "o": "\u2092", "x": "\u2093",
+    "h": "\u2095", "k": "\u2096", "l": "\u2097", "m": "\u2098",
+    "n": "\u2099", "p": "\u209a", "s": "\u209b", "t": "\u209c",
+    "i": "\u1d62", "j": "\u2c7c", "r": "\u1d63", "u": "\u1d64", "v": "\u1d65",
+    "−": "\u208b",
+}
+_MATH_SUPERSCRIPT = {
+    "0": "\u2070", "1": "\u00b9", "2": "\u00b2", "3": "\u00b3",
+    "4": "\u2074", "5": "\u2075", "6": "\u2076", "7": "\u2077",
+    "8": "\u2078", "9": "\u2079", "+": "\u207a", "-": "\u207b",
+    "=": "\u207c", "(": "\u207d", ")": "\u207e", "n": "\u207f", "i": "\u2071",
+    "a": "\u1d43", "b": "\u1d47", "c": "\u1d9c", "d": "\u1d48", "e": "\u1d49",
+    "f": "\u1da0", "g": "\u1d4d", "h": "\u02b0", "j": "\u02b2", "k": "\u1d4f",
+    "l": "\u02e1", "m": "\u1d50", "o": "\u1d52", "p": "\u1d56", "r": "\u02b3",
+    "s": "\u02e2", "t": "\u1d57", "u": "\u1d58", "v": "\u1d5b", "w": "\u02b7",
+    "x": "\u02e3", "y": "\u02b8", "z": "\u1dbb", "−": "\u207b",
+}
+
+
+def _align_math_rows(grid: "list[list[str]]") -> str:
+    """把 ``aligned`` 类环境的单元格按列对齐（偶数列右对齐、奇数列左对齐）。
+
+    终端排不了真公式，但多行推导的 ``=`` 能对成一条直线：每列取最宽的宽度
+    补空格。行尾空格与对齐点两侧多余的空格去掉。
+    """
+    width = max((len(row) for row in grid), default=0)
+    sizes = [0] * width
+    for row in grid:
+        for index, cell in enumerate(row):
+            sizes[index] = max(sizes[index], _display_width(cell))
+    lines: list[str] = []
+    for row in grid:
+        parts: list[str] = []
+        for index, cell in enumerate(row):
+            pad = sizes[index] - _display_width(cell)
+            if index % 2 == 0:
+                parts.append(" " * pad + cell)
+            else:
+                parts.append(cell)
+        lines.append(" ".join(part for part in parts if part).rstrip())
+    return "\n".join(lines)
+
+
+def _render_math_text(tex: str, multiline: bool = False) -> str:
+    """Render a LaTeX fragment as a readable Unicode approximation.
+
+    ``multiline`` 为真时（块级公式）``aligned`` 类环境按列对齐、一行一行
+    输出；行内公式用不了换行，仍然压成单行。
+    """
+    source = str(tex or "")
+
+    def render_segment(text: str) -> str:
+        pos = 0
+        size = len(text)
+
+        def skip_space() -> None:
+            nonlocal pos
+            while pos < size and text[pos].isspace():
+                pos += 1
+
+        def raw_group() -> str:
+            nonlocal pos
+            depth = 0
+            start = pos + 1
+            while pos < size:
+                char = text[pos]
+                if char == "\\":
+                    pos += 2
+                    continue
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        inner = text[start:pos]
+                        pos += 1
+                        return inner
+                pos += 1
+            return text[start:]
+
+        def argument() -> str:
+            skip_space()
+            if pos >= size:
+                return ""
+            if text[pos] == "{":
+                return render_segment(raw_group())
+            return atom()
+
+        def script(kind: str, body: str) -> str:
+            table = _MATH_SUBSCRIPT if kind == "_" else _MATH_SUPERSCRIPT
+            mapped = "".join(table.get(char, "") for char in body)
+            if body and len(mapped) == len(body):
+                return mapped
+            return kind + (body if len(body) == 1 else "(" + body + ")")
+
+        def command() -> str:
+            nonlocal pos
+            pos += 1
+            if pos >= size:
+                return ""
+            if not text[pos].isalpha():
+                char = text[pos]
+                pos += 1
+                if char in (",", ":", ";", " "):
+                    return " "
+                if char == "!":
+                    return ""
+                if char == "\\":
+                    return " "
+                return _MATH_DELIMITERS.get(char, char)
+            start = pos
+            while pos < size and text[pos].isalpha():
+                pos += 1
+            name = text[start:pos]
+            if name in ("frac", "dfrac", "tfrac"):
+                top, bottom = argument(), argument()
+                wrap = lambda part: part if len(part) <= 1 or part.isalnum() else "(" + part + ")"
+                return wrap(top) + "/" + wrap(bottom)
+            if name in ("binom", "dbinom", "tbinom"):
+                return "C(" + argument() + ", " + argument() + ")"
+            if name == "sqrt":
+                skip_space()
+                index_text = ""
+                if pos < size and text[pos] == "[":
+                    close = text.find("]", pos + 1)
+                    if close > 0:
+                        index_text = render_segment(text[pos + 1:close])
+                        pos = close + 1
+                    else:
+                        pos = size
+                body = argument()
+                prefix = _MATH_SUPERSCRIPT.get(index_text) if index_text else ""
+                if not prefix and index_text:
+                    prefix = "^" + index_text
+                return (prefix or "") + "√" + (body if len(body) <= 1 else "(" + body + ")")
+            if name in ("underbrace", "overbrace", "overset", "underset", "stackrel"):
+                # 终端画不出花括号/上下堆叠：\underbrace{a+b}_{n} 渲染成 (a + b)ₙ
+                # ——括号保住「这是一组」的语义，后随的 _{n} / ^{k} 由 sequence
+                # 接在后面。\overset{上}{基} 同理接在基后面当上标。
+                if name in ("overset", "underset", "stackrel"):
+                    top = argument()
+                    base = argument()
+                    kind = "_" if name == "underset" else "^"
+                    # 运算符两侧的空格要留在外面：\stackrel{!}{=} → " =^! "，
+                    # 不能变成 " = ^!" 那种难看的样子。
+                    spaced = base.startswith(" ") and base.endswith(" ")
+                    core = base.strip() if spaced else base
+                    combined = core + script(kind, top)
+                    return (" " + combined + " ") if spaced else combined
+                body = argument()
+                if not body:
+                    return ""
+                return body if len(body) <= 1 or body.isalnum() else "(" + body + ")"
+            if name in ("mathbf", "mathit", "boldsymbol", "bm", "mathbb", "mathcal"):
+                skip_space()
+                if pos < size and text[pos] == "{":
+                    return render_segment(raw_group())
+                if pos < size:
+                    char = text[pos]
+                    pos += 1
+                    return char
+                return ""
+            if name in ("text", "textrm", "mbox", "operatorname", "mathrm"):
+                skip_space()
+                if pos < size and text[pos] == "{":
+                    return raw_group()
+                if pos < size:
+                    char = text[pos]
+                    pos += 1
+                    return char
+                return ""
+            if name in ("left", "right"):
+                skip_space()
+                if pos < size and text[pos] == "\\":
+                    pos += 1
+                    start = pos
+                    while pos < size and text[pos].isalpha():
+                        pos += 1
+                    if pos > start:
+                        return _MATH_DELIMITERS.get(text[start:pos], "")
+                    if pos < size:
+                        char = text[pos]
+                        pos += 1
+                        return _MATH_DELIMITERS.get(char, char)
+                    return ""
+                if pos < size:
+                    char = text[pos]
+                    pos += 1
+                    return "" if char == "." else _MATH_DELIMITERS.get(char, char)
+                return ""
+            if name == "begin":
+                skip_space()
+                env = raw_group() if pos < size and text[pos] == "{" else ""
+                close_tag = "\\end{" + env + "}"
+                at = text.find(close_tag, pos)
+                body = text[pos:at] if at >= 0 else text[pos:]
+                pos = at + len(close_tag) if at >= 0 else size
+                grid: list[list[str]] = []
+                for row in re.split(r"\\\\", body):
+                    if not row.strip():
+                        continue
+                    grid.append([render_segment(cell).strip() for cell in row.split("&")])
+                pair = _MATH_ENVIRONMENTS.get(env, ("", ""))
+                if multiline and env in _MATH_ALIGNED_ENVIRONMENTS and grid:
+                    # 终端排不了真公式，但能对齐：把 & 两边的列补空格对成直线。
+                    return pair[0] + _align_math_rows(grid) + pair[1]
+                # 行内时压成一行：矩阵用 ``a, b; c, d``，aligned/cases 的列本来
+                # 就是挨着的（x = 1），用空格接、不插逗号。
+                joiner = " " if env in _MATH_ALIGNED_ENVIRONMENTS or env == "cases" else ", "
+                rows = [joiner.join(part for part in cells if part) for cells in grid]
+                return pair[0] + "; ".join(rows) + pair[1]
+            if name == "end":
+                skip_space()
+                if pos < size and text[pos] == "{":
+                    raw_group()
+                return ""
+            if name in ("limits", "nolimits", "displaystyle", "textstyle", "scriptstyle"):
+                return ""
+            if name == "quad":
+                return " "
+            if name == "qquad":
+                return "  "
+            if name in _MATH_ACCENTS:
+                body = argument()
+                return body + _MATH_ACCENTS[name] if body else ""
+            symbol = _MATH_UNICODE.get(name)
+            if symbol is not None:
+                if name in _MATH_SPACED_SYMBOLS:
+                    return " " + symbol + " "
+                return symbol
+            # 认不出的命令：输出名字，别让整段公式消失。
+            return name
+
+        def atom() -> str:
+            nonlocal pos
+            char = text[pos]
+            if char == "\\":
+                return command()
+            if char == "{":
+                return render_segment(raw_group())
+            if char == "'":
+                pos += 1
+                return "′"
+            pos += 1
+            if char in "+-<>=*":
+                return " " + _MATH_OPERATOR_CHARS.get(char, char) + " "
+            return char
+
+        def sequence() -> str:
+            nonlocal pos
+            parts: list[str] = []
+            while pos < size:
+                skip_space()
+                if pos >= size:
+                    break
+                if text[pos] == "}":
+                    break
+                piece = atom()
+                is_function = piece in _MATH_FUNCTIONS
+                sub = sup = None
+                while True:
+                    skip_space()
+                    if pos < size and text[pos] == "_" and sub is None:
+                        pos += 1
+                        sub = argument()
+                        continue
+                    if pos < size and text[pos] == "^" and sup is None:
+                        pos += 1
+                        sup = argument()
+                        continue
+                    break
+                if sub is not None:
+                    piece += script("_", sub)
+                if sup is not None:
+                    piece += script("^", sup)
+                if is_function and sup is None:
+                    # \sin x 要读成 sin x；\sin^2\theta 不加（sup 存在）。
+                    piece += " "
+                if piece.strip() in ("−", "∗", "+") and (
+                    not parts or parts[-1].endswith(" ")
+                ):
+                    # 行首或紧跟运算符的 +/- 是一元符号，不加两侧空格。
+                    piece = piece.strip()
+                parts.append(piece)
+            joined = "".join(parts)
+            if "\n" in joined:
+                # aligned 类环境的多行结果用空格当对齐填充，压掉连续空格
+                # 等号就对不齐了；含换行时原样返回。
+                return joined
+            return re.sub(r"  +", " ", joined)
+
+        return sequence()
+
+    try:
+        return render_segment(source)
+    except (IndexError, ValueError):  # 半截公式（流式中途）也不能让渲染炸掉
+        return source
+
+
+# 公式占位符跟行内代码占位符一样，落在 PUA 里、紧接在转义区间之后。
+_MATH_PLACEHOLDER_BASE = 0xE200
+
+
+def _extract_math_spans(text: str, maths: list[str]) -> str:
+    """把 $...$ / $$...$$ 换成占位符，渲染好的公式存进 maths。
+
+    必须在强调解析之前做：LaTeX 的下标 `_` 会被 `_..._` 斜体规则当成定界符
+    吃掉（``\\mathbf{r}_{sat}`` 会变成 ``\\mathbf{r}{sat}``），``*`` 同理。
+    货币不算公式：``$`` 后紧跟空白、``$`` 前是空白、或收尾 ``$`` 后紧跟数字，
+    都不配对，原样吐出那个美元符。找不到配对也一样原样输出。
+    """
+    if "$" not in text:
+        return text
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != "$":
+            out.append(char)
+            index += 1
+            continue
+        if index > 0 and text[index - 1] == "\\":
+            out.append(char)
+            index += 1
+            continue
+        display = index + 1 < length and text[index + 1] == "$"
+        opening = 2 if display else 1
+        cursor = index + opening
+        close = -1
+        while cursor < length:
+            probe = text[cursor]
+            if probe == "\\":
+                cursor += 2
+                continue
+            if probe != "$":
+                cursor += 1
+                continue
+            if display:
+                if cursor + 1 < length and text[cursor + 1] == "$":
+                    close = cursor
+                    break
+                cursor += 1
+                continue
+            body = text[index + 1:cursor]
+            if (
+                body
+                and not body[0].isspace()
+                and not body[-1].isspace()
+                and not (cursor + 1 < length and text[cursor + 1].isdigit())
+            ):
+                close = cursor
+                break
+            cursor += 1
+        if close < 0:
+            out.append(char)
+            index += 1
+            continue
+        tex = text[index + opening:close]
+        maths.append(_render_math_text(tex))
+        out.append(chr(_MATH_PLACEHOLDER_BASE + len(maths) - 1))
+        index = close + opening
+    return "".join(out)
+
+
+def _render_math_block(text: str, color: bool) -> str:
+    """块级公式：转成 Unicode 近似并按代码块缩进，终端不做排版。"""
+    # 只剥行首行尾的空行：aligned 的对齐靠第一行的左填充，``strip()`` 会把
+    # 它削掉，等号就对不齐了。
+    rendered = _render_math_text(text, multiline=True).strip("\n")
+    if not rendered.strip():
+        return ""
+    return "\n".join("    " + line.rstrip() for line in rendered.split("\n"))
+
+
 def _inline_markdown(text: str, color: bool) -> str:
     text = _sanitize(text)
     text = _protect_escapes(text)
@@ -47790,11 +48265,16 @@ def _inline(text: str, color: bool) -> str:
     """
     codes: list[str] = []
     text = _extract_code_spans(text, codes, color)
+    # 公式跟行内代码一样先占位再还原：LaTeX 的 ``_`` 会被斜体规则吃掉。
+    maths: list[str] = []
+    text = _extract_math_spans(text, maths)
     text = _inline_markdown(text, color)
     # Placeholders are one char each and cannot be split by emphasis parsing,
     # so putting the styled text back is a plain substitution.
     for index, rendered in enumerate(codes):
         text = text.replace(chr(_CODE_PLACEHOLDER_BASE + index), rendered)
+    for index, rendered in enumerate(maths):
+        text = text.replace(chr(_MATH_PLACEHOLDER_BASE + index), rendered)
     return text
 
 
@@ -48096,6 +48576,32 @@ def render_markdown(text: str, color: bool = True) -> str:
                 output.append(_style(language, DIM, color))
             for code_line in code:
                 output.append(_style("    " + code_line, CYAN, color) if color else "    " + code_line)
+            continue
+
+        math = re.match(r"^\s*\$\$(.*)$", line)
+        if math:
+            # 块级公式：单行 $$ ... $$，或者 $$ 开头、后续行直到以 $$ 结尾。
+            body: list[str] = []
+            rest = math.group(1)
+            if len(rest.strip()) >= 2 and re.search(r"\$\$\s*$", rest):
+                body.append(rest.strip()[:-2])
+                index += 1
+            else:
+                if rest.strip():
+                    body.append(rest)
+                index += 1
+                while index < len(lines):
+                    if re.search(r"\$\$\s*$", lines[index]):
+                        tail = re.sub(r"\$\$\s*$", "", lines[index])
+                        if tail.strip():
+                            body.append(tail)
+                        index += 1
+                        break
+                    body.append(lines[index])
+                    index += 1
+            rendered_math = _render_math_block("\n".join(body), color)
+            if rendered_math:
+                output.append(rendered_math)
             continue
 
         if (
@@ -50964,6 +51470,49 @@ option { background: var(--surface); color: var(--text); }
 .msg.user.markdown th { background: var(--hover-2); }
 .msg.user.markdown a { color: var(--accent); }
 .msg.user.markdown hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+/* 公式：块级公式单独一行、横向可滚（长公式不能把气泡撑破）；行内公式
+   跟着正文大小。MathML 由 renderMathML 生成，浏览器原生渲染，不加载字体。
+   字体栈里必须是数学字体：Chrome 只在数学字体上拉伸括号/根号，回退到普通
+   拉丁字体时矩阵括号会停在单行高度（Linux 上尤其明显）。 */
+.math-block { margin: 8px 0; overflow-x: auto; overflow-y: hidden; }
+.math-block > math { display: block; }
+.msg math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "XITS Math",
+    "DejaVu Math TeX Gyre", math;
+  font-size: 1.05em;
+}
+/* \underbrace / \overbrace 的花括号。MathML Core 不做水平拉伸（Chrome 连
+   ^ ¯ → 这些都不拉），⏟ / ⏞ 字符也拉不开，所以用三段拼：两端用 border 出
+   上翘的钩，中尖用 mask 画一个向下的尖角（\overbrace 时整体翻转），中间的
+   直线段随宽度伸缩。颜色跟 currentColor 走，深色主题下也看得见。
+
+   布局用绝对定位，不用 flex：<mtext> 在 MathML 里 Firefox 不按 flex 规则分
+   配宽度——三个子项被均分成三等份，花括号就变成三段等宽、中尖跑到侧边。
+   display:table 与 inline-block + calc 在 mtext 里同样不灵（前者宽度塌成 0，
+   后者 calc 算错）。绝对定位在 Chrome 上完全正常、Firefox 上形状对但
+   mtext 宽度略宽于基（MathML 里给 mtext 算 100% 宽的口径不同）。
+   浏览器检测（Firefox 原生支持 ⏟ 水平拉伸）试过：形状对，但拉长后尖角
+   被压扁，反而更难看，所以不按浏览器分支。 */
+.math-brace { position: relative; display: block; width: 100%; height: .52em; }
+.math-brace > i {
+  position: absolute; bottom: 0; height: .40em;
+  border-bottom: 1.5px solid currentColor;
+}
+.math-brace > i:first-child {
+  left: 0; right: calc(50% + .23em);
+  border-left: 1.5px solid currentColor; border-bottom-left-radius: .40em;
+}
+.math-brace > i:last-child {
+  right: 0; left: calc(50% + .23em);
+  border-right: 1.5px solid currentColor; border-bottom-right-radius: .40em;
+}
+.math-brace > i.c {
+  left: 50%; margin-left: -.23em; width: .46em; height: .46em;
+  border: 0; background-color: currentColor;
+  -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0.6 0.6 L5 9.4 L9.4 0.6" fill="none" stroke="black" stroke-width="1.7"/></svg>') no-repeat center/100% 100%;
+  mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0.6 0.6 L5 9.4 L9.4 0.6" fill="none" stroke="black" stroke-width="1.7"/></svg>') no-repeat center/100% 100%;
+}
+.math-brace.up { transform: scaleY(-1); }
 .lazy-image { display: block; margin-top: 6px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); text-align: left; }
 .msg-images { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
 .msg-images img.generated { display: block; max-width: 100%; max-height: 420px; border-radius: var(--r-md); border: 1px solid var(--border-strong); background: var(--surface-3); cursor: zoom-in; }
@@ -58404,6 +58953,521 @@ function splitInlineCode(text) {
 const INLINE_CODE_OPEN = "\u0000C";
 const INLINE_CODE_CLOSE = "\u0001";
 
+// ---- 公式：LaTeX → MathML ------------------------------------------------
+// 页面是离线单文件（不引 CDN，也没有静态资源路由），所以不能塞 KaTeX。
+// Chromium / Firefox / Safari 都原生支持 MathML Core（Chrome 109+），这里
+// 只做「LaTeX 子集 → MathML」的转换：希腊字母与常用符号、上下标、分式、
+// 根式、粗体/文本、\left...\right、求和积分（display 下上下限堆叠）、
+// 重音、矩阵环境、间距。认不出的命令退化成它的名字——流式中途的公式本来
+// 就是半个，转换器绝不能抛错，整条气泡会跟着挂掉。
+const MATH_SYMBOLS = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε",
+  zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ",
+  lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", omicron: "ο", pi: "π", varpi: "ϖ",
+  rho: "ρ", varrho: "ϱ", sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ",
+  phi: "ϕ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
+  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
+  Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+  le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠",
+  approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", propto: "∝",
+  ll: "≪", gg: "≫", in: "∈", notin: "∉", ni: "∋",
+  subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇",
+  cup: "∪", cap: "∩", emptyset: "∅", varnothing: "∅",
+  forall: "∀", exists: "∃", neg: "¬", land: "∧", lor: "∨", wedge: "∧", vee: "∨",
+  times: "×", cdot: "⋅", div: "÷", pm: "±", mp: "∓", ast: "∗",
+  to: "→", rightarrow: "→", leftarrow: "←", leftrightarrow: "↔",
+  Rightarrow: "⇒", Leftarrow: "⇐", Leftrightarrow: "⇔", mapsto: "↦",
+  uparrow: "↑", downarrow: "↓", partial: "∂", nabla: "∇", infty: "∞",
+  angle: "∠", perp: "⊥", parallel: "∥", circ: "∘", degree: "°",
+  oplus: "⊕", otimes: "⊗", sum: "∑", prod: "∏", int: "∫", oint: "∮",
+  ldots: "…", cdots: "⋯", vdots: "⋮", ddots: "⋱", dots: "…",
+  lVert: "‖", rVert: "‖", lvert: "|", rvert: "|", vert: "|",
+  langle: "⟨", rangle: "⟩", lbrace: "{", rbrace: "}",
+};
+const MATH_IDENTIFIERS = new Set([
+  "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta",
+  "theta", "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron",
+  "pi", "varpi", "rho", "varrho", "sigma", "varsigma", "tau", "upsilon",
+  "phi", "varphi", "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda",
+  "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+]);
+const MATH_FUNCTIONS = new Set([
+  "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+  "sinh", "cosh", "tanh", "log", "ln", "lg", "exp", "lim", "max", "min",
+  "sup", "inf", "det", "dim", "gcd", "arg", "mod", "Pr",
+]);
+const MATH_BIGOPERATORS = new Set([
+  "sum", "prod", "coprod", "int", "oint", "bigcup", "bigcap", "lim",
+  "max", "min", "sup", "inf",
+]);
+// 独立公式里上下限要堆在算子正上下方（LaTeX 的 display 风格）。积分号在
+// LaTeX 里默认仍然侧置，所以不在此列。
+const MATH_UNDER_OPERATORS = new Set([
+  "sum", "prod", "coprod", "lim", "max", "min", "sup", "inf", "bigcup", "bigcap",
+]);
+const MATH_ACCENTS = {
+  vec: "→", hat: "^", widehat: "^", bar: "‾", overline: "‾", tilde: "~",
+  widetilde: "~", dot: "˙", ddot: "¨", check: "ˇ", breve: "˘",
+};
+// 定界符（括号类）。普通写法的括号**不做拉伸**，与 LaTeX 一致：MathML Core
+// 默认让 <mo> 里的括号跟着所在 mrow 一起长高，可一旦括号成了 ^T / _n 的底数
+//（写在 msup 里）它就拉不了——于是同一对括号一高一矮（(N-\hat N)^T 的 ) 就
+// 比 ( 矮一截）。要拉伸得写 \left( ... \right)，那条路径会包一层 mrow。
+const MATH_FENCES = new Set(["(", ")", "[", "]", "|", "‖", "⟨", "⟩", "{", "}"]);
+const MATH_ENVIRONMENTS = {
+  matrix: ["", ""], pmatrix: ["(", ")"], bmatrix: ["[", "]"],
+  Bmatrix: ["{", "}"], vmatrix: ["|", "|"], Vmatrix: ["‖", "‖"],
+  cases: ["{", ""], aligned: ["", ""], align: ["", ""], alignat: ["", ""],
+  gathered: ["", ""], array: ["", ""], split: ["", ""],
+  eqnarray: ["", ""], flalign: ["", ""],
+};
+// 按 & 对齐的环境（LaTeX 的对齐点）：列按 右/左 交替对齐。MathML Core
+// 已经不管 columnalign 属性（Chrome 实测无效），只能给单元格写 text-align。
+const MATH_ALIGNED_ENVIRONMENTS = new Set([
+  "aligned", "align", "alignat", "split", "eqnarray", "flalign",
+]);
+
+
+function renderMathML(tex, display) {
+  const source = String(tex == null ? "" : tex);
+  const escape = (value) => String(value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const OPERATORS = { "-": "−", "*": "∗", "+": "+", "=": "=", "<": "<", ">": ">" };
+
+  function parse(text) {
+    let i = 0;
+    const n = text.length;
+    const skipSpace = () => { while (i < n && /\s/.test(text[i])) i += 1; };
+
+    function rawGroup() {
+      let depth = 0;
+      const start = i + 1;
+      while (i < n) {
+        const c = text[i];
+        if (c === "\\") { i += 2; continue; }
+        if (c === "{") depth += 1;
+        else if (c === "}") {
+          depth -= 1;
+          if (depth === 0) { const inner = text.slice(start, i); i += 1; return inner; }
+        }
+        i += 1;
+      }
+      return text.slice(start);
+    }
+
+    // 一个「参数位置」必须是单个 MathML 元素：mfrac/msub 只接受固定个数的
+    // 子节点，把序列直接塞进去会变成 4 个子节点。多于一个原子时用 mrow 包住。
+    function asSingle(atoms) {
+      if (atoms.length === 1) return atoms[0];
+      return "<mrow>" + atoms.join("") + "</mrow>";
+    }
+
+    function groupAtoms() {
+      const inner = rawGroup();
+      return parse(inner);
+    }
+
+    function argument() {
+      skipSpace();
+      if (i >= n) return "";
+      if (text[i] === "{") return asSingle(groupAtoms());
+      return atomML();
+    }
+
+    function delimiterName(name) {
+      const map = {
+        lVert: "‖", rVert: "‖", vert: "|", lvert: "|", rvert: "|",
+        langle: "⟨", rangle: "⟩", lbrace: "{", rbrace: "}", "{": "{", "}": "}",
+      };
+      return map[name] !== undefined ? map[name] : "";
+    }
+
+    // 读 \left / \right 后面的定界符；"." 表示空定界符。
+    function readDelimiter() {
+      skipSpace();
+      if (i >= n) return "";
+      if (text[i] === "\\") {
+        i += 1;
+        let k = i;
+        while (k < n && /[a-zA-Z]/.test(text[k])) k += 1;
+        if (k > i) {
+          const word = text.slice(i, k);
+          i = k;
+          return delimiterName(word) || MATH_SYMBOLS[word] || "";
+        }
+        const ch = text[i];
+        i += 1;
+        if (ch === ".") return "";
+        return ch === "|" ? "‖" : ch;
+      }
+      const ch = text[i];
+      i += 1;
+      if (ch === ".") return "";
+      return ch;
+    }
+
+    // 从 from 起找配对的 \right（\left 嵌套时按层数配对），返回它的反斜杠位置。
+    function findRight(from) {
+      let depth = 0;
+      for (let p = from; p < n; p += 1) {
+        if (text[p] !== "\\") continue;
+        let k = p + 1;
+        while (k < n && /[a-zA-Z]/.test(text[k])) k += 1;
+        const word = text.slice(p + 1, k);
+        if (!word) { p = p + 1; continue; }   // \\ 之类的转义
+        if (word === "left") depth += 1;
+        else if (word === "right") {
+          if (depth === 0) return p;
+          depth -= 1;
+        }
+        p = k - 1;
+      }
+      return -1;
+    }
+
+    // 普通括号的配对：从 from 起找同一层的闭合括号，找不到返回 -1。
+    // 这样 ( ... ) 才能包成 mrow、按自己的内容拉伸（像 \left \right 那样），
+    // 而不会出现「同一对括号一个拉得开、一个被 ^T 拖进 msup 拉不开」。
+    function findCloseFence(from, open, close) {
+      let depth = 0;
+      for (let p = from; p < n; p += 1) {
+        const c = text[p];
+        if (c === "\\") {
+          let k = p + 1;
+          while (k < n && /[a-zA-Z]/.test(text[k])) k += 1;
+          p = (k > p + 1 ? k : p + 1) - 1;
+          continue;
+        }
+        if (c === open) depth += 1;
+        else if (c === close) {
+          if (depth === 0) return p;
+          depth -= 1;
+        }
+      }
+      return -1;
+    }
+
+    function commandML() {
+      i += 1;
+      if (i >= n) return "";
+      if (!/[a-zA-Z]/.test(text[i])) {
+        const ch = text[i];
+        i += 1;
+        if (ch === "," || ch === ":" || ch === ";" || ch === " ") return '<mspace width="0.2em"/>';
+        if (ch === "!") return "";
+        if (ch === "\\") return "";
+        if (ch === "{" || ch === "}") return '<mo stretchy="false">' + ch + "</mo>";
+        if (ch === "|") return '<mo stretchy="false">‖</mo>';
+        if (ch === "#" || ch === "%" || ch === "$" || ch === "&") return "<mo>" + escape(ch) + "</mo>";
+        return "<mo>" + escape(ch) + "</mo>";
+      }
+      let j = i;
+      while (j < n && /[a-zA-Z]/.test(text[j])) j += 1;
+      const name = text.slice(i, j);
+      i = j;
+
+      if (name === "frac" || name === "dfrac" || name === "tfrac") {
+        const numerator = argument();
+        const denominator = argument();
+        return "<mfrac>" + numerator + denominator + "</mfrac>";
+      }
+      if (name === "binom" || name === "dbinom" || name === "tbinom") {
+        const top = argument();
+        const bottom = argument();
+        return '<mrow><mo>(</mo><mfrac linethickness="0">' + top + bottom + "</mfrac><mo>)</mo></mrow>";
+      }
+      if (name === "sqrt") {
+        skipSpace();
+        let index = null;
+        if (text[i] === "[") {
+          const close = text.indexOf("]", i + 1);
+          const inner = close > 0 ? text.slice(i + 1, close) : "";
+          i = close > 0 ? close + 1 : n;
+          index = asSingle(parse(inner));
+        }
+        const body = argument();
+        if (index !== null) return "<mroot>" + body + index + "</mroot>";
+        return "<msqrt>" + body + "</msqrt>";
+      }
+      if (name === "underbrace" || name === "overbrace") {
+        // 括号本身：{body} 下面（\underbrace）或上面（\overbrace）挂一段花括号。
+        // 后面的 _{n} 由 sequence 接在 munder/mover 外面（见那里 stacked 的处理）。
+        const body = argument();
+        const up = name === "overbrace";
+        const brace = '<mtext class="math-brace' + (up ? " up" : "") +
+          '"><i></i><i class="c"></i><i></i></mtext>';
+        return (up ? "<mover>" : "<munder>") + body + brace +
+          (up ? "</mover>" : "</munder>");
+      }
+      if (name === "overset" || name === "underset" || name === "stackrel") {
+        const top = argument();
+        const bottom = argument();
+        const over = name !== "underset";
+        // \overset{上}{基} / \underset{下}{基}：先取「上面的那个」再取基。
+        return over
+          ? "<mover>" + bottom + top + "</mover>"
+          : "<munder>" + bottom + top + "</munder>";
+      }
+      if (name === "text" || name === "textrm" || name === "mbox") {
+        skipSpace();
+        const raw = text[i] === "{" ? rawGroup() : (text[i] || "");
+        if (text[i] !== "{") i += 1;
+        return "<mtext>" + escape(raw) + "</mtext>";
+      }
+      if (name === "operatorname" || name === "mathrm") {
+        skipSpace();
+        const raw = text[i] === "{" ? rawGroup() : (text[i] || "");
+        if (text[i] !== "{") i += 1;
+        return "<mi>" + escape(raw) + "</mi>";
+      }
+      if (name === "mathbf" || name === "boldsymbol" || name === "bm") {
+        const body = argument();
+        return '<mrow style="font-weight:bold">' + body + "</mrow>";
+      }
+      if (name === "mathit") return "<mrow>" + argument() + "</mrow>";
+      if (name === "left" || name === "right") {
+        // \left( ... \right) 要包成一层 mrow：括号在该 mrow 里拉伸（高度跟着
+        // 自己的内容走），而 \right) 之后的 ^T / _n 挂在这个 mrow 上，括号仍
+        // 是 mrow 的直接子节点、照常拉伸。以前左、右括号是两个散着的 <mo>，
+        // 谁被套进 msup 谁就拉不开。
+        skipSpace();
+        if (name === "right") return "";  // 配对由 \left 那一侧负责
+        const open = readDelimiter();
+        const end = findRight(i);
+        if (end < 0) {
+          return open ? '<mo stretchy="true">' + escape(open) + "</mo>" : "";
+        }
+        const inner = text.slice(i, end);
+        i = end + "\\right".length;
+        const close = readDelimiter();
+        return (
+          "<mrow>" +
+          (open ? '<mo stretchy="true" fence="true">' + escape(open) + "</mo>" : "") +
+          parse(inner).join("") +
+          (close ? '<mo stretchy="true" fence="true">' + escape(close) + "</mo>" : "") +
+          "</mrow>"
+        );
+      }
+      if (name === "begin") {
+        skipSpace();
+        const env = rawGroup();
+        const closeTag = "\\end{" + env + "}";
+        const at = text.indexOf(closeTag, i);
+        const body = at >= 0 ? text.slice(i, at) : text.slice(i);
+        i = at >= 0 ? at + closeTag.length : n;
+        const pair = MATH_ENVIRONMENTS[env] || ["", ""];
+        const aligned = MATH_ALIGNED_ENVIRONMENTS.has(env);
+        const rows = body.split(/\\\\/);
+        let table = "<mtable>";
+        for (const row of rows) {
+          if (!row.trim()) continue;
+          table += "<mtr>";
+          const cells = row.split("&");
+          for (let col = 0; col < cells.length; col += 1) {
+            const content = parse(cells[col]).join("");
+            // aligned 类：偶数列右对齐、奇数列左对齐，& 两侧才能对成一条直线。
+            // cases：每一列都左对齐（LaTeX 里就是左对齐的取值/条件两列）。
+            //
+            // Chrome 的 MathML 不认 columnalign（MathML Core 已删），text-align
+            // 只认 left、right 会被当成左对齐；右对齐只能靠 flex 推过去。flex
+            // 会把单元格的直接子节点变成 flex 项、吃掉 a + b 的数学间距，所以
+            // 先用 mrow 把整格内容包成一个项。
+            let style = "";
+            let cell = content;
+            if (aligned && col % 2 === 0) {
+              style = ' style="display:flex;justify-content:flex-end;align-items:center"';
+              cell = "<mrow>" + content + "</mrow>";
+            } else if (aligned || env === "cases") {
+              style = ' style="text-align:left"';
+            }
+            table += "<mtd" + style + ">" + cell + "</mtd>";
+          }
+          table += "</mtr>";
+        }
+        table += "</mtable>";
+        const inner = pair[0] || pair[1]
+          ? "<mrow>" + (pair[0] ? '<mo stretchy="true">' + escape(pair[0]) + "</mo>" : "") + table
+            + (pair[1] ? '<mo stretchy="true">' + escape(pair[1]) + "</mo>" : "") + "</mrow>"
+          : table;
+        return inner;
+      }
+      if (name === "end") { skipSpace(); if (text[i] === "{") rawGroup(); return ""; }
+      if (name === "limits" || name === "nolimits" || name === "displaystyle"
+          || name === "textstyle" || name === "scriptstyle") return "";
+      if (name === "quad") return '<mspace width="1em"/>';
+      if (name === "qquad") return '<mspace width="2em"/>';
+      if (Object.prototype.hasOwnProperty.call(MATH_ACCENTS, name)) {
+        const body = argument();
+        const accent = MATH_ACCENTS[name];
+        if (name === "overline" || name === "bar") return '<mover accent="true">' + body + "<mo>" + accent + "</mo></mover>";
+        if (name === "vec" || name === "hat" || name === "widehat" || name === "tilde"
+            || name === "widetilde" || name === "dot" || name === "ddot")
+          return '<mover accent="true">' + body + '<mo stretchy="false">' + accent + "</mo></mover>";
+        return '<mover accent="true">' + body + "<mo>" + accent + "</mo></mover>";
+      }
+      if (MATH_BIGOPERATORS.has(name)) {
+        const bigSymbol = MATH_SYMBOLS[name];
+        // movablelimits：display 风格下上下限堆到正上下方。积分号保持侧置。
+        const under = MATH_UNDER_OPERATORS.has(name) ? "true" : "false";
+        if (bigSymbol !== undefined) {
+          return '<mo largeop="true" movablelimits="' + under + '">' + escape(bigSymbol) + "</mo>";
+        }
+        return '<mo movablelimits="' + under + '">' + escape(name) + "</mo>";
+      }
+      const symbol = MATH_SYMBOLS[name];
+      if (symbol !== undefined) {
+        if (MATH_IDENTIFIERS.has(name)) return "<mi>" + symbol + "</mi>";
+        if (MATH_FENCES.has(symbol)) return '<mo stretchy="false">' + escape(symbol) + "</mo>";
+        return "<mo>" + escape(symbol) + "</mo>";
+      }
+      if (MATH_FUNCTIONS.has(name)) return "<mi>" + escape(name) + "</mi>";
+      return "<mi>" + escape(name) + "</mi>";
+    }
+
+    function atomML() {
+      const c = text[i];
+      if (c === "\\") return commandML();
+      // 普通 ( ... ) / [ ... ]：成对时包一层 mrow 让两个括号都按内容拉伸，
+      // 这样 ^T 挂上来也只影响整个 mrow，括号高度不会一半高一半矮。
+      if (c === "(" || c === "[") {
+        const close = c === "(" ? ")" : "]";
+        const end = findCloseFence(i + 1, c, close);
+        if (end >= 0) {
+          const inner = text.slice(i + 1, end);
+          i = end + 1;
+          return (
+            "<mrow>" +
+            '<mo stretchy="true" fence="true">' + escape(c) + "</mo>" +
+            parse(inner).join("") +
+            '<mo stretchy="true" fence="true">' + escape(close) + "</mo>" +
+            "</mrow>"
+          );
+        }
+      }
+      if (c === "{") return "<mrow>" + groupAtoms().join("") + "</mrow>";
+      if (/[0-9]/.test(c)) {
+        let j = i;
+        while (j < n && /[0-9.]/.test(text[j])) j += 1;
+        const value = text.slice(i, j);
+        i = j;
+        return "<mn>" + escape(value) + "</mn>";
+      }
+      if (/[a-zA-Z]/.test(c)) {
+        i += 1;
+        return "<mi>" + escape(c) + "</mi>";
+      }
+      if (c === "'") { i += 1; return "<mo>′</mo>"; }
+      if (c === "~") { i += 1; return '<mspace width="0.3em"/>'; }
+      if (c === "&") { i += 1; return '<mspace width="0.5em"/>'; }
+      i += 1;
+      const mapped = OPERATORS[c] !== undefined ? OPERATORS[c] : c;
+      // 普通写法的括号不拉伸（MathML Core 默认会拉，导致 ^T 跟着的 ) 拉不了
+      // 而它的另一半拉得开，两边就不一样高）。要拉伸用 \left( ... \right)。
+      if (MATH_FENCES.has(mapped)) return '<mo stretchy="false">' + escape(mapped) + "</mo>";
+      return "<mo>" + escape(mapped) + "</mo>";
+    }
+
+    function html() {
+      const out = [];
+      while (i < n) {
+        skipSpace();
+        if (i >= n) break;
+        if (text[i] === "}") break;
+        let atom = atomML();
+        let sub = null;
+        let sup = null;
+        for (;;) {
+          skipSpace();
+          if (text[i] === "_" && sub === null) { i += 1; sub = argument(); continue; }
+          if (text[i] === "^" && sup === null) { i += 1; sup = argument(); continue; }
+          break;
+        }
+        // 大算子（display 下）和 \underbrace/\overbrace 的下标都堆在正下方/正上方。
+        // 括号已经是一个 munder/mover 了，再挂下标要再套一层 munder/mover，
+        // 不能退化成 msub（那会把 n 放到右下角，指向不明）。
+        const braceBase = /^<(munder|mover)/.test(atom);
+        const stacked = braceBase || (display && /movablelimits="true"/.test(atom));
+        if (sub !== null && sup !== null) {
+          atom = stacked
+            ? "<munderover>" + atom + sub + sup + "</munderover>"
+            : "<msubsup>" + atom + sub + sup + "</msubsup>";
+        } else if (sub !== null) {
+          atom = stacked ? "<munder>" + atom + sub + "</munder>" : "<msub>" + atom + sub + "</msub>";
+        } else if (sup !== null) {
+          atom = stacked ? "<mover>" + atom + sup + "</mover>" : "<msup>" + atom + sup + "</msup>";
+        }
+        out.push(atom);
+      }
+      return out;
+    }
+
+    return html();
+  }
+
+  let body = "";
+  try {
+    body = parse(source).join("");
+  } catch (err) {
+    body = '<mtext>' + escape(source) + "</mtext>";
+  }
+  return '<math display="' + (display ? "block" : "inline") + '"><mrow>' + body + "</mrow></math>";
+}
+
+// 行内公式和行内代码一样，先换成不透明占位符，等强调解析完再换回来：
+// 否则 $a*b$ 里的星号会被 ** 规则吃掉，$x_1$ 的下划线会被 _ 规则吃掉。
+const INLINE_MATH_OPEN = "\u0000M";
+const INLINE_MATH_CLOSE = "\u0001";
+
+function unescapeHtml(text) {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+// 把文本里的 $...$ / $$...$$ 抽成占位符，MathML 存进 maths。
+// 货币要留着：$5 到 $10 这种不算公式——开头 $ 后面紧跟空白、结尾 $ 前面
+// 是空白、或者收尾 $ 后面紧跟数字，都不配对。找不到配对就原样吐出那个 $。
+function extractInlineMath(text, maths) {
+  if (text.indexOf("$") < 0) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== "$") { out += ch; i += 1; continue; }
+    if (i > 0 && text[i - 1] === "\\") { out += ch; i += 1; continue; }
+    const display = text[i + 1] === "$";
+    const open = display ? 2 : 1;
+    let close = -1;
+    let j = i + open;
+    while (j < text.length) {
+      const c = text[j];
+      if (c === "\\") { j += 2; continue; }
+      if (c !== "$") { j += 1; continue; }
+      if (display) {
+        if (text[j + 1] === "$") { close = j; break; }
+        j += 1;
+        continue;
+      }
+      const body = text.slice(i + 1, j);
+      if (body && !/^\s/.test(body) && !/\s$/.test(body) && !/[0-9]/.test(text[j + 1] || "")) {
+        close = j;
+        break;
+      }
+      j += 1;
+    }
+    if (close < 0) { out += ch; i += 1; continue; }
+    const tex = unescapeHtml(text.slice(i + open, close));
+    maths.push(renderMathML(tex, display));
+    out += INLINE_MATH_OPEN + (maths.length - 1) + INLINE_MATH_CLOSE;
+    i = close + open;
+  }
+  return out;
+}
+
+
 function renderInline(text) {
   if (text.indexOf("\u0000") >= 0) {
     // 文本里本来就有 NUL，占位符方案不安全，退回“只处理行内代码”的老行为
@@ -58419,7 +59483,9 @@ function renderInline(text) {
       return INLINE_CODE_OPEN + (codes.length - 1) + INLINE_CODE_CLOSE;
     })
     .join("");
-  const html = flat
+  const maths = [];
+  const marked = extractInlineMath(flat, maths);
+  const html = marked
     .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, alt, src) => {
       const url = safeImage(src);
       return url ? '<img src="' + url + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer">' : match;
@@ -58433,10 +59499,15 @@ function renderInline(text) {
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  return html.replace(
-    /\u0000C(\d+)\u0001/g,
-    (match, index) => codes[Number(index)] || match
-  );
+  return html
+    .replace(
+      /\u0000C(\d+)\u0001/g,
+      (match, index) => codes[Number(index)] || match
+    )
+    .replace(
+      /\u0000M(\d+)\u0001/g,
+      (match, index) => maths[Number(index)] || match
+    );
 }
 
 // 引用块里的内容单独处理：纯文本行沿用原来的渲染方式（与改动前输出一致），
@@ -58507,6 +59578,7 @@ function renderMarkdown(text) {
     const line = lines[index];
     return /^\s*```/.test(line)
       || /^#{1,6}\s+/.test(line)
+      || /^\s*\$\$/.test(line)
       || /^\s*>\s?/.test(line)
       || /^\s*[-*+]\s+/.test(line)
       || /^\s*\d+[.)]\s+/.test(line)
@@ -58524,6 +59596,30 @@ function renderMarkdown(text) {
       while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { code.push(lines[i]); i++; }
       if (i < lines.length) i++;
       output.push("<pre><code" + (lang ? ' class="lang-' + escapeHtml(lang) + '"' : "") + ">" + escapeHtml(code.join("\n")) + "</code></pre>");
+      continue;
+    }
+    if ((match = line.match(/^\s*\$\$(.*)$/))) {
+      // 块级公式：单行 $$ ... $$，或者 $$ 开头、后续行直到以 $$ 结尾的那一行。
+      const body = [];
+      let rest = match[1];
+      if (rest.trim().length >= 2 && /\$\$\s*$/.test(rest)) {
+        body.push(rest.trim().slice(0, -2));
+        i++;
+      } else {
+        if (rest.trim()) body.push(rest);
+        i++;
+        while (i < lines.length) {
+          if (/\$\$\s*$/.test(lines[i])) {
+            const tail = lines[i].replace(/\$\$\s*$/, "");
+            if (tail.trim()) body.push(tail);
+            i++;
+            break;
+          }
+          body.push(lines[i]);
+          i++;
+        }
+      }
+      output.push('<div class="math-block">' + renderMathML(body.join("\n"), true) + "</div>");
       continue;
     }
     if ((match = line.match(/^(#{1,6})\s+(.*)$/))) {

@@ -38,6 +38,9 @@ wanted_funcs = [
     "escapeHtml",
     "safeImage",
     "splitInlineCode",
+    "unescapeHtml",
+    "renderMathML",
+    "extractInlineMath",
     "renderInline",
     "tableCells",
     "isTableSeparator",
@@ -65,6 +68,17 @@ wanted_consts = [
     "STREAM_RENDER_INTERVAL",
     "INLINE_CODE_OPEN",
     "INLINE_CODE_CLOSE",
+    "INLINE_MATH_OPEN",
+    "INLINE_MATH_CLOSE",
+    "MATH_SYMBOLS",
+    "MATH_IDENTIFIERS",
+    "MATH_FUNCTIONS",
+    "MATH_BIGOPERATORS",
+    "MATH_UNDER_OPERATORS",
+    "MATH_ACCENTS",
+    "MATH_ENVIRONMENTS",
+    "MATH_ALIGNED_ENVIRONMENTS",
+    "MATH_FENCES",
 ]
 wanted_lets = [
     "streamBubble", "streamText", "streamRenderTimer",
@@ -73,12 +87,49 @@ wanted_lets = [
 ]
 
 pieces = []
-for name in wanted_consts:
-    match = re.search(r"^const %s = .*$" % re.escape(name), js, re.M)
+
+
+def extract_const(source, name):
+    """取一条顶层 ``const X = ...;``，按括号深度扫，跳过字符串里的括号与分号。
+
+    MATH_* 常量是跨行的对象/Set，用单行正则取不到。
+    """
+    match = re.search(r"^const %s = " % re.escape(name), source, re.M)
     if match is None:
+        return None
+    index = match.end()
+    depth = 0
+    quote = ""
+    while index < len(source):
+        char = source[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'`":
+            quote = char
+            index += 1
+            continue
+        if char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+        elif char == ";" and depth <= 0:
+            return source[match.start():index + 1]
+        index += 1
+    return None
+
+
+for name in wanted_consts:
+    found = extract_const(js, name)
+    if found is None:
         failures.append(f"const {name}")
         continue
-    pieces.append(match.group(0))
+    pieces.append(found)
 
 for name in wanted_lets:
     match = re.search(r"^let %s = .*?;$" % re.escape(name), js, re.M)

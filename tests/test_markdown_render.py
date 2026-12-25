@@ -94,6 +94,74 @@ check("unterminated fence has no trailing blank line", unclosed == "go\n    code
 # Sanitising still wins over everything.
 check("model output cannot inject escapes", "\x1b" not in agent.render_markdown("red \x1b[31mx\x1b[0m\n", color=True))
 
+# 公式：LaTeX 子集转成 Unicode 近似。重点是下标的下划线不能被斜体规则吃掉
+# （以前 ``\mathbf{r}_{sat}`` 会被渲染成 ``\mathbf{r}{sat}``）。
+math_inline = agent.render_markdown("$\\rho = \\alpha_1$\n", color=False).rstrip("\n")
+check("inline math renders greek", math_inline == "ρ = α₁", math_inline)
+math_underscore = agent.render_markdown("$\\mathbf{r}_{sat}$\n", color=False).rstrip("\n")
+check("math underscore is not eaten by italics", math_underscore == "rₛₐₜ", math_underscore)
+check(
+    "math subscript is not styled as italics",
+    "\x1b[3m" not in agent.render_markdown("a $x_1$ b\n", color=True),
+)
+math_block = agent.render_markdown("$$\n\\frac{a}{b}\n$$\n", color=False).rstrip("\n")
+check("block math is indented", math_block == "    a/b", repr(math_block))
+math_one_line = agent.render_markdown("$$E = mc^2$$\n", color=False).rstrip("\n")
+check("single-line block math", math_one_line == "    E = mc²", repr(math_one_line))
+math_currency = agent.render_markdown("价格 $5 到 $10\n", color=False).rstrip("\n")
+check("currency is not math", math_currency == "价格 $5 到 $10", math_currency)
+math_code = agent.render_markdown("`$x$`\n", color=False).rstrip("\n")
+check("math inside code span untouched", math_code == "$x$", math_code)
+math_matrix = agent.render_markdown("$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$\n", color=False).rstrip("\n")
+check("matrix flattens to rows", math_matrix == "(a, b; c, d)", math_matrix)
+math_sqrt = agent.render_markdown("$\\sqrt{x} + \\sqrt[3]{y}$\n", color=False).rstrip("\n")
+check("sqrt renders", math_sqrt == "√x + ³√y", math_sqrt)
+
+# aligned 环境：多行按列对齐，等号落在同一列（终端没有排版，只能补空格）。
+aligned_block = agent.render_markdown(
+    "$$\\begin{aligned} x &= 1 \\\\ a + b &= 200 \\\\ cccc &= 3 \\end{aligned}$$\n",
+    color=False,
+)
+aligned_lines = aligned_block.rstrip("\n").split("\n")
+check("aligned renders one row per line", len(aligned_lines) == 3, repr(aligned_lines))
+check(
+    "aligned puts every = in the same column",
+    len({line.index("=") for line in aligned_lines}) == 1,
+    repr(aligned_lines),
+)
+# 行内 aligned 不能换行，压成 ; 分隔的单行。
+aligned_inline = agent.render_markdown(
+    "$\\begin{aligned} x &= 1 \\\\ yy &= 200 \\end{aligned}$\n", color=False
+).rstrip("\n")
+check("inline aligned stays on one line", aligned_inline == "x = 1; yy = 200", repr(aligned_inline))
+
+# \underbrace / \overbrace：终端画不出花括号，用圆括号保住「这是一组」的语义，
+# 后随的 _{n} / ^{k} 当上下标接上去（以前会把命令名 "underbrace" 原样漏出来）。
+check(
+    "underbrace keeps the group and the label",
+    agent.render_markdown("$\\underbrace{a+b}_{n}$\n", color=False).rstrip("\n") == "(a + b)ₙ",
+    repr(agent.render_markdown("$\\underbrace{a+b}_{n}$\n", color=False)),
+)
+check(
+    "overbrace keeps the group and the label",
+    agent.render_markdown("$\\overbrace{x+y}^{k}$\n", color=False).rstrip("\n") == "(x + y)ᵏ",
+    repr(agent.render_markdown("$\\overbrace{x+y}^{k}$\n", color=False)),
+)
+check(
+    "overset puts the tag on the base",
+    agent.render_markdown("$\\overset{top}{X}$\n", color=False).rstrip("\n") == "Xᵗᵒᵖ",
+    repr(agent.render_markdown("$\\overset{top}{X}$\n", color=False)),
+)
+check(
+    "stackrel keeps operator spacing",
+    agent.render_markdown("$x \\stackrel{!}{=} y$\n", color=False).rstrip("\n") == "x =^! y",
+    repr(agent.render_markdown("$x \\stackrel{!}{=} y$\n", color=False)),
+)
+check(
+    "no command name leaks for braces",
+    "underbrace" not in agent.render_markdown("$\\underbrace{a+b}_{n}$\n", color=False),
+)
+
 
 # --------------------------------------------------------------------------- #
 # 1b. Tables must respect the terminal width
@@ -250,6 +318,14 @@ SAMPLES = {
         "# t\n- x\n  - y\n1. n\n> q\n---\n`c` **b**\n\n"
         "```js\nvar a = 1;\n```\n| k |\n| --- |\n| v |\nend\n"
     ),
+    # 公式：行内的、块级的、夹在文字中间的、以及未闭合的。
+    "math_inline": "质能方程 $E = mc^2$ 与 $\\alpha_1$\n",
+    "math_block": "前文\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\n后文\n",
+    "math_block_one_line": "$$E = mc^2$$\nafter\n",
+    "math_mid_line": "伪距 $$\\rho = \\lVert r \\rVert$$ 结束\n",
+    "math_unclosed": "$$\nx = 1\n",
+    "math_aligned": "前文\n\n$$\n\\begin{aligned} x &= 1 \\\\ a + b &= 200 \\end{aligned}\n$$\n\n后文\n",
+    "math_cases": "$$\nf = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}\n$$\n",
 }
 
 

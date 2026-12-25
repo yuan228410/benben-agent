@@ -2202,6 +2202,7 @@ Goal 和 Plan 一样按会话隔离，保存在 `~/.benben-agent/goals/<session_
 模型回复支持逐块读取：
 
 - CLI 交互终端默认流式，正文边到边渲染 Markdown（标题、粗体/斜体、行内代码、代码块、列表、引用、链接、表格），不再等完整回复
+- 公式在终端转成 Unicode 近似（`\rho`→ρ、上下标用 Unicode 上下标字符、分式 `a/b`、根式 `√x`、矩阵压成 `(a, b; c, d)`），排不了版但能读；识别不了命令退化成命令名；`aligned` 按列对齐、`\underbrace{a+b}_{n}` 渲染成 `(a + b)ₙ`
 - CLI 管道、重定向和脚本默认非流式，保持原始 Markdown，方便写入文件；渲染只在终端里发生
 - `--stream` 强制流式，`--no-stream` 强制非流式
 - `--plain` / `--no-plain` 同时控制流式和非流式的终端渲染
@@ -2500,7 +2501,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 
 上下文查看器是只读快照：不调用模型、不写会话，原始请求里的 API key 不会出现，内联图片 base64 用占位符代替。运行中的会话仍可查看，但会提示内容可能继续变化。接口为 `GET /api/context?session=<uuid>&part=summary|system|tools|body|raw|all`，Web 弹窗按 Tab 懒加载，CLI/TUI 使用同样的 `/context` 子命令，TUI 里显示成可点击展开/收起的上下文块。
 
-页面全部内嵌在 `benben-agent.py` 里，无 CDN、无前端构建，离线可用（终端使用的 xterm.js 以 gzip + base64 内嵌，首次打开终端时在浏览器解压）。assistant 回复在流式开启时以纯文本逐块出现，结束后再重绘常用 Markdown（标题、粗体、行内代码、代码块、列表、引用、链接、分隔线和表格），`![](...)` 图片也会直接显示；用户上传的图片在发送后显示缩略图，重新打开历史会话时图片以「点击加载」占位显示。网页通过 `/api/chat/stream` 做 token 级流式：思考、正文、工具调用和每个步骤的中间回答都会逐步出现；关闭流式后事件在完成后一次性返回。旧的 `/api/chat` JSON 接口保留。
+页面全部内嵌在 `benben-agent.py` 里，无 CDN、无前端构建，离线可用（终端使用的 xterm.js 以 gzip + base64 内嵌，首次打开终端时在浏览器解压）。assistant 回复在流式开启时以纯文本逐块出现，结束后再重绘常用 Markdown（标题、粗体、行内代码、代码块、列表、引用、链接、分隔线和表格），`![](...)` 图片也会直接显示；公式 `$…$` / `$$…$$` 转成 MathML 交给浏览器排版（不引 KaTeX：页面离线单文件），字体栈优先常见数学字体，否则矩阵括号不会拉伸；`aligned`/`align` 里 `&` 两侧对齐（Chrome 不认 `columnalign`，右对齐靠 flex 实现），`\underbrace`/`\overbrace` 的花括号用 CSS 三段拼（MathML Core 不做水平拉伸）；用户上传的图片在发送后显示缩略图，重新打开历史会话时图片以「点击加载」占位显示。网页通过 `/api/chat/stream` 做 token 级流式：思考、正文、工具调用和每个步骤的中间回答都会逐步出现；关闭流式后事件在完成后一次性返回。旧的 `/api/chat` JSON 接口保留。
 
 Web 历史分页：`POST /api/open` 带 `paged:true` 时只返回最近 150 条和 `page{start,end,total,version,reset}`，向上滚动或点顶部按钮按游标取更早的页，离屏的分页节点只留高度。会话压缩后，压缩前的历史仍在 JSONL 里：走到当前区最前面时响应才会多带 `page.archive{total,version}`，按钮变成「加载压缩前的消息」，点击或用户滚到顶用 `{"archive":true,"before":N,"version":...}` 取归档页，按时间顺序接在摘要块之前（本次压缩保留的尾部只出现一次，更早的摘要块原位保留）；刚压缩完那一次摘要块（notice）落在列表末尾当边界提示，重新加载历史时按它真实的时间位置插入；归档是只读的磁盘重放、不写会话，图片用 `a<下标>:<序号>` 的 id 走 `/api/image`。
 
