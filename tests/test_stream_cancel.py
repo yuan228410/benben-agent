@@ -283,7 +283,10 @@ check(
     "retry-after 过去的日期按 0 处理",
     agent._retry_delay(_http_date(time.time() - 60, usegmt=True), 0) == 0.0,
 )
-check("retry-after 垃圾值回退到退避", agent._retry_delay("nope", 2) == 4.0)
+check("retry-after 垃圾值回退到固定 1 秒", agent._retry_delay("nope", 2) == 1.0)
+check("默认重试间隔固定 1 秒（不做指数退避）",
+      [agent._retry_delay(None, i) for i in range(10)] == [1.0] * 10,
+      [agent._retry_delay(None, i) for i in range(4)])
 
 server.shutdown()
 

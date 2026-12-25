@@ -2138,8 +2138,13 @@ class BaseChatClient:
                 self._check_cache_rejection(exc.code, detail, payload)
                 retry_after = exc.headers.get("Retry-After")
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                # 不再按状态码过滤：只要还能重试就重试到次数用完（含 4xx）。
-                # _check_cache_rejection 的字段级自愈在它前面，仍然优先。
+                # 重发同一份请求还可能成功的才重试：408/409/429 与 5xx。
+                # 其余 4xx（400 参数错、401/403 鉴权、404 模型不存在）重发
+                # 结果不会变，立刻报错 —— 否则 10 次重试白等 10 秒才看到它。
+                # 上下文超长虽然也是 400，它由 compact_history 的缩减循环处理
+                # （它自己 catch ChatError 再缩减重发），这里同样不该空转。
+                if exc.code not in (408, 409, 429) and exc.code < 500:
+                    raise error from exc
                 last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, HTTPException) as exc:
                 if cancel_event is not None and cancel_event.is_set():
@@ -2361,8 +2366,10 @@ class BaseChatClient:
                         f"HTTP {exc.code} from {url}: {detail}"
                     ) from exc
                 error = ChatError(f"HTTP {exc.code} from {url}: {detail}")
-                # 同 _request：不再按状态码过滤，重试到次数用完。
+                # 同 _request：只有 408/409/429 与 5xx 重试，其余 4xx 立刻抛。
                 # （上面的 StreamNotSupported 降级是流式专属的结构判断，保留。）
+                if exc.code not in (408, 409, 429) and exc.code < 500:
+                    raise error from exc
                 last_exc = exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 error = ChatError(
@@ -9670,6 +9677,12 @@ def run_connect_command(
 
 
 def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    """两次重试之间等多久：固定 1 秒。
+
+    以前是 2**attempt 指数退避（上限 16 秒），重试 10 次光等就要 111 秒，用户
+    盯着一个必然失败的状态两分钟。现在不管第几次都 1 秒 —— 服务端明确给了
+    ``Retry-After`` 时仍然听它的（那是 429 限流该等的时间），上限 60 秒。
+    """
     if retry_after:
         try:
             return max(0.0, min(float(retry_after), 60.0))
@@ -9686,7 +9699,7 @@ def _retry_delay(retry_after: str | None, attempt: int) -> float:
                 when = when.replace(tzinfo=timezone.utc)
             delta = (when - datetime.now(timezone.utc)).total_seconds()
             return max(0.0, min(delta, 60.0))
-    return min(2.0 ** attempt, 16.0)
+    return 1.0
 
 
 def merge_usage(total: dict[str, int], usage: Any) -> None:

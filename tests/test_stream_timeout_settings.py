@@ -132,6 +132,8 @@ _hits = []
 
 
 class _Err(http.server.BaseHTTPRequestHandler):
+    code = 400
+
     def log_message(self, *args):
         pass
 
@@ -140,7 +142,7 @@ class _Err(http.server.BaseHTTPRequestHandler):
         _hits.append(1)
         body = _json.dumps({"error": {"message": "boom", "type": "invalid_request_error",
                                       "param": "", "code": None}}).encode()
-        self.send_response(400)
+        self.send_response(type(self).code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -152,15 +154,25 @@ _threading.Thread(target=_err.serve_forever, daemon=True).start()
 _retry_delay_was = agent._retry_delay
 agent._retry_delay = lambda retry_after, attempt: 0.0   # 别真等退避
 try:
+    # 400 参数错这类「重发结果不会变」的不该重试：只发一次就抛。
     _c = agent.ChatClient(f"http://127.0.0.1:{_err.server_port}/v1", "", "m",
                           timeout=5, max_retries=2)
     try:
         _c.chat([{"role": "user", "content": "hi"}], [])
     except agent.ChatError:
         pass
-    check("a 400 is retried up to max_retries",
-          len(_hits) == 3, len(_hits))
+    check("a 400 is not retried", len(_hits) == 1, len(_hits))
+
+    # 5xx 才重试到次数用完（max_retries=2 → 共 3 次）。
+    _hits.clear()
+    _Err.code = 500
+    try:
+        _c.chat([{"role": "user", "content": "hi"}], [])
+    except agent.ChatError:
+        pass
+    check("a 500 is retried up to max_retries", len(_hits) == 3, len(_hits))
 finally:
+    _Err.code = 400
     agent._retry_delay = _retry_delay_was
     _err.shutdown()
 
