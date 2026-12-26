@@ -71795,6 +71795,12 @@ function newPane(el, key) {
   return {
     el,
     key,
+    // 刚压缩完的标志（一次性）：压缩接口返回的那次刷新把摘要堆在底部当
+    // 「以上已压缩」边界；但紧接着的 done/turn_snapshot/open 重拉是按真实
+    // 时间位置插的，不拦一下就会把刚堆到底部的那块换回中间。重拉时消费
+    // 这个标志（仍按底部渲染一次），之后任何加载都按实际位置。刷新页面
+    // 或切走再切回会 newPane，标志自然消失。
+    compactFresh: false,
     streamBubble: null,
     streamText: "",
     streamRenderedText: null,
@@ -77132,6 +77138,11 @@ function appendCompactBlock(message, parent) {
 }
 
 function renderHistory(messages, inplaceCompact = false, planRecord = null, page = null) {
+  // 「压缩后首次」在底部，之后按实际位置：见 newPane.compactFresh。
+  if (inplaceCompact && sessionPanes.get(logEl.dataset.session)?.compactFresh) {
+    sessionPanes.get(logEl.dataset.session).compactFresh = false;
+    inplaceCompact = false;
+  }
   if (typeof logEl._pages?.disconnect === 'function') logEl._pages.disconnect();
   logEl._pages = null;
   if (typeof logEl._pagesScroll === 'function') {
@@ -86568,6 +86579,8 @@ async function compactContext(keep) {
     const data = await api("/api/compact", { keep: value, session:key });
     tcLoad(key);
     if (sessionPanes.get(key) !== pane || (data.session && data.session !== key)) return;
+    // 紧随其后的 done/open/turn_snapshot 重拉仍按底部渲染一次。
+    pane.compactFresh = true;
     inStreamPane(pane, () => {
     // 带上 page：压缩服务端顺带把归档信息给回来了，刚压完就能往上翻到
     // 压缩前的历史（page.start 为 0 时也能靠 page.archive 进入分页模式）。

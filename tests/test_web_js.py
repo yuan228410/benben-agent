@@ -328,6 +328,30 @@ check(
     and "sessionRows.length > 0" in text,
 )
 
+# 压缩完成后摘要块在底部；紧随其后的 done/turn_snapshot 重拉（自动压缩是在
+# 回合开始前触发的，回合一结束 done 立刻就来）仍按底部渲染一次；之后的任何
+# 加载按真实时间位置。以前没有这个一次性标志，done 重拉把刚堆到底部的块
+# 换回了中间——"压完没在底部"。
+COMPACT_POS_TEST = Path(__file__).resolve().with_name("web_js_compact_position_test.js")
+if COMPACT_POS_TEST.exists():
+    compact_pos_result = subprocess.run(
+        [node, str(COMPACT_POS_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    compact_pos_output = compact_pos_result.stdout + compact_pos_result.stderr
+    check(
+        "compact block: bottom right after compaction, real position on later reloads",
+        compact_pos_result.returncode == 0
+        and "all compact-position checks passed" in compact_pos_result.stdout,
+        compact_pos_output[-2000:],
+    )
+else:
+    check("compact-position test harness present", False, str(COMPACT_POS_TEST))
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))
