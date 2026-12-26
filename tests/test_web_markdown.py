@@ -201,10 +201,14 @@ CASES = [
      ['<mtd style="text-align:left">'], ["justify-content:flex-end"]),
     # \underbrace / \overbrace：MathML Core 不做水平拉伸，花括号是 CSS 三段拼的，
     # 下标要再套一层 munder（不能退化成 msub，否则 n 挂在右下角）。
+    # 花括号里那层 span 不能省：直接给 <mtext> 加 width:100%，Firefox 会算成
+    # 基宽的两倍（花括号向两边伸出半个字长，真实会话里看到过）。
     ("underbrace", "$\\underbrace{a+b}_{n}$",
-     ['class="math-brace"', "<munder>", "<i class=\"c\"></i>"], ["underbrace"]),
+     ['class="math-brace"', "<munder>", '<span><i></i><i class="c"></i><i></i></span>'],
+     ["underbrace"]),
     ("overbrace", "$\\overbrace{x+y}^{k}$",
-     ['class="math-brace up"', "<mover>"], ["overbrace"]),
+     ['class="math-brace up"', "<mover>", '<span><i></i><i class="c"></i><i></i></span>'],
+     ["overbrace"]),
     ("overset", "$\\overset{top}{X}$", ["<mover>", "<mi>X</mi>"], ["overset"]),
     ("underset", "$\\underset{bot}{Y}$", ["<munder>", "<mi>Y</mi>"], ["underset"]),
     # 括号高度：普通 ( ... ) 也要成对包成一个 mrow、一起拉伸。MathML Core 默认

@@ -52113,30 +52113,34 @@ option { background: var(--surface); color: var(--text); }
    布局用绝对定位，不用 flex：<mtext> 在 MathML 里 Firefox 不按 flex 规则分
    配宽度——三个子项被均分成三等份，花括号就变成三段等宽、中尖跑到侧边。
    display:table 与 inline-block + calc 在 mtext 里同样不灵（前者宽度塌成 0，
-   后者 calc 算错）。绝对定位在 Chrome 上完全正常、Firefox 上形状对但
-   mtext 宽度略宽于基（MathML 里给 mtext 算 100% 宽的口径不同）。
-   浏览器检测（Firefox 原生支持 ⏟ 水平拉伸）试过：形状对，但拉长后尖角
-   被压扁，反而更难看，所以不按浏览器分支。 */
-.math-brace { position: relative; display: block; width: 100%; height: .52em; }
-.math-brace > i {
+   后者 calc 算错）。
+
+   宽度必须让它等于基的宽度：直接给 <mtext> 加 width:100% 在 Firefox 里算出
+   来是基宽的约两倍（花括号向两边伸出半个字长），所以中间再套一层 span 承担
+   绝对定位与高度——测量下来 mtext(100%) > span(100%) 在 Chrome 与 Firefox
+   都等于基宽。浏览器检测（Firefox 原生支持 ⏟ 水平拉伸）试过：形状对，但
+   拉长后尖角被压扁，反而更难看，所以不按浏览器分支。 */
+.math-brace { display: block; width: 100%; }
+.math-brace > span { position: relative; display: block; width: 100%; height: .52em; }
+.math-brace > span > i {
   position: absolute; bottom: 0; height: .40em;
   border-bottom: 1.5px solid currentColor;
 }
-.math-brace > i:first-child {
+.math-brace > span > i:first-child {
   left: 0; right: calc(50% + .23em);
   border-left: 1.5px solid currentColor; border-bottom-left-radius: .40em;
 }
-.math-brace > i:last-child {
+.math-brace > span > i:last-child {
   right: 0; left: calc(50% + .23em);
   border-right: 1.5px solid currentColor; border-bottom-right-radius: .40em;
 }
-.math-brace > i.c {
+.math-brace > span > i.c {
   left: 50%; margin-left: -.23em; width: .46em; height: .46em;
   border: 0; background-color: currentColor;
   -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0.6 0.6 L5 9.4 L9.4 0.6" fill="none" stroke="black" stroke-width="1.7"/></svg>') no-repeat center/100% 100%;
   mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0.6 0.6 L5 9.4 L9.4 0.6" fill="none" stroke="black" stroke-width="1.7"/></svg>') no-repeat center/100% 100%;
 }
-.math-brace.up { transform: scaleY(-1); }
+.math-brace.up > span { transform: scaleY(-1); }
 .lazy-image { display: block; margin-top: 6px; padding: 6px 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-body); cursor: pointer; font: inherit; font-size: var(--fs-sm); text-align: left; }
 .msg-images { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
 .msg-images img.generated { display: block; max-width: 100%; max-height: 420px; border-radius: var(--r-md); border: 1px solid var(--border-strong); background: var(--surface-3); cursor: zoom-in; }
@@ -59870,7 +59874,7 @@ function renderMathML(tex, display) {
         const body = argument();
         const up = name === "overbrace";
         const brace = '<mtext class="math-brace' + (up ? " up" : "") +
-          '"><i></i><i class="c"></i><i></i></mtext>';
+          '"><span><i></i><i class="c"></i><i></i></span></mtext>';
         return (up ? "<mover>" : "<munder>") + body + brace +
           (up ? "</mover>" : "</munder>");
       }
