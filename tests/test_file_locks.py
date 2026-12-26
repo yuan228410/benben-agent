@@ -183,6 +183,42 @@ print(f"{time.monotonic() - started:.2f} {len(rows)}", flush=True)
         open(target, encoding="utf-8").read() == "after\n",
     )
 
+    # ---- 5. 同一线程嵌套同一把锁不能卡死 -------------------------------- #
+    # flock is per open file description: before _PATH_LOCKS_HELD existed, a
+    # helper that locked internally and was called from inside another locked
+    # section opened a second handle and blocked on its own lock forever.
+    nested_target = os.path.join(home, "nested.json")
+    nested_done = threading.Event()
+    nested_result = {}
+
+    def nested():
+        try:
+            lock_file = agent._path_lock_file(nested_target)
+            with agent._path_lock(nested_target, lock_path=lock_file):
+                with agent._path_lock(nested_target, lock_path=lock_file):
+                    nested_result["depth2"] = True
+                nested_result["depth1"] = True
+            nested_result["ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            nested_result["error"] = repr(exc)
+        finally:
+            nested_done.set()
+
+    nested_thread = threading.Thread(target=nested, daemon=True)
+    nested_thread.start()
+    finished = nested_done.wait(5)
+    check("nested _path_lock on the same path returns", finished)
+    check("nested _path_lock reached both depths", nested_result.get("ok") is True, nested_result)
+    # After the outer lock is released another thread must be able to take it.
+    with agent._path_lock(nested_target, lock_path=agent._path_lock_file(nested_target)):
+        check("lock is free again after nested exit", True)
+    # A *different* path inside the outer lock is a separate lock (no deadlock
+    # either, and it must not be mistaken for the same one).
+    other_target = os.path.join(home, "other.json")
+    with agent._path_lock(nested_target, lock_path=agent._path_lock_file(nested_target)):
+        with agent._path_lock(other_target, lock_path=agent._path_lock_file(other_target)):
+            check("different path inside outer lock is independent", True)
+
 print()
 if failures:
     print("FAILURES:", failures)

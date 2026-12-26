@@ -973,10 +973,10 @@ python3 benben-agent.py \
 
 ## SSH / SFTP
 
-用系统 OpenSSH 的 `ssh` / `sftp` 执行远程命令和文件传输，不引入第三方 Python 库。默认关闭，启动时加 `--ssh`：
+用系统 OpenSSH 的 `ssh` / `sftp` 执行远程命令和文件传输，不引入第三方 Python 库。默认关闭，启动时加 `--ssh`；默认主机用配置文件**顶层键** `ssh_default_host`（不在 `defaults` 里，见下文示例）：
 
 ```bash
-python3 benben-agent.py --ssh --ssh-default-host prod "检查生产机上的 nginx 状态"
+python3 benben-agent.py --ssh "检查生产机上的 nginx 状态"
 ```
 
 工具：
@@ -2578,7 +2578,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
 | `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询）。**省略 `id` 就是列出当前会话的后台任务**（原 `job_list` 已并入） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
-| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字） | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
+| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字）。**不限制目标地址**（含环回和内网）：模型本来就有 shell 和 `curl`，在这里拦没有安全意义；`--no-http` / `--no-shell` 只是少给工具，不是网络隔离 | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
 | `list_shells` | 列出可用 shell 与当前值（只在存在不止一种 shell 语法时才提供，如 Windows 的 pwsh/cmd/git-bash；POSIX 下可用列表已写在 `run_command` 的 `shell` 参数描述里） | 无 |
 | `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
 | `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |

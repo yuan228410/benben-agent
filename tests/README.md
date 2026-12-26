@@ -233,7 +233,8 @@ python3 tests/test_bots.py
 | `test_context_inspect.py` | 上下文查看器：只读快照、summary/system/tools/body/raw/all、图片 base64 脱敏、本地私有字段不进原始请求、CLI/TUI/Web 接线、`/context` 子命令与右键弹窗 |
 | `test_web_hardening.py` | Web 健壮性：`Content-Length` 撒谎/负数不挂死线程、半开连接不拖死服务、顶层异常返回 500 |
 | `test_web_security.py` | Web 纵深防御：500 只回 `internal error (id …)` 不回显异常原文（traceback 进 stderr）、4xx/5xx 访问日志（2xx 不打、查询串不打）、跨站 `Origin`/`Sec-Fetch-Site` POST 403、HTML 的 CSP 头、前端重连有上限 |
-| `test_file_locks.py` | 跨进程文件锁 `_path_lock`：互斥阻塞、4 进程自增不丢更新、`load_schedule_tasks` 读+重写同锁、`edit_file` 的校验→写盘拿锁 |
+| `test_file_locks.py` | 跨进程文件锁 `_path_lock`：互斥阻塞、4 进程自增不丢更新、`load_schedule_tasks` 读+重写同锁、`edit_file` 的校验→写盘拿锁、同线程嵌套同一路径不卡死（flock 按打开文件描述计，嵌套二次 open 会阻塞在自己身上）且不同路径互不影响 |
+| `test_cross_process_state.py` | 三个共享状态文件的 read-modify-write 都走跨进程锁：`MemoryService.remember` 2×40 并发无重复、`_update_workspaces` 2×40 无丢失、`create_session` 2×40 序号 1..80 唯一无缺口；`compact_memory` 在模型总结期间被 `remember` 插入时跳过（skipped + reason，不声称 merged/after，不留备份，新条目存活），未被打扰时正常完成并留备份 |
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_retention.py` | trace/checkpoint/notification/plan/goal/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
@@ -251,6 +252,7 @@ python3 tests/test_bots.py
 | `test_registry_concurrency.py` | `ModelRegistry` 并发安全：`resolve()` 走兜底遍历时用快照而非活字典（防止另一个会话 `merge_remote()` 扩容时抛 `dictionary changed size during iteration`）、写操作持锁、`_sse` 的写入在锁内（命令的 stdout/stderr 两个线程会同时写同一个 SSE 流） |
 | `test_loop_detection.py` | 循环检测真的会中断：模型反复用相同参数调只读工具时，先提示两次、再次重复则结束本轮（不是跑满 `max_steps`），最后一条是「本轮停止」告警；**每轮换个文件读、调用各不同但内容都见过时同样判为空转**（这一条能区分「整轮输出完全相同」的旧检测，旧实现会一直跑到步数上限）；改过之后能正常结束；每轮都有真实新内容时不误判（能跑完 10 轮调查）；连续写同一文件不算循环（写操作不参与计数） |
 | `test_tool_cache_isolation.py` | 工具列表缓存按会话隔离：缓存键含会话级的 `plan_mode`，缓存在绑定会话上（CLI 无会话时回落 workspace）、`WebSession` 的 `__slots__` 含缓存字段与失效方法、并发下两种计划模式互不串味、同一状态第二次调用命中缓存 |
+| `test_tool_capture_scope.py` | `_tool_capture_scope` 统一四个捕获 ContextVar 的 set/reset：作用域内 `_capture_result` 等落到 yield 出的 dict、正常退出/异常后全部复位、`edits=None` 只关编辑捕获、外层已绑的值在退出后恢复而非清空、两个线程各自作用域互不串、源码里不再有手工 set/reset |
 | `test_compact_single_request.py` | 压缩改单次请求：只发一次模型调用、超窗口时丢最早的消息、承接旧摘要、预算计算与截断 |
 | `test_estimate_perf.py` | token 估算改造：正则数宽字符与旧实现逐字节等价、`context_usage` 只扫描一次历史、`project_context_tokens` 复用传入的本地值 |
 | `test_chat_lock_scope.py` | 对话回合不持有全局会话锁：`run_turn` 与 SSE 写入在锁外、锁块足够窄、替换 state 的端点（`/api/open`、`/api/new`、`/api/delete`）在忙时返回 409、回合进行中其他请求仍能快速响应 |
