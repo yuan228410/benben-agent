@@ -66553,7 +66553,6 @@ try {
   --text-body: #333845;
   --text-muted: #68686d;
   --text-dim: #68686d;
-  --text-faint: #68686d;
   --text-hint: #676970;
   --accent: #2c3e9e;
   --accent-strong: #23307e;
@@ -66574,8 +66573,8 @@ try {
   --warn: #9e6007;
   --warn-text: #a16207;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #157f3c;
-  --ok-2: #0b7c73;
+  --ok: #137638;
+  --ok-2: #0a746b;
   --thinking: #7c3aed;
   --thinking-line: #ddd6fe;
 }
@@ -66710,16 +66709,16 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 /* 置顶的工作区组：组头加个小标记，和"置顶"会话区呼应。 */
 .session-workspace-pin { margin-left: auto; font-size: var(--fs-2xs); opacity: 0.85; }
 /* 空工作区：会话删光之后它还在，这里说明它是空的，不是加载失败。 */
-.session-workspace-empty { margin: 2px 0 var(--sp-1) var(--sp-4); color: var(--text-faint); font-size: var(--fs-xs); }
+.session-workspace-empty { margin: 2px 0 var(--sp-1) var(--sp-4); color: var(--text-dim); font-size: var(--fs-xs); }
 /* 组头的分支标记：`⎇ main`。只读展示，右键菜单才是操作入口。 */
-.session-workspace-branch { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-faint); white-space: nowrap;  font-family: var(--font-mono);}
+.session-workspace-branch { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap;  font-family: var(--font-mono);}
 .session-workspace-branch + .session-workspace-pin { margin-left: 4px; }
 .session-workspace[open] > .session-workspace-head .session-workspace-branch { color: var(--text-muted); }
 /* 工作区 git 面板里的行：左边文字、右边按钮。 */
 .wk-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--divider-soft); }
 .wk-row:last-child { border-bottom: 0; }
 .wk-row > .wk-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.wk-row > .wk-tag { font-size: var(--fs-xs); color: var(--text-faint); white-space: nowrap; }
+.wk-row > .wk-tag { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
 .wk-section { margin-top: 10px; }
 .wk-section > h4 { margin: 0 0 4px; font-size: var(--fs-xs); color: var(--text-muted); font-weight: 600; }
 /* git 操作结果弹窗：把 git 的原始输出摆出来。以前这些只在底部状态栏闪一句
@@ -66739,7 +66738,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .wk-scroll { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 2px 6px; }
 .wk-checks { max-height: 190px; overflow: auto; border: 1px solid var(--divider-soft); border-radius: var(--r-sm); padding: 4px 6px; }
 .wk-checks label { display: flex; gap: 6px; align-items: center; padding: 1px 0; font-size: var(--fs-sm); }
-.wk-checks label > span:last-child { margin-left: auto; color: var(--text-faint); font-size: var(--fs-xs); }
+.wk-checks label > span:last-child { margin-left: auto; color: var(--text-dim); font-size: var(--fs-xs); }
 /* 提交列表的一行 = 勾选（label）+ 查看差异按钮（点开单独的差异弹窗）。 */
 .wk-checks .wk-file { display: flex; gap: 6px; align-items: center; }
 .wk-checks .wk-file > label { flex: 1; min-width: 0; }
@@ -66752,7 +66751,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
   line-height: 1.55; white-space: pre; tab-size: 4; }
 .diff-line { display: block; min-height: 1.55em; padding: 0 4px; border-radius: 3px; }
 .diff-line.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
-.diff-line.del { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.diff-line.del { color: var(--danger-strong); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .diff-line.hunk { color: var(--accent-strong); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .diff-line.meta { color: var(--text-dim); }
 .diff-line.plain { color: var(--text-body); }
@@ -66760,9 +66759,9 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 /* 并排对比：一行拆成左右两份（旧 | 新），各带行号；删除在左、新增在右。 */
 .diff-view.split { white-space: normal; }
 .dsplit-row { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) 3.2em minmax(0, 1fr); }
-.dsplit-no { color: var(--text-faint); text-align: right; padding-right: 6px; user-select: none; }
+.dsplit-no { color: var(--text-dim); text-align: right; padding-right: 6px; user-select: none; }
 .dsplit-code { white-space: pre; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; }
-.dsplit-code.del { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.dsplit-code.del { color: var(--danger-strong); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .dsplit-code.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .dsplit-code.plain { color: var(--text-body); }
 .dsplit-code.blank { background: color-mix(in srgb, var(--text-dim) 6%, transparent); }
@@ -66998,11 +66997,11 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-provider-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .model-cap-provider-name { color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
 .model-cap-provider-count { padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--text-dim); font-size: var(--fs-2xs); white-space: nowrap; }
-.model-cap-provider-conns { color: var(--text-faint); font-size: var(--fs-xs); }
+.model-cap-provider-conns { color: var(--text-dim); font-size: var(--fs-xs); }
 .model-cap-provider-body { padding: 10px 12px 12px; }
 .model-cap-block + .model-cap-block { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
 .model-cap-block-title { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; }
-.model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-faint); font-size: var(--fs-2xs); font-weight: 500; }
+.model-cap-block-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-2xs); font-weight: 500; }
 .model-cap-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
 .model-cap-table { width: 100%; min-width: 1220px; border-collapse: collapse; font-size: var(--fs-xs); }
 .model-cap-table th:nth-child(2), .model-cap-table td:nth-child(2) { min-width: 190px; max-width: 260px; }
@@ -67031,7 +67030,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 .model-cap-table input:focus, .model-cap-table select:focus { outline: none; border-color: var(--accent-border); background: var(--surface); box-shadow: 0 0 0 2px var(--accent-bg); }
 .model-cap-table input:disabled, .model-cap-table select:disabled { opacity: .72; cursor: default; border-color: transparent; background: transparent; }
 .model-cap-model-name { color: var(--text-strong); font-weight: 600; line-height: 1.35; word-break: break-word; }
-.model-cap-conn { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.35; word-break: break-word; }
+.model-cap-conn { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.35; word-break: break-word; }
 .model-cap-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .model-cap-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: var(--fs-2xs); line-height: 1.5; white-space: nowrap; }
 .model-cap-badge.dirty { background: var(--accent-bg); color: var(--accent-on-bg); }
@@ -67244,7 +67243,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    但宽度只被 max-width 封了上限，内容短就缩成 90px 的小标签（「好。」）——
    下限让它保持卡片的体量，长回答不受影响。 */
 .msg.assistant { align-self: flex-start; max-width: var(--msg-max); min-width: min(45%, 320px); background: var(--surface); border: 1px solid var(--border); white-space: normal; }
-.msg-time { display: inline-block; margin-left: 6px; white-space: nowrap; font-weight: normal; align-self: flex-end; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.1; font-variant-numeric: tabular-nums; user-select: none;  font-family: var(--font-mono);}
+.msg-time { display: inline-block; margin-left: 6px; white-space: nowrap; font-weight: normal; align-self: flex-end; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.1; font-variant-numeric: tabular-nums; user-select: none;  font-family: var(--font-mono);}
 /* 斜杠指令的输出。以前是 12px 淡灰无边框的一行，还带负的上边距，和上下
    对话糊在一起、分不出是「命令结果」还是「模型正文」。现在做成一张独立卡片：
    浅底 + 边框 + 圆角，和模型回答（白底卡片）分开；等宽字体是因为很多指令
@@ -67280,7 +67279,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
   padding: 0;
   background: none;
   border: none;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-size: var(--fs-2xs);
   font-family: var(--font-mono);
   line-height: 1.5;
@@ -67363,7 +67362,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-step input { margin-top: 2px; }
 .plan-step-main { min-width: 0; flex: 1; }
 .plan-step-title { font-weight: 600; color: var(--text-strong); }
-.plan-step-id { margin-left: 8px; font-size: var(--fs-2xs); color: var(--text-faint); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.plan-step-id { margin-left: 8px; font-size: var(--fs-2xs); color: var(--text-dim); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .plan-step-meta { margin-top: 3px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; word-break: break-word; }
 .plan-step[data-approved="true"] { border-left: 2px solid var(--accent-border); padding-left: 6px; }
 .plan-questions { margin-top: 8px; font-size: var(--fs-sm); color: var(--text-body); display: flex; flex-direction: column; gap: 6px; }
@@ -67384,11 +67383,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .plan-step-edit button { padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-strong); cursor: pointer; font: inherit; font-size: var(--fs-sm); white-space: nowrap; }
 .plan-constraint { padding: 2px 0; font-size: var(--fs-sm); color: var(--text-body); }
 /* 待办条目的内部 ID：只作对照用，方括号 + 小字号 + 浅色，与标题分开。 */
-.todo-id { font-size: var(--fs-2xs); color: var(--text-faint); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.todo-id { font-size: var(--fs-2xs); color: var(--text-dim); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 /* 「这条有细节要求」的小记号：收起时也看得出，悬停看全文。 */
-.todo-flag { font-size: var(--fs-2xs); font-weight: 400; color: var(--text-faint);  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
+.todo-flag { font-size: var(--fs-2xs); font-weight: 400; color: var(--text-dim);  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
 /* 待办的起止时间（展开区里）。 */
-.todo-time { margin-top: 3px; font-size: var(--fs-xs); color: var(--text-faint);  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
+.todo-time { margin-top: 3px; font-size: var(--fs-xs); color: var(--text-dim);  font-family: var(--font-mono); font-variant-numeric: tabular-nums;}
 /* 待办展开区里的具体内容、证据与总结；换行按原样显示。 */
 .todo-details { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-body); white-space: pre-wrap; }
 .todo-evidence { margin-top: 4px; font-size: var(--fs-sm); color: var(--text-muted); white-space: pre-wrap; }
@@ -67426,7 +67425,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 .ctx-meter[hidden] { display: none; }
 .ctx-meter.estimate { font-style: italic; }
 /* 分段着色：区分输入构成 / 命中率 / 上下文占用三类信息。 */
-.ctx-meter .seg-inputs { color: var(--text-faint); }
+.ctx-meter .seg-inputs { color: var(--text-dim); }
 .ctx-meter .seg-hit { color: var(--ok-2); }
 .ctx-meter .seg-ctx { color: var(--accent-strong); }
 .ctx-meter .seg-sep { color: var(--border-muted); }
@@ -68021,7 +68020,7 @@ option { background: var(--surface); color: var(--text); }
 }
 .skill-entry:hover { background: var(--hover-2); }
 .skill-entry.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-on-bg); font-weight: 600; }
-.skill-entry .flag { margin-left: 6px; font-size: var(--fs-xs); color: var(--text-faint); }
+.skill-entry .flag { margin-left: 6px; font-size: var(--fs-xs); color: var(--text-dim); }
 /* 停用的技能还在列表里（能点回来），但要一眼看得出来它现在不生效。 */
 .skill-entry.disabled { opacity: 0.55; }
 .skill-entry.disabled .flag.off { color: var(--warn); }
@@ -68288,7 +68287,6 @@ option { background: var(--surface); color: var(--text); }
     --text-body: #a6a6a9;
     --text-muted: #8c8c8f;
     --text-dim: #8c8c97;
-    --text-faint: #8c8c97;
     --text-hint: #848491;
     --accent: #9db0f2;
     --accent-strong: #a9b7f5;
@@ -68337,7 +68335,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #676769;
   --text-muted: #6e6e6f;
   --text-dim: #6e6e73;
-  --text-faint: #6e6e73;
   --text-hint: #73737a;
   --accent: #2c3e9e;
   --accent-strong: #23307e;
@@ -68358,8 +68355,8 @@ option { background: var(--surface); color: var(--text); }
   --warn: #9e6007;
   --warn-text: #a16207;
   --warn-bg: color-mix(in srgb, var(--warn) 12%, transparent);
-  --ok: #157f3c;
-  --ok-2: #0b7c73;
+  --ok: #137638;
+  --ok-2: #0a746b;
   --thinking: #963fcf;
   --thinking-line: #ecdcf6;
 }
@@ -68382,7 +68379,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #6b6459;
   --text-muted: #6e6860;
   --text-dim: #766751;
-  --text-faint: #766751;
   --text-hint: #7a6b54;
   --accent: #b45309;
   --accent-strong: #8b562d;
@@ -68427,7 +68423,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #566774;
   --text-muted: #5d6871;
   --text-dim: #506a7f;
-  --text-faint: #506a7f;
   --text-hint: #536f84;
   --accent: #0369a1;
   --accent-strong: #2b6687;
@@ -68472,7 +68467,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #725c61;
   --text-muted: #736367;
   --text-dim: #875b66;
-  --text-faint: #875b66;
   --text-hint: #8a5d68;
   --accent: #be123c;
   --accent-strong: #a93a55;
@@ -68517,7 +68511,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #5a685d;
   --text-muted: #626b63;
   --text-dim: #566f5b;
-  --text-faint: #566f5b;
   --text-hint: #5b745f;
   --accent: #15803d;
   --accent-strong: #326d49;
@@ -68562,7 +68555,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #5a5e6b;
   --text-muted: #61636b;
   --text-dim: #5b6474;
-  --text-faint: #5b6474;
   --text-hint: #5f6879;
   --accent: #4338ca;
   --accent-strong: #5952af;
@@ -68607,7 +68599,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #656460;
   --text-muted: #6a6965;
   --text-dim: #6b6960;
-  --text-faint: #6b6960;
   --text-hint: #706e64;
   --accent: #3f3f46;
   --accent-strong: #626267;
@@ -68652,7 +68643,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #655e75;
   --text-muted: #696573;
   --text-dim: #6d6085;
-  --text-faint: #6d6085;
   --text-hint: #6f6288;
   --accent: #7c3aed;
   --accent-strong: #734cb5;
@@ -68700,7 +68690,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #a6a6a9;
   --text-muted: #8c8c8f;
   --text-dim: #8c8c97;
-  --text-faint: #8c8c97;
   --text-hint: #848491;
   --accent: #9db0f2;
   --accent-strong: #a9b7f5;
@@ -68746,7 +68735,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #99a1b0;
   --text-muted: #868d9a;
   --text-dim: #7690af;
-  --text-faint: #7690af;
   --text-hint: #6a86a8;
   --accent: #3b82f6;
   --accent-strong: #8caadc;
@@ -68755,7 +68743,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #14294f;
   --accent-border: #1b3a6f;
   --accent-on-bg: #7aaaf9;
-  --user-bubble: #1b3a6f;
+  --user-bubble: var(--surface-2);  /* 气泡用中性底：饱和底上 text-body/faint 对比度不足 */
   --danger: #e17381;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -68792,7 +68780,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #96a69e;
   --text-muted: #86928c;
   --text-dim: #729885;
-  --text-faint: #729885;
   --text-hint: #639079;
   --accent: #10b981;
   --accent-strong: #6bcdad;
@@ -68801,7 +68788,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #073928;
   --accent-border: #07533a;
   --accent-on-bg: #12d595;
-  --user-bubble: #07533a;
+  --user-bubble: var(--surface-2);
   --danger: #dc7a73;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -68838,16 +68825,15 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #a59caf;
   --text-muted: #8d8695;
   --text-dim: #9a7fb4;
-  --text-faint: #9a7fb4;
   --text-hint: #9478b0;
-  --accent: #a855f7;
+  --accent: #b86bff;  /* 原 #a855f7 在深 surface 上做按钮底只有 4.50，踩线 */
   --accent-strong: #bb98dd;
   --accent-soft-2: #572d7f;
   --accent-bg: #4c266f;
   --accent-bg-3: #361c4e;
   --accent-border: #4c266f;
   --accent-on-bg: #c68ffa;
-  --user-bubble: #4c266f;
+  --user-bubble: var(--surface-2);
   --danger: #ee6e81;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -68884,7 +68870,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #aca297;
   --text-muted: #928a81;
   --text-dim: #a48566;
-  --text-faint: #a48566;
   --text-hint: #a08060;
   --accent: #f97316;
   --accent-strong: #e1ad88;
@@ -68893,7 +68878,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #4c2509;
   --accent-border: #70340a;
   --accent-on-bg: #fba061;
-  --user-bubble: #70340a;
+  --user-bubble: var(--surface-2);
   --danger: #f87166;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -68930,7 +68915,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #a7a7a7;
   --text-muted: #848484;
   --text-dim: #838389;
-  --text-faint: #838389;
   --text-hint: #7f7f85;
   --accent: #d4d4d8;
   --accent-strong: #dededf;
@@ -68939,7 +68923,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #3b3b3d;
   --accent-border: #5f5f61;
   --accent-on-bg: #dfdfe2;
-  --user-bubble: #5f5f61;
+  --user-bubble: var(--surface-2);
   --danger: #f47d7d;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -68976,7 +68960,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #96a0af;
   --text-muted: #8e95a1;
   --text-dim: #7e96b3;
-  --text-faint: #7e96b3;
   --text-hint: #718cac;
   --accent: #7dd3fc;
   --accent-strong: #bfdae7;
@@ -68985,7 +68968,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #284153;
   --accent-border: #385f71;
   --accent-on-bg: #a0dffd;
-  --user-bubble: #385f71;
+  --user-bubble: var(--surface-2);
   --danger: #e97d82;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;
@@ -69022,7 +69005,6 @@ option { background: var(--surface); color: var(--text); }
   --text-body: #aa9da2;
   --text-muted: #8f8489;
   --text-dim: #a67d8b;
-  --text-faint: #a67d8b;
   --text-hint: #a67d8b;
   --accent: #fb7185;
   --accent-strong: #e1abb3;
@@ -69031,7 +69013,7 @@ option { background: var(--surface); color: var(--text); }
   --accent-bg-3: #4c232a;
   --accent-border: #71333c;
   --accent-on-bg: #fc9eab;
-  --user-bubble: #71333c;
+  --user-bubble: var(--surface-2);
   --danger: #f87173;
   --danger-strong: #fca5a5;
   --danger-border: #7f1d1d;

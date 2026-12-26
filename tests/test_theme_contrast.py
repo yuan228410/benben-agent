@@ -46,6 +46,13 @@ for match in re.finditer(r':root\[data-theme="([^"]+)"\]\s*\{(.*?)\n\}', text, r
         key: value.strip()
         for key, value in re.findall(r"--([\w-]+):\s*([^;]+);", match.group(2))
     }
+# 令牌可以引用同块的其它令牌（--user-bubble: var(--surface-2)）；展开一层
+# 让 rgb() 能算。只展开同块内已定义的，避免跨块误配。
+for values in blocks.values():
+    for key, value in list(values.items()):
+        ref = re.fullmatch(r"var\(--([\w-]+)\)", value)
+        if ref and ref.group(1) in values:
+            values[key] = values[ref.group(1)]
 
 check("theme blocks found", len(blocks) >= 10, sorted(blocks))
 check("only one manual dark block", text.count(':root[data-theme="dark"]') == 1,
@@ -60,9 +67,11 @@ for name, values in blocks.items():
     if bg is None or surface is None:
         continue
     surfaces = [("bg", bg), ("surface", surface)] + ([("surface-2", surface2)] if surface2 else [])
-    # text-faint 现在是「元信息」级（时间戳/ID/分支标签），要看得清；
+    # text-dim 是「元信息」级（时间戳/ID/分支标签），要看得清；
     # 占位符与禁用态走 --text-hint（故意淡，不查对比度）。
-    required = ("text-muted", "text-dim", "text-faint", "accent-strong")
+    # （曾有同值的 --text-faint，已并入 text-dim。）
+    required = ("text-muted", "text-dim", "accent-strong")
+    check(f"{name}: text-faint is gone", "text-faint" not in values, values.get("text-faint"))
     for key in required:
         color = rgb(values.get(key, ""))
         if color is None:
@@ -117,7 +126,8 @@ check("scrollbar follows theme", "scrollbar-color: var(" in text)
 # 新令牌 --accent-on-bg：压在 --accent-bg / --accent-bg-3 底色上的文字色。
 # 以前这些规则直接用 --accent / --accent-strong，深色主题只有 2.5–4.3:1。
 for name, values in blocks.items():
-    if rgb(values.get("bg", "")) is None:
+    surface = rgb(values.get("surface", ""))
+    if rgb(values.get("bg", "")) is None or surface is None:
         continue
     color = rgb(values.get("accent-on-bg", ""))
     check(f"{name}: accent-on-bg exists", color is not None, values.get("accent-on-bg"))
@@ -153,6 +163,44 @@ for name, values in blocks.items():
                 continue
             check(f"{name}: text-hint on {bg_name}", contrast(hint, backdrop) >= 4.5,
                   f"{values.get('text-hint')} {contrast(hint, backdrop):.2f}")
+
+    # 主按钮（button.primary）：--surface 文字压在 --accent 底上。
+    # plum 以前是 4.50，踩线。
+    accent_rgb = rgb(values.get("accent", ""))
+    if surface is not None and accent_rgb is not None:
+        check(f"{name}: surface on accent (primary button)", contrast(surface, accent_rgb) >= 4.5,
+              f"{values.get('surface')} on {values.get('accent')} {contrast(surface, accent_rgb):.2f}")
+
+    # 用户气泡里的次要文字：暗色主题曾把气泡设成与 accent-bg 同色的饱和底，
+    # text-body 压上去只有 2.6–4.4。现在气泡是中性 surface-2。
+    bubble = rgb(values.get("user-bubble", ""))
+    if bubble is not None:
+        for key in ("text", "text-body", "text-dim"):
+            color = rgb(values.get(key, ""))
+            if color is None:
+                continue
+            floor = 7.0 if key == "text" else 4.5
+            check(f"{name}: {key} on user-bubble", contrast(color, bubble) >= floor,
+                  f"{values.get(key)} on {values.get('user-bubble')} {contrast(color, bubble):.2f}")
+
+    # diff 行：ok / danger-strong 文字压在自身 12% 混合底上（底色本身是透明叠在
+    # surface 上算）。亮色主题 --ok 曾比其它主题亮一档，只有 4.33。
+    def mixed(fg_hex, pct):
+        # rgb() returns 0-1 floats; color-mix(in srgb, fg pct%, surface) is a
+        # straight per-channel linear blend.
+        fg = rgb(fg_hex)
+        if fg is None or surface is None:
+            return None
+        return tuple(fg[i] * pct / 100 + surface[i] * (100 - pct) / 100 for i in range(3))
+
+    for key, pct in (("ok", 12), ("danger-strong", 12)):
+        fg_hex = values.get(key, "")
+        fg_rgb = rgb(fg_hex)
+        backdrop = mixed(fg_hex, pct)
+        if fg_rgb is None or backdrop is None:
+            continue
+        check(f"{name}: {key} on its {pct}% tint (diff rows)", contrast(fg_rgb, backdrop) >= 4.5,
+              f"{fg_hex} {contrast(fg_rgb, backdrop):.2f}")
 
 print()
 if failures:
