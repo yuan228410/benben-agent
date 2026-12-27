@@ -213,6 +213,7 @@ python3 tests/test_bots.py
 | `test_workspace.py` | 工作空间校验、`/session new <path>`、`/workspace`、`-c` 恢复自动切换 |
 | `test_workspace_lifecycle.py` | 工作空间的生命周期：删光/归档/回收/批量删除会话都不带走工作空间，只有显式删除才真的删，删掉的工作区不会自己回来；删工作区会连带删掉它的全部会话和磁盘目录，且不碰别的工作区；空工作区的目录也会被清掉 |
 | `test_workspace_naming.py` | 添加工作区时的显示名：默认取路径最后一段（尾斜杠、中文、空路径都正确）、可以手填、空白被 strip、空名回落默认名、超长与重名被拒且**不留下半成品工作区**（注册与命名是一次表写入）、再次登记可改名但目录名不变、重名判定跳过自己、`_rename_workspace` 与注册共用同一套名字校验、Web 接口 `200/400` 分支与列表回显 |
+| `test_workspace_model.py` | 工作区的「新会话默认模型」：没设时列表不带 `model` 键、新会话跟全局；设了写入 `workspaces.json` 并随 `/api/workspaces` 带出，新会话继承（`/api/runtime` 核对实际连接+模型）；**改了只对新会话生效**，设之前建的会话不变；`model: null` 清除后回到跟全局；空模型/未知连接/空工作区/非字符串全部 `400` 且不碰表；给没登记的目录钉模型会顺手登记；钉的连接被删后建会话不挡、`model_applied=false` 并退回全局；在主仓库的 worktree 里新建会话继承主仓库工作区的模型；落盘结构 `{connection, model}` 与 `name/dir` 并存 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
 | `test_memory_cleanup.py` | 长期记忆去重、按数量/时间清理、情景记忆清理 |

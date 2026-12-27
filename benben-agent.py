@@ -12942,6 +12942,20 @@ def _update_workspaces(mutator: Any) -> Any:
         return result
 
 
+def _normalize_workspace_model(raw: Any) -> dict[str, str] | None:
+    """Coerce a stored workspace default model into {"connection","model"}.
+
+    Returns None when the entry is absent, malformed, or has no model name --
+    callers treat that as "follow the global default".
+    """
+    if not isinstance(raw, dict):
+        return None
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        return None
+    return {"connection": str(raw.get("connection") or "").strip(), "model": model}
+
+
 def _workspace_entry(workspace: str) -> dict[str, Any] | None:
     key = _workspace_key(workspace)
     rows = _load_workspaces()
@@ -12951,8 +12965,33 @@ def _workspace_entry(workspace: str) -> dict[str, Any] | None:
             "name": str(entry.get("name") or ""),
             "dir": str(entry.get("dir") or ""),
             "pinned": bool(entry.get("pinned")),
+            "model": _normalize_workspace_model(entry.get("model")),
         }
     return None
+
+
+def _workspace_default_model(workspace: str) -> dict[str, str] | None:
+    """The connection+model this workspace pins for *new* sessions, if any.
+
+    A worktree inherits from its repository's main workspace, the same way the
+    sidebar groups worktree sessions under the repo (see _annotate_workspace_group)
+    -- but only when that main workspace is actually registered, so a worktree
+    of an unregistered repo still follows the global default.
+    """
+    entry = _workspace_entry(workspace)
+    if entry and entry["model"]:
+        return entry["model"]
+    root = str(workspace or "").strip()
+    if not root:
+        return None
+    info = _git_repo_info(root)
+    if not info.get("is_git") or not info.get("worktree"):
+        return None
+    group = info.get("repo_root") or ""
+    if not group or _workspace_key(group) not in _load_workspaces():
+        return None
+    parent = _workspace_entry(group)
+    return parent["model"] if parent else None
 
 
 def _workspace_pinned(workspace: str) -> bool:
@@ -13024,6 +13063,46 @@ def bulk_workspace_sessions(
         "skipped": skipped,
         "failures": failures,
     }
+
+
+def _set_workspace_model(
+    workspace: str, connection: str | None, model: str | None
+) -> dict[str, Any]:
+    """Pin (or clear) the default connection+model a workspace gives new sessions.
+
+    Only affects sessions created *after* this call: existing sessions keep
+    whatever they already resolved to (pinned, or following the global default).
+    Passing model=None clears the override so the workspace follows the global
+    default again.
+    """
+    key = _workspace_key(workspace)
+    if not key:
+        raise SessionError("workspace must not be empty")
+    want = None
+    if model is not None:
+        name = str(model).strip()
+        if not name:
+            raise SessionError("model must not be empty")
+        want = {"connection": str(connection or "").strip(), "model": name}
+
+    def mutate(rows: dict[str, Any]) -> dict[str, Any]:
+        entry = rows.get(key)
+        if not isinstance(entry, dict):
+            default = _workspace_display_default(workspace)
+            display = _unique_workspace_name(rows, key, default, workspace)
+            dir_name, _conflict = _unique_workspace_dir(default, workspace, rows)
+            entry = {"name": display, "dir": dir_name}
+        if want is None:
+            entry.pop("model", None)
+        else:
+            entry["model"] = want
+        rows[key] = entry
+        return {"workspace": key, "model": want}
+
+    result = _update_workspaces(mutate)
+    with _SESSION_SUMMARY_LOCK:
+        _SESSION_SUMMARY_CACHE.clear()
+    return result
 
 
 def _set_workspace_pinned(workspace: str, pinned: bool) -> dict[str, Any]:
@@ -13320,7 +13399,9 @@ def workspace_listings(snapshot=None) -> list[dict[str, Any]]:
             # 也走这条路：_git_repo_info 对不存在的目录认不出是 worktree，
             # 单靠上面那个判断会让失效的 worktree 冒出一个空组。
             continue
-        listings.append({
+        # 工作区给新会话钉的连接+模型；没设就不带这个键，前端按“跟全局”显示。
+        model = _normalize_workspace_model(entry.get("model"))
+        row = {
             "workspace": path,
             "name": str(entry.get("name") or "") or _workspace_display_default(path),
             "dir": str(entry.get("dir") or ""),
@@ -13329,7 +13410,10 @@ def workspace_listings(snapshot=None) -> list[dict[str, Any]]:
             # 读的是缓存（见 _git_repo_info），所以每次刷新列表不会每 3 秒
             # 每个工作区起一个 git 进程。
             "git": git,
-        })
+        }
+        if model:
+            row["model"] = model
+        listings.append(row)
     listings.sort(key=lambda item: (0 if item["pinned"] else 1, item["name"].lower()))
     return listings
 
@@ -26132,6 +26216,10 @@ def _git_worktree_add(
         args += ["-b", clean, target] + ([base] if base else [])
     _code, out, err = _git_run(root, args, timeout=GIT_TIMEOUT_WRITE)
     _git_cache_clear(root)
+    # 新目录此前不存在时可能已被负缓存（is_git=False，TTL 内有效）：
+    # 紧接着读它的工作区归属（_workspace_default_model 走 _git_repo_info）
+    # 会拿到旧结论，所以把这个 key 也清掉。
+    _git_cache_clear(target)
     # 不登记成独立工作区：worktree 里的会话归它所在仓库的主工作区那一组
     # （见 session_summaries 的 workspace_group），侧栏不会多出一堆同名的组。
     return {
@@ -55853,17 +55941,34 @@ def route_post_api_new(self, request):
             self._error(400, "unknown bot: " + requested_bot.strip())
             return
         fresh.set_bot(bot["id"])
+    # 工作区钉了默认模型：新会话从它。没钉就跟全局默认走（不写任何
+    # override，以后全局默认一换它也跟着换）。只对新会话生效：老会话在
+    # 自己创建时已经定下来了，这里不碰。
+    # 模型失效（连接被删等）不挡住建会话——会话照建，按全局默认跑，
+    # 返回里 model_applied=false 让前端能提示。
+    workspace_model = _workspace_default_model(new_root)
+    model_applied = False
+    if workspace_model and workspace_model.get("model"):
+        try:
+            fresh.use_model(workspace_model["connection"], workspace_model["model"])
+            model_applied = True
+        except (ConfigError, SessionError):
+            model_applied = False
     # 提示词里带着工作目录，所以必须在本会话的目录定下来之后
     # 才建：否则它描述的是进程默认目录。
     fresh.replace_system_message(build_system_message(fresh))
     # session 就是这一格的 id，和落盘后完全一致（create_session
     # 会沿用它）。以前这里返回 null、另给一个 pending 字段，前端
     # 得维护"占位 id"这套额外状态，还得在首轮结束时换一次身份。
-    self._json(200, {
+    result = {
         "session": fresh_uuid,
         "messages": [],
         "workspace": fresh.workspace_root(),
-    })
+    }
+    if workspace_model and workspace_model.get("model"):
+        result["workspace_model"] = dict(workspace_model)
+        result["model_applied"] = model_applied
+    self._json(200, result)
     return
 
 def route_post_api_skills_action(self, request):
@@ -56729,6 +56834,50 @@ def route_post_api_workspace_delete(self, request):
         return
     self._json(200, {"ok": True, **result})
     return
+
+def route_post_api_workspace_model(self, request):
+    app = self.app
+    workspace = app.workspace
+    parsed = request.parsed
+    payload = request.body
+    # 工作区给新会话钉的默认连接+模型。只影响之后新建的会话；已有会话不变。
+    # model 传 null 就是清除，回到跟全局默认。
+    raw_workspace = payload.get("workspace")
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        self._error(400, "workspace must be a non-empty string")
+        return
+    model = payload.get("model")
+    if model is not None and not isinstance(model, str):
+        self._error(400, "model must be a string or null")
+        return
+    connection = payload.get("connection")
+    if connection is not None and not isinstance(connection, str):
+        self._error(400, "connection must be a string")
+        return
+    # 钉之前先验一下连接名：写错或连接已删，等到新建会话时才发现就太晚了
+    # （会话照建、默默回到全局默认，用户看不出哪里不对）。规则和
+    # resolve_connection 一致：空或等于默认连接名都合法；模型名不在这里验，
+    # 和 /api/model 一样允许列表外的名字（顶栏也允许）。
+    if model is not None and model.strip():
+        target = str(connection or "").strip()
+        if target and target != app.defaults["connection"].name:
+            with app.config_lock:
+                profile = (app.config_state["config"].get("connections") or {}).get(target)
+            if not isinstance(profile, dict):
+                self._error(400, f"unknown connection: {target}")
+                return
+    try:
+        result = _set_workspace_model(
+            raw_workspace.strip(),
+            str(connection).strip() if connection is not None else None,
+            model,
+        )
+    except SessionError as exc:
+        self._error(400, str(exc))
+        return
+    self._json(200, {"ok": True, **result})
+    return
+
 
 def route_post_api_workspace_pin(self, request):
     app = self.app
@@ -62956,6 +63105,7 @@ def run_web(
     router.add("POST", "/api/workspace/register", route_post_api_workspace_register, auth="header", body=True)
     router.add("POST", "/api/workspace/delete", route_post_api_workspace_delete, auth="header", body=True)
     router.add("POST", "/api/workspace/pin", route_post_api_workspace_pin, auth="header", body=True)
+    router.add("POST", "/api/workspace/model", route_post_api_workspace_model, auth="header", body=True)
     router.add("POST", "/api/git/{action}", route_post_api_git, auth="header", body=True)
     router.add("POST", "/api/session/title", route_post_api_session_title, auth="header", body=True)
     router.add("POST", "/api/session/export", route_post_api_session_export, auth="header", body=True)
@@ -66713,6 +66863,9 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 /* 组头的分支标记：`⎇ main`。只读展示，右键菜单才是操作入口。 */
 .session-workspace-branch { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap;  font-family: var(--font-mono);}
 .session-workspace-branch + .session-workspace-pin { margin-left: 4px; }
+.session-workspace-model { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
+.session-workspace-branch + .session-workspace-model,
+.session-workspace-pin + .session-workspace-model { margin-left: 4px; }
 .session-workspace[open] > .session-workspace-head .session-workspace-branch { color: var(--text-muted); }
 /* 工作区 git 面板里的行：左边文字、右边按钮。 */
 .wk-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--divider-soft); }
@@ -67203,6 +67356,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    ellipsis + title 悬浮提示）。 */
 #session-model { width: 180px; max-width: 40vw; }
 .session-model:disabled { opacity: 0.55; }
+.new-session-model:disabled { opacity: 0.55; }
 /* 侧栏的状态圆点：跑着=强调色，等确认=琥珀，出错=红。 */
 .running-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
 .running-dot[data-state="running"] { background: var(--accent); animation: running-pulse 1.2s ease-in-out infinite; }
@@ -70148,6 +70302,7 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
 <div id="workspace-menu" class="session-menu" hidden>
   <button id="workspace-pin" type="button">置顶工作区</button>
   <button id="workspace-rename" type="button">重命名工作区</button>
+  <button id="workspace-model" type="button">新会话默认模型…</button>
   <hr class="menu-sep">
   <button id="workspace-new-session" type="button">在此工作区新建会话</button>
   <hr class="menu-sep">
@@ -70323,6 +70478,9 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
       <input id="prompt-field" autocomplete="off">
     </div>
     <div id="prompt-choices" class="modal-choices" hidden></div>
+    <div class="form-row" id="prompt-select-row" hidden>
+      <select id="prompt-select"></select>
+    </div>
     <div id="prompt-status" class="modal-status"></div>
     <div class="modal-actions">
       <button id="prompt-ok" class="primary" type="button">确定</button>
@@ -70357,6 +70515,10 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
     <div class="form-row">
       <label for="new-session-bot">机器人</label>
       <select id="new-session-bot"></select>
+    </div>
+    <div class="form-row">
+      <label for="new-session-model">模型</label>
+      <select id="new-session-model" class="new-session-model" disabled><option>加载中…</option></select>
     </div>
     <div class="form-row">
       <label for="new-session-workspace-pick">工作空间</label>
@@ -77659,6 +77821,7 @@ if (contextModalEl) {
 const workspaceMenuEl = document.getElementById("workspace-menu");
 const workspacePinEl = document.getElementById("workspace-pin");
 const workspaceRenameEl = document.getElementById("workspace-rename");
+const workspaceModelEl = document.getElementById("workspace-model");
 const workspaceNewSessionEl = document.getElementById("workspace-new-session");
 const workspaceArchiveEl = document.getElementById("workspace-archive");
 const workspaceTrashEl = document.getElementById("workspace-trash");
@@ -77685,6 +77848,13 @@ function openWorkspaceMenu(event, group) {
   menuWorkspace = group;
   if (workspacePinEl) {
     workspacePinEl.textContent = group.pinned ? "取消置顶工作区" : "置顶工作区";
+  }
+  // 菜单项文案带出当前状态：钉了模型就显示是哪个，没钉就说明跟全局。
+  if (workspaceModelEl) {
+    const pinnedModel = group.model && group.model.model;
+    workspaceModelEl.textContent = pinnedModel
+      ? "新会话默认模型：" + pinnedModel + "…"
+      : "新会话默认模型：（跟全局）…";
   }
   // 这一组里有归档会话时，菜单给「取消归档」；否则给「归档」。
   // 整组都归档后组本身会从列表里消失（归档默认不显示），所以这是唯一的入口。
@@ -77753,6 +77923,73 @@ async function renameWorkspaceFromGroupMenu() {
     });
     const note = data.dir && data.dir !== value ? "（目录: " + data.dir + "）" : "";
     setSessionStatus("工作区已重命名为: " + data.name + note);
+    await loadSessions();
+  } catch (err) {
+    setSessionStatus(String(err));
+  }
+}
+
+// 工作区的"新会话默认模型"：钉了的模型只给之后新建的会话用，已有会话不变
+// （它们各自创建时已经定下来了）。选项列表和顶栏 #session-model 同一接口；
+// 第一项固定是"跟全局默认"（value 空串），选它就清掉工作区的钉。
+async function setWorkspaceModelFromGroupMenu() {
+  const group = menuWorkspace;
+  hideWorkspaceMenu();
+  if (!group || !group.workspace) return;
+  let models = [];
+  let current = { connection: "", model: "" };
+  try {
+    const data = await api("/api/session/models");
+    models = Array.isArray(data.models) ? data.models : [];
+    current = data.current || current;
+  } catch (err) {
+    setSessionStatus(String(err));
+    return;
+  }
+  const pinned = group.model && group.model.model ? group.model : null;
+  const options = [{
+    value: "",
+    label: "跟全局默认（" + current.model + "）",
+    selected: !pinned,
+  }];
+  const seen = new Set();
+  for (const item of models) {
+    const connection = String(item.connection || "");
+    const model = String(item.model || "");
+    const key = sessionChoiceKey(connection, model);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    options.push({
+      value: key,
+      label: sessionOptionLabel(item),
+      selected: !!pinned && connection === pinned.connection && model === pinned.model,
+    });
+  }
+  // 钉的模型已不在列表里（连接换了服务商等）：也要能看见它、能从它切走。
+  if (pinned && !seen.has(sessionChoiceKey(pinned.connection, pinned.model))) {
+    options.push({
+      value: sessionChoiceKey(pinned.connection, pinned.model),
+      label: pinned.model + "（不在当前列表）  ○",
+      selected: true,
+    });
+  }
+  const picked = await askSelect({
+    title: "新会话默认模型",
+    body: group.label + "\n只影响之后在这个工作区新建的会话；已有会话不变。",
+    options,
+    okText: "保存",
+  });
+  if (picked === null) return;
+  const choice = picked ? parseSessionChoiceKey(picked) : null;
+  try {
+    await api("/api/workspace/model", {
+      workspace: group.workspace,
+      connection: choice ? choice.connection : "",
+      model: choice ? choice.model : null,
+    });
+    setSessionStatus(choice
+      ? "工作区新会话默认模型: " + choice.model
+      : "工作区已改为跟全局默认");
     await loadSessions();
   } catch (err) {
     setSessionStatus(String(err));
@@ -77931,6 +78168,12 @@ if (workspaceRenameEl) {
   workspaceRenameEl.onclick = (event) => {
     event.stopPropagation();
     renameWorkspaceFromGroupMenu();
+  };
+}
+if (workspaceModelEl) {
+  workspaceModelEl.onclick = (event) => {
+    event.stopPropagation();
+    setWorkspaceModelFromGroupMenu();
   };
 }
 if (workspaceNewSessionEl) {
@@ -80098,18 +80341,28 @@ function renderSessionRows() {
       pin.title = "已置顶";
       summary.appendChild(pin);
     }
-    // 组头右键：置顶整组 / 改显示名 / 在这个工作区新建会话 / 删除工作区。
+    // 工作区钉了新会话默认模型时标出来，一眼能看出哪个工作区不是跟全局的。
+    const wsInfo = workspaceList.find((item) => String(item.workspace || "") === key);
+    const wsModel = wsInfo && wsInfo.model && wsInfo.model.model ? wsInfo.model : null;
+    if (wsModel) {
+      const chip = document.createElement("span");
+      chip.className = "session-workspace-model";
+      chip.textContent = "◆ " + wsModel.model;
+      chip.title = "这个工作区的新会话默认用 " + wsModel.model + "（右键可改）";
+      summary.appendChild(chip);
+    }
+    // 组头右键：置顶整组 / 改显示名 / 改新会话默认模型 / 在这个工作区新建会话 / 删工作区。
     // 组头的点击归 details 管折叠，右键要 preventDefault 免得弹出浏览器菜单。
     summary.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
       hideSessionMenu();
-      const info = workspaceList.find((item) => String(item.workspace || "") === key);
       openWorkspaceMenu(event, {
         workspace: key,
         label: label,
         pinned: !!meta.pinned,
-        git: (info && info.git) || meta.git || null,
+        git: (wsInfo && wsInfo.git) || meta.git || null,
+        model: wsModel || null,
       });
     });
     details.appendChild(summary);
@@ -80214,7 +80467,119 @@ const botRenderViewEl = document.getElementById("bot-render-view");
 const botPromptViewEl = document.getElementById("bot-prompt-view");
 const botStatusEl = document.getElementById("bot-status");
 const newSessionBotEl = document.getElementById("new-session-bot");
+const newSessionModelEl = document.getElementById("new-session-model");
 const sessionBotEl = document.getElementById("session-bot");
+// 新建弹窗里的模型选择：默认跟工作区的默认模型，工作区没设就跟全局默认；
+// 选了别的就在建完会话后钉到这条会话上（走 /api/model，不写回 config.json）。
+// 列表和顶栏 #session-model 用同一个接口。
+let newSessionModelChoices = [];
+let newSessionModelGlobal = { connection: "", model: "" };
+// 此刻下拉应该默认选中的那一项（随弹窗里的工作区变）。
+let newSessionModelBase = { connection: "", model: "" };
+let newSessionModelSeq = 0;
+// 用户手动选过就不再跟着工作区变；换个工作区也不该覆盖用户的选择。
+let newSessionModelTouched = false;
+
+function workspaceModelOf(path) {
+  const want = String(path || "").trim();
+  if (!want) return null;
+  for (const item of workspaceList) {
+    if (item.workspace === want && item.model && item.model.model) {
+      return { connection: String(item.model.connection || ""), model: String(item.model.model) };
+    }
+  }
+  return null;
+}
+
+// 往下拉里补一项（不在列表里的默认模型也要能显示出来，用户至少看得到"现在默认是什么"）。
+function newSessionModelAdd(choice, label) {
+  const key = sessionChoiceKey(choice.connection, choice.model);
+  if (newSessionModelChoices.some(item => item.key === key)) return key;
+  const option = document.createElement("option");
+  option.value = key;
+  option.textContent = label || sessionOptionLabel({ ...choice, configured: false, has_key: true });
+  newSessionModelEl.appendChild(option);
+  newSessionModelChoices.push({ ...choice, key });
+  return key;
+}
+
+function selectNewSessionModel(choice) {
+  if (!newSessionModelEl) return;
+  const key = sessionChoiceKey(choice.connection, choice.model);
+  if (newSessionModelChoices.some(item => item.key === key)) newSessionModelEl.value = key;
+}
+
+// 工作区变了 / 下拉初次加载完：把默认项对准"工作区模型，没有就全局"。
+function syncNewSessionModelDefault() {
+  if (!newSessionModelEl || newSessionModelTouched) return;
+  const picked = workspaceModelOf(newSessionWorkspaceEl ? newSessionWorkspaceEl.value : "")
+    || newSessionModelGlobal;
+  newSessionModelBase = { ...picked };
+  selectNewSessionModel(newSessionModelBase);
+}
+
+async function loadNewSessionModels() {
+  if (!newSessionModelEl) return;
+  const seq = ++newSessionModelSeq;
+  newSessionModelTouched = false;
+  try {
+    const data = await api("/api/session/models");
+    if (seq !== newSessionModelSeq) return;
+    const current = data.current || {};
+    newSessionModelGlobal = {
+      connection: String(current.connection || ""),
+      model: String(current.model || ""),
+    };
+    newSessionModelChoices = [];
+    newSessionModelEl.textContent = "";
+    const list = Array.isArray(data.models) ? data.models : [];
+    const seen = new Set();
+    for (const item of list) {
+      const connection = String(item.connection || "");
+      const model = String(item.model || "");
+      const key = sessionChoiceKey(connection, model);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const option = document.createElement("option");
+      option.value = key;
+      option.textContent = sessionOptionLabel(item);
+      newSessionModelEl.appendChild(option);
+      newSessionModelChoices.push({ key, connection, model });
+    }
+    // 默认项不在列表里（连接换了服务商留下的残留、或工作区钉的模型已下线）
+    // 时补一项，和顶栏的做法一致。
+    const base = workspaceModelOf(newSessionWorkspaceEl ? newSessionWorkspaceEl.value : "")
+      || newSessionModelGlobal;
+    if (base.model && !seen.has(sessionChoiceKey(base.connection, base.model))) {
+      newSessionModelAdd(base, base.model + "（不在当前列表）  ○");
+    }
+    newSessionModelEl.disabled = !newSessionModelChoices.length;
+    syncNewSessionModelDefault();
+  } catch (err) {
+    if (seq !== newSessionModelSeq) return;
+    newSessionModelEl.textContent = "";
+    newSessionModelEl.appendChild(new Option("模型列表加载失败（将按工作区/全局默认）", ""));
+    newSessionModelGlobal = { connection: "", model: "" };
+    newSessionModelChoices = [];
+    newSessionModelBase = { connection: "", model: "" };
+  }
+}
+
+if (newSessionModelEl) {
+  newSessionModelEl.addEventListener("change", () => { newSessionModelTouched = true; });
+}
+
+// 弹窗里选的模型和"工作区/全局默认"相同时不需要钉：后端 /api/new 会按
+// 工作区模型（没有就全局）继承，以后工作区/全局默认一换，这条会话也跟着换。
+// 选了别的才钉到这条会话上。
+function newSessionModelPicked() {
+  if (!newSessionModelEl) return null;
+  const choice = newSessionModelChoices.find(item => item.key === newSessionModelEl.value);
+  if (!choice || !choice.model) return null;
+  const same = choice.connection === newSessionModelBase.connection
+    && choice.model === newSessionModelBase.model;
+  return same ? null : { connection: choice.connection, model: choice.model };
+}
 
 function botById(id) {
   for (const bot of botRows) {
@@ -86228,6 +86593,9 @@ function openNewSessionDialog(workspace, botId) {
     : (sessionBotEl ? sessionBotEl.value : "");
   // 先用手上的数据（没有就用兜底项）把下拉填好，弹窗立刻可见。
   renderBotPicker(wanted);
+  // 模型列表同理不 await：默认项每打开都重新取（工作区模型可能刚改过），
+  // 回来后 syncNewSessionModelDefault 再按此刻的工作区对准。
+  loadNewSessionModels();
   newSessionStatusEl.textContent = value
     ? "工作空间: " + value
     : "未指定工作空间，将使用当前目录";
@@ -86303,16 +86671,34 @@ async function newSession(workspace, fromDialog = false, bot, worktree) {
     newSessionWorktreeReset();
     closeNewSessionDialog();
     await loadSessions();
+    // 后端 /api/new 已按"工作区模型，没有就全局"给新会话定了模型。弹窗里
+    // 用户另外选了别的才钉到这条会话上（和顶栏切模型同一条 /api/model）。
+    // 两条路都可能失败，但会话已经建好，不挡住，只提示。
+    const pickedModel = typeof newSessionModelPicked === "function" ? newSessionModelPicked() : null;
+    let modelNote = "";
+    if (pickedModel && currentSession) {
+      try {
+        await api("/api/model", {
+          session: currentSession,
+          model: pickedModel.model,
+          connection: pickedModel.connection || "",
+        });
+      } catch (err) {
+        modelNote = "；所选模型未生效: " + String(err);
+      }
+    } else if (data.workspace_model && data.model_applied === false) {
+      modelNote = "；工作区默认模型 " + data.workspace_model.model + " 不可用，已按全局默认";
+    }
     await loadRuntimeSettings();
     if (currentSession) {
-      // 新会话继承全局默认连接/模型。
+      // 新会话继承工作区/全局默认连接/模型。
       try {
         await loadSessionPicker();
       } catch (err) {
-        statusEl.textContent = String(err);
+        modelNote = "；" + String(err);
       }
     }
-    if (seq === openSessionSeq) setSessionStatus('新会话 · ' + currentWorkspace);
+    if (seq === openSessionSeq) setSessionStatus('新会话 · ' + currentWorkspace + modelNote);
     return data;
   } catch (err) {
     if (seq !== openSessionSeq) return null;
@@ -86335,6 +86721,8 @@ const promptTitleEl = document.getElementById("prompt-title");
 const promptBodyEl = document.getElementById("prompt-body");
 const promptFieldRowEl = document.getElementById("prompt-field-row");
 const promptChoicesEl = document.getElementById("prompt-choices");
+const promptSelectRowEl = document.getElementById("prompt-select-row");
+const promptSelectEl = document.getElementById("prompt-select");
 const promptFieldEl = document.getElementById("prompt-field");
 const promptStatusEl = document.getElementById("prompt-status");
 const promptOkEl = document.getElementById("prompt-ok");
@@ -86356,10 +86744,11 @@ function _promptSettle(result) {
 // 返回 Promise<boolean | string | string[] | null>：确认框给 true/false，
 // 输入框给字符串，多选给选中值的数组；取消一律给 null。
 function askDialog({ title, body, kind = "confirm", value = "", okText = "确定",
-                     cancelText = "取消", placeholder = "", selectAll = false, items = [] }) {
-  if (!promptModalEl) return Promise.resolve(kind === "prompt" || kind === "checklist" ? null : false);
+                     cancelText = "取消", placeholder = "", selectAll = false, items = [],
+                     options = [] }) {
+  if (!promptModalEl) return Promise.resolve(kind === "prompt" || kind === "checklist" || kind === "select" ? null : false);
   // 上一个还没关就当作取消，避免两个对话框抢同一个 resolver。
-  if (promptResolver) _promptSettle(kind === "prompt" || kind === "checklist" ? null : false);
+  if (promptResolver) _promptSettle(kind === "prompt" || kind === "checklist" || kind === "select" ? null : false);
   promptTitleEl.textContent = title || (kind === "prompt" ? "输入" : "请确认");
   // 说明里允许换行（删除工作区会拼多段），所以用 pre-wrap。
   promptBodyEl.textContent = body || "";
@@ -86367,11 +86756,23 @@ function askDialog({ title, body, kind = "confirm", value = "", okText = "确定
   promptStatusEl.textContent = "";
   const isPrompt = kind === "prompt";
   const isList = kind === "checklist";
+  const isSelect = kind === "select";
   promptFieldRowEl.hidden = !isPrompt;
   promptFieldEl.value = isPrompt ? value : "";
   promptFieldEl.placeholder = placeholder || "";
   promptChoicesEl.hidden = !isList;
   promptChoicesEl.textContent = "";
+  if (promptSelectRowEl) promptSelectRowEl.hidden = !isSelect;
+  if (isSelect) {
+    // 单选下拉：options 是 [{value, label, selected}]，value 为空串的那一项
+    // 当作"跟全局/不设"。返回选中项的 value 字符串。
+    promptSelectEl.textContent = "";
+    for (const item of options || []) {
+      const opt = new Option(String(item.label ?? item.value ?? ""), String(item.value ?? ""));
+      opt.selected = !!item.selected;
+      promptSelectEl.appendChild(opt);
+    }
+  }
   if (isList) {
     for (const item of items || []) {
       const line = document.createElement("label");
@@ -86391,12 +86792,21 @@ function askDialog({ title, body, kind = "confirm", value = "", okText = "确定
     promptFieldEl.focus();
     if (selectAll) promptFieldEl.select();
     else promptFieldEl.setSelectionRange(promptFieldEl.value.length, promptFieldEl.value.length);
+  } else if (isSelect) {
+    promptSelectEl.focus();
   } else {
     promptOkEl.focus();
   }
   return new Promise((resolve) => {
     promptResolver = resolve;
   });
+}
+
+// 单选对话框：确定给选中项的 value 字符串（可能是空串），取消给 null。
+function askSelect(options) {
+  return askDialog({ ...options, kind: "select" }).then((value) =>
+    typeof value === "string" ? value : null
+  );
 }
 
 function askConfirm(options) {
@@ -86418,6 +86828,10 @@ function askChecklist(options) {
 
 function _promptSubmit() {
   if (!promptResolver) return;
+  if (promptSelectRowEl && !promptSelectRowEl.hidden) {
+    _promptSettle(String(promptSelectEl.value || ""));
+    return;
+  }
   if (!promptChoicesEl.hidden) {
     const picked = [...promptChoicesEl.querySelectorAll('input[type="checkbox"]')]
       .filter((box) => box.checked).map((box) => box.value);
@@ -86433,9 +86847,9 @@ function _promptSubmit() {
   _promptSettle(promptFieldEl.value);
 }
 
-// 取消时给什么：确认框是 false，带输入框/多选的是 null。
+// 取消时给什么：确认框是 false，带输入框/多选/单选的是 null。
 function _promptCancelValue() {
-  return promptFieldRowEl.hidden && promptChoicesEl.hidden ? false : null;
+  return promptFieldRowEl.hidden && promptChoicesEl.hidden && (promptSelectRowEl ? promptSelectRowEl.hidden : true) ? false : null;
 }
 
 if (promptModalEl) {
@@ -89420,6 +89834,7 @@ if (newSessionBranchStartEl) {
 newSessionWorkspacePickEl.onchange = () => {
   const picked = newSessionWorkspacePickEl.value;
   if (picked) newSessionWorkspaceEl.value = picked;
+  syncNewSessionModelDefault();
   newSessionWorktreeRefresh().catch(() => {});
 };
 // 手打路径时，如果正好等于某个已有工作区，下拉框跟着同步；否则回到占位项。
@@ -89428,6 +89843,7 @@ newSessionWorkspaceEl.addEventListener("input", () => {
   const options = Array.from(newSessionWorkspacePickEl.options || []);
   const hit = options.some(option => option.value && option.value === typed);
   newSessionWorkspacePickEl.value = hit ? typed : "";
+  syncNewSessionModelDefault();
   newSessionWorktreeRefresh().catch(() => {});
 });
 compactEl.onclick = () => openCompactModal();

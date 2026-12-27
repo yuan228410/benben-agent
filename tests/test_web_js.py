@@ -286,6 +286,28 @@ if WORKSPACE_GROUP_TEST.exists():
 else:
     check("workspace group test harness present", False, str(WORKSPACE_GROUP_TEST))
 
+# 工作区默认模型（前端）：组头 ◆ 标记、右键菜单文案、askSelect 单选框、
+# 新建弹窗默认项随工作区（手选后不覆盖）、相同不钉。
+WORKSPACE_MODEL_TEST = Path(__file__).resolve().with_name("web_js_workspace_model_test.js")
+if WORKSPACE_MODEL_TEST.exists():
+    ws_model_result = subprocess.run(
+        [node, str(WORKSPACE_MODEL_TEST), js_path],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    ws_model_output = ws_model_result.stdout + ws_model_result.stderr
+    check(
+        "workspace default model: chip, menu, askSelect, dialog default, pin only when changed",
+        ws_model_result.returncode == 0
+        and "all workspace-model checks passed" in ws_model_result.stdout,
+        ws_model_output[-2000:],
+    )
+else:
+    check("workspace model test harness present", False, str(WORKSPACE_MODEL_TEST))
+
 # 侧栏"+ 新建"曾经把事件对象当工作区路径传进去，一打开就抛
 # "(workspace || "").trim is not a function"。这条守住它的两条修法：
 # 调用点不传事件对象，函数内部也只认字符串。

@@ -89,7 +89,8 @@ post_count = sum(1 for method, _path in keys if method == "POST")
 # POST /api/checkpoints（撤销快照）却没同步，这条测试白挂了一整批提交。
 check("GET routes present", get_count == 41, get_count)
 # 81 → 83：定时任务面板的「新建 / 修改」（POST /api/schedules/create、/update）。
-check("POST routes present", post_count == 83, post_count)
+# 83 → 84：工作区的「新会话默认模型」（POST /api/workspace/model）。
+check("POST routes present", post_count == 84, post_count)
 
 samples = {
     ('POST', '/api/workspace/mkdir'),
