@@ -15578,12 +15578,27 @@ def format_session_info(
     ]
 
 
-def latest_session_uuid() -> str | None:
+def latest_session_uuid(workspace: str | None = None) -> str | None:
+    """The most recently created session, optionally scoped to *workspace*.
+
+    A bare ``-c`` means "resume what I was doing *here*". Without the scope it
+    picked the newest session across every project, so ``cd a && benben -c``
+    could open project B's conversation and switch the workspace under the
+    user. ``--resume <uuid>`` stays explicit and may cross workspaces.
+    """
+    want = _workspace_key(workspace) if workspace else ""
     best: tuple[int, str, str] | None = None
     for path in _session_files():
         match = re.match(r"(\d+)-(\d{8})-([0-9a-f]{8})\.jsonl$", os.path.basename(path))
         if not match:
             continue
+        if want:
+            # Transcripts live in per-workspace directories, but the directory
+            # name is a display name (it can collide, and a renamed workspace
+            # keeps its old dir), so trust the meta line, not the folder.
+            _, saved = _session_meta(path)
+            if not saved or _workspace_key(saved) != want:
+                continue
         key = (int(match.group(1)), match.group(2), match.group(3))
         if best is None or key > best:
             best = key
@@ -60444,10 +60459,10 @@ def run_tui(
     # newest session bound to the current workspace so two projects do not
     # leak into one another. /new starts fresh.
     # Like the CLI, a fresh TUI starts a new conversation. Only ``-c``
-    # resumes, and a bare ``-c`` means the latest saved session.
+    # resumes, and a bare ``-c`` means the latest session *in this workspace*.
     target_uuid: str | None = None
     if resume is not None:
-        target_uuid = resume or latest_session_uuid()
+        target_uuid = resume or latest_session_uuid(workspace.root)
     resume_note = ""
     if target_uuid:
         saved_ws = session_workspace(target_uuid)
@@ -64588,9 +64603,13 @@ def main(argv: list[str] | None = None) -> int:
     messages: list[dict[str, Any]] = []
     resume_uuid: str | None = None
     if args.resume is not None:
-        resume_uuid = args.resume or latest_session_uuid()
+        # 不带参数的 -c 只找本工作区的会话：cd 到 A 项目里敲 -c 却打开了
+        # B 项目的会话、工作空间还跟着切过去，是两条项目串线的源头。
+        # --resume <uuid> 是用户点名，跨工作区照旧切。
+        resume_uuid = args.resume or latest_session_uuid(workspace.root)
         if resume_uuid is None:
-            print("no saved sessions; starting a new session", file=sys.stderr)
+            where = os.path.basename(workspace.root.rstrip(os.sep)) or workspace.root
+            print(f"no saved sessions in {where}; starting a new session", file=sys.stderr)
         else:
             saved_ws = session_workspace(resume_uuid)
             if saved_ws:

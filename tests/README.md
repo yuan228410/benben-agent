@@ -215,6 +215,7 @@ python3 tests/test_bots.py
 | `test_workspace_naming.py` | 添加工作区时的显示名：默认取路径最后一段（尾斜杠、中文、空路径都正确）、可以手填、空白被 strip、空名回落默认名、超长与重名被拒且**不留下半成品工作区**（注册与命名是一次表写入）、再次登记可改名但目录名不变、重名判定跳过自己、`_rename_workspace` 与注册共用同一套名字校验、Web 接口 `200/400` 分支与列表回显 |
 | `test_workspace_model.py` | 工作区的「新会话默认模型」：没设时列表不带 `model` 键、新会话跟全局；设了写入 `workspaces.json` 并随 `/api/workspaces` 带出，新会话继承（`/api/runtime` 核对实际连接+模型）；**改了只对新会话生效**，设之前建的会话不变；`model: null` 清除后回到跟全局；空模型/未知连接/空工作区/非字符串全部 `400` 且不碰表；给没登记的目录钉模型会顺手登记；钉的连接被删后建会话不挡、`model_applied=false` 并退回全局；在主仓库的 worktree 里新建会话继承主仓库工作区的模型；落盘结构 `{connection, model}` 与 `name/dir` 并存 |
 | `test_http_proxy.py` | `http_request` 的代理：`proxy` 参数走本机起的真 HTTP 代理验证（代理收到的是绝对 URL、响应是代理的）；不传/空串直连；`defaults.http_proxy` 作默认、参数优先（两个代理分别记录）；`socks5`/`https`/`file`/无 scheme/无 host/非字符串全拒且不发请求、在审批之前拒；POST 的审批详情带 `via proxy …`；环境变量 `HTTP_PROXY` 仍生效；`_normalize_defaults` 接受合法/空/null、非法 warn 回空；`load_config` 读写与 stderr 警告；`--http-proxy` 解析与默认 None；`POST /api/settings` 立即生效、持久化、非法 `400` 不落盘、清空 |
+| `test_resume_scope.py` | 裸 `-c` 只恢复**当前工作区**的最新会话（以前扫全部工作区挑最新，`cd A && -c` 会打开 B 的会话并把工作空间切到 B）：挑最新会话的函数带 `workspace=` 参数时按 meta 里的 workspace 过滤、不信任目录名；不带参数仍是全局最新；尾斜杠/未展开路径也能匹配；本工作区没会话时 CLI 提示「no saved sessions in <目录名>」并新建、不碰别的项目；`-c <uuid>` 点名跨工作区照旧恢复并切换 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
 | `test_memory_cleanup.py` | 长期记忆去重、按数量/时间清理、情景记忆清理 |

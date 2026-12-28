@@ -320,7 +320,7 @@ Windows 乱码处理：
 | `--sandbox` | `off` | 命令沙箱：`off` / `auto` / `bwrap` / `seatbelt`；后端缺失默认 fail-closed |
 | `--tui` | 关 | 启动全屏终端界面；不可用时回落普通 REPL |
 | `--acp` | 关 | 在 stdin/stdout 提供 Agent Client Protocol JSON-RPC |
-| `-c, --continue` | 无 | 恢复会话；省略 UUID 时取最新会话，没有会话则新建 |
+| `-c, --continue` | 无 | 恢复会话；省略 UUID 时取**当前工作区**最新的会话，本工作区没有则新建（不会去打开别的项目的会话、也不切工作空间）；给了 UUID 则按点名的恢复，哪怕它属于别的工作区（此时工作空间跟过去） |
 | `--list` | 关 | 列出已保存的会话并退出，不联网、不需要 API key |
 | `--version` |  | 显示版本并退出 |
 | `--check` | 关 | 离线自检配置、目录、权限、会话、调度和模型能力，不联网 |
@@ -1117,7 +1117,7 @@ CLI 命令：
 
 终端与协议：
 
-- `--tui` 启动全屏终端界面：Linux/macOS 用 curses；Windows 优先走 ConPTY/VT 输入并启用 win32-input-mode，中文 IME 提交按 Unicode 字符进入，启动时自动把控制台输入/输出代码页切到 UTF-8（退出恢复），老控制台再回退到 ReadConsoleInputW/msvcrt。无法启用 VT 时回落到普通 REPL。和 CLI 一样，默认新建会话；只有 `-c` 才恢复最近保存的会话。每次模型调用后在输入框上方显示 usage、模型名和上下文占用，回合结束后保留最后一次数据；CLI 使用同一格式。
+- `--tui` 启动全屏终端界面：Linux/macOS 用 curses；Windows 优先走 ConPTY/VT 输入并启用 win32-input-mode，中文 IME 提交按 Unicode 字符进入，启动时自动把控制台输入/输出代码页切到 UTF-8（退出恢复），老控制台再回退到 ReadConsoleInputW/msvcrt。无法启用 VT 时回落到普通 REPL。和 CLI 一样，默认新建会话；只有 `-c` 才恢复最近保存的会话（省略 UUID 时只找**当前工作区**的）。每次模型调用后在输入框上方显示 usage、模型名和上下文占用，回合结束后保留最后一次数据；CLI 使用同一格式。
 - TUI 运行时 footer 会显示 `think first`、`think` 和 `ttft`；思考块标题区分 `thinking active` 与 `thinking done`，实时更新时间，完成后显示总耗时。恢复历史时读取 assistant 消息里的 `_latency`，仍显示 `thinking done · 耗时`。
 - TUI 使用语义色：顶栏青色反色、`you>` 青色、`agent>` 洋红、工具灰暗且工具名加粗、思考暗淡斜体、计划框青色、警告黄色、错误红色、成功绿色；`NO_COLOR=1` 时只保留加粗/暗色/反色。
 - TUI 输入支持多行（Alt+Enter / Ctrl+O）、左右/Home/End、Ctrl+A/E/U/K/W/Z、多行内上下移动、bracketed paste、审批 diff 滚动；历史消息支持鼠标滚轮/PgUp/PgDn。用 `-c` 恢复历史时会显示工具调用和工具结果行，结果默认折叠，可点击行、Ctrl+T 全部、Ctrl+G 最后一个，或 `/expand [n|all]` 展开。思考过程也会显示：短内容默认展开，超过 600 字符默认折叠，点击可展开/收起。代码块做轻量关键字/字符串/注释着色。
