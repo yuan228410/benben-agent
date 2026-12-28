@@ -4924,6 +4924,8 @@ def default_settings() -> dict[str, Any]:
         "shell_fallback": True,
         # http_request 的全局开关：关掉后不给模型这个工具，提示词里的联网段也一起去掉。
         "http_enabled": True,
+        # http_request 的默认代理（http://host:port）。空 = 不指定，走环境变量。
+        "http_proxy": "",
         "gui": False,
         "confirm": False,
         "confirm_skip_paths": list(CONFIRM_SKIP_PATH_DEFAULTS),
@@ -5043,6 +5045,7 @@ LIVE_DEFAULT_KEYS = frozenset({
     "shell_enabled",
     "shell_fallback",
     "http_enabled",
+    "http_proxy",
     "gui",
     "create_bot",
     "manage_task_profile",
@@ -5698,6 +5701,20 @@ def _normalize_defaults(
             defaults["shell"] = value.strip()
         elif value is not None:
             warn("shell must be a non-empty string")
+
+    if "http_proxy" in raw:
+        value = raw["http_proxy"]
+        # 空串/null 都是"不指定"。只认 http:// 代理：socks 标准库不支持，
+        # 其它 scheme 不该出现在这里。和 http_request 工具用同一个校验。
+        if value is None or value == "":
+            defaults["http_proxy"] = ""
+        elif isinstance(value, str):
+            try:
+                defaults["http_proxy"] = _normalize_http_proxy(value)
+            except ToolError as exc:
+                warn(f"http_proxy: {exc}")
+        else:
+            warn("http_proxy must be a string or null")
 
     if "reasoning" in raw:
         value = raw["reasoning"]
@@ -8312,6 +8329,7 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
     args.create_bot = bool(pick("create_bot", False))
     args.manage_task_profile = bool(pick("manage_task_profile", False))
     args.http_enabled = bool(pick("http_enabled", True))
+    args.http_proxy = str(pick("http_proxy", "") or "")
     args.schedule = bool(pick("schedule", False))
     args.memory = bool(pick("memory", False))
     args.memory_daily = bool(pick("memory_daily", False))
@@ -8423,6 +8441,7 @@ def settings_from_runtime(
         "shell_enabled": bool(workspace.allow_shell),
         "shell_fallback": bool(workspace.shell_fallback),
         "http_enabled": bool(workspace.allow_http),
+        "http_proxy": str(getattr(workspace, "http_proxy", "") or ""),
         "manage_task_profile": bool(workspace.manage_task_profile_enabled),
         "gui": bool(workspace.allow_gui),
         "confirm": bool(workspace.confirm),
@@ -22613,6 +22632,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": (
                             "Request body. Defaults to Content-Type "
                             "application/json when set."
+                        ),
+                    },
+                    "proxy": {
+                        "type": "string",
+                        "description": (
+                            "HTTP proxy for this one request, "
+                            "e.g. http://127.0.0.1:7890. Empty = the configured "
+                            "default (defaults.http_proxy) or, failing that, the "
+                            "HTTPS_PROXY/HTTP_PROXY environment variables. "
+                            "socks proxies are not supported."
                         ),
                     },
                     "timeout_seconds": {
@@ -38037,6 +38066,30 @@ def _select_response_json(text, select):
         raise ToolError(f'JSON selection failed: {exc}') from exc
 
 
+def _normalize_http_proxy(raw: Any) -> str:
+    """Validate a proxy URL for http_request; '' when unset.
+
+    Only ``http://host[:port][/]`` (optionally ``user:pass@``) is accepted:
+    the stdlib has no SOCKS support, and anything exotic (file://, ftp://)
+    has no business in a proxy slot. Credential chars are left as given --
+    urllib parses them itself.
+    """
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ToolError("proxy must be a string")
+    text = raw.strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        raise ToolError(
+            "proxy must be an http:// URL (e.g. http://127.0.0.1:7890); "
+            "socks proxies are not supported"
+        )
+    return text
+
+
 class HttpToolsMixin:
     """HTTP request tool."""
 
@@ -38050,6 +38103,7 @@ class HttpToolsMixin:
         timeout_seconds: float | None = None,
         follow_redirects: bool = True,
         select: str = '',
+        proxy: str | None = None,
     ) -> str:
         """Make an HTTP request and return status, key headers and the body.
 
@@ -38068,11 +38122,18 @@ class HttpToolsMixin:
             raise ToolError("method must be an HTTP verb")
         timeout = HTTP_TIMEOUT_DEFAULT if timeout_seconds is None else float(timeout_seconds)
         timeout = max(1.0, min(timeout, HTTP_TIMEOUT_MAX))
+        # 代理：参数 > 设置里的 defaults.http_proxy > 环境变量（HTTPS_PROXY 等，
+        # urllib 默认行为）。只认 http:// 代理：标准库不支持 socks5，
+        # file:// 之类更是不该出现在这里。None/空串都表示"不指定"。
+        proxy_url = _normalize_http_proxy(proxy if proxy is not None else self.http_proxy)
 
         # 只读的 GET/HEAD 不问；其余方法可能改变远端状态或带上本机数据，
-        # 走和其它写操作一样的审批。
+        # 走和其它写操作一样的审批。走代理时把代理地址也摆出来：
+        # 它决定请求从哪台机器出去，用户应该看得见。
         read_only = verb in ("GET", "HEAD", "OPTIONS")
         detail = f"{verb} {url}"
+        if proxy_url:
+            detail += f"\nvia proxy {proxy_url}"
         if body:
             detail += f"\n{body[:300]}"
         if not self._approve("http_request", detail, read_only=read_only):
@@ -38096,6 +38157,11 @@ class HttpToolsMixin:
         # 这是 curl 一条命令做不到、而模型常需要的事。
         jar = http.cookiejar.CookieJar()
         handlers: list[Any] = [urllib.request.HTTPCookieProcessor(jar)]
+        # 传了 ProxyHandler，build_opener 就不再补默认的那个：
+        # 显式代理只作用于 http/https，不走环境变量；没传时保持 urllib 默认
+        # （读 HTTPS_PROXY/HTTP_PROXY/NO_PROXY）。
+        if proxy_url:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         if not follow_redirects:
             class _NoRedirect(urllib.request.HTTPRedirectHandler):
                 def redirect_request(self, req, fp, code, msg, hdrs, newurl):  # noqa: D102
@@ -39617,6 +39683,7 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         live_tick_seconds: float = LIVE_TICK_SECONDS,
         allow_gui: bool = False,
         allow_http: bool = True,
+        http_proxy: str = "",
     ) -> None:
         self._root_default = os.path.realpath(root)
         self._edit_batches = OrderedDict()
@@ -39630,6 +39697,11 @@ class Workspace(FileToolsMixin, PlanToolsMixin, GoalToolsMixin, SkillToolsMixin,
         # http_request 的全局开关（--no-http / defaults.http_enabled）。
         # 和 allow_shell 一样：关掉就既不给 schema，dispatch 也拒绝。
         self.allow_http = allow_http
+        # http_request 的默认代理（defaults.http_proxy）；工具参数 proxy
+        # 可以按次覆盖，都没给就走 urllib 的环境变量（HTTPS_PROXY 等）。
+        # 这里不校验：配置里写了非法值由 load_config 拦，工具每次调用时
+        # 再过一遍 _normalize_http_proxy，到不了 urllib。
+        self.http_proxy = str(http_proxy or "")
         # Screen tools stay off until asked for: they read the user's desktop
         # and, once input tools are in play, can drive it.
         self.allow_gui = allow_gui
@@ -53035,6 +53107,11 @@ class WebApp:
                 applied.append("http_enabled")
                 # 联网段在系统提示里按工具是否在列表里决定，改完要重建。
                 prompt_inputs_changed = True
+            if "http_proxy" in values:
+                # 和 http_enabled 不同，代理不进系统提示，不用重建它。
+                # 非法值在 _normalize_defaults 里已经拦下（400），这里只赋值。
+                workspace.http_proxy = str(values["http_proxy"] or "")
+                applied.append("http_proxy")
             if "ssh" in values:
                 workspace.ssh_enabled = bool(values["ssh"])
                 if workspace.ssh is not None:
@@ -63559,6 +63636,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="disable the http_request tool",
     )
     parser.add_argument(
+        "--http-proxy",
+        dest="http_proxy",
+        default=None,
+        metavar="URL",
+        help="default http:// proxy for http_request (default: none; "
+             "falls back to HTTPS_PROXY/HTTP_PROXY)",
+    )
+    parser.add_argument(
         "--shell",
         default=None,
         metavar="NAME|PATH",
@@ -64142,6 +64227,7 @@ def main(argv: list[str] | None = None) -> int:
         confirm=bool(args.confirm),
         allow_shell=args.shell_enabled,
         allow_http=bool(getattr(args, "http_enabled", True)),
+        http_proxy=str(getattr(args, "http_proxy", "") or ""),
         shell_state=shell_state,
         shell_fallback=args.shell_fallback,
         command_timeout=args.command_timeout,
@@ -71404,6 +71490,11 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
       <div class="settings-grid">
         <div class="form-row">
           <label class="toggle"><input id="set-http-enabled" type="checkbox"> 启用 http_request（模型可发 HTTP 请求）</label>
+        </div>
+        <div class="form-row">
+          <label for="set-http-proxy">http_request 默认代理</label>
+          <input id="set-http-proxy" type="text" placeholder="http://127.0.0.1:7890（留空走 HTTPS_PROXY 环境变量）">
+          <div class="settings-hint">只认 http:// 代理；模型可以在单次请求里用 proxy 参数覆盖。不影响模型本身的 API 连接。</div>
         </div>
         <div class="form-row">
           <label class="toggle"><input id="set-mcp" type="checkbox"> 启用 MCP</label>
@@ -82742,6 +82833,7 @@ function settingsFields(defaults) {
   settingsSet("shell", d.shell);
   settingsSet("shell-enabled", d.shell_enabled);
   settingsSet("http-enabled", d.http_enabled);
+  settingsSet("http-proxy", d.http_proxy || "");
   settingsSet("gui", d.gui);
   settingsSet("gui-max-edge", d.gui_max_edge);
   settingsSet("gui-image-format", d.gui_image_format || "png");
@@ -82829,6 +82921,7 @@ function collectSettings() {
     shell: settingsText("shell") || "auto",
     shell_enabled: settingsBool("shell-enabled"),
     http_enabled: settingsBool("http-enabled"),
+    http_proxy: settingsText("http-proxy"),
     gui: settingsBool("gui"),
     gui_max_edge: settingsNumber("gui-max-edge"),
     gui_image_format: settingsText("gui-image-format") || "png",

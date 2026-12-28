@@ -295,6 +295,7 @@ Windows 乱码处理：
 | `--confirm` / `--no-confirm` | 关 | 是否在写文件和会修改状态的命令前询问；只读命令从不询问，`--yes` 是 `--no-confirm` 的别名 |
 | `--no-shell` | 关 | 禁用 `run_command` |
 | `--no-http` | 关 | 禁用 `http_request`（也可用配置文件 `defaults.http_enabled=false`；提示词里的联网段一起去掉） |
+| `--http-proxy URL` | 空 | `http_request` 的默认 HTTP 代理，形如 `http://127.0.0.1:7890`（也可用配置文件 `defaults.http_proxy`，设置页「网络与 MCP」可改、保存即生效）。只认 `http://`（不支持 socks）；留空走 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量；模型可在单次请求里用 `proxy` 参数覆盖，审批时会把代理地址摆出来。只影响工具，不影响模型本身的 API 连接 |
 | `--shell` | `auto` | shell：`auto`、`pwsh`、`powershell`、`git-bash`、`cmd`、`bash`、`zsh`、`sh` 或绝对路径 |
 | `--no-shell-fallback` | 关 | 当前 shell 不认识命令时，不自动尝试其他 shell |
 | `--gui-use` / `--no-gui-use` | 关 | 启用屏幕工具（截图、窗口、点击、滚动、拖拽、输入、剪贴板、OCR）；需要图形会话和平台辅助工具，定时任务里始终不提供 |
@@ -2578,7 +2579,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
 | `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询）。**省略 `id` 就是列出当前会话的后台任务**（原 `job_list` 已并入） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
-| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字）。**不限制目标地址**（含环回和内网）：模型本来就有 shell 和 `curl`，在这里拦没有安全意义；`--no-http` / `--no-shell` 只是少给工具，不是网络隔离 | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
+| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字）。`proxy` 参数可按次指定 `http://` 代理（优先于 `defaults.http_proxy`，再退到 `HTTPS_PROXY` 环境变量；不支持 socks），走代理时审批详情里会显示代理地址。**不限制目标地址**（含环回和内网）：模型本来就有 shell 和 `curl`，在这里拦没有安全意义；`--no-http` / `--no-shell` 只是少给工具，不是网络隔离 | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
 | `list_shells` | 列出可用 shell 与当前值（只在存在不止一种 shell 语法时才提供，如 Windows 的 pwsh/cmd/git-bash；POSIX 下可用列表已写在 `run_command` 的 `shell` 参数描述里） | 无 |
 | `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
 | `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |
