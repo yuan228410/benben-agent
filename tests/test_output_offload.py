@@ -212,12 +212,14 @@ check("定时任务的落盘能按会话删掉",
 print("\n== 5c. 删除会话的各条路径都挂了清理 ==")
 import inspect
 # 永久删除的两条路径要清理
+# 删除入口统一调 remove_session_data（会话资产清单，见 SESSION_ASSET_SWEEPS），
+# 不再各自手抄 6 行 remove_session_*——那张清单里必须有 offloads。
 for func, label in (
     (ba.destroy_session, "destroy_session"),
     (ba.purge_trash, "purge_trash"),
 ):
     src = inspect.getsource(func)
-    check("%s 会清理落盘文件" % label, "remove_session_offloads" in src, src[:80])
+    check("%s 会清理落盘文件" % label, "remove_session_data" in src, src[:80])
 # 进回收站的几条路径都不能清：恢复会话时那些文件路径还得能打开
 for func, label in (
     (ba.trash_session, "trash_session"),
@@ -226,7 +228,13 @@ for func, label in (
 ):
     src = inspect.getsource(func)
     check("%s 不清理落盘文件（还能恢复）" % label,
-          "remove_session_offloads" not in src, src[:80])
+          "remove_session_data" not in src and "remove_session_offloads" not in src,
+          src[:80])
+check("会话资产清单里有 offloads",
+      any(name == "offloads" for name, _ in ba.SESSION_ASSET_SWEEPS),
+      [n for n, _ in ba.SESSION_ASSET_SWEEPS])
+check("会话资产清单被去重使用（4 个删除入口都只调 remove_session_data）",
+      inspect.getsource(ba).count("remove_session_data(") >= 4)
 
 
 # ---------------------------------------------------------------------------

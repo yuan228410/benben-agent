@@ -51,7 +51,9 @@ class Tasks(unittest.TestCase):
         self.assertIn('pending',a._center_command(ws,'/todo restore t1'))
         ws.session_uuid='abc12345'
         self.assertIn('不做',a._center_command(ws,'/todo'))
-        a.remove_session_goal(ws.session_uuid)
+        # 删会话时清 todo 的是 remove_session_state（以前被塞在名字不相干的
+        # remove_session_goal 里；现在那一类由 SESSION_ASSET_SWEEPS 统一登记）。
+        a.remove_session_state(ws.session_uuid)
         self.assertFalse(a._todos(ws)['items'])
 
     def test_linked(self):

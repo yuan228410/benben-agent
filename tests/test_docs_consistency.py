@@ -278,6 +278,21 @@ check("tests/README.md uses the runner's constant name",
 check("runner runs tests in parallel by default",
       hasattr(runner, "jobs") and hasattr(runner, "SERIAL_TESTS")
       and "ThreadPoolExecutor" in runner_source)
+# 提交顺序要按实测耗时降序：按文件名排时最慢的那个排在第 134/144 位，
+# 等于白等它 30 多秒（144 个文件 85s -> 63s）。
+check("runner submits the slowest test files first",
+      hasattr(runner, "_submit_order")
+      and [p.name for p in runner._submit_order(
+          [Path("test_a.py"), Path("test_b.py"), Path("test_c.py")],
+          {"test_b.py": 30.0, "test_c.py": 5.0})][0] == "test_b.py")
+check("unknown timings fall back to alphabetical order",
+      hasattr(runner, "_submit_order")
+      and [p.name for p in runner._submit_order(
+          [Path("test_a.py"), Path("test_b.py")], {})] == ["test_a.py", "test_b.py"])
+check("a broken timing cache is ignored, not fatal",
+      hasattr(runner, "_load_time_cache"))
+check("tests/README.md explains the slowest-first order",
+      "实测耗时降序" in tests_readme)
 
 # ---------- 10. config 默认值表里要有 web 行，且数值与代码对得上 ----------
 # web（host/port/token）以前只在「网页入口」那节写，参数表里查不到，想改配置

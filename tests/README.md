@@ -18,8 +18,15 @@ runner 清空，避免开发者 shell / CI secret 污染断言。
 
 默认**并行**跑（`min(8, CPU 数)`，`BENBEN_TEST_JOBS=1` 可强制串行）：每个测试
 文件一个独立子进程 + 一份独立 HOME，web 测试都用 `--port 0`，所以互不干扰。
-138 个文件串行约 5 分钟、8 路并行 1 分钟内。`SERIAL_TESTS` 里那几个断言亚秒级
-耗时的（并行工具、编辑大文件、web attach 等）固定串行，免得抢 CPU 假红。
+串行约 5 分钟、8 路并行 1 分钟内。`SERIAL_TESTS` 里那几个断言亚秒级耗时的
+（并行工具、编辑大文件、web attach 等）固定串行，免得抢 CPU 假红。
+
+提交顺序按**上一次每个文件的实测耗时降序**（缓存在系统临时目录的
+`benben-test-times-<uid>.json`）。按文件名排时最慢的
+`test_web_ui_browser.py` 排在第 134/144 位，轮到它已经收尾，还要再干等
+30 多秒；最慢的先提交后 144 个文件从 ~85s 降到 ~63s。缓存丢了不影响正确性
+（退回字母序，只是慢些），第一次跑或刚加测试时就是那个情况。不要拿文件大小
+去猜耗时——它只是巧合，猜错反而更慢。
 
 ## 补充回归覆盖
 
@@ -215,6 +222,7 @@ python3 tests/test_bots.py
 | `test_workspace_naming.py` | 添加工作区时的显示名：默认取路径最后一段（尾斜杠、中文、空路径都正确）、可以手填、空白被 strip、空名回落默认名、超长与重名被拒且**不留下半成品工作区**（注册与命名是一次表写入）、再次登记可改名但目录名不变、重名判定跳过自己、`_rename_workspace` 与注册共用同一套名字校验、Web 接口 `200/400` 分支与列表回显 |
 | `test_workspace_model.py` | 工作区的「新会话默认模型」：没设时列表不带 `model` 键、新会话跟全局；设了写入 `workspaces.json` 并随 `/api/workspaces` 带出，新会话继承（`/api/runtime` 核对实际连接+模型）；**改了只对新会话生效**，设之前建的会话不变；`model: null` 清除后回到跟全局；空模型/未知连接/空工作区/非字符串全部 `400` 且不碰表；给没登记的目录钉模型会顺手登记；钉的连接被删后建会话不挡、`model_applied=false` 并退回全局；在主仓库的 worktree 里新建会话继承主仓库工作区的模型；落盘结构 `{connection, model}` 与 `name/dir` 并存 |
 | `test_http_proxy.py` | `http_request` 的代理：`proxy` 参数走本机起的真 HTTP 代理验证（代理收到的是绝对 URL、响应是代理的）；不传/空串直连；`defaults.http_proxy` 作默认、参数优先（两个代理分别记录）；`socks5`/`https`/`file`/无 scheme/无 host/非字符串全拒且不发请求、在审批之前拒；POST 的审批详情带 `via proxy …`；环境变量 `HTTP_PROXY` 仍生效；`_normalize_defaults` 接受合法/空/null、非法 warn 回空；`load_config` 读写与 stderr 警告；`--http-proxy` 解析与默认 None；`POST /api/settings` 立即生效、持久化、非法 `400` 不落盘、清空 |
+| `test_http_body_pipeline.py` | `http_request` 的正文管道（读全 → select → 去噪 → 限幅）：select 用在非 JSON 上报出 content-type 与正文开头并提示去掉 select；字段不存在时列出可用字段、下标越界报总数、路径不带多余点号；select 在超预算的大 JSON 上照常工作（以前报 `cannot select from a truncated response`）；大 HTML 才剥 script/style/svg（小页面不动、`<svgfoo>` 不算 svg、自闭合 `<svg class="icon"/>` 不吞后面的正文、`.lower()` 会长字符的 `İ` 不影响切分、未闭合标签按浏览器语义吞到末尾、5 万个未闭合开标签仍在 2s 内）；超预算落盘到会话命名空间并用 `read_file` 读得回来（共享桶不落文件）；`max_chars` 生效且被上限夹住、非整数报错；预算按**字符**算（16 万汉字截到 10 万字符；12 万字节但 4 万字符的不截）；12MB 响应体不挂死、状态行报声明值 `(read stopped at …)` 而不是读到的字节数、落盘提示写明「文件里也缺这一段」且单位是字节（不是 shell 的字符）、截断的说明不重复三遍、select 拒绝读不全的正文；`offload_note(budget=…)`；`prune_offload_files` 按年龄清共享桶与会话子目录并 rmdir 空目录、`trace_days=0` 不清、`prune_data_retention` 真删文件；schema 暴露 `max_chars` 并写明 select 先于截断、HEAD 用法与落盘指针 |
 | `test_resume_scope.py` | 裸 `-c` 只恢复**当前工作区**的最新会话（以前扫全部工作区挑最新，`cd A && -c` 会打开 B 的会话并把工作空间切到 B）：挑最新会话的函数带 `workspace=` 参数时按 meta 里的 workspace 过滤、不信任目录名；不带参数仍是全局最新；尾斜杠/未展开路径也能匹配；本工作区没会话时 CLI 提示「no saved sessions in <目录名>」并新建、不碰别的项目；`-c <uuid>` 点名跨工作区照旧恢复并切换 |
 | `test_maintenance.py` | 会话回收站、恢复、单个永久删除、prune、`--check`/`--doctor`、SIGTERM 退出 |
 | `test_session_features.py` | 会话置顶、归档、大小、CLI 列表标记 |
@@ -241,6 +249,7 @@ python3 tests/test_bots.py
 | `test_web_attach.py` | 回合事件订阅（`/api/chat/attach`）：仅运行中的回合能订阅（已结束返回 None 让端点补 done）、事件能送达、`publish` 不在回合线程上阻塞（慢 socket 不能拖死整轮）、慢/坏订阅端被摘掉且不影响其他订阅端、队列有界不涨、订阅与回合结束的竞态 200 次、`do_GET` 内的局部变量不能遮蔽模块级的 `lock`（上一版这么写导致其余 GET 端点全 500） |
 | `test_docs_consistency.py` | 文档与代码一致：README 工具表/工具总数/行数上限/CLI 参数、模型上下文的查找顺序与覆盖语义、兜底数值、压缩参数、tests/README 覆盖所有测试文件、已移除功能无残留 |
 | `test_retention.py` | trace/checkpoint/notification/plan/goal/audit 按天数清理、0 禁用、配置校验；终态计划删除、待批准计划保留；删除会话时 trace/checkpoint 同步清理。 |
+| `test_storage_ownership.py` | `~/.benben-agent` 下每一类数据都要有主：`SESSION_ASSET_SWEEPS` 覆盖全部 8 类会话资产（任何 `remove_session_*` 函数没登记就报错）、4 个删除入口统一调 `remove_session_data` 而回收站那 3 条路径不调（还能恢复）；`remove_session_data` 真的清掉 todo/run/agents/ctx/image/offload/checkpoint/trace/plan/plan 归档/goal；计划归档既跟会话删也按年龄清；新增三类保留期（todos/runs 的 `session_state`、`images`、散文件 `strays`）清旧留新、`0` 不启用、都进 `prune_data_retention` 的结果；散文件含 `config.json.before-*`、`tui-keys.log`、旧版 `todos/.lock`、对话已不存在的 `*.jsonl.lock`（活着的对话旁边的锁不碰）；`_todos_dir()`/`_todo_path()`/`_runs_dir()` 跟随运行时改写的 `SESSION_DIR`；回收站保留、purge 后不留孤儿 |
 | `test_architecture_guard.py` | 单文件架构守卫：核心入口不调用 `input()`、`_run_turn_impl` 不写 stdout、`report` 事件都在 `AGENT_EVENT_KINDS`、事件带版本、trace 带版本、`docs/` 分层文件和 README 链接齐全。 |
 | `test_tui_palette.py` | TUI 语义色：curses/ANSI 共用 token、ANSI 渲染输出青/洋红/黄/红、`NO_COLOR` 降级、行角色分类、Windows VT 辅助与按键常量、鼠标拖选文本按显示列切片（含宽字符/反向拖选）；`addnstr` 按显示宽度截断（CJK 两列）、`_enable_windows_vt` 退出时恢复控制台 mode |
 | `test_fuzz_inputs.py` | 固定种子的轻量 fuzz：随机配置值进入 `_normalize_defaults` 不破坏默认结构、权限决策始终合法、会话 replay 和 trace 脱敏/ACP/TUI 文本工具不因畸形输入崩溃 |

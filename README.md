@@ -382,7 +382,7 @@ Windows 乱码处理：
 | `commands` | `{enabled:true}` | 加载自定义 Markdown 命令；仅配置文件/Web |
 | `hooks` | `{enabled:false, hooks:[]}` | 工具/回合 shell 钩子；仅配置文件 |
 | `notifications` | `{enabled:true, desktop:false, sound:true, min_seconds:30}` | 长任务完成通知（`sound` 控制提示音）；配置/Web/CLI `/notifications` |
-| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90, lock_days:30}` | trace/checkpoint/通知/计划/Goal/审计/锁文件保留天数，`0` 不自动清理；`lock_days` 清的是 `~/.benben-agent/locks` 下按 realpath 命名的跨进程锁（会话一个、被改过的文件一个），正被持有的锁跳过不删；仅配置文件/Web |
+| `retention` | `{trace_days:30, checkpoint_days:30, notification_days:30, plan_days:30, goal_days:30, audit_days:90, lock_days:30}` | trace/checkpoint/通知/计划/Goal/审计/锁文件保留天数，`0` 不自动清理；`lock_days` 清的是 `~/.benben-agent/locks` 下按 realpath 命名的跨进程锁（会话一个、被改过的文件一个），正被持有的锁跳过不删。`trace_days` 还管着一批会话级产物：待办与运行记录（`todos/`、`runs/`）、子代理原文与续跑上下文（`runs/full`、`runs/ctx`）、落盘的大输出（`tmp/`）、会话图片（`images/`）、子代理 trace；以及没有会话归属的散文件（`config.json.before-*`、`tui-keys.log`、旧版本留下的 `todos/.lock` 和 `sessions/*/*.jsonl.lock`）。这些在删会话时也会立即清掉；仅配置文件/Web |
 
 改完立即生效（下次启动），也可以直接编辑配置文件。`/config save` 会把当前会话里的有效值一并写回。
 
@@ -1952,7 +1952,7 @@ Web 在输入框上方提供「任务中心」入口（Alt+T；Mac 上是 `Optio
 
 Web 会话约束由用户手动设置，文字要求随模型请求传递；显式开关在分派层限制子代理、`http_request` 或 `run_command`，不等同于系统级断网或沙箱。历史摘要不会自动变成永久执行策略。
 
-`POST /api/tasks` 按会话提供快照及控制，运行操作须绑定回合 ID。待办与最近回合分别保存到 `~/.benben-agent/todos/` 和 `~/.benben-agent/runs/`；待办历史由用户清理，运行快照保留最近 120 条活动、48 个代理、40 条检查和 12 个文件。面板不是完整审计日志。敏感字段尽量脱敏，请勿在任务描述或指令中放入凭据。
+`POST /api/tasks` 按会话提供快照及控制，运行操作须绑定回合 ID。待办与最近回合分别保存到 `~/.benben-agent/todos/` 和 `~/.benben-agent/runs/`（会话级，删会话即清；按 `retention.trace_days` 也会清掉过期的）；运行快照保留最近 120 条活动、48 个代理、40 条检查和 12 个文件。面板不是完整审计日志。敏感字段尽量脱敏，请勿在任务描述或指令中放入凭据。
 
 ## 工作区 Git 管理
 
@@ -2144,6 +2144,7 @@ Web API：
 - 切换计划模式会重建系统提示词和工具列表，会击穿一次 prompt 缓存（代价很小）
 - 计划模式下模型不能改 objective / steps 之外的用户验收标准；批准后模型只按批准范围执行
 - 计划文件按 `retention.plan_days`（默认 30 天）清理终态计划；待批准/执行中的计划不会自动删除
+- 计划归档（`plans/<会话>.archive.json`）跟着会话一起删，也会按 `plan_days` 清掉过期的
 - 定时任务不受影响：定时运行永远按任务自己的 `read_only` 设置执行
 
 ## Goal 模式（Goal Mode）
@@ -2579,7 +2580,7 @@ POST /api/terminal/sftp/remove          {host, path, recursive}
 | `run_command` | 在工作区根目录执行 shell 命令，命令已经从那里开始，不要再加 `cd <workspace> &&`（可用 `shell` 参数指定本次用哪个 shell；`background=true` 则转成后台任务并立即返回 job id） | `--confirm` 时询问（只读命令不问） |
 | `job_output` | 读后台任务的状态和最近的输出（`tail_chars` 控制尾部长度；`wait_seconds` 可在工具内阻塞等任务退出，上限 120 秒，一次调用替代多轮轮询）。**省略 `id` 就是列出当前会话的后台任务**（原 `job_list` 已并入） | 无 |
 | `job_cancel` | 杀掉后台任务及其整个进程树 | 无 |
-| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字）。`proxy` 参数可按次指定 `http://` 代理（优先于 `defaults.http_proxy`，再退到 `HTTPS_PROXY` 环境变量；不支持 socks），走代理时审批详情里会显示代理地址。**不限制目标地址**（含环回和内网）：模型本来就有 shell 和 `curl`，在这里拦没有安全意义；`--no-http` / `--no-shell` 只是少给工具，不是网络隔离 | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
+| `http_request` | 发 HTTP 请求，返回状态码、关键响应头和正文；支持任意方法、JSON body、自定义头、控制重定向。单次调用内跟随重定向时会带上 Cookie，重复的 `Set-Cookie` 都会保留（值打码只显示名字）。正文按「读全 → `select` → 去噪 → 限幅」处理：读取上限 10MB（超过会明说被截断，`select` 拒绝读不全的正文）；`select` 是最先执行的，用在完整响应上（先限幅再选会让「从大 JSON 里取一个字段」直接失败），非 JSON 响应/字段不存在/下标越界都会报出 content-type、可用字段或真实下标，而不是一句 `Expecting value`；超过预算（默认 100000 **字符**，可用 `max_chars` 调小）的正文落盘到 `~/.benben-agent/tmp/<会话>/` 并只回头尾 + 路径指针（和 `run_command` 大输出同一套机制、同一个清理规则：删会话即删，按 `trace_days` 年龄清扫共享桶与残留目录）；超预算的 HTML 页面先剥掉 `script`/`style`/`svg`/注释再决定是否截断，所以看到的是页面正文而不是几百 KB 图标定义（够小的页面原样返回）。`proxy` 参数可按次指定 `http://` 代理（优先于 `defaults.http_proxy`，再退到 `HTTPS_PROXY` 环境变量；不支持 socks），走代理时审批详情里会显示代理地址。**不限制目标地址**（含环回和内网）：模型本来就有 shell 和 `curl`，在这里拦没有安全意义；`--no-http` / `--no-shell` 只是少给工具，不是网络隔离 | `--confirm` 时询问（GET/HEAD/OPTIONS 不问） |
 | `list_shells` | 列出可用 shell 与当前值（只在存在不止一种 shell 语法时才提供，如 Windows 的 pwsh/cmd/git-bash；POSIX 下可用列表已写在 `run_command` 的 `shell` 参数描述里） | 无 |
 | `view_screen` | 截取全屏、指定窗口或区域，画面附到对话里；可选 OCR（需 `--gui-use`） | 无（只读；敏感窗口除外） |
 | `list_windows` | 列出可操作窗口：id、pid、位置尺寸、标题、class、敏感标记（需 `--gui-use`） | 无（只读） |

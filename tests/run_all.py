@@ -4,6 +4,7 @@
 `--port 0`（没有固定端口），所以互不干扰。138 个文件串行要 5 分钟，8 路
 并行 1 分钟内跑完。
 """
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,57 @@ SKIP_LINE = re.compile(r"^SKIP:", re.MULTILINE)
 # 并行度默认值。上限 8 是给单核/小机器的余地：再多进程只会互相抢 CPU，
 # 有些测试里带亚秒级时序断言，抢得越狠越容易假红。
 DEFAULT_JOBS = 8
+
+# 上一次每个测试跑了多少秒。只用于排序（最慢的先提交），丢了不影响正确性：
+# 放在系统临时目录而不是仓库里，它本来就是编译产物一样的本地状态。
+# 带 uid：多个用户共用一台机器时不会互相覆盖。
+_TIME_CACHE = os.path.join(
+    tempfile.gettempdir(),
+    "benben-test-times-%s.json" % (os.getuid() if hasattr(os, "getuid") else "win"),
+)
+
+
+def _load_time_cache() -> "dict[str, float]":
+    try:
+        with open(_TIME_CACHE, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        name: float(value)
+        for name, value in raw.items()
+        if isinstance(name, str) and isinstance(value, (int, float))
+    }
+
+
+def _save_time_cache(seconds: "dict[str, float]") -> None:
+    # 临时文件 + rename：两个 run_all 同时跑时，写囫囵总比写半个好。
+    tmp = "%s.%d.tmp" % (_TIME_CACHE, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(seconds, handle)
+        os.replace(tmp, _TIME_CACHE)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _submit_order(tests: list, times: "dict[str, float]") -> list:
+    """最慢的先提交。
+
+    按文件名排序提交时，最慢的 test_web_ui_browser.py 排在第 134/144 位，
+    轮到它几乎已经是收尾，后面又得再等它 30 多秒。按上一次的实测耗时降序
+    提交，144 个文件从 84s 降到 63s（理论下限 50s）。
+
+    没有记录的一律排后面、按字母序——不拿文件大小之类的指标去猜：那只是
+    巧合，猜错了排序反而更糟。所以第一次跑（缓存还没生成）仍是旧顺序，
+    从第二次起生效。
+    """
+    return sorted(tests, key=lambda p: (-times.get(p.name, 0.0), p.name))
 
 # 这几个文件断言亚秒级耗时（比如 test_parallel_tools 要求 4x150ms 的并行
 # 任务在 0.45s 内完成），别的测试抢 CPU 时会偶发失败，固定串行执行。
@@ -133,7 +185,8 @@ def main() -> int:
     # 每个测试一份独立 HOME。agent 把会话、任务日志、技能和备份放在
     # ~/.benben-agent 下，共享一份的话并行时会互相写到对方的 fixture 里。
     sandbox = tempfile.mkdtemp(prefix="benben-tests-")
-    parallel = [t for t in tests if t.name not in SERIAL_TESTS]
+    times = _load_time_cache()
+    parallel = _submit_order([t for t in tests if t.name not in SERIAL_TESTS], times)
     serial = [t for t in tests if t.name in SERIAL_TESTS]
     started = time.monotonic()
     results = []
@@ -150,6 +203,8 @@ def main() -> int:
         _report(name, status, seconds, output)
         results.append((name, status, seconds))
     total = time.monotonic() - started
+    # 下次排序用：新耗时覆盖旧的，没跑到的名字留着（可能是临时改名）。
+    _save_time_cache({**times, **{name: seconds for name, _s, seconds in results}})
     results.sort()
 
     failed = [name for name, status, _ in results if status in ("fail", "timeout")]

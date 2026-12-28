@@ -384,9 +384,9 @@ MAX_TOOL_OUTPUT = 20_000
 OUTPUT_OFFLOAD_THRESHOLD = 20_000
 OUTPUT_OFFLOAD_HEAD = 15_000
 OUTPUT_OFFLOAD_TAIL = 5_000
-# 落盘文件按会话分目录，随会话删除一起清理（见 remove_session_offloads）。
-# 不做 TTL 或总量扫描：落盘文件的生命周期就是它所属会话的生命周期，
-# 多一套按时间的垃圾回收只会和这条规则打架。
+# 落盘文件按会话分目录，删会话时一并清理（见 remove_session_offloads，立即生效）。
+# 另外按 trace_days 做一次年龄清扫（见 prune_offload_files）：会话不删的话文件
+# 不该无限长命；它同时收走共享桶（没有会话可归属的那一批）。
 OUTPUT_OFFLOAD_MAX = 10_000_000
 # job_output 最多能在工具内部阻塞多久等任务退出。
 JOB_OUTPUT_MAX_WAIT = 120.0
@@ -419,7 +419,11 @@ BACKGROUND_JOB_OUTPUT_CHARS = 20_000
 # HTTP 请求工具的默认与上限（秒）。
 HTTP_TIMEOUT_DEFAULT = 30.0
 HTTP_TIMEOUT_MAX = 300.0
+# 返回给模型的正文上限（字符）。超过就落盘、只给头尾，见 offload_note。
 HTTP_MAX_RESPONSE_CHARS = 100_000
+# 一次最多读进内存的响应体（字节）。比它更大的响应体读不完（也放不进 offload
+# 文件）；多读 1 字节只为判断"后面还有没有"，好把截断说清楚而不是假装完整。
+HTTP_MAX_READ_BYTES = OUTPUT_OFFLOAD_MAX
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGES = 4
 # 网关在 /models 里用这些名字标记“这个模型会出图”。阿里系中转常见的是
@@ -470,6 +474,17 @@ SCHEDULE_DEFAULT_MAX_MODEL_CALLS = 200
 SCHEDULE_MIN_INTERVAL = 1
 SCHEDULE_MAX_OUTPUT = 20_000
 OUTPUT_OFFLOAD_DIR = os.path.join(SESSION_DIR, "tmp")
+# 会话级状态：待办清单（<uuid>.json）与任务中心记录（<uuid>.json / <uuid>.agents.json）。
+# 和 plans/goals 一样每个会话一份，但以前没有常量、也没有保留期，只在
+# remove_session_goal 里被顺带删掉（名字对不上，找不着）。
+# 用函数而不是模块常量：有的测试在运行时改 SESSION_DIR 来隔离（test_task_center
+# 就是这么做的），常量在 import 时就算死了，改完还是写进真实 profile。
+def _todos_dir() -> str:
+    return os.path.join(SESSION_DIR, "todos")
+
+
+def _runs_dir() -> str:
+    return os.path.join(SESSION_DIR, "runs")
 # 写文件前的原文快照，供 undo 回滚。按会话分目录，随会话删除一起清理。
 # 只存 write_file / edit_file / multi_edit 动过的文本文件：run_command 改的
 # 东西不在这里，那条路没有「改之前」的内容可存。
@@ -1734,19 +1749,26 @@ def _open_with_cancel(
     return box["response"]
 
 
-def _read_body_cancellable(response: Any, cancel_event: "threading.Event") -> bytes:
+def _read_body_cancellable(
+    response: Any, cancel_event: "threading.Event", limit: int | None = None
+) -> bytes:
     """Read a response body while still reacting to a stop request.
 
     ``read()`` returns only when the body ends or the socket times out, so a
     server that trickles bytes keeps the turn alive for the whole timeout.
     Read on a worker and shut the socket down when the flag is set.
+
+    ``limit`` caps how many bytes we pull off the socket (default: the http
+    read cap). ``read(n)`` stops after n bytes without draining the rest, so a
+    huge body costs memory, not time.
     """
     box: dict[str, Any] = {}
     done = threading.Event()
+    cap = HTTP_MAX_READ_BYTES if limit is None else limit
 
     def worker() -> None:
         try:
-            box["raw"] = response.read(HTTP_MAX_RESPONSE_CHARS * 4)
+            box["raw"] = response.read(cap)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller
             box["error"] = exc
         finally:
@@ -10321,8 +10343,10 @@ def remove_session_checkpoints(session_uuid: str) -> int:
 def _remove_session_namespace(base_dir: str, session_uuid: str) -> int:
     """Delete ``<base_dir>/<namespace>/`` for one session; returns files removed.
 
-    CLI sessions have no uuid: their files sit in the shared bucket and are
-    reclaimed by the startup TTL sweep instead, so nothing is touched here.
+    Called when a session is deleted outright. Files sitting directly in
+    ``base_dir`` rather than in a namespace directory are left alone: they
+    were written while no session was bound, so they belong to no session.
+    ``prune_offload_files`` sweeps that shared bucket by age.
     """
     namespace = _offload_namespace_for(session_uuid)
     if not namespace:
@@ -10543,6 +10567,202 @@ def prune_checkpoint_files(
     return removed
 
 
+def prune_session_state_files(
+    days: Any,
+    now: float | None = None,
+    todos_dir: str | None = None,
+    runs_dir: str | None = None,
+) -> int:
+    """Drop per-session task-centre state past the retention window.
+
+    todos/ and runs/ hold one file per session (todos/<uuid>.json,
+    runs/<uuid>.json, runs/<uuid>.agents.json). Deleting a session removes
+    them (remove_session_state), but a session that is never deleted kept them
+    forever -- unlike checkpoints/offload/plans/goals, which all have an age
+    limit. Same rule as the rest: age only, never a still-live session's file
+    that was written recently.
+    """
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    removed = 0
+    for root in (todos_dir or _todos_dir(), runs_dir or _runs_dir()):
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def prune_image_files(days: Any, now: float | None = None, directory: str | None = None) -> int:
+    """Drop per-session image directories past the retention window.
+
+    images/<uuid>/ is keyed by session and removed with it (remove_session_images).
+    Sessions that are never deleted used to keep their pictures forever -- the one
+    per-session asset with no age limit. Files are removed by mtime and the
+    directory goes once it is empty.
+    """
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or IMAGES_DIR
+    removed = 0
+    try:
+        groups = os.listdir(root)
+    except OSError:
+        return 0
+    for group in groups:
+        group_dir = os.path.join(root, group)
+        if not os.path.isdir(group_dir):
+            continue
+        try:
+            names = os.listdir(group_dir)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(group_dir, name)
+            try:
+                if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+        try:
+            if not os.listdir(group_dir):
+                os.rmdir(group_dir)
+        except OSError:
+            pass
+    return removed
+
+
+def prune_stray_files(days: Any, now: float | None = None, directory: str | None = None) -> int:
+    """Drop loose files in SESSION_DIR that belong to no session or workspace.
+
+    Three kinds, all generated by the agent, none tied to a session:
+      * ``<name>.before-*`` -- the copy config-restore makes before it
+        overwrites config.json (plus whatever the user saved by hand).
+      * ``tui-keys.log`` -- written only with BENBEN_TUI_DEBUG_KEYS set.
+      * ``todos/.lock`` and ``sessions/<ws>/*.jsonl.lock`` -- lock files an
+        older build kept next to the data (9ff19e8 moved locks to the hashed
+        files under locks/); nothing writes them any more, but an upgraded
+        machine still has some. A transcript lock is only dropped when its
+        transcript is gone.
+    Age-limited like everything else, so they cannot pile up forever.
+    """
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    root = directory or SESSION_DIR
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        names = []
+    for name in names:
+        loose = ".before-" in name or name == "tui-keys.log"
+        if not loose:
+            continue
+        path = os.path.join(root, name)
+        try:
+            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    legacy = os.path.join(_todos_dir(), ".lock")
+    try:
+        if os.path.isfile(legacy) and os.stat(legacy).st_mtime < cutoff:
+            os.remove(legacy)
+            removed += 1
+    except OSError:
+        pass
+    # 会话目录里的 <file>.jsonl.lock：同样是旧版本的锁（现在都放 locks/ 下）。
+    # 只删「对应的 transcript 已经不在了」的那些——还在用的会话旁边的锁不碰。
+    try:
+        entries = os.listdir(SESSIONS_DIR)
+    except OSError:
+        entries = []
+    for entry in entries:
+        sub = os.path.join(SESSIONS_DIR, entry)
+        if entry == "trash" or not os.path.isdir(sub):
+            continue
+        try:
+            names = os.listdir(sub)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".jsonl.lock"):
+                continue
+            path = os.path.join(sub, name)
+            if os.path.exists(path[:-len(".lock")]):
+                continue
+            try:
+                if os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def prune_offload_files(days: Any, now: float | None = None) -> int:
+    """Drop offloaded output files past the retention window.
+
+    Covers both layouts under OUTPUT_OFFLOAD_DIR: the per-session
+    subdirectories and the shared bucket (files written while no session was
+    bound). Deleting a session already removes its own directory at once (see
+    remove_session_offloads) -- this is what reclaims the rest: sessions that
+    are never deleted, and the shared bucket, which has no session to be
+    deleted with.
+    """
+    cutoff = _retention_cutoff(days, now)
+    if cutoff is None:
+        return 0
+    removed = 0
+    try:
+        entries = os.listdir(OUTPUT_OFFLOAD_DIR)
+    except OSError:
+        return 0
+    for entry in entries:
+        path = os.path.join(OUTPUT_OFFLOAD_DIR, entry)
+        if os.path.isdir(path):
+            try:
+                names = os.listdir(path)
+            except OSError:
+                continue
+            for name in names:
+                full = os.path.join(path, name)
+                try:
+                    if os.path.isfile(full) and os.stat(full).st_mtime < cutoff:
+                        os.remove(full)
+                        removed += 1
+                except OSError:
+                    continue
+            try:
+                if not os.listdir(path):
+                    os.rmdir(path)
+            except OSError:
+                pass
+            continue
+        try:
+            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def prune_plan_files(
     days: Any,
     now: float | None = None,
@@ -10561,6 +10781,17 @@ def prune_plan_files(
         if not name.endswith(".json"):
             continue
         path = os.path.join(root, name)
+        # 计划归档（<uuid>.archive.json）里没有 plan_result，下面那段按状态判断
+        # 的逻辑永远会跳过它 —— 以前它唯一的「清理」就是跟着会话一起删，会话不
+        # 删就一直在盘上。归档是历史记录，按年龄清就够了。
+        if name.endswith(".archive.json"):
+            try:
+                if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+            continue
         try:
             if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
                 continue
@@ -10636,6 +10867,10 @@ def prune_data_retention(
     plans_dir: str | None = None,
     goals_dir: str | None = None,
     lock_dir: str | None = None,
+    todos_dir: str | None = None,
+    runs_dir: str | None = None,
+    images_dir: str | None = None,
+    stray_dir: str | None = None,
 ) -> dict[str, int]:
     """Apply the configured age limits to traces, checkpoints, plans, goals and logs."""
     if not isinstance(retention, dict):
@@ -10674,6 +10909,17 @@ def prune_data_retention(
         "subagent_ctx": prune_subagent_context_files(
             retention.get("trace_days", 30), now
         ),
+        # 落盘的大输出（run_command、过大的 HTTP 正文）：会话子目录和共享桶
+        # 都按 trace_days 清，和 trace_full、subagent_ctx 一个口径。
+        "offloads": prune_offload_files(retention.get("trace_days", 30), now),
+        # 以下三类以前根本没有保留期，会随使用无限长大。和上面几项一个口径：
+        # 会话级派生数据按 trace_days 清（删会话时会立即清，这里是兜底）。
+        "session_state": prune_session_state_files(
+            retention.get("trace_days", 30), now, todos_dir, runs_dir
+        ),
+        "images": prune_image_files(retention.get("trace_days", 30), now, images_dir),
+        # 不归属任何会话/工作区的散文件（config 备份、tui-keys.log）。
+        "strays": prune_stray_files(retention.get("trace_days", 30), now, stray_dir),
     }
 
 
@@ -13292,12 +13538,7 @@ def _purge_workspace_transcripts(key: str) -> tuple[int, int, list[str]]:
     except OSError:
         leftover = removed
     for uuid in doomed_uuids:
-        remove_session_images(uuid)
-        remove_session_offloads(uuid)
-        remove_session_checkpoints(uuid)
-        remove_session_traces(uuid)
-        remove_session_plan(uuid)
-        remove_session_goal(uuid)
+        remove_session_data(uuid)
     return removed, leftover, doomed_uuids
 
 
@@ -13811,12 +14052,7 @@ def delete_trashed_session(uuid: str) -> str:
         os.remove(path)
     except OSError as exc:
         raise SessionError(str(exc)) from exc
-    remove_session_images(uuid)
-    remove_session_offloads(uuid)
-    remove_session_checkpoints(uuid)
-    remove_session_traces(uuid)
-    remove_session_plan(uuid)
-    remove_session_goal(uuid)
+    remove_session_data(uuid)
     return path
 
 
@@ -13837,12 +14073,7 @@ def purge_trash(days: int | None = None) -> list[str]:
         # 会话文件没了，它的图片和落盘的大输出留着就是孤儿。
         match = _SESSION_FILE_RE.search(os.path.basename(path))
         if match:
-            remove_session_images(match.group(3))
-            remove_session_offloads(match.group(3))
-            remove_session_checkpoints(match.group(3))
-            remove_session_traces(match.group(3))
-            remove_session_plan(match.group(3))
-            remove_session_goal(match.group(3))
+            remove_session_data(match.group(3))
         removed.append(path)
     return removed
 
@@ -15276,12 +15507,7 @@ def destroy_session(uuid: str) -> str:
     except OSError as exc:
         raise SessionError(str(exc)) from exc
     # 不经过回收站就没有恢复的机会，图片、落盘的大输出、写文件快照和 trace 留着只会变成孤儿。
-    remove_session_images(uuid)
-    remove_session_offloads(uuid)
-    remove_session_checkpoints(uuid)
-    remove_session_traces(uuid)
-    remove_session_plan(uuid)
-    remove_session_goal(uuid)
+    remove_session_data(uuid)
     return path
 
 
@@ -22628,7 +22854,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "headers and the body. Use this instead of curl when you need to "
                 "POST JSON, inspect headers or follow redirects. Cookies set by a "
                 "redirect are sent on the next hop within the same call. Non-2xx "
-                "responses are returned (not raised) so you can read the error body."
+                "responses are returned (not raised) so you can read the error body. "
+                "Body handling: a body over the budget is written to a file and "
+                "only head + tail come back, with the path for read_file/search; "
+                "an oversized HTML page has its script/style/svg blocks stripped "
+                "first, so what you see is the page content and not megabytes of "
+                "icons. Pass select to pull a single field out of a big JSON "
+                "(the whole body is read first, the excerpt applies to the "
+                "result), max_chars for a quick peek, or method=HEAD when you "
+                "only want the headers and Content-Length of a suspected huge "
+                "download."
             ),
             "parameters": {
                 "type": "object",
@@ -22669,6 +22904,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "follow_redirects": {
                         "type": "boolean",
                         "description": "Follow 3xx redirects. Default true.",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": (
+                            f"How many characters of the body to return. "
+                            f"Default and ceiling {HTTP_MAX_RESPONSE_CHARS}. "
+                            "Use a small value when you just need to see the "
+                            "shape of a response; the full body is saved to a "
+                            "file either way."
+                        ),
                     },
                 },
                 "required": ["url"],
@@ -22850,7 +23095,14 @@ def _register_code_tools():
     props('edit_file')['normalize_ws'] = dict({'type': 'boolean'}, description='Allow old_string to match when only trailing whitespace differs per line. Match must still be unique. Default true; pass false for byte-exact matching.')
     props('read_file')['ranges'] = ranges
     props('read_files')['ranges_by_path'] = {'type':'array','items':ranges,'description':'One range list per path; [] uses offset.'}
-    props('http_request')['select'] = {'type':'string','description':'JSON field path, e.g. data[*].id'}
+    props('http_request')['select'] = {
+        'type': 'string',
+        'description': (
+            'JSON field path, e.g. data[*].id. Runs on the complete response '
+            'before any truncation; fails with the available field names when '
+            'the path does not exist, and only applies to JSON bodies.'
+        ),
+    }
     props('run_command').update(output={'type':'string','enum':['full','summary','tail']}, tail_lines=integer)
     # Detach even nested items before assigning field-specific descriptions.
     # deepcopy of the whole list would preserve aliases between properties.
@@ -22894,7 +23146,14 @@ def _register_code_tools():
                                        'Shell edits that were not observed have no snapshot and cannot be undone.')
     props('undo')['stamp']['description'] = 'Checkpoint id; omit for latest.'
     functions['job_output']['description'] = 'Read recent background output and status. Omit id to list this session\'s background jobs with status and elapsed time. Use wait_seconds for completion instead of polling.'
-    functions['http_request']['description'] = 'HTTP request with status, selected headers and body. Non-2xx returned normally. Redirect cookies last one call.'
+    functions['http_request']['description'] = (
+        'HTTP request with status, selected headers and body. Non-2xx returned '
+        'normally. Redirect cookies last one call. A body over the budget is '
+        'saved to a file and only head+tail come back, with the path for '
+        'read_file/search; oversized HTML has script/style/svg stripped first. '
+        'select pulls one field out of a big JSON, max_chars caps the body, '
+        'method=HEAD only reads headers and Content-Length.'
+    )
     # spawn_tasks 并入 spawn_task：单任务用 task，批量用 tasks（最多 8 个并行）。
     # 模型只看到一个入口；旧的 spawn_tasks 名字 dispatch 仍可用。
     merged_tasks = copy.deepcopy(props('spawn_tasks')['tasks'])
@@ -26615,7 +26874,16 @@ def _command_output_note(
     return offload_note(output, namespace, truncated=truncated)
 
 
-def offload_note(text: str, namespace: str = "", *, truncated: bool = False) -> str:
+def offload_note(
+    text: str,
+    namespace: str = "",
+    *,
+    truncated: bool = False,
+    budget: int | None = None,
+    origin: str = "进程输出",
+    advice: str = "需要完整内容请用更精确的命令重跑，或重定向到工作区文件。",
+    limit_text: str = "",
+) -> str:
     """Head+tail excerpt of ``text`` plus a pointer to the full file.
 
     Returns ``text`` unchanged when it is below the threshold, so this is
@@ -26623,29 +26891,45 @@ def offload_note(text: str, namespace: str = "", *, truncated: bool = False) -> 
     and the path; a reader that is not told how much is missing will assume
     the excerpt is the whole thing.
 
+    ``budget`` is how many characters the caller is willing to spend on the
+    excerpt; text at or below it comes back untouched. Defaults to
+    OUTPUT_OFFLOAD_THRESHOLD (the command-output budget) -- ``http_request``
+    passes its own, larger one so a web response is not cut where a build log
+    would be.
+
     ``truncated`` says the caller already lost the tail of the real output (the
     process produced more than OUTPUT_OFFLOAD_MAX). Without it the note would
     claim the file holds the complete output, which is exactly the kind of
-    quiet incompleteness this whole feature exists to prevent.
+    quiet incompleteness this whole feature exists to prevent. ``origin`` is
+    what produced it (a command's output, an HTTP response body) so the
+    warning reads right for both; ``limit_text`` says what the limit actually
+    is (``http_request`` cuts at a byte cap, not the character cap the
+    default wording implies).
     """
-    if len(text) <= OUTPUT_OFFLOAD_THRESHOLD:
+    limit = OUTPUT_OFFLOAD_THRESHOLD if budget is None else budget
+    if len(text) <= limit:
         return text
     path = _offload_output(text, namespace)
     # Never let head and tail overlap. The constants are held in that relation
     # by a test, but clamping keeps a bad re-tuning ugly-but-honest instead of
     # emitting the same characters twice with a negative "省略" count.
-    head_len = min(OUTPUT_OFFLOAD_HEAD, len(text))
-    tail_len = min(OUTPUT_OFFLOAD_TAIL, max(0, len(text) - head_len))
+    if budget is None:
+        head_cap, tail_cap = OUTPUT_OFFLOAD_HEAD, OUTPUT_OFFLOAD_TAIL
+    else:
+        # 按同样的 3:1 分：结论多半在尾巴上，但不能只剩尾巴。
+        head_cap = max(1, limit * OUTPUT_OFFLOAD_HEAD // OUTPUT_OFFLOAD_THRESHOLD)
+        tail_cap = max(0, limit - head_cap)
+    head_len = min(head_cap, len(text))
+    tail_len = min(tail_cap, max(0, len(text) - head_len))
     head = text[:head_len]
     tail = text[len(text) - tail_len:] if tail_len else ""
     middle = len(text) - head_len - tail_len
     # Hard-capped at OUTPUT_OFFLOAD_MAX: the file is missing everything past
     # that point, and nothing knows how much that was.
-    loss = (
-        f"\n... [注意] 进程输出超过 {OUTPUT_OFFLOAD_MAX} 字符硬上限，"
-        "超出部分在读取阶段就丢弃了，"
-        "下面这个文件里也缺这一段（具体缺多少已无从得知）。"
-        "需要完整内容请用更精确的命令重跑，或重定向到工作区文件。\n"
+    truncation_hint = (
+        f"\n... [注意] {origin}超过 {limit_text or f'{OUTPUT_OFFLOAD_MAX} 字符'}"
+        "硬上限，超出部分在读取阶段就丢弃了，"
+        f"下面这个文件里也缺这一段（具体缺多少已无从得知）。{advice}\n"
         if truncated
         else ""
     )
@@ -26653,7 +26937,7 @@ def offload_note(text: str, namespace: str = "", *, truncated: bool = False) -> 
         return (
             head
             + f"\n... ({middle} 字符未显示；落盘失败，可用更精确的命令重跑)\n"
-            + loss
+            + truncation_hint
             + tail
         )
     return (
@@ -26661,7 +26945,7 @@ def offload_note(text: str, namespace: str = "", *, truncated: bool = False) -> 
         + f"\n... ({middle} 字符省略，输出 {len(text)} 字符已存到 {path})\n"
         + f"... 用 read_file(path=\"{path}\", offset=..., limit=...) 看剩下的，"
         + "或用 search 在该文件里找关键字\n"
-        + loss
+        + truncation_hint
         + tail
     )
 
@@ -33803,8 +34087,24 @@ def _copy_plan_file(source_uuid: str | None, target_uuid: str | None) -> None:
         _persist_plan_file(target_uuid, state)
 
 
-def remove_session_plan(session_uuid: str | None) -> None:
-    _delete_plan_file(session_uuid)
+def remove_session_plan(session_uuid: str | None) -> int:
+    """Drop the plan file *and* its archive of a deleted session.
+
+    The archive (``<uuid>.archive.json``) used to be left behind: it is not a
+    "current plan" so prune_plan_files skips it (no plan_result in it), and
+    nothing else knew about it -- a deleted session's archive stayed on disk
+    forever. It belongs to the session like the plan itself.
+    """
+    removed = 0
+    for path in (_plan_file_path(session_uuid), _plan_archive_path(session_uuid)):
+        if not path:
+            continue
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 GOAL_STATUSES = ("active", "paused", "blocked", "reviewing", "completed", "cancelled")
@@ -34035,22 +34335,90 @@ def _copy_goal_file(source_uuid: str | None, target_uuid: str | None) -> None:
         _persist_goal_file(target_uuid, state)
 
 
-def remove_session_goal(session_uuid: str | None) -> None:
-    _delete_goal_file(session_uuid)
+def remove_session_goal(session_uuid: str | None) -> int:
+    """Drop the goal file of a deleted session; returns files removed."""
+    path = _goal_file_path(session_uuid)
+    if not path:
+        return 0
+    try:
+        os.unlink(path)
+        return 1
+    except OSError:
+        return 0
+
+
+def remove_session_state(session_uuid: str | None) -> int:
+    """Drop a session's task-centre state: todos and the run/agent records.
+
+    These three files used to be deleted from inside ``remove_session_goal``,
+    next to the goal file -- two unrelated kinds of data behind a name that
+    only mentioned one of them, so nobody looking for "where do todos go when
+    a session is deleted" could find it. They are session state, not goals.
+    """
+    removed = 0
     run_path = _center_path(session_uuid)
     if run_path:
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(FileNotFoundError, OSError):
             os.unlink(run_path)
+            removed += 1
     agents_path = _agents_path(session_uuid)
     if agents_path:
-        with _AGENT_HISTORY_LOCK, contextlib.suppress(FileNotFoundError):
+        with _AGENT_HISTORY_LOCK, contextlib.suppress(FileNotFoundError, OSError):
             os.unlink(agents_path)
+            removed += 1
     path = _todo_path(session_uuid)
     if path and os.path.exists(path):
-        with _todo_lock(path), contextlib.suppress(FileNotFoundError):
+        with _todo_lock(path), contextlib.suppress(FileNotFoundError, OSError):
             os.unlink(path)
-    # 这个会话名下的子代理续跑上下文也一起清掉（否则删了会话还留着对话内容）。
+            removed += 1
+    return removed
+
+
+def remove_session_subagent_contexts(session_uuid: str | None) -> int:
+    """Drop the resume-context directory of a deleted session; returns 1/0."""
+    directory = _task_ctx_dir(session_uuid)
+    if not directory or not os.path.isdir(directory):
+        return 0
     _remove_subagent_contexts(session_uuid)
+    return 1
+
+
+# ---- 会话级资产的统一清单 ------------------------------------------------ #
+# 一个会话名下有哪些派生数据、删会话该清哪几样：这张表就是唯一的答案。
+#
+# 以前 4 个删除入口各自手抄 6 行 remove_session_*。加一类会话数据就得改 4
+# 处，漏一处就是永远留在盘上的孤儿——todos/ 和 runs/ 就是这么漏进去的，最后
+# 被塞进名字不相干的 remove_session_goal 里。现在调用方只调 remove_session_data，
+# 新加一类必须在这张表里登记，否则它就不算会话资产（而且有测试盯着）。
+SESSION_ASSET_SWEEPS: tuple[tuple[str, Any], ...] = (
+    ("images", remove_session_images),
+    ("offloads", remove_session_offloads),
+    ("checkpoints", remove_session_checkpoints),
+    ("traces", remove_session_traces),
+    ("plans", remove_session_plan),
+    ("goals", remove_session_goal),
+    ("state", remove_session_state),
+    ("subagent_ctx", remove_session_subagent_contexts),
+)
+
+
+def remove_session_data(session_uuid: str | None) -> dict[str, int]:
+    """Delete every piece of per-session data, per SESSION_ASSET_SWEEPS.
+
+    Each sweep is independently fault-tolerant (file already gone, no
+    permission): one failing kind must not stop the rest -- deleting a session
+    is an explicit request and a partial cleanup leaks data and disk. Returns
+    ``{kind: files removed}`` with zero counts left out.
+    """
+    removed: dict[str, int] = {}
+    for name, sweep in SESSION_ASSET_SWEEPS:
+        try:
+            count = sweep(session_uuid)
+        except Exception:  # noqa: BLE001 - one kind must not block the others
+            continue
+        if isinstance(count, int) and count > 0:
+            removed[name] = count
+    return removed
 
 
 def _state_session_uuid(workspace) -> str | None:
@@ -34062,7 +34430,7 @@ def _state_session_uuid(workspace) -> str | None:
 def _todo_path(sid):
     if not re.fullmatch('[0-9a-fA-F]{8}', str(sid or '')):
         return ''
-    return os.path.join(SESSION_DIR, 'todos', str(sid).lower() + '.json')
+    return os.path.join(_todos_dir(), str(sid).lower() + '.json')
 
 
 @contextlib.contextmanager
@@ -34728,7 +35096,7 @@ _TODO_FINISHED_NOTIFIED_MAX = 256
 
 
 def _center_path(sid):
-    return os.path.join(SESSION_DIR, 'runs', sid.lower()+'.json') if _todo_path(sid) else ''
+    return os.path.join(_runs_dir(), sid.lower()+'.json') if _todo_path(sid) else ''
 
 
 def _center_key(ws, sid):
@@ -34960,17 +35328,23 @@ def _copy_subagent_contexts(source: str, target: str) -> None:
         pass
 
 
-def _remove_subagent_contexts(sid: str) -> None:
-    """会话删除/清空时把它名下的续跑上下文一并删掉。"""
+def _task_ctx_dir(sid: str) -> str:
+    """Directory holding one session's subagent resume contexts ('' if invalid)."""
     safe = str(sid or '').strip().lower()
     if not _TASK_CTX_SAFE_RE.fullmatch(safe):
-        return
-    directory = os.path.join(_TASK_CTX_DIR, safe)
-    shutil.rmtree(directory, ignore_errors=True)
+        return ''
+    return os.path.join(_TASK_CTX_DIR, safe)
+
+
+def _remove_subagent_contexts(sid: str) -> None:
+    """会话删除/清空时把它名下的续跑上下文一并删掉。"""
+    directory = _task_ctx_dir(sid)
+    if directory:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _agents_path(sid):
-    return os.path.join(SESSION_DIR, 'runs', sid.lower() + '.agents.json') if _todo_path(sid) else ''
+    return os.path.join(_runs_dir(), sid.lower() + '.agents.json') if _todo_path(sid) else ''
 
 
 def _agent_history_empty():
@@ -38055,30 +38429,176 @@ class ShellToolsMixin:
         return f"switched shell to: {current.describe()}"
 
 
-def _select_response_json(text, select):
-    if not isinstance(select, str) or len(select) > 256:
-        raise ToolError('expected a JSON field path up to 256 characters')
-    try:
-        values = [json.loads(text)]
-        many = False
-        for field in select.split('.'):
-            match = re.fullmatch(r'([\w-]+)?(?:\[(\*|\d+)\])?', field)
-            if not field or not match:
-                raise ToolError('use field paths like data[*].id')
-            key, index = match.groups()
-            if key:
-                values = [v[key] for v in values]
-            if index is not None:
-                if not all(isinstance(v, list) for v in values):
-                    raise ToolError('expected JSON array')
-                if index == '*':
-                    many = True
-                    values = [item for v in values for item in v]
+def _http_is_html(ctype: str, text: str) -> bool:
+    """Whether the body is an HTML page -- only those get noise stripped."""
+    kind = str(ctype or "").split(";")[0].strip().lower()
+    if kind in ("text/html", "application/xhtml+xml"):
+        return True
+    if kind:
+        return False
+    head = text.lstrip()[:256].lower()
+    return head.startswith("<!doctype html") or head.startswith("<html")
+
+
+# 大 HTML 页里占地方的基本都不是正文：脚本、样式、内联 SVG（图标定义）、注释。
+# 取内容时先剔掉这几块再决定要不要截断，比硬截断靠谱得多——实测一个 541KB
+# 的下载页剔完只剩 85 字符，正文一个字没丢。
+#
+# 不用带 `.*?` 的回溯正则：在"几百个没闭合的开标签"上会退化成平方级
+# （实测 320KB 要 77 秒）。这里按位置线性扫，正则只用来找一个开标签的
+# 位置（不含 `.*?`，不会回溯）。
+#
+# 也不能用 text.lower() 再取下标：有些字符 .lower() 会长出字符来
+# （"İ".lower() == "i̇"，2 个字符），之后的下标全部错位，切出来的正文直接
+# 损坏（实测把 `KEEP1` 切成 `EEP1`、还漏掉脚本块没剥）。
+#
+# 另注：标签名是拼进正则里的，别在这写完整的开标签——本文件会被当 HTML 扫
+# 内联脚本。
+_HTML_NOISE_KINDS = ("comment", "script", "style", "svg")
+_HTML_NOISE_OPEN = re.compile(r"<(script|style|svg)(?=[\s/>])", re.I)
+_HTML_NOISE_CLOSE = {
+    name: re.compile(r"</" + name + r"\s*>", re.I) for name in ("script", "style", "svg")
+}
+
+
+def _strip_html_noise(text: str) -> tuple[str, str]:
+    """Drop script/style/svg/comment blocks from an oversized HTML page.
+
+    Returns ``(cleaned, note)``. Only called when the page is already over
+    budget: a page that fits is handed over untouched, scripts and all,
+    because the markup itself is often what the model asked for.
+    """
+    size = len(text)
+    counts = {kind: 0 for kind in _HTML_NOISE_KINDS}
+    chunks: list[str] = []
+    pos = 0
+    while pos < size:
+        comment_at = text.find("<!--", pos)
+        opening = _HTML_NOISE_OPEN.search(text, pos)
+        tag_at = opening.start() if opening is not None else -1
+        if comment_at < 0 and tag_at < 0:
+            break
+        if comment_at >= 0 and (tag_at < 0 or comment_at < tag_at):
+            kind, at = "comment", comment_at
+            end = text.find("-->", at + 4)
+            stop = size if end < 0 else end + 3
+        else:
+            kind, at = opening.group(1).lower(), tag_at
+            gt = text.find(">", at)
+            if gt < 0:
+                stop = size
+            elif text[gt - 1] == "/":
+                # 自闭合的内联图标（`<svg .../>`，属性里带斜杠收尾）。去找
+                # `</svg>` 会把后面的正文整段吞掉，页面里这种写法很常见。
+                stop = gt + 1
+            else:
+                close = _HTML_NOISE_CLOSE[kind].search(text, gt + 1)
+                if close is None:
+                    # 没闭合：浏览器也把剩下的当脚本/样式/图形，正文不会有了。
+                    stop = size
                 else:
-                    values = [v[int(index)] for v in values]
-        return json.dumps(values if many else values[0], ensure_ascii=False)
-    except (ValueError, TypeError, KeyError, IndexError, RecursionError) as exc:
-        raise ToolError(f'JSON selection failed: {exc}') from exc
+                    stop = close.end()
+        chunks.append(text[pos:at])
+        counts[kind] += 1
+        pos = stop
+    chunks.append(text[pos:])
+    cleaned = "".join(chunks)
+    removed = len(text) - len(cleaned)
+    if not removed:
+        return text, ""
+    parts = ", ".join(f"{counts[k]} {k}" for k in _HTML_NOISE_KINDS if counts[k])
+    note = (
+        f"[cleaned] stripped {parts}: {removed} of {len(text)} chars were "
+        "markup noise (script/style/svg/comment); the body returned is the "
+        "cleaned page"
+    )
+    return cleaned, note
+
+
+def _select_response_json(text, select, content_type: str = ""):
+    """Pull one field out of a JSON body.
+
+    All failures are reported as argument problems -- what the caller passed
+    and what the response actually looks like -- because "JSON selection
+    failed: Expecting value: line 1 column 1" reads like a broken tool when
+    the real problem is that the response is markdown, not JSON.
+    """
+    if not isinstance(select, str) or len(select) > 256:
+        raise ToolError(
+            'expected a JSON field path up to 256 characters, e.g. data[*].id'
+        )
+    stripped = text.lstrip()
+    if stripped[:1] not in ("{", "["):
+        kind = content_type or "an unknown content type"
+        preview = stripped[:60].replace("\n", " ")
+        raise ToolError(
+            f"select only works on JSON responses; this one is {kind} and "
+            f"starts with {preview!r} - drop select to get the body as-is"
+        )
+    try:
+        root = json.loads(text)
+    except ValueError as exc:
+        raise ToolError(
+            f"select only works on a valid JSON response: {exc}"
+        ) from exc
+
+    values = [root]
+    many = False
+    # 已经走到哪了，出错时原样报回去：data.assets[0]，不是 data.assets.[0]。
+    where = ""
+
+    def label() -> str:
+        return where or "the response"
+
+    for field in select.split('.'):
+        match = re.fullmatch(r'([\w-]+)?(?:\[(\*|\d+)\])?', field)
+        if not field or not match:
+            raise ToolError('use field paths like data[*].id')
+        key, index = match.groups()
+        if key:
+            next_values = []
+            for value in values:
+                if not isinstance(value, dict):
+                    raise ToolError(
+                        f"select: {label()} is not an object, so it has no "
+                        f"field {key!r}"
+                    )
+                if key not in value:
+                    available = ", ".join(
+                        sorted(str(k) for k in value)[:12]
+                    ) or "(none)"
+                    raise ToolError(
+                        f"select: {label()} has no field {key!r}; "
+                        f"available: {available}"
+                    )
+                next_values.append(value[key])
+            values = next_values
+            where += ("." if where and not where.endswith("]") else "") + key
+        if index is not None:
+            if not all(isinstance(v, list) for v in values):
+                raise ToolError(
+                    f"select: {label()} is not an array, so [{index}] does "
+                    "not apply"
+                )
+            if index == '*':
+                many = True
+                values = [item for v in values for item in v]
+            else:
+                position = int(index)
+                for v in values:
+                    if position >= len(v):
+                        raise ToolError(
+                            f"select: {label()} has {len(v)} item(s); "
+                            f"index {position} is out of range"
+                        )
+                values = [v[position] for v in values]
+            where += f"[{index}]"
+    try:
+        return json.dumps(
+            values if many else values[0], ensure_ascii=False
+        )
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ToolError(f"JSON selection failed: {exc}") from exc
 
 
 def _normalize_http_proxy(raw: Any) -> str:
@@ -38119,6 +38639,7 @@ class HttpToolsMixin:
         follow_redirects: bool = True,
         select: str = '',
         proxy: str | None = None,
+        max_chars: int | None = None,
     ) -> str:
         """Make an HTTP request and return status, key headers and the body.
 
@@ -38137,6 +38658,16 @@ class HttpToolsMixin:
             raise ToolError("method must be an HTTP verb")
         timeout = HTTP_TIMEOUT_DEFAULT if timeout_seconds is None else float(timeout_seconds)
         timeout = max(1.0, min(timeout, HTTP_TIMEOUT_MAX))
+        # 正文预算：默认 100k 字符，模型可以用 max_chars 要少一点（看结构用）。
+        # 给多了没意义，所以只往小调，不超上限。
+        if max_chars is None:
+            budget = HTTP_MAX_RESPONSE_CHARS
+        else:
+            try:
+                budget = int(max_chars)
+            except (TypeError, ValueError):
+                raise ToolError("max_chars must be an integer") from None
+            budget = max(1, min(budget, HTTP_MAX_RESPONSE_CHARS))
         # 代理：参数 > 设置里的 defaults.http_proxy > 环境变量（HTTPS_PROXY 等，
         # urllib 默认行为）。只认 http:// 代理：标准库不支持 socks5，
         # file:// 之类更是不该出现在这里。None/空串都表示"不指定"。
@@ -38187,20 +38718,23 @@ class HttpToolsMixin:
 
         started = time.monotonic()
         cancel = self.cancel_event
+        # 多读 1 字节：正好读到上限时，靠这一个字节才能判断"后面还有没有"。
+        # 不然只能猜——要么把截断的响应当成完整（骗人），要么把完整的也说成截断。
+        read_cap = HTTP_MAX_READ_BYTES
         try:
             response = _open_with_cancel(opener, request, timeout, cancel)
             status = response.status
             # 读 body 走可取消路径：_open_with_cancel 只覆盖到响应头到达，
             # 服务器还在慢吞吞吐 body 时（或连接挂起）不处理的话，
             # 点停止要等到 timeout 才放行 —— 和之前模型请求修过的是同一个坑。
-            raw = _read_body_cancellable(response, cancel) if cancel is not None \
-                else response.read(HTTP_MAX_RESPONSE_CHARS * 4)
+            raw = _read_body_cancellable(response, cancel, read_cap + 1) \
+                if cancel is not None else response.read(read_cap + 1)
             # getheaders() 保留重复头（Set-Cookie 会出现多次），
             # dict() 会把它们合并成一个，登录流程里就丢了。
             resp_headers = list(response.getheaders())
         except urllib.error.HTTPError as exc:
             status = exc.code
-            raw = exc.read(HTTP_MAX_RESPONSE_CHARS * 4)
+            raw = exc.read(read_cap + 1)
             resp_headers = list(exc.headers.items()) if exc.headers else []
         except _RequestCancelled as exc:
             raise ToolError("request cancelled by user") from exc
@@ -38211,6 +38745,10 @@ class HttpToolsMixin:
                 raise ToolError("request cancelled by user") from exc
             raise ToolError(f"request failed: {exc}") from exc
         elapsed = (time.monotonic() - started) * 1000
+
+        read_cut = len(raw) > read_cap
+        if read_cut:
+            raw = raw[:read_cap]
 
         charset = "utf-8"
         ctype = ""
@@ -38225,14 +38763,42 @@ class HttpToolsMixin:
             text = raw.decode(charset, "replace")
         except LookupError:
             text = raw.decode("utf-8", "replace")
-        truncated = len(raw) > HTTP_MAX_RESPONSE_CHARS
-        if truncated:
-            text = text[:HTTP_MAX_RESPONSE_CHARS]
 
+        # 四步，顺序不能换：读全 → 选字段 → 去噪 → 限幅。
+        # 先限幅再 select 的话，"从大 JSON 里取一个字段"这个最常见的需求就
+        # 直接失败了；而大 HTML 不去噪就截断，截到的多半是样式和图标。
+        notes: list[str] = []
         if select:
-            if truncated:
-                raise ToolError('cannot select from a truncated response')
-            text = _select_response_json(text, select)
+            if read_cut:
+                raise ToolError(
+                    "select needs the whole body, but the response exceeded the "
+                    f"{read_cap} byte read cap"
+                )
+            text = _select_response_json(text, select, ctype)
+        elif len(text) > budget and _http_is_html(ctype, text):
+            text, cleaned_note = _strip_html_noise(text)
+            if cleaned_note:
+                notes.append(cleaned_note)
+        # 读过上限这件事状态行已经写了（`12132000 bytes (read stopped at
+        # 10000000)`），落盘时 offload_note 还会再说一句"文件里也缺这一段"，
+        # 这里不再重复第三条。
+        if len(text) > budget:
+            text = offload_note(
+                text,
+                self._offload_namespace(),
+                truncated=read_cut,
+                budget=budget,
+                origin="HTTP 响应体",
+                advice="需要完整内容请减小范围重新请求（select 取字段，或 HEAD 先看大小）。",
+                limit_text=f"{read_cap} 字节",
+            )
+            if select or (ctype and "json" in ctype.lower()):
+                # 省略了多少、存在哪，offload_note 已经说了；它说不出的是
+                # "切在中间的 JSON 不能当完整数据解析"——这句只有这里知道。
+                notes.append(
+                    "[truncated] JSON is incomplete and cannot be parsed as-is"
+                    + ("" if select else "; use select to pull one field out of it")
+                )
         interesting = (
             "content-type", "content-length", "location",
             "server", "date", "set-cookie", "cache-control", "www-authenticate",
@@ -38245,20 +38811,28 @@ class HttpToolsMixin:
                     name = value.split("=", 1)[0].strip()
                     value = f"{name}=<redacted>"
                 header_lines.append(f"{key}: {value}")
-        parts = [f"HTTP {status}  {elapsed:.0f}ms  {len(raw)} bytes  {ctype or '?'}"]
+        # 读过上限时 len(raw) 只是"读了多少"，不是响应体多大——照样报出去
+        # 会让人以为这个 10MB 就是全部。有 Content-Length 就报它（标明是声明
+        # 值、读取停在哪），没有就说"至少这么多"。
+        declared = ""
+        for key, value in resp_headers:
+            if key.lower() == "content-length":
+                declared = value.strip()
+                break
+        if read_cut:
+            if declared.isdigit():
+                size_text = f"{declared} bytes (read stopped at {read_cap})"
+            else:
+                size_text = f"{read_cap}+ bytes (read cap)"
+        else:
+            size_text = f"{len(raw)} bytes"
+        parts = [f"HTTP {status}  {elapsed:.0f}ms  {size_text}  {ctype or '?'}"]
         if header_lines:
             parts.append("--- headers ---")
             parts.extend(header_lines)
         parts.append("--- body ---")
         parts.append(text if text else "(empty)")
-        if truncated:
-            note = f"\n[truncated] body exceeded {HTTP_MAX_RESPONSE_CHARS} chars"
-            if ctype and "json" in ctype.lower():
-                #  JSON 被从中间切断后仍是"看起来像"的文本，模型很容易当
-                # 成完整数据去解析，然后拿着半个 base64 或半个对象报错。
-                # 明确说清楚它已经不完整，比让它自己猜省一轮来回。
-                note += " (JSON is incomplete and cannot be parsed as-is)"
-            parts.append(note)
+        parts.extend(notes)
         return "\n".join(parts)
 
 
