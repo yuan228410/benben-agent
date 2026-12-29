@@ -235,6 +235,7 @@ python3 tests/test_bots.py
 | `test_multi_edit.py` | `multi_edit` 跨文件原子提交、顺序应用、失败全回滚 |
 | `test_search_context.py` | `search` 的 `context=N` 前后行、`output=lines`、`max_results` 上限；显式点名单文件不再被 `SKIP_EXTENSIONS` 滤掉（目录扫描仍然跳过） |
 | `test_compress.py` | 工具输出压缩：保留报错/警告/声明行、JSON 结构、`--no-compress` 回退 |
+| `test_context_aging.py` | 老消息老化（`compress.aging`）：只改出站副本（入参不变、返回新 list）、不删消息且 `tool_call_id` 配对不破、旧 tool 结果压成 `[aged]` 摘要（工具名/字符数/`cmd`/首行/artifact 指针）、旧 `tool_calls` 参数换成**合法 JSON** `{"_aged": …}`、最近 `after_messages` 条不动、`enabled=false`/`after_messages=0` 逐字节不变、`arg_min_chars=0` 只关参数、短结果不被撑长、幂等、带 `_compact` 的消息一律不动、已压缩结果报 `original_chars`、边界按 `block` 对齐（加几条新消息不改变老化范围）、`_outbound_view` 先去重再老化且两处出站都接上（`outbound` 与 `/api/context`）、配置/覆盖层/`configure_compression` 三处校验一致、默认策略 4 个值 |
 | `test_web_compress.py` | Web 工具输出压缩设置、GET/POST、范围校验、持久化 |
 | `test_web_markdown.py` | Web Markdown 渲染：基础语法、行内代码跨边界的强调/链接、引用块内列表、HTML 转义 |
 | `test_web_stream_render.py` | 流式增量渲染：中途出现标题/加粗/列表/表格/代码块、节流、结束时内容完整、取消清理 |

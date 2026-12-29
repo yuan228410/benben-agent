@@ -726,14 +726,20 @@ class Tasks(unittest.TestCase):
         self.assertEqual(after_ok['version'], cur2 + 1)
         # 参数描述本身要写明「别自己加 1」
         todo_schema = next(t for t in a.tool_schemas(w) if t['function']['name']=='todo')
-        ver_desc = todo_schema['function']['parameters']['properties']['version']['description']
-        self.assertIn('do not add 1', ver_desc)
-        self.assertIn('your last todo result', ver_desc)
+        todo_fn = todo_schema['function']
+        ver_desc = todo_fn['parameters']['properties']['version']['description']
+        # 版本规则只写一处（工具 description），字段描述指向它 —— 同一套规则
+        # 写两遍只是多花 token。所以断言看合并后的文本。
+        rules = todo_fn['description'] + ' ' + ver_desc
+        self.assertIn('never add 1', rules)
+        self.assertIn('your last todo result', rules)
         # 「0 only before the first write」会被读成「首次写入可用默认 0」：
         # 描述里必须明说首次写入也要显式传 0、且开新 batch 也不归零。
-        self.assertIn('first write', ver_desc)
-        self.assertIn('pass 0 explicitly', ver_desc)
-        self.assertIn('new batch', ver_desc)
+        self.assertIn('first write', rules)
+        self.assertIn('pass 0 explicitly', rules)
+        self.assertIn('new batch', rules)
+        # 字段描述本身仍要指路（不能把规则删了却没留指针）
+        self.assertIn('description', ver_desc)
         # 传 0 而当前不是 0（以为开新 batch 会归零）：要把「新 batch 不归零」说出来
         with self.assertRaises(a.ToolError) as ctx:
             w.todo([dict(title='开新batch')], 0)

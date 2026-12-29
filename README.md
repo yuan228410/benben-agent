@@ -373,7 +373,7 @@ Windows 乱码处理：
 | `memory_daily_time` | `null` | 配合 `schedule`：每天到这个本地时间生成情景记忆 |
 | `auto_compact` | `{enabled:false, level:"normal"}` | 上下文达到阈值时自动压缩；可带 `threshold` / `target_ratio` / `keep` |
 | `idle_compact` | `{enabled:false, minutes:10}` | 空闲后下一次对话前自动压缩；可带 `level` / `min_context_percent` / `min_messages` |
-| `compress` | `{enabled:true, limit:20000}` | 工具输出压缩开关和字符上限 |
+| `compress` | `{enabled:true, limit:20000, aging:{enabled:true, after_messages:80, arg_min_chars:400, block:20}}` | 工具输出压缩开关和字符上限；`aging` 是「老消息老化」（见「工具输出压缩」一节）：`after_messages` 数的是 **messages 条数**（不是模型调用次数——工具密集型会话一次调用 ≈ 2 条消息），超过它的旧结果与旧 `tool_calls` 参数只在出站副本里压成一行 / 一个占位对象 |
 | `permissions` | `{mode:"auto", rules:[]}` | 授权模式与 allow/deny 规则；CLI 有 `--permissions` |
 | `sandbox` | `{mode:"off", network:true, writable_roots:[], allow_unsandboxed:false, on_denial:"ask"}` | OS 沙箱；后端缺失询问是否无沙箱执行，沙箱拦截时按 `on_denial` 处理 |
 | `budget` | `{max_seconds:0, max_tool_calls:1000, max_model_calls:0}` | 单回合时长与工具/模型调用预算；0 不限制，时间只计时；仅配置文件/Web |
@@ -1448,16 +1448,15 @@ Web 端可以不重启直接改：侧边栏「压缩设置」，或 `POST /api/c
 {
   "auto": {"enabled": true, "level": "aggressive", "threshold": null, "target_ratio": null, "keep": null},
   "idle": {"enabled": false, "minutes": 10, "level": null, "min_context_percent": 20, "min_messages": 6},
-  "compress": {"enabled": true, "limit": 20000},
-  "persist": false
+  "compress": {"enabled": true, "limit": 20000, "aging": {"enabled": true, "after_messages": 80}}
 }
 ```
 
-同一接口也管工具输出压缩（`compress` 段，见「工具输出压缩」）；不传该段时保持当前设置不变，`limit` 传 `null` 表示回到默认上限。
+同一接口也管工具输出压缩与老消息老化（`compress` 段及其 `aging` 子段，见「工具输出压缩」）；不传该段时保持当前设置不变，`limit` 传 `null` 表示回到默认上限，`aging.*` 传 `null` 表示回到该项默认值。
 
 - `null` 表示跟随档位预设；`level` 必须是上表 8 档之一
 - 阈值、目标、保留回合取值 1-100；空闲分钟数 1-1440
-- `persist` 为 `true` 时同时写入 `config.json` 的 `defaults.auto_compact` / `defaults.idle_compact`
+- 每次保存都会写入 `config.json` 的 `defaults.auto_compact` / `defaults.idle_compact` / `defaults.compress`（以前那个「同时写入配置文件」复选框已去掉，请求里带 `persist` 也会被忽略），响应里的 `saved` 恒为 `true`
 - `GET /api/compact/config` 读取当前档位表、解析后的生效值和原始覆盖值
 
 ### 空闲压缩
@@ -1523,12 +1522,30 @@ Web 端可以不重启直接改：侧边栏「压缩设置」，或 `POST /api/c
 /compress on|off                  开关（会话内有效）
 /compress limit 8000              设置字符上限
 /compress limit default           恢复默认上限
+/compress aging on|off            老消息老化开关
+/compress aging after 120         保留最近 120 条消息不老化
+/compress aging block 20          边界每 20 条对齐一次（越大越不打断缓存）
+/compress aging args 400          tool_calls 参数超过 400 字符才老化（0=不动参数）
 /compress test <文本>             预览一段文本的压缩效果
 ```
 
-命令行等价写法：只有配置文件的 `compress: { enabled, limit }`（压缩本身没有命令行开关，用 `/compress` 在会话内改）。Web 端的入口在侧边栏「压缩设置」弹窗底部的「工具输出压缩」，改完立即生效，勾选「同时写入配置文件」才会持久化。
+命令行等价写法：只有配置文件的 `compress: { enabled, limit }`（压缩本身没有命令行开关，用 `/compress` 在会话内改）。Web 端的入口在侧边栏「压缩设置」弹窗底部的「工具输出压缩」，改完点保存立即生效并写入配置文件（重启后仍生效）。
 
 把 `enabled` 设成 `false` 就回到旧行为：保留开头、丢掉结尾的硬截断。压缩是有损的，只作用于送进上下文的内容，不改磁盘上的文件、日志和会话。需要完整输出时应该直接读文件或把输出重定向到文件，不要依赖压缩。
+
+### 老消息老化（`compress.aging`）
+
+跑长了的会话里，很早以前的工具结果和 `write_file` 的整文件参数写进 transcript 后再没变过，却每次模型调用都原样重发——实测一个 2044 条消息的会话出站 542k tokens，距末尾 300 条以前占了 427k，最近 80 条只有 13k。老化按「离末尾多远」把它们在**出站副本**里换成一行摘要 / 一个占位对象：
+
+- 旧的 `role=tool` 结果 → `[aged] run_command output, 1065 chars; cmd: …; first line: …`（有 offload 落盘的还带 `full text: <路径>`，可直接 `read_file`）；
+- 旧的 `assistant.tool_calls` 参数（超过 `arg_min_chars`）→ 合法 JSON `{"_aged": "N chars; …"}`（Anthropic/Gemini 会把 arguments 再解析成对象，所以不能给裸字符串）。
+
+三条硬规矩：
+1. **只改出站副本**——返回新 list、逐条 `dict(msg, …)` 拷贝；transcript、`compact_history` 的输入、会话文件一字不改。
+2. **不删消息、不动 `tool_call_id`**——工具调用与结果必须成对。
+3. **不撑长**（摘要必须比原文短）、**幂等**（已 `[aged]` 的跳过）、**带 `_compact` 的摘要消息不动**，且排在重复读去重（`_reuse_visible_reads`）之后。
+
+`after_messages` 数的是 **messages 条数**：工具密集型会话一次模型调用 ≈ 2 条消息（assistant + tool），80 条 ≈ 40 次模型调用 ≈ 5 个用户回合；纯聊天会话 80 条 ≈ 80 次调用。`block`（默认 20）把边界对齐成 20 条一档，避免每来一条新消息就挪一格、把边界之后的 prompt 缓存整段打掉——它和 `arg_min_chars` 都能用 `/compress aging block|args` 改，也都有对应的配置文件键和 Web 弹窗输入框。`enabled: false` 就一字不改。实测同一会话 542k → 145k tokens（27%）。
 
 ## 技能（Agent Skills）
 
@@ -2434,7 +2451,7 @@ python3 benben-agent.py --web --no-web-token
 - 生成过程中显示「停止」按钮，点击后立即中断浏览器端等待，并请求服务端停止后续模型调用和工具执行；
 - 在输入框直接输入 `/compact` 或 `/compact 3` 也会被前端拦截；
 - 压缩摘要渲染为对话末尾的虚线可展开块，标题显示保留回合数（如「上下文已压缩 · 保留最近 2 轮」）；点完「压缩」会自动展开并滚到可视区域，加载历史时默认折叠；
-- 侧边栏「工具与帮助」里显示「压缩设置」，上两块配置自动压缩和空闲压缩的档位、阈值、目标百分比和保留回合数，底部「工具输出压缩」配置工具输出是否按内容压缩和字符上限；改动全部立即生效，可勾选同时写入配置文件；聊天框输入 `/compact auto` 也会打开这个设置；
+- 侧边栏「工具与帮助」里显示「压缩设置」，上两块配置自动压缩和空闲压缩的档位、阈值、目标百分比和保留回合数，底部「工具输出压缩」配置工具输出是否按内容压缩和字符上限、「旧工具结果裁剪」的开关与三个阈值；改动全部立即生效并写入配置文件；聊天框输入 `/compact auto` 也会打开这个设置；
 - 侧边栏「设置 → 默认设置」可以编辑 `config.json` 的 `defaults`：常用开关、生成参数、Shell、技能、定时、记忆、MCP、Web 和 CLI 行为；保存后立即生效项会更新当前进程，其余下次启动生效；
 - 双击对话里的图片可以全屏查看，点击遮罩或按 Esc 关闭；
 - 历史会话里的图片默认只显示「点击加载」占位，点击后才请求 `/api/image` 并打开灯箱，避免首屏传输大量 base64；刚上传的图片仍直接显示本地预览；
@@ -2498,7 +2515,7 @@ Web 聊天框会拦截以下命令，其余斜杠命令会被当成普通消息�
 | `/stream ...` | 流式输出开关 |
 | `/compact` `/compact N` | 压缩上下文 |
 | `/compact auto` | 打开压缩设置 |
-| `/compress ...` | 工具输出压缩：查看状态、开关、字符上限、效果预览 |
+| `/compress ...` | 工具输出压缩与老消息老化：查看状态、开关、字符上限、`aging on|off|after N`、效果预览 |
 
 `/model info`、`/model config`、`/memory`、`/schedule`、`/config`、`/confirm`、`/thinking`、`/reasoning`、`/save`、`/image`、`/exit` 是 CLI 专属，Web 用对应按钮或设置项代替。
 

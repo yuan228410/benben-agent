@@ -216,17 +216,32 @@ try:
             resp.get("compress"),
         )
 
-        # persist 应把 compress 写进配置文件
+        # 设置页点「保存」就是保存：不带 persist 字段、甚至 persist=false，
+        # 也一样写进配置文件（那个复选框已经去掉了）。
+        resp = call(
+            "POST", "/api/compact/config", {"compress": {"enabled": True, "limit": 8000}}
+        )
+        check("saved 恒为 true（没有 persist 字段也落盘）", resp.get("saved") is True, resp)
+        with open(config_path, encoding="utf-8") as handle:
+            probe = ((json.load(handle).get("defaults") or {}).get("compress") or {})
+        check("不带 persist 字段也写进配置文件", probe.get("limit") == 8000, probe)
         resp = call(
             "POST",
             "/api/compact/config",
-            {"compress": {"enabled": True, "limit": 9000}, "persist": True},
+            {"compress": {"enabled": True, "limit": 9000}, "persist": False},
         )
-        check("persist reports saved", resp.get("saved") is True, resp)
+        check("persist=false 也被忽略（照样 saved）", resp.get("saved") is True, resp)
         with open(config_path, encoding="utf-8") as handle:
             saved = json.load(handle)
         block = (saved.get("defaults") or {}).get("compress") or {}
-        check("config file has compress", block == {"enabled": True, "limit": 9000}, block)
+        # save_config 会把 defaults 归一化补齐，所以 compress 段除了
+        # enabled/limit 还带着 aging 的默认值——这里只钉这两个字段。
+        check("config file has compress",
+              block.get("enabled") is True and block.get("limit") == 9000, block)
+        check("config file carries the aging policy",
+              isinstance(block.get("aging"), dict)
+              and block["aging"].get("enabled") is True
+              and block["aging"].get("after_messages") == 80, block.get("aging"))
 
         # 页面里有对应控件
         req = urllib.request.Request(base + "/?token=" + token)
@@ -235,6 +250,15 @@ try:
         check("page has compress checkbox", 'id="cc-compress-enabled"' in html)
         check("page has compress limit", 'id="cc-compress-limit"' in html)
         check("page labels the section", "工具输出压缩" in html)
+        # 老消息老化（aging）的四个键都要能在弹窗里改，不能只有 enabled/after
+        for field in ("cc-aging-enabled", "cc-aging-after", "cc-aging-block", "cc-aging-args"):
+            check("page has %s" % field, 'id="%s"' % field in html)
+        check("page explains the align block", "对齐档位" in html)
+        # 弹窗的「默认 X」提示和 ↶ 恢复默认都读 prefsBuilt，四个 aging 字段
+        # 必须登记默认值，否则这几个框没有「默认 …」也没有恢复按钮。
+        for blob in ("'aging-enabled':true", "'aging-after':'80'",
+                     "'aging-block':'20'", "'aging-args':'400'"):
+            check("prefs defaults carry %s" % blob, blob in html)
 finally:
     process.terminate()
     try:

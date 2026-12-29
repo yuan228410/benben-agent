@@ -4988,6 +4988,8 @@ def default_settings() -> dict[str, Any]:
         "compress": {
             "enabled": True,
             "limit": None,
+            # 老消息老化：旧工具结果/旧 tool_calls 参数在出站副本里压成一行。
+            "aging": dict(AGING_DEFAULTS),
         },
         "command_timeout": 60,
         "max_command_timeout": 600,
@@ -5945,6 +5947,17 @@ def _normalize_defaults(
                     f"compress.limit must be null or an integer between "
                     f"{COMPRESS_MIN_LIMIT} and {COMPRESS_MAX_LIMIT}"
                 )
+        if "aging" in compress:
+            value = compress["aging"]
+            if value is None:
+                defaults["compress"]["aging"] = dict(AGING_DEFAULTS)
+            else:
+                try:
+                    defaults["compress"]["aging"] = normalize_aging_patch(
+                        value, defaults["compress"]["aging"]
+                    )
+                except ValueError as exc:
+                    warn(str(exc))
     elif compress is not None:
         warn("compress must be an object")
 
@@ -7483,6 +7496,158 @@ def _reuse_visible_reads(messages):
     return result
 
 
+# ---- 老消息老化（只改发给模型的那一份） ---------------------------------- #
+#
+# 一轮长任务里 60% 以上的上下文是「很早以前」的工具结果和 write_file 的整文件
+# 参数：它们写进 transcript 之后就再没变过，之后每次模型调用都原样重发，直到
+# 上下文撑满走压缩。实测一个 2003 条消息的会话：出站 531k tokens，其中距末尾
+# 300 条以前的 tool 结果 225k、tool_calls 参数 202k，而最近 80 条只占 13k。
+#
+# 这里按「离末尾多远」把旧的压成一行摘要 / 一个占位对象。三条硬规矩：
+#
+# 1. 只动出站副本 —— 和 _reuse_visible_reads 一样，返回新 list、每条替换都是
+#    dict(message, ...)，原始 messages / transcript / 后续 compact 的输入一字
+#    不改（compact_history 读的仍是原消息，摘要质量不受影响）。
+# 2. 不删消息、不动 tool_call_id —— 工具调用与结果必须成对，删一条整批就废。
+# 3. tool_calls.arguments 必须是合法 JSON 对象 —— Anthropic 侧
+#    _anthropic_assistant_blocks 会 json.loads 后当 input，Gemini 侧
+#    _gemini_tool_args 同样解析；给裸字符串会被判成空对象。
+#
+# 边界按 block 对齐：它是「离末尾 N 条」划出来的，每来一条新消息边界就挪一格，
+# 于是边界那条消息的内容每轮都变 —— 从它往后整段 prompt 缓存都失效。实测该
+# 会话缓存命中 99%（每轮只有 752 token 要重算），对齐到 20 条一档之后均摊
+# ≈675 token/轮，仍是同一个量级。
+#
+# 口径（别和「模型调用次数」混了）：after_messages 数的是 messages 里的条数。
+# 工具密集型会话一次模型调用 ≈ 2 条消息（assistant + tool），所以 80 条 ≈ 40
+# 次模型调用 ≈ 5 个用户回合。纯聊天会话 80 条 ≈ 80 次调用。
+AGING_DEFAULTS = {"enabled": True, "after_messages": 80, "arg_min_chars": 400, "block": 20}
+AGING_MIN_AFTER = 5
+AGING_MAX_AFTER = 2000
+AGING_MAX_ARG_MIN = 20_000
+AGING_MAX_BLOCK = 500
+
+
+def aging_policy() -> dict[str, Any]:
+    """Current aging policy: the runtime switch with the defaults filled in."""
+    raw = COMPRESS_SETTINGS.get("aging")
+    policy = dict(AGING_DEFAULTS)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("enabled"), bool):
+            policy["enabled"] = raw["enabled"]
+        for key, low, high in (
+            ("after_messages", AGING_MIN_AFTER, AGING_MAX_AFTER),
+            ("arg_min_chars", 0, AGING_MAX_ARG_MIN),
+            ("block", 1, AGING_MAX_BLOCK),
+        ):
+            value = raw.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+                policy[key] = value
+    return policy
+
+
+def _aged_tool_summary(message: dict[str, Any], text: str) -> str:
+    """One-line stand-in for an old tool result. '' when there is nothing to say."""
+    status = message.get("_tool_status")
+    status = status if isinstance(status, dict) else {}
+    name = str(status.get("name") or "").strip()
+    if not name:
+        return ""
+    # 用 original_chars（工具结果被内容压缩/落盘之前的长度），不是 len(text)：
+    # 已经压过一次的结果，len(text) 是压缩后的，会把「原文多大」越报越小。
+    size = status.get("original_chars")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        size = len(text)
+    bits = [f"[aged] {name} output, {size} chars"]
+    detail = str(status.get("detail") or "").strip().replace("\n", " ")
+    if detail:
+        bits.append("cmd: " + detail[:100])
+    head = text.splitlines()[0][:120] if text else ""
+    if head:
+        bits.append("first line: " + head)
+    artifact = status.get("artifact")
+    if isinstance(artifact, str) and artifact:
+        bits.append("full text: " + artifact)
+    return "; ".join(bits)
+
+
+def _age_visible_results(messages, policy: dict[str, Any] | None = None):
+    """Age old tool results and tool-call arguments on the outbound copy only.
+
+    Returns a new list; the input list and its message dicts are never mutated.
+    Disabled (policy enabled=false), or a window so small nothing is old, returns
+    an equivalent copy untouched.
+    """
+    policy = policy or aging_policy()
+    if not policy.get("enabled"):
+        return list(messages)
+    after = int(policy.get("after_messages") or 0)
+    if after <= 0:
+        return list(messages)
+    arg_min = int(policy.get("arg_min_chars") or 0)
+    block = max(1, int(policy.get("block") or 1))
+    total = len(messages)
+    if total <= after:
+        return list(messages)
+    # 边界向下对齐到 block 的整数倍：只有 i < cut 的消息才老化，于是 cut 每
+    # block 条消息才动一次（见上面关于 prompt 缓存的那段）。
+    cut = ((total - after) // block) * block
+    if cut <= 0:
+        return list(messages)
+    result = list(messages)
+    for index in range(cut):
+        message = messages[index]
+        if message.get("_compact"):
+            # 压缩摘要（role=user + _compact）是模型的长期记忆，不能压。
+            continue
+        role = message.get("role")
+        if role == "tool":
+            text = message.get("content")
+            if not isinstance(text, str) or not text or text.startswith("[aged]"):
+                continue
+            stub = _aged_tool_summary(message, text)
+            # 只在不更长时替换：短结果换成 stub 反而多花 token。
+            if stub and len(stub) < len(text):
+                result[index] = dict(message, content=stub)
+        elif role == "assistant" and arg_min > 0:
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list) or not calls:
+                continue
+            replaced = None
+            for position, call in enumerate(calls):
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str) or len(arguments) <= arg_min:
+                    continue
+                stub = json.dumps(
+                    {"_aged": f"{len(arguments)} chars; re-read the file if needed"},
+                    ensure_ascii=False,
+                )
+                if len(stub) >= len(arguments):
+                    continue
+                if replaced is None:
+                    replaced = [dict(call) for call in calls]
+                replaced[position] = dict(call, function=dict(function, arguments=stub))
+            if replaced is not None:
+                result[index] = dict(message, tool_calls=replaced)
+    return result
+
+
+def _outbound_view(messages):
+    """What actually goes to the model: dedupe repeated reads, then age old ones.
+
+    Order matters: _reuse_visible_reads compares contents for equality, and two
+    different results could age into the same one-line summary -- run the
+    duplicate check first, on the real text. Its own note is short enough that
+    the aging step leaves it alone.
+    """
+    return _age_visible_results(_reuse_visible_reads(messages))
+
+
 def _tool_quality(messages):
     """Last 1000 observed attempts in this context. No raw arguments or output."""
     groups = {}
@@ -7558,7 +7723,7 @@ def build_context_inspection(
         raise ValueError(
             "part must be one of: " + ", ".join(CONTEXT_INSPECT_PARTS)
         )
-    wire_messages = _reuse_visible_reads(_context_wire_messages(messages))
+    wire_messages = _outbound_view(_context_wire_messages(messages))
     if tools is None:
         tools = tool_schemas(workspace)
     system_text = _context_system_text(wire_messages)
@@ -8397,6 +8562,7 @@ def resolve_settings(args: Any, config: dict[str, Any]) -> None:
         pick("compress_enabled", compress.get("enabled", True))
     )
     args.compress_limit = pick("compress_limit", compress.get("limit"))
+    args.compress_aging = pick("compress_aging", compress.get("aging"))
     args.command_timeout = int(pick("command_timeout", 60))
     args.max_command_timeout = int(pick("max_command_timeout", 600))
     args.live_flush_ms = int(pick("live_flush_ms", LIVE_FLUSH_MS))
@@ -8499,6 +8665,7 @@ def settings_from_runtime(
         },
         "compress": {
             "enabled": bool(getattr(args, "compress_enabled", True)),
+            "aging": getattr(args, "compress_aging", None) or dict(AGING_DEFAULTS),
             "limit": getattr(args, "compress_limit", None),
         },
         "command_timeout": int(args.command_timeout),
@@ -16551,6 +16718,8 @@ def apply_compression_overrides(
         "enabled": bool(current.get("enabled", True)),
         "limit": current.get("limit"),
     }
+    if "aging" in section:
+        merged["aging"] = normalize_aging_patch(section["aging"], aging_policy())
     if "enabled" in section:
         if not isinstance(section["enabled"], bool):
             raise ValueError("compress.enabled must be a boolean")
@@ -16585,6 +16754,17 @@ def print_compress_status() -> None:
             "errors, warnings and declarations are kept first, then context "
             "from both ends"
         )
+    policy = aging_policy()
+    state = "on" if policy["enabled"] else "off"
+    print(
+        f"aging old results: {state} (after {policy['after_messages']} messages, "
+        f"args > {policy['arg_min_chars']} chars, block {policy['block']})"
+    )
+    print(
+        "aging rewrites only the outbound copy: old tool results and long "
+        "tool_calls arguments become a one-line stand-in; the transcript is "
+        "untouched"
+    )
 
 
 def run_compress_command(args: Any, parts: list[str]) -> None:
@@ -16592,7 +16772,9 @@ def run_compress_command(args: Any, parts: list[str]) -> None:
     if len(parts) <= 1:
         print_compress_status()
         print(
-            "usage: /compress [on|off|limit <chars>|limit default|test <text>]"
+            "usage: /compress [on|off|limit <chars>|limit default|"
+            "aging on|off|aging after <n>|aging block <n>|"
+            "aging args <n>|test <text>]"
         )
         return
     action = parts[1].lower()
@@ -16626,6 +16808,58 @@ def run_compress_command(args: Any, parts: list[str]) -> None:
         args.compress_limit = number
         print(f"character budget set to {number}")
         return
+    if action == "aging":
+        mode = value.lower()
+        if mode in ("on", "off"):
+            configure_compression(aging={"enabled": mode == "on"})
+            print(f"aging old results: {mode}")
+            return
+        if mode == "after":
+            raw = parts[3] if len(parts) > 3 else ""
+            try:
+                number = int(raw)
+            except ValueError:
+                print(f"usage: /compress aging after <{AGING_MIN_AFTER}-{AGING_MAX_AFTER}>")
+                return
+            try:
+                configure_compression(aging={"after_messages": number})
+            except ValueError as exc:
+                print(f"error: {exc}")
+                return
+            print(f"aging window set to the last {number} messages")
+            return
+        if mode in ("block", "args"):
+            raw = parts[3] if len(parts) > 3 else ""
+            try:
+                number = int(raw)
+            except ValueError:
+                bounds = (1, AGING_MAX_BLOCK) if mode == "block" else (0, AGING_MAX_ARG_MIN)
+                print(f"usage: /compress aging {mode} <{bounds[0]}-{bounds[1]}>")
+                return
+            key = "block" if mode == "block" else "arg_min_chars"
+            try:
+                configure_compression(aging={key: number})
+            except ValueError as exc:
+                print(f"error: {exc}")
+                return
+            if mode == "block":
+                print(
+                    f"aging boundary aligns to every {number} messages "
+                    "(so the prompt cache only breaks once per block)"
+                )
+            else:
+                print(f"tool_calls arguments longer than {number} chars are aged")
+            return
+        if not mode:
+            policy = aging_policy()
+            print(
+                f"aging old results: {'on' if policy['enabled'] else 'off'} "
+                f"(after {policy['after_messages']} messages, args > "
+                f"{policy['arg_min_chars']} chars, block {policy['block']})"
+            )
+            return
+        print("usage: /compress aging [on|off|after <n>|block <n>|args <n>]")
+        return
     if action == "test":
         sample = " ".join(parts[2:])
         if not sample:
@@ -16635,7 +16869,11 @@ def run_compress_command(args: Any, parts: list[str]) -> None:
         print("---")
         print(compress_tool_output(sample, compression_limit()))
         return
-    print("usage: /compress [on|off|limit <chars>|limit default|test <text>]")
+    print(
+        "usage: /compress [on|off|limit <chars>|limit default|"
+        "aging on|off|aging after <n>|aging block <n>|aging args <n>|"
+        "test <text>]"
+    )
 
 
 def run_compact_settings_command(args: Any, kind: str, parts: list[str]) -> None:
@@ -23062,8 +23300,8 @@ def _register_code_tools():
     ranges = {'type': 'array', 'items': {'type': 'array', 'items': integer},
               'description': 'Inclusive 1-based line pairs [[start,end],...], replaces offset.'}
     for name, description, props, required in (
-        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add (server assigns next id; never reuse archived ids), pass an id you just read to update, always send the current version (from your last todo result or checklist note; never add 1, never back to 0 for a new batch; first write is 0). One in_progress; blocked/cancelled need a reason. Top-level batch_title names the batch and stays with its archive. Rows with user_title/user_details are user-edited: change status only, never rewrite that text. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
-         dict(version=dict(integer, description='Required whenever changes or rules are sent. Send the version from your last todo result (or the `version=` in the checklist note) as-is: do not add 1, and do not reset it to 0 for a new batch — the counter never resets, only a new session starts at 0. The first write in a session must pass 0 explicitly (omitting is an error, not "defaults to 0").'),
+        ('todo', 'Session checklist. Omit changes (or []) to read rows; history/proof add archives/evidence. Atomic patches: omit id to add a row, send an id you read to update, always send the current version from your last todo result unchanged (never add 1, never reset to 0 for a new batch; first write must pass 0 explicitly — omitting it is an error, not defaults to 0). One in_progress; blocked/cancelled need a reason. batch_title names the batch and stays with its archive. user_title/user_details rows are user-edited: change status only. source=plan/goal rows are read-only mirrors: use update_plan_step/update_goal_progress. archive/clear/restore/delete are user-only.',
+         dict(version=dict(integer, description='Send the version from your last todo result unchanged; rules are in the description.'),
               history=dict({'type':'boolean'}, description='Include archived batches (read-only).'),
               proof=dict({'type':'boolean'}, description='Include recorded file/command evidence per row.'),
               batch_title=dict(string, description='Names the batch: becomes its heading and stays with the archive. Top-level, not per row.'),
@@ -23189,8 +23427,14 @@ def _register_code_tools():
         spec['allowed_symbols'] = dict(strings, description='Optional: further restrict edits to named Python symbols.')
         spec['allowed_commands'] = dict(strings, description='Exact foreground test/benchmark commands for verify/performance only.')
     props('spawn_task')['read_only']['description'] = 'Default true for ad hoc tasks. Cannot relax a read-only preset or parent.'
-    props('spawn_tasks')['tasks']['items']['properties']['profile']['description'] = 'Same presets and restrictions as spawn_task.profile.'
-    props('spawn_task')['tasks']['items']['properties']['profile']['description'] = 'Same presets and restrictions as spawn_task.profile.'
+    # 批量里每个子任务的那三样和顶层 spawn_task 的完全一样：子项只写指路，别把
+    # 同一句描述印两遍（3×90 字符/请求）。
+    for nested in (props('spawn_tasks')['tasks']['items']['properties'],
+                   props('spawn_task')['tasks']['items']['properties']):
+        for key in ('allowed_paths', 'allowed_symbols', 'allowed_commands'):
+            nested[key]['description'] = 'As spawn_task.%s.' % key
+    props('spawn_tasks')['tasks']['items']['properties']['profile']['description'] = 'As spawn_task.profile.'
+    props('spawn_task')['tasks']['items']['properties']['profile']['description'] = 'As spawn_task.profile.'
     functions['spawn_tasks']['description'] = 'Run up to 8 independent isolated subtasks concurrently. Parent cancellation stops them.'
     props('search')['output']['description'] = 'content (default) or lines for file:line only.'
     props('search')['context']['description'] = 'Surrounding lines per match, 0-20.'
@@ -44559,7 +44803,7 @@ def _run_turn_impl(
 
     def outbound():
         nonlocal worked
-        wire = _reuse_visible_reads(wire_messages())
+        wire = _outbound_view(wire_messages())
         with center.lock:
             note = ''
             if todo_available:
@@ -47096,7 +47340,10 @@ COMPRESS_TAIL_SHARE = 95
 # Runtime switch, filled from the config file and the command line. Tool
 # output goes through it on every call, so it is read as a module-level dict
 # rather than being threaded through every tool implementation.
-COMPRESS_SETTINGS: dict[str, Any] = {"enabled": True, "limit": None}
+#
+# ``aging`` 是老消息老化的开关（见 _age_visible_results），和「超长输出内容
+# 压缩」是两件事：前者管已经很旧的结果，后者管当次太长的新结果。
+COMPRESS_SETTINGS: dict[str, Any] = {"enabled": True, "limit": None, "aging": dict(AGING_DEFAULTS)}
 
 # Sentinel for configure_compression: "leave this setting alone".
 _UNSET = object()
@@ -47104,6 +47351,40 @@ _UNSET = object()
 
 def compression_enabled() -> bool:
     return COMPRESS_SETTINGS.get("enabled") is not False
+
+
+def normalize_aging_patch(section: Any, current: dict[str, Any]) -> dict[str, Any]:
+    """Validate an aging patch and merge it over ``current`` (raises ValueError).
+
+    Shared by the config file loader, /compress and POST /api/compact/config so
+    the three never disagree about what a valid policy is.
+    """
+    if section is None:
+        return dict(current)
+    if not isinstance(section, dict):
+        raise ValueError("compress.aging must be an object")
+    merged = dict(current)
+    if "enabled" in section:
+        if not isinstance(section["enabled"], bool):
+            raise ValueError("compress.aging.enabled must be a boolean")
+        merged["enabled"] = section["enabled"]
+    for key, low, high in (
+        ("after_messages", AGING_MIN_AFTER, AGING_MAX_AFTER),
+        ("arg_min_chars", 0, AGING_MAX_ARG_MIN),
+        ("block", 1, AGING_MAX_BLOCK),
+    ):
+        if key not in section:
+            continue
+        raw = section[key]
+        if raw is None or raw == "":
+            merged[key] = AGING_DEFAULTS[key]
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"compress.aging.{key} must be an integer or null")
+        if not low <= raw <= high:
+            raise ValueError(f"compress.aging.{key} must be between {low} and {high}")
+        merged[key] = raw
+    return merged
 
 
 def compression_limit() -> int:
@@ -47114,7 +47395,7 @@ def compression_limit() -> int:
     return MAX_TOOL_OUTPUT
 
 
-def configure_compression(enabled: Any = _UNSET, limit: Any = _UNSET) -> None:
+def configure_compression(enabled: Any = _UNSET, limit: Any = _UNSET, aging: Any = _UNSET) -> None:
     """Update the runtime compression switch.
 
     Each argument is independent: ``_UNSET`` leaves the current value alone,
@@ -47126,6 +47407,11 @@ def configure_compression(enabled: Any = _UNSET, limit: Any = _UNSET) -> None:
         limit is None or (isinstance(limit, int) and not isinstance(limit, bool))
     ):
         COMPRESS_SETTINGS["limit"] = limit
+    if aging is not _UNSET:
+        # 非法策略抛 ValueError：/compress 与 /api/compact/config 都要能回 400，
+        # 悄悄回落默认值会让「设了没生效」查不出来。
+        merged = normalize_aging_patch(aging, aging_policy())
+        COMPRESS_SETTINGS["aging"] = merged
 
 
 def _hard_clip(text: str, limit: int) -> str:
@@ -56345,6 +56631,7 @@ def route_get_api_compact_config(self, request):
             "resolved_limit": compression_limit(),
             "min_limit": COMPRESS_MIN_LIMIT,
             "max_limit": COMPRESS_MAX_LIMIT,
+            "aging": aging_policy(),
         },
         "compact_raw": {
             "auto": dict(compact_raw["auto"]),
@@ -59603,6 +59890,7 @@ def route_post_api_compact_config(self, request):
             {
                 "enabled": compression_enabled(),
                 "limit": COMPRESS_SETTINGS.get("limit"),
+                "aging": aging_policy(),
             },
         )
     except ValueError as exc:
@@ -59612,40 +59900,44 @@ def route_post_api_compact_config(self, request):
     compact_raw["idle"] = new_idle
     if new_compress is not None:
         configure_compression(
-            new_compress["enabled"], new_compress["limit"]
+            new_compress["enabled"],
+            new_compress["limit"],
+            new_compress.get("aging", _UNSET),
         )
-    persist = bool(payload.get("persist"))
-    if persist:
-        with config_lock:
-            draft = copy.deepcopy(config_state["config"])
-            cfg_defaults = draft.setdefault("defaults", {})
-            cfg_defaults["auto_compact"] = {
-                "enabled": bool(new_auto.get("enabled", False)),
-                "level": new_auto.get("level") or AUTO_COMPACT_DEFAULT_LEVEL,
-                "threshold": new_auto.get("threshold"),
-                "target_ratio": new_auto.get("target_ratio"),
-                "keep": new_auto.get("keep"),
+    # 设置页点「保存」就是保存：不再有「只改这次运行」的复选框。
+    with config_lock:
+        draft = copy.deepcopy(config_state["config"])
+        cfg_defaults = draft.setdefault("defaults", {})
+        cfg_defaults["auto_compact"] = {
+            "enabled": bool(new_auto.get("enabled", False)),
+            "level": new_auto.get("level") or AUTO_COMPACT_DEFAULT_LEVEL,
+            "threshold": new_auto.get("threshold"),
+            "target_ratio": new_auto.get("target_ratio"),
+            "keep": new_auto.get("keep"),
+        }
+        cfg_defaults["idle_compact"] = {
+            "enabled": bool(new_idle.get("enabled", False)),
+            "minutes": int(new_idle.get("minutes", 10)),
+            "level": new_idle.get("level"),
+            "min_context_percent": int(
+                new_idle.get("min_context_percent", 20)
+            ),
+            "min_messages": int(new_idle.get("min_messages", 6)),
+        }
+        if new_compress is not None:
+            # save_config 会把 defaults 归一化补齐（含 compress.aging 的默认
+            # 值），所以这里只写请求里确实带上的字段，其余交给归一化。
+            cfg_defaults["compress"] = {
+                "enabled": bool(new_compress["enabled"]),
+                "limit": new_compress["limit"],
+                "aging": dict(new_compress.get("aging") or aging_policy()),
             }
-            cfg_defaults["idle_compact"] = {
-                "enabled": bool(new_idle.get("enabled", False)),
-                "minutes": int(new_idle.get("minutes", 10)),
-                "level": new_idle.get("level"),
-                "min_context_percent": int(
-                    new_idle.get("min_context_percent", 20)
-                ),
-                "min_messages": int(new_idle.get("min_messages", 6)),
-            }
-            if new_compress is not None:
-                cfg_defaults["compress"] = {
-                    "enabled": bool(new_compress["enabled"]),
-                    "limit": new_compress["limit"],
-                }
-            try:
-                save_config(draft, config_path)
-            except ConfigError as exc:
-                self._error(500, str(exc))
-                return
-            config_state["config"] = draft
+        try:
+            save_config(draft, config_path)
+        except ConfigError as exc:
+            self._error(500, str(exc))
+            return
+        config_state["config"] = draft
     resolved = resolved_compact()
     self._json(200, {
         "auto_compact": resolved["auto"],
@@ -59654,12 +59946,13 @@ def route_post_api_compact_config(self, request):
             "enabled": compression_enabled(),
             "limit": COMPRESS_SETTINGS.get("limit"),
             "resolved_limit": compression_limit(),
+            "aging": aging_policy(),
         },
         "compact_raw": {
             "auto": dict(compact_raw["auto"]),
             "idle": dict(compact_raw["idle"]),
         },
-        "saved": persist,
+        "saved": True,
     })
     return
 
@@ -64667,6 +64960,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_compression(
         getattr(args, "compress_enabled", True),
         getattr(args, "compress_limit", None),
+        getattr(args, "compress_aging", None) or _UNSET,
     )
     # 重试次数同理：写进全局，build_client 不给 max_retries 时（子代理、图片
     # 工具）就跟随这个值。
@@ -72413,10 +72707,27 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
                     <label for="cc-compress-limit">字符上限</label>
                     <input id="cc-compress-limit" type="number" min="600" placeholder="留空用默认 20000">
                   </div>
+                </div>
+                <div class="settings-card-title" style="margin-top:10px;">旧工具结果裁剪</div>
+                <div class="form-row">
+                  <label class="check"><input id="cc-aging-enabled" type="checkbox"> 裁剪旧工具结果（很早的结果只留一行摘要，默认开）</label>
+                </div>
+                <div class="settings-grid">
                   <div class="form-row">
-                    <label class="check"><input id="cc-persist" type="checkbox"> 同时写入配置文件</label>
+                    <label for="cc-aging-after">保留最近多少条不裁剪</label>
+                    <input id="cc-aging-after" type="number" min="5" max="2000" placeholder="默认 80">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-aging-block">边界对齐档位（条）</label>
+                    <input id="cc-aging-block" type="number" min="1" max="500" placeholder="默认 20">
+                  </div>
+                  <div class="form-row">
+                    <label for="cc-aging-args">参数超过多少字符才裁剪</label>
+                    <input id="cc-aging-args" type="number" min="0" max="20000" placeholder="默认 400">
                   </div>
                 </div>
+                <div class="settings-hint">对齐档位越大，prompt 缓存越不容易被打断（每 N 条才挪一次边界）；参数阈值为 0 就只管工具结果、不动 tool_calls 参数。</div>
+                <div class="settings-hint">只改发给模型的那一份副本：transcript、压缩的输入都不动；关掉就一字不改。</div>
               </div>
             </div>
             <div id="compact-config-status" class="modal-status"></div>
@@ -75510,7 +75821,10 @@ const ccIdleMinPercentEl = document.getElementById("cc-idle-min-percent");
 const ccIdleMinMessagesEl = document.getElementById("cc-idle-min-messages");
 const ccCompressEnabledEl = document.getElementById("cc-compress-enabled");
 const ccCompressLimitEl = document.getElementById("cc-compress-limit");
-const ccPersistEl = document.getElementById("cc-persist");
+const ccAgingEnabledEl = document.getElementById("cc-aging-enabled");
+const ccAgingAfterEl = document.getElementById("cc-aging-after");
+const ccAgingBlockEl = document.getElementById("cc-aging-block");
+const ccAgingArgsEl = document.getElementById("cc-aging-args");
 const modelInfoModalEl = document.getElementById("model-info-modal");
 const modelInfoTitleEl = document.getElementById("model-info-title");
 const modelInfoCloseEl = document.getElementById("model-info-close");
@@ -83287,11 +83601,19 @@ async function openCompactConfigModal() {
       || rawIdle.min_messages === null ? 6 : rawIdle.min_messages;
     const compress = data.compress || {};
     ccCompressEnabledEl.checked = compress.enabled !== false;
+    {
+      const aging = compress.aging || {};
+      if (ccAgingEnabledEl) ccAgingEnabledEl.checked = aging.enabled !== false;
+      if (ccAgingAfterEl) ccAgingAfterEl.value = aging.after_messages || "";
+      if (ccAgingBlockEl) ccAgingBlockEl.value = aging.block || "";
+      if (ccAgingArgsEl) ccAgingArgsEl.value =
+        aging.arg_min_chars === undefined || aging.arg_min_chars === null
+          ? "" : aging.arg_min_chars;
+    }
     ccCompressLimitEl.value = compress.limit === undefined
       || compress.limit === null ? "" : compress.limit;
-    ccPersistEl.checked=false;
     prefsDecorate('compact'); prefsSnapshot('compact');
-    const built={'auto-enabled':false,'auto-level':'normal','auto-threshold':'','auto-target':'','auto-keep':'','idle-enabled':false,'idle-level':'','idle-minutes':'10','idle-min-percent':'20','idle-min-messages':'6','compress-enabled':true,'compress-limit':''};
+    const built={'auto-enabled':false,'auto-level':'normal','auto-threshold':'','auto-target':'','auto-keep':'','idle-enabled':false,'idle-level':'','idle-minutes':'10','idle-min-percent':'20','idle-min-messages':'6','compress-enabled':true,'compress-limit':'','aging-enabled':true,'aging-after':'80','aging-block':'20','aging-args':'400'};
     for(const [key,value] of Object.entries(built)){
       const el=prefsById('cc-'+key);prefsBuilt.set(el,value);
       const info=prefsRows.get(el);info.error.textContent='';el.removeAttribute('aria-invalid');
@@ -83345,15 +83667,23 @@ async function saveCompactConfig() {
     compress: {
       enabled: ccCompressEnabledEl.checked,
       limit: compressLimit,
+      aging: {
+        enabled: ccAgingEnabledEl ? ccAgingEnabledEl.checked : true,
+        after_messages: ccAgingAfterEl && ccAgingAfterEl.value
+          ? Number(ccAgingAfterEl.value) : null,
+        block: ccAgingBlockEl && ccAgingBlockEl.value
+          ? Number(ccAgingBlockEl.value) : null,
+        arg_min_chars: ccAgingArgsEl && ccAgingArgsEl.value !== ""
+          ? Number(ccAgingArgsEl.value) : null,
+      },
     },
-    persist: ccPersistEl.checked,
   };
   compactConfigSaveEl.disabled = true;
   compactConfigStatusEl.textContent = "正在保存…";
   try {
     const data = await api("/api/compact/config", payload);
     prefsSnapshot('compact');
-    compactConfigStatusEl.textContent = "压缩设置已更新" + (data.saved ? "（已写入配置文件）" : "");
+    compactConfigStatusEl.textContent = "压缩设置已保存到配置文件";
     closeCompactConfigModal();
   } catch (err) {
     compactConfigStatusEl.textContent = "保存失败: " + String(err);
@@ -84351,10 +84681,9 @@ function prefsReset(fields,source=prefsBuilt) {
   prefsMessages[prefsPage]=''; prefsRefresh();
 }
 function prefsDecorate(page) {
-  const optional=['set-temperature','set-max-tokens','cc-auto-threshold','cc-auto-target','cc-auto-keep','cc-compress-limit'];
+  const optional=['set-temperature','set-max-tokens','cc-auto-threshold','cc-auto-target','cc-auto-keep','cc-compress-limit','cc-aging-after','cc-aging-block','cc-aging-args'];
   const maxima={'set-command-timeout':86400,'set-max-command-timeout':86400,'set-mcp-timeout':3600,'set-stream-idle':3600,'set-stream-flush':1000,'set-max-retries':10,'set-ssh-max-bytes':107374182400,'set-timeout':3600,'cc-compress-limit':1000000};
   for(const el of prefsFields(page)) {
-    if(el.id==='cc-persist')continue;
     if(prefsRows.has(el))continue;
     const row=el.closest('.form-row') || el.closest('label')?.parentElement || el.parentElement;
     const meta=document.createElement('div'), label=document.createElement('span'), error=document.createElement('div');
