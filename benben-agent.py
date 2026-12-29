@@ -67346,10 +67346,14 @@ try {
      （.composer-box / .composer-bar / #tc-bar）用 margin-inline 停在同一根线上
      ——「消息左缘 == 输入框左缘」这条老规矩仍然成立，只是两边从贴左改成居中。
      列宽是**自适应**的：min 46rem（输入区那一排控件刚好放得下的下限），
-     中间跟主区宽度走（58cqw，cqw 相对 main 这块容器），max 62rem（992px，
-     一行约 70 个汉字）封顶 —— 1920 宽时列 969px、1600 时 783px，不再超过
-     一千像素。这个 clamp 写在 main 的子元素上，
-     因为 cqw 只在容器**内部**才有意义（:root 上没有「最近的容器」）。 */
+     中间跟主区宽度走（76cqw，cqw 相对 main 这块容器），max 84rem（1344px，
+     一行约 95 个汉字）封顶 —— 1440 时 893px、1920 时 1258px、2560 封顶 1344px。
+     以前是 58cqw / 62rem：1920 两侧各空 348px（21%）、2560 各空 652px（28%），
+     屏幕上两条大空白带，用户反馈太窄；76cqw + 84rem 把 1920 的空白压到每边
+     199px，一行仍只有一百出头的西文字符，不至于跑成一行 200 字。
+     这个 clamp 写在 main 的子元素上，
+     因为 cqw 只在容器**内部**才有意义（:root 上没有「最近的容器」）。
+     拖过行宽握柄（#read-grip）之后 --user-read-col 接管，见该握柄的规则。 */
   --read-col: 46rem;   /* :root 里是兜底值，main 内会按 cqw 覆盖 */
   --read-gap: 12px;   /* 列装不下时留的最小边距（窄屏） */
   /* 字号拉开层级：11 说明文字、12 次要标签、13 正文、15 标题。
@@ -67961,7 +67965,7 @@ aside { width: 250px; flex: none; background: var(--surface); border-right: 1px 
 }
 .session .title { display: block; font-weight: 500; font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-/* main 是阅读列的尺寸容器：里面用 cqw 算列宽（46rem ~ 62rem 之间跟主区走）。
+/* main 是阅读列的尺寸容器：里面用 cqw 算列宽（46rem ~ 84rem 之间跟主区走）。
    桌面宽屏下给它一条保底宽度（见 1021 那条媒体查询）：任务中心是 flex
    子项，不挡住它收缩的话会把 main 挤到几十像素，底部那排控件只能一个
    一个竖着折行（实测 1440 + 任务中心 1200 时 main 182px、底栏 266px 高）。 */
@@ -67969,11 +67973,14 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
 /* 消息区布局两选一（设置 → 主题 → 消息区布局），默认铺满：
    · 铺满（默认，没这个属性）—— 消息占满主区（95%）、左对齐、输入区贴边 4px；
    · 居中阅读（html[data-layout="centered"]）—— 收成一条居中的阅读列。
-   下面的规则只在 centered 下命中。自适应列宽：主区多宽列就占 58%（夹在
-   46rem 与 62rem 之间），要同时写在 .session-log（算左右 padding）和输入区
-   三块（算 margin-inline）上，否则两边列线会错开。 */
-:root[data-layout="centered"] main :is(.session-log, #tc-bar, .composer-box, .composer-bar, #status) {
-  --read-col: clamp(46rem, 58cqw, 62rem);
+   下面的规则只在 centered 下命中。自适应列宽：主区多宽列就占 76%（夹在
+   46rem 与 84rem 之间，拖过之后由 --user-read-col 接管），要同时写在
+   .session-log（算左右 padding）和输入区三块（算 margin-inline）上，否则
+   两边列线会错开。 #log-wrap 也在名单里：#read-grip 是它的子元素，握柄
+   得拿到同一个 --read-col 才能落在列线上。*/
+:root[data-layout="centered"] main :is(.session-log, #log-wrap, #tc-bar, .composer-box, .composer-bar, #status) {
+  --read-col: var(--user-read-col, clamp(46rem, 76cqw, 84rem));
+  --read-inset: 10px;
   /* --msg-max 也得在这里重算：它声明在 :root，`min(100%, var(--read-col))`
      在 :root 就替换成 46rem 的字面值再被后代继承（实测：气泡上限停在
      736px，而列已经 837px，两者不一致）。自定义属性是在「声明的那个元素」
@@ -67995,7 +68002,6 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
    水平几何（padding / margin）里那个 --read-inset 是给窄屏留的：列装不下时
    内容跟着线一起内缩 10px，线才不会落到内容底下。 */
 :root[data-layout="centered"] .session-log {
-  --read-inset: 10px;
   scrollbar-width: thin;
   padding-inline: max(calc(var(--read-gap) + var(--read-inset)), calc((100% - var(--read-col)) / 2));
   /* 线的颜色比卡片边框再淡半档会被背景吃掉（--border 在 --bg 上只有 1.21:1，
@@ -68020,6 +68026,22 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: r
     background-position: var(--read-gap) 0, calc(100% - var(--read-gap) - 1px) 0;
   }
 }
+/* 阅读列的拖拽握柄：压在右侧页边线上（那条线就是列的右缘，拖它改列宽最直观）。
+   8px 宽、中间 4px 落在线上；只在居中有这个元素（铺满模式 display:none）。 */
+#read-grip { display: none; }
+:root[data-layout="centered"] #read-grip {
+  display: block;
+  position: absolute; top: 0; bottom: 0; width: 8px; margin-left: -4px;
+  left: calc(50% + var(--read-col) / 2 + var(--read-inset) - 1px);
+  z-index: 4; touch-action: none; cursor: col-resize;
+}
+/* 列被挤满整个主区时（和 .session-log 改画线是同一个断点）没什么可拖的，
+   握柄要收起来 —— 这条必须写在上面「display: block」之后，否则被它盖掉。 */
+@container chatcol (max-width: 800px) {
+  :root[data-layout="centered"] #read-grip { display: none; }
+}
+#read-grip:hover, #app.resizing-read #read-grip { background: var(--accent-bg); }
+#app.resizing-read .session-log, #app.resizing-read :is(#tc-bar, .composer-box, .composer-bar, #status) { transition: none; }
 .session-log[hidden] { display: none; }
 /* 日志区包一层相对定位，好把「回到最新」按钮浮在右下角。 */
 #log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -70764,6 +70786,8 @@ button:focus-visible, summary:focus-visible, #side-grip:focus-visible { outline:
             aria-label="展开侧栏" hidden>›</button>
     <div id="log-wrap">
     <div id="log"></div>
+    <div id="read-grip" tabindex="0" role="separator" aria-label="调整阅读列宽度"
+         aria-orientation="vertical" aria-valuemin="640" aria-valuemax="1600"></div>
     <button id="scroll-bottom" class="scroll-bottom" type="button" hidden title="回到最新">↓ 最新</button>
     </div>
     <div id="empty-state" class="empty-state">
@@ -87764,6 +87788,81 @@ function setupSideGrip() {
   }, true);
 }
 setupSideGrip();
+
+// 阅读列宽度的拖拽握柄（居中阅读模式才有，握柄压在右页边线上）。
+//
+// 拖的是列的右缘、列又始终居中：右缘右移 dx 等于列宽 +2dx（左边对称地让出
+// dx）——这样握柄才一直待在指针底下。行宽上限 100rem（1600px，一行上百个
+// 汉字就过了），下限 40rem：实测 composer-bar 到 640px 还是一条（600px 才
+// 折成两行，见 46rem 那条注释里的量法）。
+//
+// 和侧栏握柄一样：没拖过不写 --user-read-col，宽度交给 CSS 的
+// clamp(46rem, 76cqw, 84rem) 跟着主区走；拖过一次才固化成像素并存下来。
+function setupReadGrip() {
+  const grip = document.getElementById('read-grip');
+  const root = document.documentElement;
+  const main = document.querySelector('main');
+  if (!grip || !main || !root.style || !root.style.setProperty) return;
+  const MIN = 40 * 16, MAX = 100 * 16;
+  // 量「渲染出来的列宽」而不是在这里把 CSS 的 clamp 公式再抄一遍：公式只该
+  // 住在一个地方（CSS）。居中模式下 .session-log 的左右 padding 就是算出来
+  // 的留白，一减即列宽。
+  const rendered = () => {
+    const panes = [...document.querySelectorAll('.session-log')];
+    const pane = panes.find(el => el.offsetParent !== null) || panes[0];
+    if (!pane) return MIN;
+    const cs = getComputedStyle(pane);
+    // 用父容器（#log）的宽度、不用自己的 clientWidth：padding 的百分比是相对
+    // 包含块算的，而 clientWidth 在出现滚动条时少十几像素 —— 拿它相减，量出来
+    // 的列宽会随滚动条抖动（实测差 11px），拖的时候握柄就不跟手了。
+    const track = pane.parentElement ? pane.parentElement.clientWidth : pane.clientWidth;
+    return track - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  };
+  const apply = value => {
+    const cap = Math.max(MIN, Math.min(MAX, main.clientWidth - 44));
+    const width = Math.round(Math.min(cap, Math.max(MIN, value)));
+    root.style.setProperty('--user-read-col', width + 'px');
+    return width;
+  };
+  const sync = () => grip.setAttribute('aria-valuenow', String(Math.round(rendered())));
+  const persist = width => { try { localStorage.setItem('bb.read.width', String(width)); } catch (_) {} };
+  try {
+    const stored = Number(localStorage.getItem('bb.read.width'));
+    if (stored > 0) apply(stored);
+  } catch (_) { /* 读不到存储就按 CSS 默认走 */ }
+  sync();
+  grip.onpointerdown = event => {
+    const startX = event.clientX, startWidth = rendered();
+    // 指针在调用前就抬起时 setPointerCapture 会抛；没有捕获也能拖（move 事件
+    // 本来就挂在握柄上），不该因为这一步把整次拖动打断。
+    try { grip.setPointerCapture(event.pointerId); } catch (_) {}
+    document.getElementById('app').classList.add('resizing-read');
+    grip.onpointermove = move => {
+      apply(startWidth + (move.clientX - startX) * 2);
+      sync();
+    };
+  };
+  grip.onlostpointercapture = () => {
+    if (!grip.onpointermove) return;
+    grip.onpointermove = null;
+    document.getElementById('app').classList.remove('resizing-read');
+    persist(Math.round(rendered()));
+  };
+  grip.onkeydown = event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === 'Home') {
+      // 回到默认：交还给 CSS 的自适应列（窗口一变宽它就跟着长）。
+      root.style.removeProperty('--user-read-col');
+      try { localStorage.removeItem('bb.read.width'); } catch (_) {}
+      sync();
+      return;
+    }
+    persist(apply(rendered() + (event.key === 'ArrowLeft' ? -20 : 20)));
+    sync();
+  };
+}
+setupReadGrip();
 
 function saveComposer(key) {
   const pane = sessionPanes.get(key);

@@ -605,7 +605,8 @@ CHECK = r'''
         label+' 阅读列两侧气泡上限应一致: user='+userMax+' model='+modelMax);
       if(!narrow){
         const measure=parseFloat(modelMax.replace(/min\(100%,\s*/, ''));
-        check(measure>=600 && measure<=820, label+' 阅读列宽度不合理：'+measure+'px');
+        // 上限是 84rem（1344px），下限 46rem（736px）；拖过之后才会落在两者之间。
+        check(measure>=600 && measure<=1360, label+' 阅读列宽度不合理：'+measure+'px');
       }
     }else{
       check(userMax===(narrow?'98%':'92%') && modelMax===(narrow?'98%':'95%'),
@@ -3443,13 +3444,19 @@ CHECK = r'''
       check(bareCalls === 1,
         "除了 copyText 自己，不应再裸调 navigator.clipboard.writeText：" + bareCalls);
     }
-    // 列宽是自适应的（不是写死 736）：主区变宽它要跟着长，封顶 62rem（992px）。
+    // 列宽是自适应的（不是写死 736）：主区变宽它要跟着长，封顶 84rem（1344px）。
+    // 76cqw 不是随手取的：58cqw 时代 1920 屏两侧各空 348px（21%）、2560 屏 652px
+    // （28%），太窄；76cqw + 84rem 封顶把 1920 的空白压到每边 200px，一行仍只有
+    // 一百出头的西文字符。
     {
       const m = document.querySelector('main');
       const saved = [m.style.flex, m.style.width];
       const colOf = () => {
         const c = getComputedStyle(log);
-        return log.clientWidth - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight);
+        // 列宽按包含块算（#log 的宽度），别用自己的 clientWidth：滚动条会让它
+        // 少十几像素，量出来的列宽跟着抖。
+        const track = log.parentElement ? log.parentElement.clientWidth : log.clientWidth;
+        return track - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight);
       };
       const before = colOf();
       m.style.flex = 'none';
@@ -3458,8 +3465,8 @@ CHECK = r'''
       m.style.flex = saved[0];
       m.style.width = saved[1];
       check(grown > before + 100, '大屏下阅读列没跟着主区长宽：' + before + ' -> ' + grown);
-      check(Math.abs(grown - 2000 * 0.58) < 4 || Math.abs(grown - 992) < 4,
-        '列宽没按 58cqw / 62rem 封顶算：' + grown);
+      check(Math.abs(grown - 2000 * 0.76) < 4 || Math.abs(grown - 1344) < 4,
+        '列宽没按 76cqw / 84rem 封顶算：' + grown);
       check(getComputedStyle(m).containerType.includes('inline-size') || getComputedStyle(m).containerType === 'size',
         'main 不是尺寸容器（cqw 就无从算）：' + getComputedStyle(m).containerType);
     }
@@ -3490,6 +3497,64 @@ CHECK = r'''
       selectLayout('wide');
       check(getComputedStyle(log).backgroundImage === 'none', '铺满模式不该画页边线：' + getComputedStyle(log).backgroundImage);
       selectLayout('centered');
+    }
+    // 阅读列宽度的拖拽握柄：压在右页边线上，拖它改列宽（列居中，所以列宽变化
+    // 是指针位移的 2 倍，握柄才一直待在指针底下）；拖过才写 localStorage，
+    // Home 把宽度交还给 CSS 的自适应列。
+    {
+      const grip = document.getElementById('read-grip');
+      check(!!grip, '没有 #read-grip 握柄');
+      // 任务中心开着会把主区挤到 500px 以下（手机那轮 innerWidth 也只有 500），
+      // 那时列本来就被挤满、握柄也该藏着（见 @container chatcol 那条）。先关掉
+      // 任务中心再量，窄主区那轮走「该收起」分支。
+      const tcEl = document.getElementById('task-center');
+      const savedTc = tcEl.hidden;
+      tcEl.hidden = true;
+      const colOf = () => {
+        const c = getComputedStyle(log);
+        const track = log.parentElement ? log.parentElement.clientWidth : log.clientWidth;
+        return Math.round(track - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight));
+      };
+      if (document.querySelector('main').clientWidth <= 800) {
+        check(getComputedStyle(grip).display === 'none',
+          '窄主区下列已被挤满，握柄该收起：' + getComputedStyle(grip).display);
+      } else {
+        check(getComputedStyle(grip).display !== 'none',
+          '居中阅读下握柄应当可见：' + getComputedStyle(grip).display);
+        // 握柄中心压在右页边线上（那条线在列外 10px）
+        {
+          const cs = getComputedStyle(log);
+          const trackW = log.parentElement ? log.parentElement.clientWidth : log.clientWidth;
+          const lineX = log.getBoundingClientRect().left + trackW - parseFloat(cs.paddingRight) + 10;
+          const gr = grip.getBoundingClientRect();
+          check(Math.abs(gr.left + gr.width / 2 - lineX) < 2,
+            '握柄没压在右页边线上：' + (gr.left + gr.width / 2) + ' vs ' + lineX);
+        }
+        const startW = colOf();
+        grip.onpointerdown({ clientX: 500, pointerId: 1 });
+        grip.onpointermove({ clientX: 530 });
+        const grown = colOf();
+        grip.onlostpointercapture();
+        check(grown > startW + 40, '拖动握柄没把列拉宽：' + startW + ' -> ' + grown);
+        // 列居中：右缘右移 dx，列宽涨 2dx（左缘对称让出 dx），握柄才一直待在指针
+        // 底下。拖 30px 而不是 80px：主区窄时 apply 会把列宽夹在「主区 − 2×边距」。
+        check(Math.abs((grown - startW) - 60) < 5,
+          '列宽变化不等于指针位移的 2 倍（居中列）：' + (grown - startW)
+          + ' start=' + startW + ' grown=' + grown);
+        let stored = null;
+        try { stored = Number(localStorage.getItem('bb.read.width')); } catch (_) {}
+        check(stored === grown, '拖完没把列宽写进 localStorage：' + stored + ' vs ' + grown);
+        grip.onkeydown({ key: 'ArrowLeft', preventDefault() {} });
+        check(Math.abs(colOf() - (grown - 20)) < 5, 'ArrowLeft 没把列缩 20px：' + colOf());
+        grip.onkeydown({ key: 'Home', preventDefault() {} });
+        check(!document.documentElement.style.getPropertyValue('--user-read-col'),
+          'Home 没把 --user-read-col 清掉：' + document.documentElement.style.getPropertyValue('--user-read-col'));
+        check(Math.abs(colOf() - startW) < 5, 'Home 后没回到自适应列宽：' + colOf() + ' vs ' + startW);
+      }
+      selectLayout('wide');
+      check(getComputedStyle(grip).display === 'none', '铺满模式不该显示列宽握柄：' + getComputedStyle(grip).display);
+      selectLayout('centered');
+      tcEl.hidden = savedTc;
     }
     // 状态行（红字报错）也在同一条列线上，不掉出列外
     {
