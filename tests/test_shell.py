@@ -98,6 +98,23 @@ try:
 except agent.ShellError:
     check("windows bash does not fall back to wsl", True)
 
+# bash 是 Windows 上的 git-bash 别名：能解析出来，但名字要如实报出来
+win2 = os.path.join(root, "win2")
+os.makedirs(os.path.join(win2, "Git", "bin"), exist_ok=True)
+g2 = make_executable(os.path.join(win2, "Git", "cmd", "git.exe"))
+gb2 = make_executable(os.path.join(win2, "Git", "bin", "bash.exe"))
+win2_map = {"git": g2, "pwsh": make_executable(os.path.join(win2, "pwsh.exe"))}
+win2_env = {"SystemRoot": win2, "ProgramFiles": win2, "LOCALAPPDATA": win2}
+alias_shell, _ = agent.select_shell(
+    "bash", platform_name="win32", which=which_from(win2_map), environ=win2_env
+)
+check("windows bash 解析成 git-bash", alias_shell.name == "git-bash", alias_shell.describe())
+try:
+    agent.select_shell("zsx", platform_name="win32", which=which_from(win2_map), environ=win2_env)
+    check("unknown shell 报错", False)
+except agent.ShellError as exc:
+    check("unknown shell 报错里提 bash 别名", "`bash` means Git Bash" in str(exc), str(exc))
+
 try:
     agent.select_shell(
         "git-bash", platform_name="win32", which=which_from(win_map), environ=win_env
@@ -181,6 +198,40 @@ powershell_info = agent.ShellInfo(pwsh, "pwsh", "powershell")
 argv = powershell_info.command_argv("Get-Date")
 check("powershell argv", argv[1:5] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"], argv)
 check("powershell utf8 prefix", "[Console]::OutputEncoding" in argv[-1], argv[-1])
+
+
+def _ps_body(command: str) -> str:
+    """The part of the -Command script after the UTF-8 encoding prefix."""
+    text = powershell_info.command_argv(command)[-1]
+    return text.split("$OutputEncoding=[Text.Encoding]::UTF8;", 1)[1]
+
+
+# 老行为是「只要首字符是引号就加 &」，把 `"hello world"` 这种合法表达式
+# 变成了「执行一个叫 hello world 的程序」，报错 '&: The term ... is not
+# recognized'，再被当成 shell 不匹配去回退 git-bash，真实原因被埋掉。
+check("ps bare quoted string is not a program",
+      _ps_body('"hello world"') == '"hello world"', _ps_body('"hello world"'))
+check("ps bare quoted string on the first line",
+      not _ps_body('"hello world"\nWrite-Output next').startswith("& "),
+      _ps_body('"hello world"\nWrite-Output next'))
+check("ps single quoted string stays an expression",
+      not _ps_body("'hello world'").startswith("& "), _ps_body("'hello world'"))
+check("ps quoted string comparison stays an expression",
+      not _ps_body('"a" -eq "a"').startswith("& "), _ps_body('"a" -eq "a"'))
+check("ps unterminated quote is left to PowerShell",
+      not _ps_body('"unterminated').startswith("& "), _ps_body('"unterminated'))
+# 引号里的可执行文件 + 参数仍需要调用运算符，否则是 ParserError。
+check("ps quoted exe path keeps the call operator",
+      _ps_body('"C:\\Program Files\\x.exe" "arg"')
+      == '& "C:\\Program Files\\x.exe" "arg"',
+      _ps_body('"C:\\Program Files\\x.exe" "arg"'))
+check("ps quoted exe name keeps the call operator",
+      _ps_body('"prog.exe" -v') == '& "prog.exe" -v', _ps_body('"prog.exe" -v'))
+check("ps quoted exe alone is still an expression",
+      _ps_body('"C:\\tools\\run.exe"') == '"C:\\tools\\run.exe"',
+      _ps_body('"C:\\tools\\run.exe"'))
+check("ps non quoted command untouched",
+      _ps_body("Get-Date") == "Get-Date", _ps_body("Get-Date"))
 cmd_info = agent.ShellInfo(cmd, "cmd", "cmd")
 cmd_argv = cmd_info.command_argv("dir")
 check("cmd argv", cmd_argv[1:4] == ["/d", "/s", "/c"], cmd_argv)
@@ -266,6 +317,24 @@ check(
 check(
     "shell mismatch powershell chinese",
     agent._shell_mismatch("powershell", 1, "", "无法将“foo”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。"),
+)
+# 脚本已经打印出东西了，就说明 PowerShell 正常跑起来了：这条报错是脚本里
+# 写错了命令名，不是「选错了 shell」。回退到 git-bash 只会把真错误埋掉。
+check(
+    "powershell mismatch needs empty stdout",
+    not agent._shell_mismatch(
+        "powershell", 1, "printed something",
+        "&: The term 'hello world' is not recognized as the name of a cmdlet, function, "
+        "script file, or operable program.",
+    ),
+)
+check(
+    "powershell command not found with no stdout still counts as mismatch",
+    agent._shell_mismatch(
+        "powershell", 1, "",
+        "&: The term 'nope' is not recognized as the name of a cmdlet, function, "
+        "script file, or operable program.",
+    ),
 )
 
 posix_state = agent.ShellState(posix_info, [posix_info])

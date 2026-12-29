@@ -110,6 +110,43 @@ try:
         time.sleep(0.5)
     check("tail_chars limits output", len(short) < 400, len(short))
     check("tail keeps the end", "500" in short, short[-80:])
+    check("tail 按行边界收尾（不切半行）",
+          short.split("---\n", 1)[1].split("\n", 1)[0].isdigit(),
+          repr(short.split("---\n", 1)[1][:40]))
+
+    # 行宽 40、尾部预算 100：字符切点必落在行中间，行对齐才看得出来。
+    wide_job = ws.run_command(
+        "for i in $(seq 1 40); do printf 'LINE_%03d ' $i; "
+        "printf 'x%.0s' $(seq 1 31); echo; done; sleep 0.3",
+        timeout_seconds=5, background=True,
+    ).split()[1]
+    time.sleep(0.9)
+    wide_out = ""
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        wide_out = ws.job_output(id=wide_job, tail_chars=100)
+        if "LINE_040" in wide_out:
+            break
+        time.sleep(0.3)
+    wide_first = wide_out.split("---\n", 1)[1].split("\n", 1)[0]
+    check("tail 行对齐：首行是完整的 LINE_NNN 行", wide_first.startswith("LINE_") and len(wide_first) == 40,
+          repr(wide_first[:50]))
+
+    print("\n== job_output 的 shell 输出卫生 ==")
+    ansi_job = ws.run_command(
+        "printf '\\033[31;1mBOOM\\033[0m\\nsecond\\n'; sleep 0.3",
+        timeout_seconds=5, background=True,
+    ).split()[1]
+    time.sleep(0.9)
+    ansi_out = ""
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        ansi_out = ws.job_output(id=ansi_job, wait_seconds=3)
+        if "second" in ansi_out:
+            break
+        time.sleep(0.3)
+    check("job_output 剥掉 ANSI 颜色码", "\x1b" not in ansi_out and "BOOM" in ansi_out,
+          repr(ansi_out[-80:]))
 
     print("\n== 防泄漏：数量上限 ==")
     # 数量上限是“同时在跑”的上限，所以测之前必须先把之前的任务停干净。

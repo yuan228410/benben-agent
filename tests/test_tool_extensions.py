@@ -353,6 +353,14 @@ class Extensions(unittest.TestCase):
         self.assertIn('duplicate go',self.call('diagnostics',paths=['dup.py'],checks=['duplicate_definitions']))
 
     def test_observe(self):
+        # observe_paths 写了不存在的路径不能静默失效
+        out = self.call('run_command',command='echo hi',timeout_seconds=5,observe_paths=['typo.txt'])
+        self.assertIn('observe_paths',out)
+        self.assertIn('不存在',out)
+        # 命令输出里的 ANSI 颜色码不进结果（pwsh 的报错就带颜色）
+        ansi = self.call('run_command',command="printf '\\033[31;1mboom\\033[0m'",timeout_seconds=5)
+        self.assertNotIn('\x1b',ansi)
+        self.assertIn('boom',ansi)
         self.put('a.txt','a')
         self.call('edit_file',path='a.txt',old_string='a',new_string='b')
         self.call('run_command',command='printf c > a.txt',timeout_seconds=5,observe_paths=['a.txt'])

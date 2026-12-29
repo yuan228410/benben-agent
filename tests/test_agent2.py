@@ -176,7 +176,13 @@ check(
     and os.path.join("src", "notes.txt") not in out,
     out,
 )
-check("glob no match", ws.glob("**/*.nope") == "(no matches)")
+out_nomatch = ws.glob("**/*.nope")
+check("glob no match", out_nomatch.startswith("(no matches)"), out_nomatch)
+check(
+    "glob no match 时说明剪掉了哪些忽略目录",
+    "skipped ignored dirs" in out_nomatch and ".git" in out_nomatch,
+    out_nomatch,
+)
 os.symlink(outside, os.path.join(base, "outdir"))
 out = ws.glob("**/*.txt", path="outdir")
 check("glob reads outside symlink", "secret" in out, out)
@@ -191,6 +197,18 @@ finally:
 # ---------- pruning / binary skip / scan budget ----------
 write("node_modules/pkg/hidden.py", "needle\n")
 check("glob prunes node_modules", "node_modules" not in ws.glob("**/*.py"))
+out_nm = ws.glob("**/*.hidden_only")
+check(
+    "glob 只在无匹配时才提忽略目录（有匹配不提）",
+    "skipped ignored dirs" not in ws.glob("**/*.py")
+    and "node_modules" in out_nm and "skipped ignored dirs" in out_nm,
+    out_nm,
+)
+check(
+    "glob 显式 path 进忽略目录仍能搜到",
+    "hidden.py" in ws.glob("**/*.py", path="node_modules"),
+    ws.glob("**/*.py", path="node_modules"),
+)
 check("search prunes node_modules", "node_modules" not in ws.search("needle", include="*.py"))
 write("src/photo.png", "needle\n")
 check("search skips binary extension", "photo.png" not in ws.search("needle", include="*.png"))

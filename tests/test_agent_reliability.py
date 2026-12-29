@@ -1,6 +1,7 @@
 """离线行为评测：临时项目、并发提交、实际工具分发、故障注入。"""
 import ast
 import os
+import re
 import sys
 import threading
 import time
@@ -99,6 +100,24 @@ class Reliability(unittest.TestCase):
         out = self.a._budget_results([('diagnostics','id',text,None)],self.ws)[0][2]
         self.assertIn('error: middle',out)
         self.assertLessEqual(len(out),self.a.compression_limit())
+        # run_command 的输出同样是按行的日志：截断不能切在半行上
+        rows = ''.join('LINE_%d %s\n' % (i,'x'*400) for i in range(1,301))
+        cut = self.a._budget_results([('run_command','id',rows,None)],self.ws)[0][2]
+        head, _, rest = cut.partition('\n... [')
+        self.assertTrue(head.split('\n')[-1].startswith('LINE_'),
+                        'head 切在半行: %r' % head[-40:])
+        self.assertTrue(all(re.fullmatch(r'LINE_\d+ x{400}', l) for l in head.split('\n')),
+                        'head 里有半行: %r' % [l[:20] for l in head.split('\n')
+                                              if not re.fullmatch(r'LINE_\d+ x{400}', l)])
+        tail_first = rest.split('\n')[1] if '\n' in rest else ''
+        self.assertTrue(tail_first.startswith('LINE_'), 'tail 从半行开始: %r' % tail_first[:40])
+        self.assertNotIn('\n\n... [', cut, 'head 与提示之间有空行')
+        # [highlights] 按字符截同样会切出半行
+        hint = self.a._result_highlights(
+            'run_command', ''.join('error: e%d %s\n' % (i, 'y' * 200) for i in range(1, 40)), 300)
+        last = hint.rstrip('\n').split('\n')[-1]
+        self.assertTrue(re.fullmatch(r'error: e\d+ y+', last) and len(last) == 186,
+                        'highlight 半行: %r' % last[-30:])
         room = lambda x:self.a._result_room([('read_file','id',x*4000,None)],2048)
         self.assertLess(room('汉'),room('a'))
         self.assertEqual(self.a._call_key('read_file','{"a":1,"b":2}'),self.a._call_key('read_file','{ "b":2,"a":1}'))

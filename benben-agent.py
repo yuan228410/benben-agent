@@ -963,6 +963,44 @@ def decode_output(data: bytes, encodings: list[str] | tuple[str, ...]) -> str:
     return text.lstrip("\ufeff")
 
 
+_POWERSHELL_EXECUTABLE_EXTS = (".exe", ".cmd", ".bat", ".com", ".ps1", ".msi")
+
+
+def _powershell_needs_call_operator(body: str) -> bool:
+    """True when a leading quoted token names a program, not a string value.
+
+    `pwsh -Command '"C:\\tool.exe" "arg"'` is a ParserError (a string literal
+    followed by an argument), so the call operator has to lead it. But a bare
+    quoted string on its own line is a perfectly good expression that prints
+    the text; prefixing `&` turns it into "run a program called <text>".
+    """
+    if not body or body[0] not in ('"', "'"):
+        return False
+    quote = body[0]
+    index = 1
+    while index < len(body):
+        char = body[index]
+        if quote == '"' and char == "`":
+            index += 2
+            continue
+        if quote == "'" and char == "'" and body[index + 1:index + 2] == "'":
+            index += 2
+            continue
+        if char == quote:
+            break
+        index += 1
+    else:
+        return False  # unterminated: leave the error to PowerShell
+    token = body[:index + 1]
+    rest = body[index + 1:].split("\n", 1)[0].strip()
+    if not rest:
+        return False  # a bare quoted string is an expression, not a program
+    inner = token[1:-1]
+    if "\\" in inner or "/" in inner:
+        return True
+    return inner.lower().endswith(_POWERSHELL_EXECUTABLE_EXTS)
+
+
 class ShellInfo:
     def __init__(self, path: str, name: str, kind: str, source: str = "auto") -> None:
         self.path = os.path.abspath(path)
@@ -979,21 +1017,14 @@ class ShellInfo:
                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
                 "$OutputEncoding=[Text.Encoding]::UTF8;"
             )
-            # PowerShell treats a -Command argument that starts with a quote as
-            # a string literal: it strips the outer quotes and re-parses the
-            # result, so `"C:\tool.exe" "arg"` loses the call operator and
-            # fails with a ParserError. Prefixing the call operator keeps the
-            # command executable.
+            # PowerShell parses `"tool.exe" "arg"` as two expressions in a row
+            # (ParserError), so a quoted *program* needs the call operator.
+            # A quoted string on its own line must be left alone: `& "hello
+            # world"` asks for an executable named `hello world`.
             body = command.strip()
-            if body.startswith(('"', "'")):
+            if _powershell_needs_call_operator(body):
                 body = "& " + body
-            # The call operator must lead the whole script, so it has to be
-            # applied after the encoding prefix is prepended as well.
             script = prefix + body
-            if not script.lstrip().startswith("& "):
-                stripped = body.lstrip()
-                if stripped.startswith(('"', "'")):
-                    script = prefix + "& " + stripped
             return [
                 self.path,
                 "-NoLogo",
@@ -1272,7 +1303,8 @@ def select_shell(
         return current, available
 
     names = ", ".join(item.name for item in discover_shells(platform_name, which, environ))
-    raise ShellError(f"unknown shell: {preference}; available: {names or '(none)'}")
+    hint = " (`bash` means Git Bash on Windows)" if windows else ""
+    raise ShellError(f"unknown shell: {preference}; available: {names or '(none)'}{hint}")
 
 
 class ShellState:
@@ -22801,7 +22833,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "may be absolute, start with `~`, or be relative to the workspace. "
                 "Skips .git, node_modules, venv, dist, build and similar ignored "
                 "directories; use run_command (for example find or rg) to look "
-                "inside them."
+                "inside them. When nothing matches, the result also names the "
+                "ignored dirs that were pruned, so an empty-ish answer can be "
+                "told apart from a missing file."
             ),
             "parameters": {
                 "type": "object",
@@ -22994,7 +23028,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": (
                             "Shell to run this command with, e.g. git-bash, pwsh, cmd. "
                             "Omit to use the default shell. When set, the command must "
-                            "use that shell's syntax and no automatic fallback is tried."
+                            "use that shell's syntax and no automatic fallback is tried. "
+                            "On Windows `bash` means Git Bash."
                         ),
                     },
                     "background": {
@@ -23353,7 +23388,7 @@ def _register_code_tools():
 
     functions['read_files']['description'] = 'Read up to 20 files together, sharing 3000 lines. Errors inline.'
     functions['read_file']['description'] = 'Pick ONE mode, never mix: line paging (offset/limit), line ranges, or characters (char_offset/char_limit). Omit unused fields. Max 3000 lines per call; for several files use read_files.'
-    props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix the file version (content hash) for edit_file line/symbol edits. Combine with offset/limit (e.g. offset=1, limit=1) to refresh a stale version in two lines instead of re-reading the whole file. Hashes the whole file; default false.'}
+    props('read_file')['with_version'] = {'type':'boolean', 'description':'Prefix the file version (content hash) for edit_file/multi_edit (any mode: old_string, line or symbol). Combine with offset/limit (e.g. offset=1, limit=1) to refresh a stale version in two lines instead of re-reading the whole file. Hashes the whole file; default false.'}
     functions['edit_file']['parameters']['required'] = ['path', 'new_string']
     props('edit_file').update(version=string, start_line=integer, end_line=integer,
         symbol=dict(string, description='Unique symbol name (or Class.method / Object.method) instead of a line range: replaces the whole definition/block. Python via AST; JS/TS/Go/Bash/C#/Java/C++/Rust/PHP/Lua/Ruby/PowerShell via the same index read_symbol prints. Do not mix with start_line/end_line or old_string.'))
@@ -23461,10 +23496,10 @@ def _register_code_tools():
         if fn['name'] in ('read_symbol','read_file_outline','diagnostics'):
             fn['parameters']['properties']['language'] = string
         if fn['name'] == 'read_symbol':
-            fn['parameters']['properties'].update(with_version={'type':'boolean'}, calls_only={'type':'boolean', 'description':'Python direct call sites only, not resolved targets. Excludes nested scopes.'})
+            fn['parameters']['properties'].update(with_version={'type':'boolean'}, calls_only={'type':'boolean', 'description':'List the calls the symbol itself makes (callees, one per line), nested scopes excluded; targets are not resolved. This is NOT "who calls it" (callers).'})
             fn['description'] = 'Read named definitions: Python AST; other languages approximate (C#, JS, Go, Bash, PowerShell etc.).'
         if fn['name'] == 'diagnostics':
-            fn['description'] = 'Static checks: syntax, whitespace, embedded_js, duplicate_definitions. Reports missing runtimes.'
+            fn['description'] = 'Static checks: syntax, whitespace, embedded_js, duplicate_definitions. Default runs syntax + whitespace + duplicate_definitions. embedded_js checks inline script blocks wherever they appear; "no inline scripts found" is only reported for HTML-family files. Reports missing runtimes.'
     for schema in TOOL_SCHEMAS:
         fn = schema['function']
         fn['parameters'] = detached(fn['parameters'])
@@ -25532,8 +25567,13 @@ def _offload_output(text: str, namespace: str = "") -> str:
         descriptor = os.open(
             path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
         )
-        with os.fdopen(descriptor, "w", encoding="utf-8", errors="replace") as handle:
-            handle.write(text)
+        # newline="\n": on Windows the default text mode turns every "\n" into
+        # "\r\n", so text that already carried CRLF (Windows command output)
+        # became "\r\r\n" and every line gained a blank one after it.
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", errors="replace", newline="\n"
+        ) as handle:
+            handle.write(text.replace("\r\n", "\n"))
     except OSError:
         return ""
     return path
@@ -27165,7 +27205,24 @@ def offload_note(
         tail_cap = max(0, limit - head_cap)
     head_len = min(head_cap, len(text))
     tail_len = min(tail_cap, max(0, len(text) - head_len))
+    # 切点落在行中间会留下半截行（`... li` 后面直接接省略提示），读起来像
+    # 输出坏了。把 head 退到最后一个换行、tail 进到第一个换行，只要代价不超过
+    # 预算的 1/2（超长单行/minified JSON 就保持原样，宁可半行也别丢内容）。
+    if head_len < len(text) and text[head_len - 1] != "\n":
+        mark = text.rfind("\n", max(0, head_len - head_cap // 2), head_len)
+        if mark > 0:
+            head_len = mark + 1
+    if tail_len:
+        start = len(text) - tail_len
+        if start > 0 and text[start - 1] != "\n":
+            mark = text.find("\n", start, start + max(1, tail_cap // 2))
+            if mark != -1:
+                tail_len = len(text) - (mark + 1)
     head = text[:head_len]
+    # 行对齐后 head 可能正好以换行结尾，再拼提示就多出一个空行
+    if head.endswith("\n"):
+        head = head[:-1]
+        head_len -= 1
     tail = text[len(text) - tail_len:] if tail_len else ""
     middle = len(text) - head_len - tail_len
     # Hard-capped at OUTPUT_OFFLOAD_MAX: the file is missing everything past
@@ -27242,6 +27299,12 @@ def _shell_mismatch(kind: str, returncode: int, stdout: str, stderr: str) -> boo
             or "不是内部或外部命令" in text
         )
     if kind == "powershell":
+        # If the script already printed something, PowerShell clearly ran it:
+        # "The term ... is not recognized" is then a wrong command name inside
+        # the script, not a sign that this is the wrong shell. Retrying the
+        # same text under git-bash would only bury the real error.
+        if stdout.strip():
+            return False
         return (
             "is not recognized as the name of a cmdlet" in text
             or "commandnotfoundexception" in text
@@ -27350,19 +27413,58 @@ def _script_command(
     )
 
 
-def _walk_glob_paths(root: str, pattern: str) -> tuple[list[str], bool]:
-    """Walk only the directories the pattern needs, pruning SKIP_DIRS."""
+def _expand_brace_patterns(pattern: str) -> list[str]:
+    """Expand ``{a,b}`` alternatives in a glob pattern (one level, no nesting).
+
+    Python 的 fnmatch/glob 不支持花括号展开，所以 ``**/*.{png,jpg}`` 会静默
+    匹配不到任何东西 —— 而这正是模型最常写的形态。这里展开成多条 pattern，
+    调用方分别跑再合并。嵌套花括号或没有逗号的 ``{...}`` 原样返回。
+    """
+    open_at = pattern.find("{")
+    while open_at != -1:
+        close_at = pattern.find("}", open_at + 1)
+        if close_at == -1:
+            return [pattern]
+        body = pattern[open_at + 1:close_at]
+        if "{" in body or "," not in body:
+            open_at = pattern.find("{", open_at + 1)
+            continue
+        head, tail = pattern[:open_at], pattern[close_at + 1:]
+        out: list[str] = []
+        for option in body.split(","):
+            out.extend(_expand_brace_patterns(head + option.strip() + tail))
+        unique: list[str] = []
+        for item in out:
+            if item not in unique:
+                unique.append(item)
+        return unique
+    return [pattern]
+
+
+def _walk_glob_paths(root: str, pattern: str) -> tuple[list[str], bool, list[str]]:
+    """Walk only the directories the pattern needs, pruning SKIP_DIRS.
+
+    Returns (matches, timed_out, skipped_ignored_dir_names). The third item
+    feeds the "no matches, but ignored dirs were pruned" hint -- without it a
+    glob that only has hits inside node_modules / .git looks identical to a
+    file that does not exist at all.
+    """
     parts = [
         part
         for part in pattern.replace(os.sep, "/").split("/")
         if part not in ("", ".")
     ]
     if not parts:
-        return [], False
+        return [], False, []
     results: list[str] = []
     seen: set[str] = set()
+    skipped: list[str] = []
     timed_out = False
     started = time.monotonic()
+
+    def note_skip(name: str) -> None:
+        if name not in skipped:
+            skipped.append(name)
 
     def over_budget() -> bool:
         nonlocal timed_out
@@ -27402,6 +27504,7 @@ def _walk_glob_paths(root: str, pattern: str) -> tuple[list[str], bool]:
                     continue
                 if is_dir:
                     if entry.name in SKIP_DIRS:
+                        note_skip(entry.name)
                         continue
                     if last:
                         add(entry.path)
@@ -27421,12 +27524,15 @@ def _walk_glob_paths(root: str, pattern: str) -> tuple[list[str], bool]:
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
-            if not is_dir or entry.name in SKIP_DIRS:
+            if not is_dir:
+                continue
+            if entry.name in SKIP_DIRS:
+                note_skip(entry.name)
                 continue
             walk(entry.path, index + 1)
 
     walk(root, 0)
-    return results, timed_out
+    return results, timed_out, skipped
 
 
 
@@ -31141,7 +31247,7 @@ def _syntax_probe(lang, text, label, line_offset=0, node_mode=''):
     return f'{label}:{line}: error: {reason}'
 
 
-def _embedded_js(text, path):
+def _embedded_js(text, path, *, quiet=False):
     out = []
     for m in _HTML_SCRIPT_RE.finditer(text):
         attrs = m[1].lower()
@@ -31150,7 +31256,9 @@ def _embedded_js(text, path):
         if m[2].strip():
             mode = 'module' if 'module' in attrs else 'commonjs'
             out.append(_syntax_probe('js',m[2],path, text.count('\n',0,m.start(2)), mode))
-    return out or [f'{path}: no inline scripts found']
+    if out or quiet:
+        return out
+    return [f'{path}: no inline scripts found']
 
 
 class _ChangeJournal:
@@ -31901,10 +32009,10 @@ class FileToolsMixin:
             limit = MAX_FILE_LINES
         if offset is None:
             offset = 1
-        if ranges:
-            return self._read_ranges(full, ranges, numbered, max(1, min(int(limit), MAX_FILE_LINES)))
         if not os.path.isfile(full):
             raise ToolError(f"not a file: {path}")
+        if ranges:
+            return self._read_ranges(full, ranges, numbered, max(1, min(int(limit), MAX_FILE_LINES)))
         offset = max(1, int(offset))
         limit = max(1, min(int(limit), MAX_FILE_LINES))
         try:
@@ -32002,7 +32110,7 @@ class FileToolsMixin:
         if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_READ_FILES:
             raise ToolError('provide 1-20 paths')
         if checks is None or checks == []:
-            checks = ['syntax', 'whitespace']
+            checks = ['syntax', 'whitespace', 'duplicate_definitions']
         if not isinstance(checks, list) or not checks or any(x not in ('syntax','whitespace','embedded_js','duplicate_definitions') for x in checks):
             raise ToolError('checks: syntax, whitespace, embedded_js, duplicate_definitions')
         out = []
@@ -32028,8 +32136,13 @@ class FileToolsMixin:
                 # JS/TS 的 Node 模块模式（package.json type / 扩展名）只算一次，
                 # 同时供 duplicate_definitions 与 syntax 探针使用。
                 node_mode = _node_mode(full, self.root) if lang == 'js' else ''
-                if 'embedded_js' in checks or ('syntax' in checks and lang=='html'):
-                    out.extend(_embedded_js(text,path))
+                needs_embedded = 'embedded_js' in checks or ('syntax' in checks and lang == 'html')
+                ext_here = os.path.splitext(full)[1].lower()
+                embeds_html = lang == 'html' or ext_here in ('.html', '.htm', '.xhtml', '.vue', '.svelte')
+                if needs_embedded:
+                    # 任何语言都跑（benben-agent.py 自己就带着内联脚本），但只在
+                    # HTML 类文件里提示「没有内联脚本」——对 .py 说这句纯噪音。
+                    out.extend(_embedded_js(text, path, quiet=not embeds_html))
                 if 'duplicate_definitions' in checks:
                     if lang == 'python':
                         import ast
@@ -32133,6 +32246,8 @@ class FileToolsMixin:
                         out.append(line.rstrip('\n'))
                         if len(out) >= MAX_FILE_LINES:
                             return '\n'.join(out) + '\n... (diff truncated)'
+            except FileNotFoundError:
+                out.append(f'{label}: file is gone from disk (checkpoint {item["stamp"]} still holds the old text)')
             except OSError as exc:
                 out.append(f'{label}: {exc}')
         for path in sorted(selected - items.keys()):
@@ -32140,7 +32255,9 @@ class FileToolsMixin:
         return '\n'.join(out) if len(out) > 1 else '(no retained checkpoints)'
 
     def _read_ranges(self, full, ranges, numbered, budget):
-        if not isinstance(ranges, list) or len(ranges) > 64 or not os.path.isfile(full):
+        # 文件存在性由调用方先查过（read_file 里的 not a file 分支）；
+        # 这里只管 ranges 自己的形状，别把两件事挤成一句误导的报错。
+        if not isinstance(ranges, list) or len(ranges) > 64:
             raise ToolError('expected a file and up to 64 ranges')
         spans = []
         for pair in ranges:
@@ -32562,54 +32679,70 @@ class FileToolsMixin:
                 base = os.path.basename(full)
                 return (
                     self._display(full)
-                    if fnmatch.fnmatch(base, pattern.replace(os.sep, "/"))
+                    if any(
+                        fnmatch.fnmatch(base, one.replace(os.sep, "/"))
+                        for one in _expand_brace_patterns(str(pattern))
+                    )
                     else "(no matches)"
                 )
             raise ToolError(f"glob: not a file or directory: {path}")
         pattern = _expand_user(str(pattern))
         if not pattern.strip():
             raise ToolError("pattern must not be empty")
-        normalized = pattern.replace(os.sep, "/")
         started = time.monotonic()
         timed_out = False
         limited = False
-        if os.path.isabs(pattern) or ".." in normalized.split("/"):
-            source = (
-                pattern
-                if os.path.isabs(pattern)
-                else os.path.join(full, pattern)
-            )
-            candidates: Any = glob_mod.iglob(source, recursive=True)
-        else:
-            walked, timed_out = _walk_glob_paths(full, normalized)
-            candidates = iter(walked)
         matches: list[str] = []
-        try:
-            for match in candidates:
-                if time.monotonic() - started > MAX_GLOB_SECONDS:
-                    timed_out = True
-                    break
-                real = os.path.realpath(match)
-                relative = os.path.relpath(real, full)
-                if any(
-                    part in SKIP_DIRS
-                    for part in relative.split(os.sep)
-                ):
-                    continue
-                matches.append(
-                    self._display(real)
-                    + ("/" if os.path.isdir(real) else "")
-                )
-                if len(matches) >= MAX_GLOB_RESULTS:
-                    limited = True
-                    break
-        finally:
-            close = getattr(candidates, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:
-                    pass
+        seen_matches: set[str] = set()
+        skipped_dirs: list[str] = []
+        for one in _expand_brace_patterns(pattern):
+            normalized = one.replace(os.sep, "/")
+            if os.path.isabs(one) or ".." in normalized.split("/"):
+                source = one if os.path.isabs(one) else os.path.join(full, one)
+                candidates: Any = glob_mod.iglob(source, recursive=True)
+            else:
+                walked, timed_out, walked_skips = _walk_glob_paths(full, normalized)
+                for name in walked_skips:
+                    if name not in skipped_dirs:
+                        skipped_dirs.append(name)
+                candidates = iter(walked)
+            try:
+                for match in candidates:
+                    if time.monotonic() - started > MAX_GLOB_SECONDS:
+                        timed_out = True
+                        break
+                    real = os.path.realpath(match)
+                    relative = os.path.relpath(real, full)
+                    ignored = next(
+                        (part for part in relative.split(os.sep) if part in SKIP_DIRS),
+                        "",
+                    )
+                    if ignored:
+                        # iglob 分支（绝对路径 / 带 .. 的 pattern）才会走到这里；
+                        # 相对 pattern 在 walk 阶段就剪掉了，记下名字好给提示。
+                        if ignored not in skipped_dirs:
+                            skipped_dirs.append(ignored)
+                        continue
+                    entry = (
+                        self._display(real)
+                        + ("/" if os.path.isdir(real) else "")
+                    )
+                    if entry in seen_matches:
+                        continue
+                    seen_matches.add(entry)
+                    matches.append(entry)
+                    if len(matches) >= MAX_GLOB_RESULTS:
+                        limited = True
+                        break
+            finally:
+                close = getattr(candidates, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            if timed_out or limited:
+                break
         matches.sort()
         if timed_out:
             matches.append(
@@ -32620,7 +32753,20 @@ class FileToolsMixin:
                 f"... (truncated at {MAX_GLOB_RESULTS}; "
                 "用 path 指定更小的目录，或把 pattern 写得更具体)"
             )
-        return "\n".join(matches) or "(no matches)"
+        if matches:
+            return "\n".join(matches)
+        # 无匹配时说清「文件真的不存在」还是「有但被剪掉了」：walk 阶段跳过
+        # 忽略目录是静默的，模型只能看到 (no matches)，容易误判成不存在。
+        if skipped_dirs:
+            names = ", ".join(skipped_dirs[:5])
+            more = "" if len(skipped_dirs) <= 5 else f" 等 {len(skipped_dirs)} 个"
+            return (
+                "(no matches)\n"
+                f"(skipped ignored dirs while walking: {names}{more}; "
+                "pass path=<that dir> to search inside one, or use run_command "
+                "with find/rg)"
+            )
+        return "(no matches)"
 
     def _checkpoint_namespace(self) -> str:
         """Per-session bucket for checkpoints, same rule as offloaded output."""
@@ -33101,9 +33247,9 @@ class FileToolsMixin:
             raise ToolError(f'not a file: {path}')
         if not isinstance(new_string, str):
             raise ToolError('new_string must be a string; use an empty string to delete')
-        by_line = bool(symbol) or any(x is not None for x in (version, start_line, end_line))
+        by_line = bool(symbol) or any(x is not None for x in (start_line, end_line))
         if by_line and (old_string is not None or replace_all is not False):
-            raise ToolError('conflicting arguments: choose exact old_string OR version and line range')
+            raise ToolError('conflicting arguments: choose exact old_string OR symbol / line range')
         if not by_line and not old_string:
             raise ToolError('old_string must not be empty')
         try:
@@ -33114,17 +33260,19 @@ class FileToolsMixin:
         except OSError as exc:
             raise ToolError(str(exc)) from exc
 
+        # version 是横切的 fail-fast：两种模式都给校验（原来只认行/符号模式，
+        # old_string + version 直接报 conflicting arguments，和描述里的承诺不符）。
+        current_version = _edit_version(full, _digest_text(original))
+        if version and version != current_version:
+            raise ToolError(
+                f'conflict: stale version for {self._display(full)} '
+                f'(you sent {version}, current is {current_version}). '
+                'Omit version to edit the current file, or refresh it cheaply: '
+                'read_file(path=..., offset=1, limit=1, with_version=true).'
+            )
         if by_line:
             # version 可选：给了就校验（防并发/防陈旧），不给就直接用磁盘上的
             # 当前内容——行/符号两种模式都会重新读盘，不需要模型先读一遍。
-            current_version = _edit_version(full, _digest_text(original))
-            if version and version != current_version:
-                raise ToolError(
-                    f'conflict: stale version for {self._display(full)} '
-                    f'(you sent {version}, current is {current_version}). '
-                    'Omit version to edit the current file, or refresh it cheaply: '
-                    'read_file(path=..., offset=1, limit=1, with_version=true).'
-                )
             if expect_first_line is not None:
                 _check_first_line(original, start_line, expect_first_line, self._display(full))
             if symbol:
@@ -33271,21 +33419,18 @@ class FileToolsMixin:
                 symbol = edit.get('symbol', '')
                 if not isinstance(symbol, str) or not isinstance(edit.get('version', ''), str):
                     raise ToolError(f'edit {index}: symbol and version must be strings')
-                if edit.get('version') and not symbol:
+                # version 可选：给了就校验（old_string 与 symbol 两种模式都算），
+                # 不给就直接改当前文件。
+                current_version = _edit_version(full, _digest_text(original))
+                if edit.get('version') and edit.get('version') != current_version:
                     raise ToolError(
-                        f'conflicting arguments: edit {index} has version but no symbol; '
-                        'version only applies to symbol mode — drop it for old_string edits')
+                        f'conflict: edit {index} has a stale version for {shown} (current is {current_version}); '
+                        'omit version to edit the current file, or refresh with '
+                        'read_file(..., offset=1, limit=1, with_version=true)'
+                    )
                 if symbol:
                     if old_string not in (None, '') or edit.get('replace_all'):
                         raise ToolError(f'conflicting arguments: edit {index} needs symbol instead of old_string')
-                    # version 可选：给了就校验，不给就直接改当前文件。
-                    current_version = _edit_version(full, _digest_text(original))
-                    if edit.get('version') and edit.get('version') != current_version:
-                        raise ToolError(
-                            f'conflict: edit {index} has a stale version for {shown} (current is {current_version}); '
-                            'omit version to edit the current file, or refresh with '
-                            'read_file(..., offset=1, limit=1, with_version=true)'
-                        )
                 elif not isinstance(old_string, str) or not old_string:
                     raise ToolError(
                         f"{shown} edit {index}: old_string must be a non-empty string"
@@ -38177,6 +38322,10 @@ class ShellToolsMixin:
         command: str = "",
     ) -> str:
         returncode, stdout, stderr, truncated = result
+        # pwsh colours its error records; the model should not pay for escape
+        # codes, and `[31;1m` in the middle of a message reads like corruption.
+        stdout = _strip_ansi(stdout)
+        stderr = _strip_ansi(stderr)
         _capture_result(exit_code=returncode, state='failed' if returncode else 'exited')
         parts = [f"exit code: {returncode}", f"shell: {shell.describe()}"]
         if fallback_from is not None:
@@ -38258,6 +38407,15 @@ class ShellToolsMixin:
         if before:
             checks.update(_stable_checks(self, before, 'observed'))
         self._snapshot_observed(seen_before)
+        if watched:
+            # 命令前后都不存在的路径：没有可比较的指纹、也没有写前快照，
+            # 但用户/模型以为观察生效了。说一声，别让它静默失效。
+            missing = [p for p in watched if not os.path.exists(p)]
+            if missing:
+                result += (
+                    f"\n[note] observe_paths: {len(missing)} 个路径不存在，没有观察到任何东西"
+                    f"（路径写错了？）：{', '.join(missing[:5])}"
+                )
         if background or output == 'full' or 'stdout:\n' not in result:
             return result
         header, _, body = result.partition('stdout:\n')
@@ -38300,6 +38458,15 @@ class ShellToolsMixin:
             except ShellError as exc:
                 raise ToolError(str(exc)) from exc
             explicit = True
+            if (
+                not (os.path.isabs(requested) or "/" in requested or "\\" in requested)
+                and requested.lower() != current.name.lower()
+            ):
+                # Windows 上 `bash` 就是 Git Bash。可以宽松，但不能静默换 shell。
+                cd_note += (
+                    f"[note] shell={requested} resolved to {current.name}; "
+                    f"{requested} is not a separate shell on this platform\n"
+                )
         read_only = is_read_only_command(
             command, current.kind, shell_name=current.name
         )
@@ -38611,19 +38778,23 @@ class ShellToolsMixin:
         # 尾部 4000 字符”，模型于是以为漏了内容，白多跑一轮。
         if cursor is not None:
             text, next_cursor, lost, total = job.page(cursor, limit)
-            return f'{head} next_cursor={next_cursor} dropped={lost} total={total}\n---\n{text}'
+            return f'{head} next_cursor={next_cursor} dropped={lost} total={total}\n---\n{_strip_ansi(text)}'
         full_text = job.output(BACKGROUND_JOB_OUTPUT_CHARS)
         text = full_text[-limit:] if limit > 0 else full_text
         if not text:
             return head + "\n(no output yet)"
         hidden = len(full_text) - len(text)
         if hidden > 0:
+            # 尾部截断也按行边界收：半截行贴着省略提示读起来像输出坏了。
+            start = _line_safe_tail_start(full_text, len(full_text) - len(text))
+            text = full_text[start:]
+            hidden = start
             text += (
-                f"\n... (只显示了尾部 {limit} 字符，前面还有 {hidden} 字符没显示；"
+                f"\n... (只显示了尾部 {len(text)} 字符，前面还有 {hidden} 字符没显示；"
                 f"最多可取 {BACKGROUND_JOB_OUTPUT_CHARS}，用 "
                 f"job_output(id=\"{job.id}\", tail_chars=...) 看更多)"
             )
-        return f"{head}\n---\n{text}"
+        return f"{head}\n---\n{_strip_ansi(text)}"
 
     def job_cancel(self, id: str = "") -> str:
         if not isinstance(id, str) or not id.strip():
@@ -38869,6 +39040,27 @@ def _normalize_http_proxy(raw: Any) -> str:
     return text
 
 
+def _encode_http_url(text: str) -> str:
+    """Percent-encode the non-ASCII parts of an http(s) URL.
+
+    urllib refuses to send a URL whose request line is not pure ASCII and
+    raises UnicodeEncodeError (a leaky internal exception, not a ToolError).
+    Models routinely build URLs with a Chinese query value, so encode the
+    path / query / fragment here.  ``%`` stays safe so an already-encoded
+    URL (``?x=%E4%B8%AD``) passes through untouched instead of double-encoding.
+    """
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise ToolError(f"invalid url: {exc}") from None
+    if not parts.scheme or not parts.netloc:
+        raise ToolError("url must include scheme and host")
+    path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = quote(parts.query, safe="=&?/:@!$'()*+,;-._~%")
+    fragment = quote(parts.fragment, safe="=&?/:@!$'()*+,;-._~%")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
+
+
 class HttpToolsMixin:
     """HTTP request tool."""
 
@@ -38941,7 +39133,7 @@ class HttpToolsMixin:
                 request_headers["Content-Type"] = "application/json; charset=utf-8"
 
         request = urllib.request.Request(
-            url, data=data, headers=request_headers, method=verb
+            _encode_http_url(url), data=data, headers=request_headers, method=verb
         )
         # 带 CookieJar 才能处理“先 POST 登录、再带会话访问”这类流程，
         # 这是 curl 一条命令做不到、而模型常需要的事。
@@ -38988,6 +39180,13 @@ class HttpToolsMixin:
             if cancel is not None and cancel.is_set():
                 raise ToolError("request cancelled by user") from exc
             raise ToolError(f"request failed: {exc}") from exc
+        except UnicodeError as exc:
+            # HTTP header 只能是 latin-1；模型往 header 里塞中文时会走到这里。
+            # 漏原始 UnicodeEncodeError 出去，模型看到的是 Python 内部异常。
+            raise ToolError(
+                "request failed: URL and headers must be ASCII or percent-encoded "
+                f"({type(exc).__name__}: {exc})"
+            ) from None
         elapsed = (time.monotonic() - started) * 1000
 
         read_cut = len(raw) > read_cap
@@ -39127,9 +39326,16 @@ class ImageToolsMixin:
             try:
                 image_url = image_data_url(raw)
             except ImageError:
+                # 相对路径是按**工作区**算的（schema 里就是这么写的），
+                # load_image 走的是进程 cwd —— 两者不同，模型给相对路径
+                # 就报 not a file。先在这里解析成绝对路径，再交给它。
+                target = self._resolve(raw)
                 try:
-                    image_url, _name = load_image(raw)
+                    image_url, _name = load_image(target)
                 except ImageError as exc:
+                    if not os.path.isfile(target):
+                        # 报错里保留模型写的那个路径（绝对路径跟它写的东西对不上）
+                        raise ToolError(f"not a file: {raw}") from exc
                     raise ToolError(str(exc)) from exc
         config = self._image_tool_config()
         if image_tool_settings(config, IMAGE_TOOL_VISION) is None:
@@ -44364,27 +44570,51 @@ def _result_room(results, remaining_tokens):
     return max(0, int((remaining_tokens - 12*len(results)) * .8 / density))
 
 
+def _line_safe_head(text: str, want: int) -> int:
+    """头部切点；落在行中间时退到最后一个换行，只要代价不超过预算的 1/2。
+
+    半截行（`LINE_7` 后面直接接省略提示）读起来像输出坏了。超长单行 / minified
+    JSON 没有换行可退，就保持字符切分 —— 宁可半行也别丢掉这一段。
+    """
+    if want <= 0 or want >= len(text) or text[want - 1] == "\n":
+        return want
+    mark = text.rfind("\n", max(0, want - max(1, want // 2)), want)
+    return mark + 1 if mark > 0 else want
+
+
+def _line_safe_tail_start(text: str, start: int) -> int:
+    """尾部起点；落在行中间时进到下一个换行之后，代价同样限制在 1/2。"""
+    if start <= 0 or start >= len(text) or text[start - 1] == "\n":
+        return start
+    mark = text.find("\n", start, start + max(1, (len(text) - start) // 2))
+    return mark + 1 if mark != -1 else start
+
+
 def _result_highlights(name, text, limit):
     if limit < 160 or name not in ('diagnostics','run_command','job_output','read_files','search','read_symbol'):
         return ''
+    parts = []
     if name == 'search':
         # Sample across files instead of spending the highlight budget on the first one.
-        parts, seen = [], set()
+        seen = set()
         for m in re.finditer(r'(?m)^(?![<>] )([^\n]{1,240}?):\d+(?::[^\n]{0,130}|$)', text[:1000000]):
             if m[1] not in seen:
                 seen.add(m[1])
                 parts.append(m[0][:200])
                 if len(parts) == 8:
                     break
-        return ('\n[highlights]\n' + '\n'.join(parts) + '\n')[:limit] if parts else ''
-    rx = (r'(?im)^.*?(?:error:|exception:|failed\b|fail:|fatal:|traceback |syntaxerror|duplicate definition|错误[:：]).{0,180}'
-          if name in ('diagnostics','run_command','job_output') else r'(?m)^=== [^\n]{1,180}')
-    parts = []
-    for m in re.finditer(rx, text[:1000000]):
-        parts.append(m[0][:240])
-        if len(parts) == 8:
-            break
-    return ('\n[highlights]\n'+'\n'.join(parts)+'\n')[:limit] if parts else ''
+    else:
+        rx = (r'(?im)^.*?(?:error:|exception:|failed\b|fail:|fatal:|traceback |syntaxerror|duplicate definition|错误[:：]).{0,180}'
+              if name in ('diagnostics','run_command','job_output') else r'(?m)^=== [^\n]{1,180}')
+        for m in re.finditer(rx, text[:1000000]):
+            parts.append(m[0][:240])
+            if len(parts) == 8:
+                break
+    if not parts:
+        return ''
+    blob = '\n[highlights]\n' + '\n'.join(parts) + '\n'
+    # 截到 limit 时也要对齐行边界，否则最后一条 highlight 会变成半行
+    return blob[:_line_safe_head(blob, limit)]
 
 
 def _budget_results(results, workspace, remaining=None, metadata=None):
@@ -44423,12 +44653,16 @@ def _budget_results(results, workspace, remaining=None, metadata=None):
             note += features
             room -= len(features)
             head = room//3 if name in ('run_command','job_output') else room*2//3
-            left, right = text[:head], text[-(room-head):] if room > head else ''
-            if name in ('read_file', 'read_files', 'read_symbol', 'read_file_outline'):
-                if '\n' in left:
-                    left = left.rsplit('\n', 1)[0]
-                if '\n' in right:
-                    right = right.split('\n', 1)[1]
+            head = max(0, min(head, len(text)))
+            tail = max(0, room - head)
+            tail = min(tail, len(text) - head)
+            # 切点对齐到行边界（所有工具，不只是 read_*）：run_command 的输出
+            # 也是按行的日志，半截行接上省略提示会读起来像坏了。
+            left = text[:_line_safe_head(text, head)]
+            right = text[_line_safe_tail_start(text, len(text) - tail):] if tail else ''
+            # 左段以换行结尾时，拼上以换行开头的提示会多出一个空行
+            if left.endswith('\n'):
+                left = left[:-1]
             text = (left + note + right)[:available]
             bounded[pos] = (name,call_id,text,image)
         total -= len(text)
@@ -47242,8 +47476,15 @@ def _apply_edit(
             found = text.find(old, start)
             if found < 0:
                 break
-            positions.append(text.count("\n", 0, found) + 1)
-            snippets.append(f'line {positions[-1]}: {text[max(0, found-36):found+70]!r}')
+            number = text.count("\n", 0, found) + 1
+            positions.append(number)
+            # 回显**匹配到的那一行**，不是 ±36/70 字符的窗口——小文件里那个窗口
+            # 等于把整篇文本打出来（模型看不懂，人也看不懂）。
+            line_end = text.find("\n", found)
+            line_text = text[found:len(text) if line_end < 0 else line_end].rstrip()
+            if len(line_text) > 120:
+                line_text = line_text[:117] + '...'
+            snippets.append(f'line {number}: {line_text!r}')
             start = found + len(old)
         owners = {}
         if hints and source_path.lower().endswith(_PY_SUFFIXES) and len(text) <= 10 * 1024 * 1024:
@@ -49363,12 +49604,23 @@ def _pad(text: str, width: int, mode: str = "left") -> str:
     return text + " " * gap
 
 
-def _sanitize(text: str) -> str:
-    """Remove terminal escape sequences from model output before styling it."""
+def _strip_ansi(text: str) -> str:
+    """Drop CSI/OSC escape sequences.
+
+    Command output is read by a model, not a terminal: colour codes are pure
+    noise (and cost tokens). ``pwsh`` in particular colours its error records,
+    so ``[31;1m`` shows up in the middle of a failure message.
+    """
+    if "\x1b" not in text:
+        return text
     text = ANSI_RE.sub("", text)
     text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?", "", text)
-    text = text.replace("\x1b", "")
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    return text.replace("\x1b", "")
+
+
+def _sanitize(text: str) -> str:
+    """Remove terminal escape sequences from model output before styling it."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", _strip_ansi(text))
 
 
 _ESCAPABLE = set(r"""!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")

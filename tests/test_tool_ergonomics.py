@@ -356,6 +356,54 @@ out = W.read_symbol("typed.ts", ["f", "g"], signatures_only=True)
 check("read_symbol: ts inline type literal params keep the body",
       "=== f [1-4] ===" in out and "=== g [6-8] ===" in out, out)
 
+# 6. version 是横切的 fail-fast：old_string 模式也得认（描述一直是这么承诺的）
+write("ver.py", "alpha\nbeta\ngamma\n")
+ver = W.read_file("ver.py", with_version=True).split("\n")[0].split(": ")[1]
+try:
+    check("edit_file: old_string + version 不再报 conflicting arguments",
+          "edited ver.py" in W.edit_file("ver.py", "beta", "BETA", version=ver))
+except agent.ToolError as exc:
+    check("edit_file: old_string + version 不再报 conflicting arguments", False, str(exc))
+try:
+    W.edit_file("ver.py", "BETA", "beta", version=ver)
+    check("edit_file: old_string + 过期 version 报 stale", False, "no error")
+except agent.ToolError as exc:
+    check("edit_file: old_string + 过期 version 报 stale",
+          "stale version" in str(exc) and "current is" in str(exc), str(exc))
+ver2 = W.read_file("ver.py", with_version=True).split("\n")[0].split(": ")[1]
+try:
+    check("multi_edit: old_string + version 校验通过",
+          "edited ver.py" in W.multi_edit("ver.py", [{"old_string": "BETA", "new_string": "beta3", "version": ver2}]))
+except agent.ToolError as exc:
+    check("multi_edit: old_string + version 校验通过", False, str(exc))
+try:
+    W.multi_edit("ver.py", [{"old_string": "beta3", "new_string": "x", "version": ver2}])
+    check("multi_edit: old_string + 过期 version 报 stale", False, "no error")
+except agent.ToolError as exc:
+    check("multi_edit: old_string + 过期 version 报 stale", "stale version" in str(exc), str(exc))
+
+# 7. 多处匹配时的回显：给匹配到的那一行，不要把整篇文本打出来
+write("dup.py", "alpha\n重复 token 一次\ngamma\n重复 token 一次\nomega\n")
+try:
+    W.edit_file("dup.py", "重复 token 一次", "X")
+    check("edit: 重复匹配报错", False, "no error")
+except agent.ToolError as exc:
+    msg = str(exc)
+    check("edit: 重复匹配回显的是那一行",
+          "line 2: '重复 token 一次'" in msg and "line 4: '重复 token 一次'" in msg, msg)
+    check("edit: 重复匹配不再回显整篇文件", "omega" not in msg and "alpha" not in msg, msg)
+
+# 8. diagnostics：默认带 duplicate_definitions；embedded_js 对 .py 不再报噪音
+write("diag.py", "def dup():\n    return 1\n\n\ndef dup():\n    return 2\n")
+out = W.diagnostics(["diag.py"])
+check("diagnostics: 默认就报重复定义", "possible duplicate dup" in out, out)
+write("plain.py", "def only():\n    return 1\n")
+out = W.diagnostics(["plain.py"], checks=["embedded_js"])
+check("diagnostics: .py 上要 embedded_js 不再报噪音", "no inline scripts found" not in out, out)
+write("page2.html", "<html><body>hi</body></html>")
+out = W.diagnostics(["page2.html"], checks=["embedded_js"])
+check("diagnostics: html 无脚本仍给提示", "no inline scripts found" in out, out)
+
 print()
 if failures:
     print("FAILURES:", ", ".join(failures))

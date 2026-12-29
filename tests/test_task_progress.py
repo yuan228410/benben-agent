@@ -86,8 +86,9 @@ class Progress(unittest.TestCase):
             v = self.call('read_symbol', path='m.py', symbols=['f'], with_version=True).split()[1]
             item = dict(path='m.py', index=1, symbol=symbol, old_string=old, version=v if version else '', replace_all=flag, new_string='def f(): pass' if symbol else 'new')
             r = self.ws.run_tool('multi_edit', dict(edits=[item]))
-            # version 现在是可选的：symbol 只要求不混用 old_string / replace_all。
-            expect = bool(old and not symbol and not version) or bool(symbol and not old and not flag)
+            # version 现在是可选的、而且是横切的 fail-fast：old_string 与 symbol
+            # 两种模式都接受，只要求不混用 old_string / symbol / replace_all。
+            expect = bool(old and not symbol) or bool(symbol and not old and not flag)
             self.assertEqual(r.ok, expect, item)
         failure = self.ws.run_tool('undo', dict(batch='private-value'))
         self.assertEqual(failure.data['argument_types'], {'batch':'str'})

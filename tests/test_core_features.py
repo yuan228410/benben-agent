@@ -410,6 +410,25 @@ with _patch.object(agent.os, "stat", side_effect=PermissionError("denied")):
     check("_file_version swallows OSError", agent._file_version("/nope") is None)
 check("_file_version still returns a tuple for a real file", agent._file_version(agent.__file__) is not None)
 
+# shell=… 的别名不能再静默：Windows 上 bash 就是 git-bash，结果里要有 [note]。
+_alias_ws = agent.Workspace(tmp, confirm=False, allow_shell=True)
+_real_shell = _alias_ws.shell_state.current
+_fake_alias = agent.ShellInfo(
+    path=_real_shell.path, name="git-bash", kind=_real_shell.kind
+)
+_orig_select_shell = agent.select_shell
+agent.select_shell = lambda preference, **kw: (_fake_alias, [_fake_alias])
+try:
+    _alias_out = _alias_ws.run_command("echo alias-note", timeout_seconds=10, shell="bash")
+finally:
+    agent.select_shell = _orig_select_shell
+check("shell 别名会出 [note]", "[note] shell=bash" in _alias_out and "git-bash" in _alias_out,
+      _alias_out[:200])
+check("shell 别名仍然照常执行", "alias-note" in _alias_out, _alias_out[:200])
+# 传路径（不是别名）不该冒出这条 note
+_path_out = _alias_ws.run_command("echo no-note", timeout_seconds=10, shell=_real_shell.path)
+check("传 shell 路径时不报别名 note", "[note] shell=" not in _path_out, _path_out[:200])
+
 if failures:
     print("FAILURES: " + ", ".join(failures))
     raise SystemExit(1)

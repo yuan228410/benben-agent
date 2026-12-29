@@ -382,6 +382,56 @@ check("恢复默认参数后省略数正确",
       == 70_000 - (ba.OUTPUT_OFFLOAD_HEAD + ba.OUTPUT_OFFLOAD_TAIL),
       str(re.search(r"(\d+) 字符省略", back).group(1)))
 
+# 落盘的换行：Windows 的文本模式会把 \n 变成 \r\n，于是带 CRLF 的输出写出
+# 成 \r\r\n，每行后面多一个空行。文件必须是纯 LF。
+_crlf_dir = tempfile.mkdtemp(prefix="bb-offload-crlf-")
+_saved_dir = ba.OUTPUT_OFFLOAD_DIR
+try:
+    ba.OUTPUT_OFFLOAD_DIR = _crlf_dir
+    _path = ba._offload_output("a\r\nb\r\nc\r\n")
+    _raw = open(_path, "rb").read()
+    check("落盘文件是纯 LF（CRLF 不会变成空行）",
+          _raw == b"a\nb\nc\n", repr(_raw))
+    # 光看字节不够：Linux 上文本模式本来就不转换。必须显式关掉平台换行。
+    _captured = {}
+    _real_fdopen = os.fdopen
+    def _spy(fd, *a, **kw):
+        _captured.update(kw)
+        return _real_fdopen(fd, *a, **kw)
+    os.fdopen = _spy
+    try:
+        ba._offload_output("x\r\ny")
+    finally:
+        os.fdopen = _real_fdopen
+    check("落盘显式指定 newline='\\n'（Windows 上也不会多空行）",
+          _captured.get("newline") == "\n", str(_captured))
+finally:
+    ba.OUTPUT_OFFLOAD_DIR = _saved_dir
+
+# 中间省略不切在行中间：head 以换行结尾、tail 从行首开始。
+_lines400 = "".join("line %d\n" % i for i in range(400))
+_note = ba.offload_note(_lines400, "lines", budget=400)
+_head_part = _note.split("\n...")[0]
+# head 收在最后一整行（末尾的换行被吃掉，免得和提示的换行凑出空行）
+check("head 收在整行（不是半行）",
+      bool(re.search(r"line \d+$", _head_part)), repr(_head_part[-20:]))
+check("head 和省略提示之间不留空行",
+      "\n\n... (" not in _note, repr(_note[len(_head_part):len(_head_part)+20]))
+_tail_first = _note.split("\n")[-11]
+check("tail 从行首开始（不是半行）",
+      _tail_first.startswith("line "), repr(_tail_first))
+# 超长单行（没换行可对齐）时不能把内容几乎全丢了
+_giant = "x" * 5000
+_note2 = ba.offload_note(_giant, "giant", budget=400)
+check("没有换行时不乱丢内容",
+      len(_note2.split("\n...")[0]) >= 300, str(len(_note2.split("\n...")[0])))
+
+# ANSI 颜色码从工具输出里剥掉
+check("剥离 CSI 颜色码", ba._strip_ansi("\x1b[31;1mboom\x1b[0m") == "boom",
+      repr(ba._strip_ansi("\x1b[31;1mboom\x1b[0m")))
+check("普通文本不受影响", ba._strip_ansi("plain") == "plain")
+check("OSC 序列也剥掉", "\x1b" not in ba._strip_ansi("\x1b]0;title\x07text"))
+
 # ---------------------------------------------------------------------------
 print()
 if failures:
